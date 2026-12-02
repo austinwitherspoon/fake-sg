@@ -1,0 +1,32 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "_build_backend"
+backend-path = ["."]
+
+[project]
+name = "fake-sg"
+version = "0.1.0"
+requires-python = ">=3.10"
+description = "A better mockgun. Emulator for Shotgun / ShotGrid / Flow Production Tracking server."
+readme = "README.md"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.maturin]
+features = ["extension-module"]
+module-name = "fake_sg"
+include = [{ path = "_build_backend.py", format = "sdist" }]
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "Cargo.lock" },
+    { file = "README.md" },
+    { file = "_build_backend.py" },
+    { file = "src/**/*.rs" },
+]
+
+[tool.pytest.ini_options]
+testpaths = ["python_tests"]

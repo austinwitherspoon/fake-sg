@@ -2,7 +2,28 @@
 name = "fake-sg"
 version = "0.1.0"
 edition = "2024"
+default-run = "fake-sg"
+
+[[bin]]
+name = "fake-sg"
+path = "src/main.rs"
+
+[[bin]]
+name = "generate-stubs"
+path = "src/bin/generate_stubs.rs"
+required-features = ["stub-gen"]
+
+[lib]
+name = "fake_sg_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+python = ["dep:pyo3"]
+extension-module = ["python", "pyo3/extension-module"]
+stub-gen = ["python", "dep:pyo3-stub-gen"]
 
 [dependencies]
 axum = "0.8"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+pyo3 = { version = "0.27", optional = true }
+pyo3-stub-gen = { version = "0.17", optional = true, default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync"] }

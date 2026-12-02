@@ -1,9 +1,12 @@
-use axum::{Router, routing::get};
+//! Standalone entry point for running fake-sg without Python.
+//!
+//! Start the shared Axum server on port 3000 with `cargo run`.
 
-fn app() -> Router {
-    Router::new().route("/", get(|| async { "Server running" }))
-}
+use fake_sg_core::app;
 
+/// Run the server on port 3000 so it can be used without a Python session.
+///
+/// Return startup or serving errors so the process reports failures to the user.
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;

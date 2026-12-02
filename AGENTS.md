@@ -1,0 +1,90 @@
+# Project information
+
+fake-sg aims to be a better mockgun: a SQLite-backed web test server that is
+100% API compatible with real Shotgun / ShotGrid / Flow Production Tracking
+servers through the existing Python `shotgun_api3` client.
+
+Planned behavior includes correct date serialization, full API method support,
+deep dotted field filtering, and reverse fields maintained through Connection
+entities. Tests should eventually cover all filtering variations and data types.
+The web server lets backend containers and frontend tests share test data.
+
+Currently, only the Axum server and Python startup API are implemented.
+`GET /` returns `Server running`; Shotgun routes and SQLite are still planned.
+Do not describe planned features as already implemented.
+
+## Layout and entry points
+
+- `src/lib.rs`: shared Axum routes.
+- `src/main.rs`: standalone `fake-sg` executable, listening on `0.0.0.0:3000`.
+- `src/python.rs`: PyO3 module, background server threads, exit cleanup, and
+  shared Python usage documentation in `PYTHON_MODULE_DOC`.
+- `src/bin/generate_stubs.rs`: generates Python types and documentation from Rust.
+- `fake_sg.pyi`: generated editor-facing types and docstrings for the public Python API.
+  Ignored by version control. Maturin packages it as `fake_sg/__init__.pyi`
+  and adds `py.typed`.
+- `_build_backend.py`: generates stubs before Maturin wheel and editable builds.
+  Included in source distributions so their installs use the same build process.
+- `python_tests/`: pytest integration tests.
+- `Cargo.toml`: Rust dependencies and build targets. The internal library is
+  named `fake_sg_core` to avoid Windows debug-symbol collisions with the binary.
+- `pyproject.toml`: Maturin extension build and uv test dependencies. Python
+  imports the extension as `fake_sg`; there is no separate Python implementation.
+
+`fake_sg.start_server(port=None)` returns the bound port. Omitted ports and
+port 0 choose a free port. Servers bind on all interfaces and shut down through
+`atexit` on normal Python exit. Forced termination bypasses these hooks.
+
+## Code standards
+
+- Every module must have plain-English documentation describing its purpose.
+  Use Rust `//!` module docs and Python module-level triple-quoted docstrings,
+  including in tests and typing stubs. Keep the exported Python module's
+  documentation separate from Rust implementation docs and include Python usage
+  instructions. Keep its runtime and stub module docstrings synchronized.
+- Every function and method must have documentation, including private helpers
+  and tests. Use Rust `///` doc comments and Python triple-quoted docstrings.
+  Explain in basic English what the function does and why it exists. Document
+  important inputs, return values, errors, and lifecycle behavior when relevant.
+- Rust declarations and doc comments are the source of truth for public Python
+  signatures and function docs. Add `gen_stub_pyfunction` through `cfg_attr`
+  for public PyO3 functions, following the existing pattern.
+  Edit Python module docs in `PYTHON_MODULE_DOC` in `src/python.rs`. Builds
+  regenerate `fake_sg.pyi`; never edit or check in the generated result.
+- Keep changes small and focused. Reuse shared Rust behavior rather than
+  duplicating it between standalone and Python entry points.
+- Use clear names, Rust type safety, and standard formatting. Avoid unnecessary
+  abstractions and unsafe code.
+- Propagate failures explicitly. Convert Rust startup failures into Python
+  exceptions; do not silently substitute successful-looking results.
+- Preserve automatic server cleanup and release the Python GIL while doing
+  blocking Rust work.
+- Add focused tests for new or fixed behavior. Use HTTP checks for server
+  behavior and subprocesses when verifying interpreter-exit cleanup.
+- Update related documentation when behavior or setup changes. Keep lockfiles
+  in sync with dependency changes.
+- Keep generated build files, virtual environments, and caches out of source
+  control. Never commit secrets.
+- This is a test server, not a production service.
+
+## Development commands
+
+```sh
+cargo run
+cargo fmt --check
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features python -- -D warnings
+uv run --no-sync cargo clippy --all-targets --features stub-gen -- -D warnings
+uv run --no-sync cargo run --bin generate-stubs --features stub-gen
+uv sync
+uv run pytest python_tests
+```
+
+Wheel and editable builds automatically generate the stub. `uv sync` tracks
+Rust sources, manifests, README, and the backend for build-cache invalidation.
+Use `uv sync --reinstall-package fake-sg` to force a rebuild before testing.
+
+The `stub-gen` feature links Python for the generator. The `extension-module`
+feature is used by Maturin for the importable extension; do not combine them
+when running the generator.
