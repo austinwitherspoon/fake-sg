@@ -8,7 +8,7 @@ use std::{
 use rusqlite::{Transaction, params_from_iter, types::Value as SqlValue};
 use serde_json::{Value, json};
 
-use crate::schema::{self, Entity, FieldType, Schema};
+use crate::schema::{self, Entity, FieldStorage, FieldType, Schema};
 
 use super::{ApiFault, Source, connections, is_computed};
 
@@ -204,13 +204,12 @@ fn prune_references(
                 field.data_type,
                 FieldType::Addressing(_) | FieldType::TagList(_)
             ) {
-                if let Some(column) = &field.value_column {
+                if let Some(column) = field.storage.scalar_column() {
                     prune_legacy_links(database, entity_name, column, copied)?;
                 }
                 continue;
             }
-            let (Some(kind), Some(id)) = (&field.entity_type_column, &field.entity_id_column)
-            else {
+            let Some((kind, id)) = field.storage.entity_columns() else {
                 continue;
             };
             let table = schema::quote(entity_name);
@@ -332,7 +331,7 @@ pub(super) fn copy(
             .iter()
             .filter(|(_, field)| {
                 field.official_schema().is_some()
-                    && !is_computed(field.data_type.as_str(), field.javascript_schema())
+                    && !is_computed(&field.data_type, field.javascript_schema())
             })
             .map(|(name, _)| name.as_str())
             .collect();
@@ -696,12 +695,9 @@ fn endpoint_columns<'a>(
         .fields
         .get(name)
         .ok_or_else(|| io::Error::other(format!("connection {join} has no endpoint {name}")))?;
-    match (&field.entity_type_column, &field.entity_id_column) {
-        (Some(kind), Some(id)) => Ok((kind, id)),
-        _ => {
-            Err(io::Error::other(format!("connection {join}.{name} has no entity columns")).into())
-        }
-    }
+    field.storage.entity_columns().ok_or_else(|| {
+        io::Error::other(format!("connection {join}.{name} has no entity columns")).into()
+    })
 }
 
 /// Convert a server value into a SQLite value, retaining structured values as JSON.
@@ -790,7 +786,7 @@ fn insert_record(
             continue;
         }
         let Some(value) = object.get(name) else {
-            if !is_computed(field.data_type.as_str(), field.javascript_schema()) {
+            if !is_computed(&field.data_type, field.javascript_schema()) {
                 return Err(io::Error::other(format!(
                     "read {entity_name}: record is missing field {name}"
                 ))
@@ -798,13 +794,19 @@ fn insert_record(
             }
             continue;
         };
-        if let Some(column) = &field.value_column {
-            columns.insert(column.clone(), scalar(value)?);
-        } else if let (Some(kind), Some(id)) = (&field.entity_type_column, &field.entity_id_column)
-        {
-            let (kind_value, id_value) = reference(value)?;
-            columns.insert(kind.clone(), kind_value);
-            columns.insert(id.clone(), id_value);
+        match &field.storage {
+            FieldStorage::None => {}
+            FieldStorage::Scalar(column) => {
+                columns.insert(column.clone(), scalar(value)?);
+            }
+            FieldStorage::EntityRef {
+                type_column,
+                id_column,
+            } => {
+                let (kind_value, id_value) = reference(value)?;
+                columns.insert(type_column.clone(), kind_value);
+                columns.insert(id_column.clone(), id_value);
+            }
         }
     }
     let names = columns

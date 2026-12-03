@@ -8,7 +8,7 @@ use std::{collections::BTreeSet, error::Error, fmt, io, path::Path, time::Durati
 use reqwest::{Url, blocking::Client, header::COOKIE, redirect::Policy};
 use serde_json::{Map, Value, json};
 
-use crate::schema::{self, Entity, Field, FieldType, Metadata, Schema};
+use crate::schema::{self, Entity, Field, FieldStorage, FieldType, Metadata, Schema};
 
 mod connections;
 mod records;
@@ -310,13 +310,15 @@ fn column_name(preferred: &str, used: &mut BTreeSet<String>) -> String {
 }
 
 /// Identify fields whose values are computed rather than stored.
-fn is_computed(data_type: &str, javascript: Option<&Value>) -> bool {
-    matches!(data_type, "summary" | "calculated" | "pivot_column")
-        || javascript.is_some_and(|v| {
-            v.get("query").is_some_and(|q| !q.is_null())
-                || v.get("is_derived").and_then(Value::as_bool) == Some(true)
-                || v.get("is_aggregate").and_then(Value::as_bool) == Some(true)
-        })
+fn is_computed(data_type: &FieldType, javascript: Option<&Value>) -> bool {
+    matches!(
+        data_type,
+        FieldType::Summary(_) | FieldType::Calculated(_) | FieldType::PivotColumn(_)
+    ) || javascript.is_some_and(|v| {
+        v.get("query").is_some_and(|q| !q.is_null())
+            || v.get("is_derived").and_then(Value::as_bool) == Some(true)
+            || v.get("is_aggregate").and_then(Value::as_bool) == Some(true)
+    })
 }
 
 /// Build a complete in-memory schema from both server metadata sources.
@@ -389,8 +391,7 @@ fn parse_schema(
             .map(String::as_str)
             .collect();
         let mut used = BTreeSet::from(["id".to_owned()]);
-        // Reserve original names before assigning suffixed entity-reference columns.
-        used.extend(names.iter().map(|name| name.to_ascii_lowercase()));
+        let mut parsed_fields = Vec::with_capacity(names.len());
         for name in names {
             let api = official_fields.get(name);
             let js = js_entity_fields.get(name);
@@ -407,35 +408,32 @@ fn parse_schema(
                 .ok_or_else(|| {
                     io::Error::other(format!("field {entity}.{name} has no data type"))
                 })?;
-            let computed = is_computed(data_type, js);
-            let mut value_column = None;
-            let mut type_column = None;
-            let mut id_column = None;
-            if name.eq_ignore_ascii_case("id") {
-                value_column = Some("id".to_owned());
+            let field_type =
+                FieldType::new(data_type, Metadata::new(api.cloned(), js.cloned(), None))?;
+            let computed = is_computed(&field_type, js);
+            let storage = if name.eq_ignore_ascii_case("id") {
+                FieldStorage::Scalar("id".to_owned())
             } else if computed {
                 warnings.push(format!("{entity}.{name} is computed; its metadata is preserved but it has no stored column"));
-            } else if data_type == "entity" {
-                let kind = column_name(&format!("{name}__type"), &mut used);
-                let id = column_name(&format!("{name}__id"), &mut used);
-                type_column = Some(kind);
-                id_column = Some(id);
-            } else if data_type != "multi_entity" {
-                if schema::scalar_type(data_type).is_none() {
-                    let label = if matches!(
-                        FieldType::new(data_type, Metadata::default())?,
-                        FieldType::Unknown(_)
-                    ) {
-                        "unknown"
-                    } else {
-                        "unsupported"
-                    };
-                    warnings.push(format!(
-                        "{entity}.{name} has {label} type {data_type}; stored as TEXT"
-                    ));
+                FieldStorage::None
+            } else {
+                match &field_type {
+                    FieldType::Entity(_) | FieldType::MultiEntity(_) => FieldStorage::None,
+                    _ => {
+                        if schema::scalar_type(&field_type).is_none() {
+                            let label = if matches!(field_type, FieldType::Unknown(_)) {
+                                "unknown"
+                            } else {
+                                "unsupported"
+                            };
+                            warnings.push(format!(
+                                "{entity}.{name} has {label} type {data_type}; stored as TEXT"
+                            ));
+                        }
+                        FieldStorage::Scalar(column_name(name, &mut used))
+                    }
                 }
-                value_column = Some(name.to_owned());
-            }
+            };
             let display_name = api
                 .and_then(|v| official_value(v, "name"))
                 .and_then(Value::as_str)
@@ -450,21 +448,32 @@ fn parse_schema(
                     js.and_then(|v| v.get("description"))
                         .and_then(Value::as_str)
                 });
-            entity_schema.fields.insert(
-                name.to_owned(),
+            parsed_fields.push((
+                name,
+                computed,
                 Field {
                     display_column_id: js.and_then(|v| v.get("id")).and_then(Value::as_i64),
-                    data_type: FieldType::new(
-                        data_type,
-                        Metadata::new(api.cloned(), js.cloned(), None),
-                    )?,
+                    data_type: field_type,
                     display_name: display_name.map(str::to_owned),
                     description: description.map(str::to_owned),
-                    value_column,
-                    entity_type_column: type_column,
-                    entity_id_column: id_column,
+                    storage,
                 },
-            );
+            ));
+        }
+        // Assign suffixed entity-reference columns after reserving all scalar columns.
+        for (name, computed, mut field) in parsed_fields {
+            if !name.eq_ignore_ascii_case("id")
+                && !computed
+                && matches!(field.data_type, FieldType::Entity(_))
+            {
+                let type_column = column_name(&format!("{name}__type"), &mut used);
+                let id_column = column_name(&format!("{name}__id"), &mut used);
+                field.storage = FieldStorage::EntityRef {
+                    type_column,
+                    id_column,
+                };
+            }
+            entity_schema.fields.insert(name.to_owned(), field);
         }
         schema.entities.insert(entity.to_owned(), entity_schema);
     }
@@ -788,6 +797,47 @@ mod tests {
         database.execute("UPDATE _fake_sg_display_columns SET javascript_schema=NULL WHERE entity_type='Project' AND name='owner'", []).unwrap();
         database
             .execute_batch("ALTER TABLE Project RENAME COLUMN owner__id TO missing_owner")
+            .unwrap();
+        assert!(Schema::load(&path).is_err());
+    }
+
+    /// Assign unique SQLite columns when scalar field names differ only by ASCII case.
+    #[test]
+    fn case_colliding_scalar_fields_get_distinct_columns() {
+        let official = json!({
+            "Asset": {
+                "id": {"data_type": {"value": "number"}},
+                "sg_Code": {"data_type": {"value": "text"}},
+                "sg_code": {"data_type": {"value": "text"}}
+            }
+        });
+        let entities = json!({"Asset": {"name": {"value": "Asset"}}});
+        let javascript = json!({
+            "entity_types": {"Asset": {"name": "Asset"}},
+            "entity_fields": {"Asset": {}}
+        });
+        let (schema, _) = parse_schema(&official, &entities, &javascript).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("schema.sqlite");
+        schema.write(&path).unwrap();
+        let loaded = Schema::load(&path).unwrap();
+        assert_eq!(schema, loaded);
+    }
+
+    /// Reject catalog rows that specify both scalar and entity-reference storage columns.
+    #[test]
+    fn schema_loading_rejects_dual_storage_field_columns() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("schema.sqlite");
+        sample_schema().write(&path).unwrap();
+        let database = Connection::open(&path).unwrap();
+        database
+            .execute_batch(
+                "ALTER TABLE Project ADD COLUMN bogus TEXT;
+                 UPDATE _fake_sg_display_columns
+                    SET value_column = 'bogus'
+                  WHERE entity_type = 'Project' AND name = 'owner';",
+            )
             .unwrap();
         assert!(Schema::load(&path).is_err());
     }

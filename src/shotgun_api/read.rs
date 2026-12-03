@@ -44,8 +44,8 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> 
         return Err(fault(format!("Reading field {name:?} is not implemented")));
     }
     field
-        .value_column
-        .as_deref()
+        .storage
+        .scalar_column()
         .ok_or_else(|| fault(format!("Field {name:?} has no stored value")))
 }
 
@@ -192,8 +192,8 @@ fn filter(
             return Err(fault("Only image presence filters are implemented"));
         }
         let column = field(entity, name)?
-            .value_column
-            .as_ref()
+            .storage
+            .scalar_column()
             .ok_or_else(|| fault("Image field has no stored value"))?;
         return Ok(format!(
             "{} IS {}NULL",
@@ -742,10 +742,10 @@ fn invalid_value(
 
 /// Return the physical type and ID columns of a single-entity reference.
 fn entity_columns(field: &Field) -> schema::Result<(&str, &str)> {
-    match (&field.entity_type_column, &field.entity_id_column) {
-        (Some(kind), Some(id)) => Ok((kind, id)),
-        _ => Err(fault("Entity field has incomplete storage columns")),
-    }
+    field
+        .storage
+        .entity_columns()
+        .ok_or_else(|| fault("Entity field has incomplete storage columns"))
 }
 
 /// Return a target entity's cached display-name column or report missing metadata.
@@ -756,8 +756,8 @@ fn display_column<'a>(schema: &'a Schema, kind: &str) -> schema::Result<&'a str>
         .ok_or_else(|| fault(format!("Unknown linked entity type {kind:?}")))?;
     let display = field(target, "cached_display_name")?;
     display
-        .value_column
-        .as_deref()
+        .storage
+        .scalar_column()
         .ok_or_else(|| fault(format!("No cached display-name column for {kind:?}")))
 }
 

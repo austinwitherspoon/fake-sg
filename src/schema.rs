@@ -30,6 +30,75 @@ pub struct Entity {
     pub fields: BTreeMap<String, Field>,
 }
 
+/// Physical SQLite column layout for a field, preventing incomplete or conflicting storage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FieldStorage {
+    /// No stored columns on the owning entity table (computed or connection-backed fields).
+    #[default]
+    None,
+    /// A single scalar or JSON-serialized column on the owning entity table.
+    Scalar(String),
+    /// A pair of type and ID columns for a single-entity reference.
+    EntityRef {
+        type_column: String,
+        id_column: String,
+    },
+}
+
+impl FieldStorage {
+    /// Return the single stored column name for scalar fields, if any.
+    pub fn scalar_column(&self) -> Option<&str> {
+        match self {
+            Self::Scalar(column) => Some(column),
+            Self::None | Self::EntityRef { .. } => None,
+        }
+    }
+
+    /// Return the type and ID column names for single-entity reference fields, if any.
+    pub fn entity_columns(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::EntityRef {
+                type_column,
+                id_column,
+            } => Some((type_column, id_column)),
+            Self::None | Self::Scalar(_) => None,
+        }
+    }
+
+    /// Build a validated storage layout from catalog columns, rejecting mixed or half-populated shapes.
+    pub(crate) fn from_columns(
+        field_name: &str,
+        value_column: Option<String>,
+        entity_type_column: Option<String>,
+        entity_id_column: Option<String>,
+    ) -> Result<Self> {
+        match (value_column, entity_type_column, entity_id_column) {
+            (None, None, None) => Ok(Self::None),
+            (Some(column), None, None) => Ok(Self::Scalar(column)),
+            (None, Some(type_column), Some(id_column)) => Ok(Self::EntityRef {
+                type_column,
+                id_column,
+            }),
+            _ => Err(io::Error::other(format!(
+                "field {field_name:?} has invalid or conflicting storage columns"
+            ))
+            .into()),
+        }
+    }
+
+    /// Split this storage layout into its three SQLite catalog column values.
+    pub(crate) fn to_columns(&self) -> (Option<&str>, Option<&str>, Option<&str>) {
+        match self {
+            Self::None => (None, None, None),
+            Self::Scalar(column) => (Some(column), None, None),
+            Self::EntityRef {
+                type_column,
+                id_column,
+            } => (None, Some(type_column), Some(id_column)),
+        }
+    }
+}
+
 /// A field's metadata and physical SQLite column mappings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
@@ -37,9 +106,7 @@ pub struct Field {
     pub data_type: FieldType,
     pub display_name: Option<String>,
     pub description: Option<String>,
-    pub value_column: Option<String>,
-    pub entity_type_column: Option<String>,
-    pub entity_id_column: Option<String>,
+    pub storage: FieldStorage,
 }
 
 impl Field {
@@ -70,15 +137,34 @@ pub(crate) fn quote(name: &str) -> String {
 }
 
 /// Choose the existing SQLite storage affinity for a stored scalar field.
-pub(crate) fn scalar_type(data_type: &str) -> Option<&'static str> {
+pub(crate) fn scalar_type(data_type: &FieldType) -> Option<&'static str> {
     match data_type {
-        "number" | "checkbox" | "duration" => Some("INTEGER"),
-        "float" | "percent" | "currency" => Some("REAL"),
-        "text" | "date" | "date_time" | "image" | "list" | "status_list" | "url"
-        | "serializable" | "entity_type" | "color" | "uuid" | "password" | "jsonb" | "timecode" => {
-            Some("TEXT")
-        }
-        _ => None,
+        FieldType::Number(_) | FieldType::Checkbox(_) | FieldType::Duration(_) => Some("INTEGER"),
+        FieldType::Float(_) | FieldType::Percent(_) | FieldType::Currency(_) => Some("REAL"),
+        FieldType::Text(_)
+        | FieldType::Date(_)
+        | FieldType::DateTime(_)
+        | FieldType::Image(_)
+        | FieldType::List(_)
+        | FieldType::StatusList(_)
+        | FieldType::Url(_)
+        | FieldType::Serializable(_)
+        | FieldType::EntityType(_)
+        | FieldType::Color(_)
+        | FieldType::Uuid(_)
+        | FieldType::Password(_)
+        | FieldType::Jsonb(_)
+        | FieldType::Timecode(_) => Some("TEXT"),
+        FieldType::Entity(_)
+        | FieldType::MultiEntity(_)
+        | FieldType::Addressing(_)
+        | FieldType::TagList(_)
+        | FieldType::Footage(_)
+        | FieldType::SystemTaskType(_)
+        | FieldType::Calculated(_)
+        | FieldType::Summary(_)
+        | FieldType::PivotColumn(_)
+        | FieldType::Unknown(_) => None,
     }
 }
 
@@ -94,24 +180,23 @@ fn columns(entity: &Entity) -> Result<BTreeMap<String, &'static str>> {
     let mut columns = BTreeMap::from([("id".to_owned(), "INTEGER")]);
     let mut names = BTreeMap::from([("id".to_owned(), "id".to_owned())]);
     for (field_name, field) in &entity.fields {
-        if field.data_type.as_str().is_empty() {
-            return Err(io::Error::other(format!("field {field_name:?} has no data type")).into());
-        }
-        if field.entity_type_column.is_some() != field.entity_id_column.is_some() {
-            return Err(io::Error::other(format!(
-                "field {field_name:?} has an incomplete entity reference"
-            ))
-            .into());
-        }
-        for (name, data_type) in [
-            (
-                field.value_column.as_ref(),
-                scalar_type(field.data_type.as_str()).unwrap_or("TEXT"),
-            ),
-            (field.entity_type_column.as_ref(), "TEXT"),
-            (field.entity_id_column.as_ref(), "INTEGER"),
-        ] {
-            let Some(name) = name else { continue };
+        let storage_columns: Vec<(&str, &'static str)> = match &field.storage {
+            FieldStorage::None => Vec::new(),
+            FieldStorage::Scalar(name) => {
+                vec![(
+                    name.as_str(),
+                    scalar_type(&field.data_type).unwrap_or("TEXT"),
+                )]
+            }
+            FieldStorage::EntityRef {
+                type_column,
+                id_column,
+            } => vec![
+                (type_column.as_str(), "TEXT"),
+                (id_column.as_str(), "INTEGER"),
+            ],
+        };
+        for (name, data_type) in storage_columns {
             if name.eq_ignore_ascii_case("id")
                 && field_name.eq_ignore_ascii_case("id")
                 && data_type == "INTEGER"
@@ -120,12 +205,12 @@ fn columns(entity: &Entity) -> Result<BTreeMap<String, &'static str>> {
             }
             if name.is_empty()
                 || names
-                    .insert(name.to_ascii_lowercase(), name.clone())
+                    .insert(name.to_ascii_lowercase(), name.to_owned())
                     .is_some()
             {
                 return Err(io::Error::other(format!("duplicate or empty column {name:?}")).into());
             }
-            columns.insert(name.clone(), data_type);
+            columns.insert(name.to_owned(), data_type);
         }
     }
     Ok(columns)
@@ -197,9 +282,11 @@ impl Schema {
                 params![name, entity.official_schema.as_ref().map(Value::to_string), entity.javascript_schema.as_ref().map(Value::to_string), entity.inferred_schema.as_ref().map(Value::to_string)],
             )?;
             for (field_name, field) in &entity.fields {
+                let (value_column, entity_type_column, entity_id_column) =
+                    field.storage.to_columns();
                 transaction.execute(
                     "INSERT INTO _fake_sg_display_columns (entity_type, name, display_column_id, data_type, display_name, description, value_column, entity_type_column, entity_id_column, official_schema, javascript_schema, inferred_schema) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                    params![name, field_name, field.display_column_id, field.data_type.as_str(), field.display_name, field.description, field.value_column, field.entity_type_column, field.entity_id_column, field.official_schema().map(Value::to_string), field.javascript_schema().map(Value::to_string), field.inferred_schema().map(Value::to_string)],
+                    params![name, field_name, field.display_column_id, field.data_type.as_str(), field.display_name, field.description, value_column, entity_type_column, entity_id_column, field.official_schema().map(Value::to_string), field.javascript_schema().map(Value::to_string), field.inferred_schema().map(Value::to_string)],
                 )?;
             }
         }
@@ -264,9 +351,12 @@ impl Schema {
                     )?,
                     display_name: row.get(4)?,
                     description: row.get(5)?,
-                    value_column: row.get(6)?,
-                    entity_type_column: row.get(7)?,
-                    entity_id_column: row.get(8)?,
+                    storage: FieldStorage::from_columns(
+                        &field_name,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    )?,
                 };
                 let entity = entities.get_mut(&entity_name).ok_or_else(|| {
                     io::Error::other(format!("field {entity_name}.{field_name} has no entity"))
