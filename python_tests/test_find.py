@@ -448,6 +448,34 @@ def test_absolute_datetime_reference_queries(client, snapshot):
         client.find("Asset", [["sg_fake_sg_date_time", "is", "2026-12-03T24:00:00Z"]])
 
 
+def test_relative_datetime_filters(client):
+    """Evaluate moving datetime windows through the Python client."""
+    now = datetime.now(timezone.utc)
+    with sqlite3.connect(client._fake_sg_test_database) as database:
+        rows = database.execute("SELECT id, sg_fake_sg_date_time FROM Asset ORDER BY id").fetchall()
+        database.executemany(
+            "UPDATE Asset SET sg_fake_sg_date_time = ? WHERE id = ?",
+            [
+                ((now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"), rows[0][0]),
+                ((now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"), rows[1][0]),
+                (None, rows[2][0]),
+            ],
+        )
+    try:
+        past = client.find("Asset", [["sg_fake_sg_date_time", "in_last", 2, "HOUR"]])
+        future = client.find("Asset", [["sg_fake_sg_date_time", "in_next", 2, "HOUR"]])
+        outside = client.find("Asset", [["sg_fake_sg_date_time", "not_in_next", 2, "HOUR"]])
+        assert rows[0][0] in {item["id"] for item in past}
+        assert rows[1][0] in {item["id"] for item in future}
+        assert rows[2][0] in {item["id"] for item in outside}
+    finally:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.executemany(
+                "UPDATE Asset SET sg_fake_sg_date_time = ? WHERE id = ?",
+                [(value, entity_id) for entity_id, value in rows],
+            )
+
+
 def test_entity_reference_queries(client, snapshot):
     """Match captured polymorphic links, names, nulls, and membership filters."""
     for query in snapshot["queries"]:

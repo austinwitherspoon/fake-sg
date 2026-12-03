@@ -938,14 +938,13 @@ fn date_filter(
         None => schema::quote(scalar_column(entity, name)?),
     };
     let is_datetime = matches!(field(entity, name)?.data_type, FieldType::DateTime(_));
-    if !is_datetime
-        && (relation.starts_with("in_calendar_")
-            || matches!(
-                relation,
-                "in_last" | "not_in_last" | "in_next" | "not_in_next"
-            ))
+    if relation.starts_with("in_calendar_")
+        || matches!(
+            relation,
+            "in_last" | "not_in_last" | "in_next" | "not_in_next"
+        )
     {
-        return relative_date_filter(&column, relation, values, parameters, "'now'");
+        return relative_date_filter(&column, relation, values, parameters, "'now'", is_datetime);
     }
     let expression = match relation {
         "is" | "is_not" if values.len() == 1 => {
@@ -1003,13 +1002,14 @@ fn date_filter(
     Ok(expression)
 }
 
-/// Match clock-relative date ranges in UTC, including nulls in negative filters.
+/// Match UTC date or datetime ranges, including nulls in negative filters.
 fn relative_date_filter(
     column: &str,
     relation: &str,
     values: &[Value],
     parameters: &mut Vec<SqlValue>,
     clock: &str,
+    is_datetime: bool,
 ) -> schema::Result<String> {
     if matches!(
         relation,
@@ -1048,8 +1048,14 @@ fn relative_date_filter(
         let negative = matches!(relation, "not_in_last" | "not_in_next");
         let modifier = format!("{}{count} {unit}", if past { "-" } else { "+" });
         parameters.push(SqlValue::Text(modifier));
-        let boundary = format!("date({clock}, ?, 'floor')");
-        let today = format!("date({clock})");
+        let function = if is_datetime { "julianday" } else { "date" };
+        let column = if is_datetime {
+            format!("julianday({column})")
+        } else {
+            column.to_owned()
+        };
+        let boundary = format!("{function}({clock}, ?, 'floor')");
+        let today = format!("{function}({clock})");
         let range = if past {
             format!("({column} >= {boundary} AND {column} <= {today})")
         } else {
@@ -1068,6 +1074,11 @@ fn relative_date_filter(
         .as_i64()
         .ok_or_else(|| fault("Calendar offset must be an integer"))?
         .signum();
+    let column = if is_datetime {
+        format!("date({column})")
+    } else {
+        column.to_owned()
+    };
     let expression = match relation {
         "in_calendar_day" => {
             parameters.push(SqlValue::Text(format!("{offset:+} days")));
@@ -1708,7 +1719,7 @@ mod tests {
             .unwrap();
         let mut parameters = Vec::new();
         let expression =
-            relative_date_filter("value", relation, values, &mut parameters, clock).unwrap();
+            relative_date_filter("value", relation, values, &mut parameters, clock, false).unwrap();
         let mut statement = database
             .prepare(&format!(
                 "SELECT value FROM dates WHERE {expression} ORDER BY value"
@@ -1761,8 +1772,69 @@ mod tests {
             5
         );
         assert!(
-            relative_date_filter("value", "in_calendar_week", &[json!(0)], &mut vec![], clock)
-                .is_err()
+            relative_date_filter(
+                "value",
+                "in_calendar_week",
+                &[json!(0)],
+                &mut vec![],
+                clock,
+                false
+            )
+            .is_err()
         );
+    }
+
+    /// Datetime windows use the time of day; calendar periods span entire UTC days.
+    #[test]
+    fn relative_datetime_windows_and_calendar_days() {
+        let database = Connection::open_in_memory().unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE moments (value TEXT);
+             INSERT INTO moments VALUES
+               ('2024-03-30T12:00:00Z'), ('2024-03-31T11:59:59Z'),
+               ('2024-03-31T12:00:01Z'), ('2024-04-01T00:00:00Z'), (NULL);",
+            )
+            .unwrap();
+        let mut parameters = Vec::new();
+        let expression = relative_date_filter(
+            "value",
+            "in_last",
+            &[json!(1), json!("DAY")],
+            &mut parameters,
+            "'2024-03-31 12:00:00'",
+            true,
+        )
+        .unwrap();
+        let mut statement = database
+            .prepare(&format!(
+                "SELECT value FROM moments WHERE {expression} ORDER BY value"
+            ))
+            .unwrap();
+        let results = statement
+            .query_map(params_from_iter(&parameters), |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(results, ["2024-03-30T12:00:00Z", "2024-03-31T11:59:59Z"]);
+
+        let mut parameters = Vec::new();
+        let expression = relative_date_filter(
+            "value",
+            "in_calendar_day",
+            &[json!(0)],
+            &mut parameters,
+            "'2024-03-31 12:00:00'",
+            true,
+        )
+        .unwrap();
+        let count: i64 = database
+            .query_row(
+                &format!("SELECT count(*) FROM moments WHERE {expression}"),
+                params_from_iter(&parameters),
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
     }
 }
