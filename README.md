@@ -16,7 +16,7 @@ binary or a PyO3 Python extension. `GET /` returns
 by `shotgun_api3` 3.10.5 are mostly scaffolded and return `501 Not Implemented`.
 The JSON-RPC `info` and `read` methods support an initial subset of
 `find`/`find_one`: checkbox, number, float, currency, duration, percent,
-integer timecode, list, and text filters and values, single-entity
+integer timecode, list, status-list, and text filters and values, single-entity
 equality filters, ID values, ordering, pagination, and retired records. Text
 filter case-insensitivity currently covers ASCII only. Unsupported
 read fields and filters return errors; authentication is not implemented.

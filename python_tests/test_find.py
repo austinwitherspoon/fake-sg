@@ -50,6 +50,7 @@ def client(snapshot, tmp_path_factory):
                 sg_fake_sg_percent REAL,
                 sg_fake_sg_timecode TEXT,
                 sg_fake_sg_list TEXT,
+                sg_status_list TEXT,
                 project__type TEXT, project__id INTEGER
             );
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Asset', '{}');
@@ -66,6 +67,7 @@ def client(snapshot, tmp_path_factory):
                        ('Asset', 'sg_fake_sg_percent', 'percent', 'sg_fake_sg_percent', NULL, NULL),
                        ('Asset', 'sg_fake_sg_timecode', 'timecode', 'sg_fake_sg_timecode', NULL, NULL),
                        ('Asset', 'sg_fake_sg_list', 'list', 'sg_fake_sg_list', NULL, NULL),
+                       ('Asset', 'sg_status_list', 'status_list', 'sg_status_list', NULL, NULL),
                        ('Asset', 'project', 'entity', NULL, 'project__type', 'project__id');
         """)
         for operation in snapshot["seed"]["operations"]:
@@ -74,7 +76,7 @@ def client(snapshot, tmp_path_factory):
             data = operation["data"]
             project = data["project"]
             database.execute(
-                "INSERT INTO Asset VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO Asset VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (operation["id"], data["code"], data.get("sg_fake_sg_checkbox"),
                  data.get("sg_fake_sg_number"),
                  data.get("sg_fake_sg_text") or None,
@@ -84,6 +86,7 @@ def client(snapshot, tmp_path_factory):
                  data.get("sg_fake_sg_percent"),
                  data.get("sg_fake_sg_timecode"),
                  data.get("sg_fake_sg_list"),
+                 data.get("sg_status_list"),
                  project["type"], project["id"]),
             )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
@@ -210,6 +213,17 @@ def test_list_reference_queries(client, snapshot):
     assert [row["id"] for row in rows] == [snapshot["seed"]["entities"]["asset_alpha"]["id"]]
     with pytest.raises(Fault):
         client.find("Asset", [["sg_fake_sg_list", "contains", "Alpha"]])
+
+
+def test_status_list_reference_queries(client, snapshot):
+    """Match captured status comparisons and case-insensitive status values."""
+    for query in snapshot["queries"]:
+        if query["field_type"] == "status_list":
+            assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
+    project = snapshot["seed"]["project"]
+    first_status = snapshot["seed"]["status_values"][0].upper()
+    rows = client.find("Asset", [["project", "is", project], ["sg_status_list", "is", first_status]])
+    assert [row["id"] for row in rows] == [snapshot["seed"]["entities"]["asset_alpha"]["id"]]
 
 
 def test_read_options_and_faults(client, snapshot):
