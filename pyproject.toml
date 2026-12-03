@@ -11,7 +11,11 @@ description = "A better mockgun. Emulator for Shotgun / ShotGrid / Flow Producti
 readme = "README.md"
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "pytest>=8",
+    "python-dotenv>=1.2.4",
+    "shotgun-api3>=3.10.5",
+]
 
 [tool.maturin]
 features = ["extension-module"]
@@ -30,3 +34,4 @@ cache-keys = [
 
 [tool.pytest.ini_options]
 testpaths = ["python_tests"]
+pythonpath = ["."]

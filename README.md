@@ -132,3 +132,79 @@ uv run pytest python_tests
 The Python smoke test starts a server in a separate Python session, checks
 that it responds over HTTP, and verifies that normal session exit releases
 its listening port.
+
+## Shotgun reference queries
+
+The developer script seeds synthetic data and captures real `find()` and
+`find_one()` behavior for future emulator comparisons. It uses the
+[official filter/type matrix](https://developers.shotgridsoftware.com/python-api/reference.html#valid-operators-by-data-type).
+Connection information is supplied by the developer; no server address or
+credentials are stored in the tracked fixture.
+
+Provide `SHOTGUN_SERVER`, `SHOTGUN_LOGIN`, and
+`SHOTGUN_PASSWORD` in the environment or an ignored `.env` file. Script
+authentication instead uses `SHOTGUN_SCRIPT_NAME` and `SHOTGUN_API_KEY`.
+The script also accepts `--server`, `--login`, `--password`, `--script-name`,
+`--api-key`, `--ca-certs`, and `--env-file`. Explicit CLI settings take
+precedence; environment files never override existing environment variables.
+Prefer environment-based passwords to avoid shell-history exposure.
+
+```sh
+uv run --script scripts/capture_shotgun_queries.py
+uv sync
+uv run pytest python_tests
+```
+
+The capture script declares its own dependencies, which uv installs as needed;
+`uv sync` is only needed for the project tests.
+
+Use only a disposable test site with schema-editing permissions. Seeding adds
+11 prefixed custom Asset fields, reusing compatible fields on subsequent runs.
+It never changes existing records, but schema fields are shared site-wide.
+The seed creates a new Project and only 19 synthetic entities:
+
+| Entities | Purpose |
+| --- | --- |
+| 1 Project | Isolates all project-based queries. |
+| 6 Assets | Shared lower/equal/higher, null, empty, and retired rows across scalar types. |
+| 1 Shot | Alternate link target and reverse Asset/Shot relationships. |
+| 3 Tasks | Asset, Shot, and null single links for type checks and deep field hopping. |
+| 4 Notes | Single/mixed/empty entity links and addressing memberships. |
+| 1 Group and 1 disabled HumanUser | Distinct addressing types without an active user seat. |
+| 2 Tags | Single, multiple, and absent tag memberships on the existing Assets. |
+
+A tiny synthetic thumbnail on one Asset tests image presence without recording
+server-generated image URLs. Field values are shared across operator tests to
+avoid creating a new record for every query. Addressing and tag fields may be
+reported as `multi_entity` by newer schemas; that distinction is recorded.
+
+Each run creates a new synthetic project and captures its queries immediately.
+There is no intermediate seed file; replay inputs are included in the pickle.
+Capture replaces the tracked `python_tests/test_data/shotgun_queries.pkl` only
+after a successful run. Use `--output` to choose another destination and
+`--project-name` to name the project. At the end, the script prints each
+query's filters, result count or fault, and elapsed time without its full results.
+
+The pickle contains:
+
+- Capture and per-query UTC timestamps, elapsed seconds, and API/server versions.
+- Exact method and arguments: entity, filters, fields, order, limits, pagination,
+  retirement/archive flags, and filter presets.
+- Raw return values, including Python datetimes and entity IDs, or explicit
+  query faults and intentional client-side filter validation errors with their
+  exact messages. Authentication and transport failures abort the capture.
+- The complete documented operator matrix, unsupported/undocumented types,
+  schema bindings, and seed operations needed to reconstruct the test dataset.
+
+The operator matrix exercises documented valid pairs, alongside intentionally
+invalid fields, operators, values, list items, and filter structures. Password,
+serializable, summary, and URL filtering are explicitly unsupported; image
+operators accept only `None`.
+Observed doc/server disagreements remain fault records, not empty results.
+The suite also exercises nested AND/OR, ordering, pagination, defaults,
+retirement, deep links, and reverse relationships.
+
+Future emulator tests must replay the seed, remap entity IDs, and control the
+clock at each query's timestamp for relative-date filters. Do not compare timings
+as result equality. Pickles can execute code: load only this project's trusted
+fixture, never an untrusted downloaded pickle.

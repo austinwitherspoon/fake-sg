@@ -26,6 +26,9 @@ Do not describe planned features as already implemented.
 - `_build_backend.py`: generates stubs before Maturin wheel and editable builds.
   Included in source distributions so their installs use the same build process.
 - `python_tests/`: pytest integration tests.
+- `scripts/`: combined synthetic Shotgun seeding and reference-query capture.
+- `python_tests/test_data/shotgun_queries.pkl`: tracked, trusted query/results
+  snapshot with timings, timestamps, the operator matrix, and replay inputs.
 - `Cargo.toml`: Rust dependencies and build targets. The internal library is
   named `fake_sg_core` to avoid Windows debug-symbol collisions with the binary.
 - `pyproject.toml`: Maturin extension build and uv test dependencies. Python
@@ -65,6 +68,12 @@ port 0 choose a free port. Servers bind on all interfaces and shut down through
   in sync with dependency changes.
 - Keep generated build files, virtual environments, and caches out of source
   control. Never commit secrets.
+- Keep reference scripts and their synthetic pickle fixture in source control.
+  Keep credentials in ignored local files. Never include
+  actual server addresses, connection details, or unrelated server data in
+  scripts, documentation, or fixtures.
+- Record query faults explicitly. Do not mistake unsupported filter/type pairs
+  or authentication failures for successful empty query results.
 - This is a test server, not a production service.
 
 ## Development commands
@@ -79,6 +88,7 @@ uv run --no-sync cargo clippy --all-targets --features stub-gen -- -D warnings
 uv run --no-sync cargo run --bin generate-stubs --features stub-gen
 uv sync
 uv run pytest python_tests
+uv run --script scripts/capture_shotgun_queries.py
 ```
 
 Wheel and editable builds automatically generate the stub. `uv sync` tracks

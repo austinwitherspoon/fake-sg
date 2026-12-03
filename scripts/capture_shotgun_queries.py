@@ -1,0 +1,984 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "python-dotenv>=1.2.4",
+#     "shotgun-api3>=3.10.5",
+# ]
+# ///
+
+"""Seed synthetic Shotgun data and capture find/find_one behavior in a pickle.
+
+Custom fields are shared across projects, but every record belongs to this seed
+or has a unique synthetic name. The pickle contains queries, results or faults,
+timestamps, timings, the filter matrix, and replayable seed inputs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import os
+import pickle
+from datetime import datetime, timedelta, timezone
+from importlib.metadata import version
+from pathlib import Path
+from pprint import pformat
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from textwrap import indent
+from time import perf_counter
+from typing import Any
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from dotenv import load_dotenv
+from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_QUERY_FILE = ROOT / "python_tests" / "test_data" / "shotgun_queries.pkl"
+
+FILTER_OPERATORS = (
+    "is",
+    "is_not",
+    "less_than",
+    "greater_than",
+    "contains",
+    "not_contains",
+    "starts_with",
+    "ends_with",
+    "between",
+    "not_between",
+    "in_last",
+    "not_in_last",
+    "in_next",
+    "not_in_next",
+    "in",
+    "not_in",
+    "type_is",
+    "type_is_not",
+    "in_calendar_day",
+    "in_calendar_week",
+    "in_calendar_month",
+    "in_calendar_year",
+    "name_contains",
+    "name_not_contains",
+    "name_is",
+    "name_starts_with",
+    "name_ends_with",
+)
+NUMBER_FILTERS = (
+    "is",
+    "is_not",
+    "greater_than",
+    "less_than",
+    "between",
+    "in",
+    "not_in",
+)
+DATE_FILTERS = (
+    "is",
+    "is_not",
+    "greater_than",
+    "less_than",
+    "in_last",
+    "not_in_last",
+    "in_next",
+    "not_in_next",
+    "in_calendar_day",
+    "in_calendar_week",
+    "in_calendar_month",
+    "in_calendar_year",
+    "between",
+    "in",
+    "not_in",
+)
+LINK_FILTERS = (
+    "is",
+    "is_not",
+    "type_is",
+    "type_is_not",
+    "name_contains",
+    "name_not_contains",
+    "in",
+    "not_in",
+)
+VALID_FILTERS: dict[str, tuple[str, ...]] = {
+    "addressing": (
+        "is",
+        "is_not",
+        "contains",
+        "not_contains",
+        "in",
+        "type_is",
+        "type_is_not",
+        "name_contains",
+        "name_not_contains",
+        "name_starts_with",
+        "name_ends_with",
+    ),
+    "checkbox": ("is", "is_not"),
+    "currency": (*NUMBER_FILTERS, "not_between"),
+    "date": DATE_FILTERS,
+    "date_time": DATE_FILTERS,
+    "duration": NUMBER_FILTERS,
+    "entity": (*LINK_FILTERS, "name_is"),
+    "float": NUMBER_FILTERS,
+    "image": ("is", "is_not"),
+    "list": ("is", "is_not", "in", "not_in"),
+    "multi_entity": LINK_FILTERS,
+    "number": (*NUMBER_FILTERS, "not_between"),
+    "password": (),
+    "percent": NUMBER_FILTERS,
+    "serializable": (),
+    "status_list": ("is", "is_not", "in", "not_in"),
+    "summary": (),
+    "tag_list": (*LINK_FILTERS, "name_is"),
+    "text": (
+        "is",
+        "is_not",
+        "contains",
+        "not_contains",
+        "starts_with",
+        "ends_with",
+        "in",
+        "not_in",
+    ),
+    "timecode": NUMBER_FILTERS,
+    "url": (),
+    "color": (),
+    "footage": (),
+    "system_task_type": (),
+}
+
+
+def add_server_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add login options so the capture script can use CLI values or environment settings."""
+    parser.add_argument("--env-file", type=Path, default=ROOT / ".env")
+    parser.add_argument("--server", help="Server URL, or SHOTGUN_SERVER")
+    parser.add_argument("--login", help="User login, or SHOTGUN_LOGIN")
+    parser.add_argument("--password", help="User password, or SHOTGUN_PASSWORD")
+    parser.add_argument("--script-name", help="Script name, or SHOTGUN_SCRIPT_NAME")
+    parser.add_argument("--api-key", help="Script key, or SHOTGUN_API_KEY")
+    parser.add_argument("--ca-certs", help="Certificate bundle, or SHOTGUN_API_CACERTS")
+
+
+def shotgun_settings(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
+    """Read server credentials and ensure exactly one complete authentication method is set."""
+    if args.env_file.exists():
+        load_dotenv(args.env_file, override=False)
+    server = args.server or os.getenv("SHOTGUN_SERVER")
+    login = args.login or os.getenv("SHOTGUN_LOGIN")
+    password = args.password or os.getenv("SHOTGUN_PASSWORD")
+    script_name = args.script_name or os.getenv("SHOTGUN_SCRIPT_NAME")
+    api_key = args.api_key or os.getenv("SHOTGUN_API_KEY")
+    ca_certs = args.ca_certs or os.getenv("SHOTGUN_API_CACERTS")
+
+    parsed = urlsplit(server or "")
+    if not server or parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Provide an HTTP(S) server through --server or SHOTGUN_SERVER")
+    if parsed.username or parsed.password:
+        raise ValueError("Pass credentials separately, not inside the server URL")
+    if args.login or args.password:
+        if args.script_name or args.api_key:
+            raise ValueError("Do not combine CLI user and script credentials")
+        script_name = api_key = None
+    elif args.script_name or args.api_key:
+        login = password = None
+    user_auth = bool(login or password)
+    script_auth = bool(script_name or api_key)
+    if user_auth == script_auth:
+        raise ValueError("Provide one complete user or script credential pair")
+    if user_auth and not (login and password):
+        raise ValueError("User login requires both --login and --password")
+    if script_auth and not (script_name and api_key):
+        raise ValueError("Script login requires both --script-name and --api-key")
+    settings = {
+        "convert_datetimes_to_utc": False,
+    }
+    if user_auth:
+        settings.update(login=login, password=password)
+    else:
+        settings.update(script_name=script_name, api_key=api_key)
+    if ca_certs:
+        settings["ca_certs"] = ca_certs
+    return server.rstrip("/"), settings
+
+
+def check_public_data(value: Any, private_values: list[str | None]) -> None:
+    """Reject connection details before a query or result is saved to the shared fixture."""
+    private_values = [value for value in private_values if value]
+    if isinstance(value, str):
+        if any(secret in value for secret in private_values):
+            raise ValueError("Reference data contains private connection information")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            check_public_data(key, private_values)
+            check_public_data(item, private_values)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            check_public_data(item, private_values)
+
+
+def private_connection_values(
+    server: str, settings: dict[str, Any]
+) -> list[str | None]:
+    """List server and credential strings that must never appear in the shared fixture."""
+    return [
+        server,
+        urlsplit(server).netloc,
+        settings.get("password"),
+        settings.get("api_key"),
+    ]
+
+
+def entity_link(entity: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the entity type and ID when storing links as replay inputs."""
+    return {"type": entity["type"], "id": entity["id"]}
+
+
+def make_filter_matrix(
+    shotgun_data_snapshot: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """List every filter operator for each documented or observed server field type."""
+    field_types = set(VALID_FILTERS) | set(
+        shotgun_data_snapshot.get("server_field_types", [])
+    )
+    return {
+        kind: {
+            "field": shotgun_data_snapshot["fields"].get(kind),
+            "operators": {
+                operator: operator in VALID_FILTERS.get(kind, ())
+                for operator in FILTER_OPERATORS
+            },
+            "reason": (
+                "Filtering is not supported by the documentation"
+                if kind in {"password", "serializable", "summary", "url"}
+                else "No valid operators are documented"
+                if not VALID_FILTERS.get(kind)
+                else None
+            ),
+        }
+        for kind in sorted(field_types)
+    }
+
+
+def filter_arguments(
+    kind: str,
+    operator: str,
+    shotgun_data_snapshot: dict[str, Any],
+) -> list[tuple[str, list[Any]]]:
+    """Pick present, absent, boundary, and null values from the small seed dataset."""
+    anchor = datetime.fromisoformat(shotgun_data_snapshot["anchor_utc"])
+    entities = shotgun_data_snapshot["entities"]
+    if kind == "image":
+        return [("presence", [None])]
+    if kind == "checkbox":
+        return [("true", [True]), ("false", [False])]
+    if kind in {"date", "date_time"}:
+        if operator in {"in_last", "not_in_last", "in_next", "not_in_next"}:
+            return [
+                (unit.lower(), [48 if unit == "HOUR" else 2, unit])
+                for unit in ("HOUR", "DAY", "WEEK", "MONTH", "YEAR")
+            ]
+        if operator.startswith("in_calendar_"):
+            return [(f"offset_{offset}", [offset]) for offset in (-1, 0, 1)]
+        values: list[Any] = [
+            anchor - timedelta(days=1),
+            anchor,
+            anchor + timedelta(days=1),
+        ]
+        absent: Any = anchor + timedelta(days=400)
+        if kind == "date":
+            values = [value.date().isoformat() for value in values]
+            absent = absent.date().isoformat()
+    elif kind in {"entity", "multi_entity", "tag_list", "addressing"}:
+        first, second = {
+            "entity": ("asset_alpha", "shot"),
+            "multi_entity": ("asset_alpha", "shot"),
+            "tag_list": ("tag_alpha", "tag_beta"),
+            "addressing": ("group", "recipient"),
+        }[kind]
+        values = [entities[first], entities[second]]
+        absent = {"type": values[0]["type"], "id": -1}
+        if operator in {"type_is", "type_is_not"}:
+            return [("first_type", [values[0]["type"]]), ("other_type", ["Task"])]
+        if operator.startswith("name_"):
+            needle = {
+                "name_contains": "middle",
+                "name_not_contains": "middle",
+                "name_is": shotgun_data_snapshot["entity_names"][first],
+                "name_starts_with": "Alpha",
+                "name_ends_with": "Omega",
+            }[operator]
+            return [("present", [needle]), ("absent", ["missing synthetic name"])]
+    elif kind in {"text", "list", "status_list"}:
+        values = (
+            ["Alpha", "Beta", "Gamma"]
+            if kind == "list"
+            else shotgun_data_snapshot["status_values"]
+            if kind == "status_list"
+            else ["Alpha middle Omega", "alpha middle omega", "Beta_100%_Tail"]
+        )
+        absent = "missing synthetic value"
+        if operator in {"contains", "not_contains", "starts_with", "ends_with"}:
+            needle = {
+                "contains": "middle",
+                "not_contains": "middle",
+                "starts_with": "Alpha",
+                "ends_with": "Omega",
+            }[operator]
+            cases = [("present", [needle]), ("absent", [absent])]
+            if operator in {"contains", "not_contains"}:
+                cases.extend(
+                    [("literal_percent", ["%"]), ("literal_underscore", ["_"])]
+                )
+            return cases
+    else:
+        values = [-10, 0, 10]
+        if kind in {"float", "currency"}:
+            values = [-10.5, 0.0, 10.5]
+        absent = 999.0 if kind in {"float", "currency"} else 999
+    if operator in {"type_is", "type_is_not"}:
+        raise ValueError(f"No link values are available for {kind}")
+    if operator in {"contains", "not_contains"}:
+        return [("present", [values[0]]), ("absent", [absent])]
+    if operator in {"in", "not_in"}:
+        return [
+            ("list", [[values[0], values[1]]]),
+            ("expanded", [values[0], values[1]]),
+            ("absent", [[absent]]),
+        ]
+    if operator in {"between", "not_between"}:
+        return [
+            ("bounds", [values[0], values[-1]]),
+            ("equal_bounds", [values[1], values[1]]),
+            ("absent", [absent, absent]),
+        ]
+    cases = [("present", [values[1]]), ("absent", [absent])]
+    if operator in {"is", "is_not"}:
+        cases.append(("null", [None]))
+        if kind == "text":
+            cases.append(("empty", [""]))
+    return cases
+
+
+def make_queries(shotgun_data_snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build project-scoped find and find_one calls for each valid filter and key option."""
+    queries: list[dict[str, Any]] = []
+    project = shotgun_data_snapshot["project"]
+    entities = shotgun_data_snapshot["entities"]
+
+    def add(
+        name: str,
+        entity_type: str,
+        filters: list[Any],
+        fields: list[str] | None,
+        field_type: str | None = None,
+        operator: str | None = None,
+        variant: str = "baseline",
+        client_validation_error: bool = False,
+        **options: Any,
+    ) -> None:
+        """Add matching find and find_one calls with the same explicit query settings."""
+        common = {
+            "entity_type": entity_type,
+            "filters": filters,
+            "fields": fields,
+            "order": [{"field_name": "id", "direction": "asc"}],
+            "filter_operator": "all",
+            "retired_only": False,
+            "include_archived_projects": True,
+            "additional_filter_presets": None,
+        }
+        for method in ("find", "find_one"):
+            kwargs = dict(common)
+            if method == "find":
+                kwargs.update(limit=0, page=0)
+            kwargs.update(
+                {
+                    key: value
+                    for key, value in options.items()
+                    if method == "find" or key not in {"limit", "page"}
+                }
+            )
+            query = {
+                "query_id": f"{name}/{method}",
+                "method": method,
+                "kwargs": kwargs,
+                "field_type": field_type,
+                "operator": operator,
+                "variant": variant,
+            }
+            if client_validation_error:
+                query["client_validation_error"] = True
+            queries.append(query)
+
+    for kind, operators in VALID_FILTERS.items():
+        if not operators:
+            continue
+        binding = shotgun_data_snapshot["fields"][kind]
+        entity_type, field = binding["entity_type"], binding["field"]
+        for operator in operators:
+            for variant, values in filter_arguments(
+                kind, operator, shotgun_data_snapshot
+            ):
+                # Exclude image fields from results because their values contain the real server address.
+                fields = (
+                    [binding["name_field"]]
+                    if kind == "image"
+                    else [
+                        binding["name_field"],
+                        field,
+                    ]
+                )
+                add(
+                    f"{kind}/{operator}/{variant}",
+                    entity_type,
+                    [["project", "is", project], [field, operator, *values]],
+                    fields,
+                    kind,
+                    operator,
+                    variant,
+                )
+
+    scope = [["project", "is", project]]
+    number = shotgun_data_snapshot["fields"]["number"]["field"]
+    text = shotgun_data_snapshot["fields"]["text"]["field"]
+    option_queries = [
+        (
+            "all",
+            [*scope, [number, "greater_than", -1], [text, "contains", "middle"]],
+            {},
+        ),
+        (
+            "nested_any",
+            [
+                *scope,
+                {
+                    "filter_operator": "any",
+                    "filters": [
+                        [number, "is", -10],
+                        [number, "is", 10],
+                    ],
+                },
+            ],
+            {},
+        ),
+        (
+            "nested_all_any",
+            [
+                *scope,
+                {
+                    "filter_operator": "all",
+                    "filters": [
+                        [number, "greater_than", -11],
+                        {
+                            "filter_operator": "any",
+                            "filters": [
+                                [text, "starts_with", "Alpha"],
+                                [text, "ends_with", "Tail"],
+                            ],
+                        },
+                    ],
+                },
+            ],
+            {},
+        ),
+        (
+            "top_level_any",
+            [
+                {
+                    "filter_operator": "all",
+                    "filters": [
+                        *scope,
+                        [number, "is", value],
+                    ],
+                }
+                for value in (-10, 10)
+            ],
+            {"filter_operator": "any"},
+        ),
+        ("no_match", [*scope, ["id", "is", -1]], {}),
+        ("retired", scope, {"retired_only": True}),
+        (
+            "descending",
+            scope,
+            {
+                "order": [
+                    {"field_name": number, "direction": "desc"},
+                    {"field_name": "id", "direction": "asc"},
+                ]
+            },
+        ),
+        ("page_one", scope, {"limit": 2, "page": 1}),
+        ("page_two", scope, {"limit": 2, "page": 2}),
+        ("page_past_end", scope, {"limit": 2, "page": 99}),
+        ("exclude_archived", scope, {"include_archived_projects": False}),
+    ]
+    for name, filters, options in option_queries:
+        add(f"options/{name}", "Asset", filters, ["code", number, text], **options)
+    add("options/default_fields", "Asset", scope, None, order=None)
+
+    link = shotgun_data_snapshot["fields"]["entity"]
+    for linked_type in ("Shot", "Asset"):
+        deep_field = f"{link['field']}.{linked_type}.project.Project.code"
+        add(
+            f"deep/{linked_type}/project_code",
+            link["entity_type"],
+            [*scope, [deep_field, "is", shotgun_data_snapshot["project_code"]]],
+            [link["name_field"], deep_field],
+        )
+        add(
+            f"deep/{linked_type}/null",
+            link["entity_type"],
+            [*scope, [deep_field, "is", None]],
+            [link["name_field"], deep_field],
+        )
+    add(
+        "reverse/asset_shots",
+        "Asset",
+        [
+            *scope,
+            ["shots", "is", entities["shot"]],
+        ],
+        ["code", "shots"],
+    )
+    add(
+        "reverse/shot_assets",
+        "Shot",
+        [
+            *scope,
+            ["assets", "is", entities["asset_alpha"]],
+        ],
+        ["code", "assets"],
+    )
+    list_field = shotgun_data_snapshot["fields"]["list"]["field"]
+    date_field = shotgun_data_snapshot["fields"]["date"]["field"]
+    invalid_filters = [
+        ("unknown_field", ["sg_fake_sg_no_such_field", "is", "x"], False),
+        ("unknown_operator", ["code", "fake_sg_invalid_operator", "x"], False),
+        ("number_wrong_type", [number, "is", "not-a-number"], False),
+        ("date_invalid", [date_field, "is", "not-a-date"], False),
+        ("list_wrong_type", [list_field, "is", 123], False),
+        ("list_mixed_types", [list_field, "in", ["Alpha", 123]], False),
+        ("list_unsupported_operator", [list_field, "greater_than", "Alpha"], False),
+        ("filter_item", "not-a-filter", True),
+        (
+            "nested_operator",
+            {"filter_operator": "invalid", "filters": [["code", "is", "x"]]},
+            True,
+        ),
+    ]
+    for name, condition, client_validation_error in invalid_filters:
+        add(
+            f"invalid/{name}",
+            "Asset",
+            [*scope, condition],
+            ["code"],
+            client_validation_error=client_validation_error,
+        )
+    return queries
+
+
+CUSTOM_TYPES = (
+    "checkbox",
+    "currency",
+    "date",
+    "date_time",
+    "duration",
+    "float",
+    "list",
+    "number",
+    "percent",
+    "text",
+    "timecode",
+)
+THUMBNAIL = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
+    "/x8AAwMCAO+jRZkAAAAASUVORK5CYII="
+)
+
+
+def find_test_fields(
+    client: Shotgun,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Find compatible fields or create the small set needed by the filter tests."""
+    schema = client.schema_field_read("Asset")
+    fields: dict[str, dict[str, Any]] = {}
+    definitions: list[dict[str, Any]] = []
+    for kind in CUSTOM_TYPES:
+        name = f"sg_fake_sg_{kind}"
+        properties: dict[str, Any] = {}
+        if kind == "checkbox":
+            properties["default_value"] = False
+        elif kind == "list":
+            properties["valid_values"] = ["Alpha", "Beta", "Gamma"]
+        if name not in schema:
+            name = client.schema_field_create(
+                "Asset", kind, f"Fake SG {kind}", properties
+            )
+            schema.update(client.schema_field_read("Asset", name))
+        field = schema[name]
+        if field["data_type"]["value"] != kind:
+            raise ValueError(f"Existing synthetic field {name} has the wrong data type")
+        for prop, expected in properties.items():
+            if field["properties"][prop]["value"] != expected:
+                raise ValueError(
+                    f"Existing synthetic field {name} has incompatible {prop}"
+                )
+        fields[kind] = {
+            "entity_type": "Asset",
+            "field": name,
+            "server_type": kind,
+            "name_field": "code",
+        }
+        definitions.append(
+            {
+                "entity_type": "Asset",
+                "field": name,
+                "data_type": kind,
+                "display_name": f"Fake SG {kind}",
+                "properties": properties,
+            }
+        )
+    for kind, entity, name, label in [
+        ("entity", "Task", "entity", "content"),
+        ("multi_entity", "Note", "note_links", "subject"),
+        ("image", "Asset", "image", "code"),
+        ("status_list", "Asset", "sg_status_list", "code"),
+        ("tag_list", "Asset", "tags", "code"),
+        ("addressing", "Note", "addressings_to", "subject"),
+        ("summary", "Asset", "open_notes_count", "code"),
+        ("url", "Asset", "sg_creative_brief", "code"),
+        ("serializable", "Project", "tracking_settings", "name"),
+        ("password", "HumanUser", "password_proxy", "name"),
+        ("color", "Project", "color", "name"),
+    ]:
+        field = client.schema_field_read(entity, name)[name]
+        fields[kind] = {
+            "entity_type": entity,
+            "field": name,
+            "server_type": field["data_type"]["value"],
+            "name_field": label,
+        }
+    for kind, operators in VALID_FILTERS.items():
+        if operators and kind not in fields:
+            raise ValueError(f"No seed field is available for documented type {kind}")
+    return fields, definitions
+
+
+def seed_project(
+    client: Shotgun,
+    project_name: str | None,
+) -> dict[str, Any]:
+    """Create a project covering filter values and return its replay inputs."""
+    fields, definitions = find_test_fields(client)
+    anchor = datetime.now(timezone.utc).replace(microsecond=0)
+    suffix = uuid4().hex[:12]
+    shotgun_data_snapshot: dict[str, Any] = {
+        "format_version": 1,
+        "anchor_utc": anchor.isoformat(),
+        "fields": fields,
+        "schema_fields": definitions,
+        "entities": {},
+        "entity_names": {},
+        "operations": [],
+        "thumbnail_base64": THUMBNAIL,
+        "project_code": f"FAKE_SG_FILTERS_{suffix}",
+        "seed_design": {
+            "asset_rows": "lower, equal, higher, null, empty, and a retired equal row",
+            "note_rows": "group only, user only, both recipients, and no recipients",
+            "task_rows": "polymorphic Asset link, Shot link, and null for deep field hopping",
+            "clock": "Relative date queries must be replayed at their recorded timestamps",
+            "legacy_types": "Addressing and tag_list may be exposed as multi_entity in the schema",
+        },
+    }
+
+    def create(key: str, entity: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Remember replay inputs without persisting server-added or private fields."""
+        result = entity_link(client.create(entity, data))
+        shotgun_data_snapshot["entities"][key] = result
+        shotgun_data_snapshot["entity_names"][key] = (
+            data.get("code")
+            or data.get("name")
+            or " ".join(
+                data.get(part, "") for part in ("firstname", "lastname")
+            ).strip()
+        )
+        shotgun_data_snapshot["operations"].append(
+            {
+                "method": "create",
+                "entity_type": entity,
+                "key": key,
+                "id": result["id"],
+                "data": data,
+            }
+        )
+        return result
+
+    def update(entity: dict[str, Any], data: dict[str, Any]) -> None:
+        """Record explicit relationship changes so an emulator can reconstruct the same graph."""
+        client.update(entity["type"], entity["id"], data)
+        shotgun_data_snapshot["operations"].append(
+            {
+                "method": "update",
+                "entity_type": entity["type"],
+                "id": entity["id"],
+                "data": data,
+            }
+        )
+
+    project = create(
+        "project",
+        "Project",
+        {
+            "name": project_name or f"fake-sg filter reference {suffix}",
+            "code": shotgun_data_snapshot["project_code"],
+        },
+    )
+    shotgun_data_snapshot["project"] = project
+    status = client.schema_field_read("Asset", "sg_status_list")["sg_status_list"]
+    statuses = status["properties"]["valid_values"]["value"][:3]
+    if len(statuses) < 2:
+        raise ValueError("The seed needs at least two Asset status values")
+    shotgun_data_snapshot["status_values"] = statuses
+    texts = ["Alpha middle Omega", "alpha middle omega", "Beta_100%_Tail", None, ""]
+    rows = []
+    for index, key in enumerate(
+        ("asset_alpha", "asset_beta", "asset_gamma", "asset_null", "asset_empty")
+    ):
+        data: dict[str, Any] = {"project": project, "code": key.replace("asset_", "")}
+        if index == 0:
+            data["code"] = "Alpha middle Omega"
+        for kind in CUSTOM_TYPES:
+            name = fields[kind]["field"]
+            if kind == "text":
+                value: Any = texts[index]
+            elif kind == "checkbox":
+                value = index % 2 == 0
+            elif kind in {"date", "date_time"}:
+                value = anchor + timedelta(days=index - 1) if index < 3 else None
+                if kind == "date" and value is not None:
+                    value = value.date().isoformat()
+            elif kind == "list":
+                value = ["Alpha", "Beta", "Gamma"][index] if index < 3 else None
+            elif kind in {"float", "currency"}:
+                value = [-10.5, 0.0, 10.5][index] if index < 3 else None
+            else:
+                value = [-10, 0, 10][index] if index < 3 else None
+            data[name] = value
+        data["sg_status_list"] = statuses[index % len(statuses)] if index < 3 else None
+        rows.append(create(key, "Asset", data))
+    shot = create(
+        "shot", "Shot", {"project": project, "code": "Beta Delta", "assets": [rows[0]]}
+    )
+    group = create("group", "Group", {"code": f"Alpha {suffix} middle Omega"})
+    recipient = create(
+        "recipient",
+        "HumanUser",
+        {
+            "login": f"fake_sg_reference_{suffix}",
+            "firstname": "Beta",
+            "lastname": "Delta",
+            "sg_status_list": "dis",
+        },
+    )
+    tags = [
+        create("tag_alpha", "Tag", {"name": f"Alpha {suffix} middle Omega"}),
+        create("tag_beta", "Tag", {"name": f"Beta {suffix} Delta"}),
+    ]
+    for index, row in enumerate(rows):
+        update(
+            row,
+            {
+                "tags": [[tags[0]], [tags[1]], tags, [], []][index],
+            },
+        )
+    for index, link in enumerate((rows[0], shot, None)):
+        create(
+            f"task_{index}",
+            "Task",
+            {
+                "project": project,
+                "content": f"synthetic deep link {index}",
+                "entity": link,
+            },
+        )
+    for index, recipients in enumerate(([group], [recipient], [group, recipient], [])):
+        create(
+            f"note_{index}",
+            "Note",
+            {
+                "project": project,
+                "subject": f"synthetic addressing {index}",
+                "content": "Synthetic filter fixture",
+                "addressings_to": recipients,
+                "note_links": [[rows[0]], [shot], [rows[0], shot], []][index],
+            },
+        )
+    retired = create(
+        "asset_retired",
+        "Asset",
+        {
+            "project": project,
+            "code": "retired",
+            fields["number"]["field"]: 0,
+            fields["text"]["field"]: "Retired only",
+        },
+    )
+    if not client.delete("Asset", retired["id"]):
+        raise RuntimeError("The synthetic retirement failed")
+    shotgun_data_snapshot["operations"].append(
+        {"method": "delete", "entity_type": "Asset", "id": retired["id"]}
+    )
+    with TemporaryDirectory() as directory:
+        image = Path(directory) / "synthetic.png"
+        image.write_bytes(base64.b64decode(THUMBNAIL))
+        client.upload_thumbnail("Asset", rows[0]["id"], str(image))
+    shotgun_data_snapshot["operations"].append(
+        {
+            "method": "upload_thumbnail",
+            "entity_type": "Asset",
+            "id": rows[0]["id"],
+            "content": "thumbnail_base64",
+        }
+    )
+    return shotgun_data_snapshot
+
+
+def capture_queries(
+    client: Shotgun,
+    shotgun_data_snapshot: dict[str, Any],
+    private_values: list[str | None],
+) -> dict[str, Any]:
+    """Run each query against the new seed and keep faults separate from empty results."""
+    project = client.find_one(
+        "Project",
+        [["id", "is", shotgun_data_snapshot["project"]["id"]]],
+        ["code"],
+    )
+    if project is None or project.get("code") != shotgun_data_snapshot["project_code"]:
+        raise ValueError("The synthetic project was not found on the server")
+    server_version = client.server_caps.version
+    if server_version is None:
+        raise RuntimeError("The server did not report its version")
+    entity_types = {
+        entity["type"] for entity in shotgun_data_snapshot["entities"].values()
+    }
+    shotgun_data_snapshot = {
+        **shotgun_data_snapshot,
+        "server_field_types": sorted(
+            {
+                field["data_type"]["value"]
+                for entity in sorted(entity_types)
+                for field in client.schema_field_read(entity).values()
+            }
+        ),
+    }
+    query_results: dict[str, Any] = {
+        "format_version": 1,
+        "captured_at": datetime.now(timezone.utc).isoformat(),
+        "api_version": version("shotgun-api3"),
+        "server_version": tuple(server_version),
+        "datetime_policy": "UTC; convert_datetimes_to_utc=False",
+        "seed": shotgun_data_snapshot,
+        "operator_matrix": make_filter_matrix(shotgun_data_snapshot),
+        "queries": [],
+    }
+    queries = make_queries(shotgun_data_snapshot)
+    for index, query in enumerate(queries, start=1):
+        record = dict(query)
+        record["started_at"] = datetime.now(timezone.utc).isoformat()
+        start = perf_counter()
+        try:
+            result = getattr(client, query["method"])(**query["kwargs"])
+        except AuthenticationFault:
+            raise
+        except Fault as error:
+            record["elapsed_seconds"] = perf_counter() - start
+            record["outcome"] = "error"
+            record["error"] = {"type": type(error).__name__, "message": str(error)}
+        except ShotgunError as error:
+            if type(error) is not ShotgunError or not query.get("client_validation_error"):
+                raise
+            record["elapsed_seconds"] = perf_counter() - start
+            record["outcome"] = "error"
+            record["error"] = {"type": type(error).__name__, "message": str(error)}
+        else:
+            record["elapsed_seconds"] = perf_counter() - start
+            record["result"] = result
+            record["outcome"] = "result"
+        record["finished_at"] = datetime.now(timezone.utc).isoformat()
+        check_public_data(record, private_values)
+        query_results["queries"].append(record)
+        if index % 100 == 0:
+            print(f"Captured {index}/{len(queries)} queries")
+    query_results["finished_at"] = datetime.now(timezone.utc).isoformat()
+    check_public_data(query_results, private_values)
+    return query_results
+
+
+def save_query_results(path: Path, query_results: dict[str, Any]) -> None:
+    """Save completed query results atomically so interrupted captures keep the old file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: Path | None = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            pickle.dump(query_results, stream, protocol=4)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def print_query_results(query_results: dict[str, Any]) -> None:
+    """Show each query's filters, result count or fault, and elapsed time."""
+    queries = query_results["queries"]
+    for index, query in enumerate(queries, start=1):
+        kwargs = query["kwargs"]
+        print(
+            f"\n[{index}/{len(queries)}] {query['method']} "
+            f"{kwargs['entity_type']} ({query['query_id']})"
+        )
+        print(f"  Filter operator: {kwargs['filter_operator']}")
+        print("  Filters:")
+        print(indent(pformat(kwargs["filters"], sort_dicts=False, width=100), "    "))
+        if query["outcome"] == "error":
+            error = query["error"]
+            result = f"ERROR ({error['type']}): {error['message']}"
+        elif query["method"] == "find":
+            result = str(len(query["result"]))
+        else:
+            result = str(int(query["result"] is not None))
+        print(f"  Results: {result} | Time: {query['elapsed_seconds']:.6f} s")
+
+
+def main() -> None:
+    """Seed a developer-provided server and save its query results as a fixture."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_server_arguments(parser)
+    parser.add_argument("--project-name")
+    parser.add_argument("--output", type=Path, default=DEFAULT_QUERY_FILE)
+    args = parser.parse_args()
+    server, settings = shotgun_settings(args)
+    private_values = private_connection_values(server, settings)
+    client = Shotgun(server, **settings)
+    try:
+        shotgun_data_snapshot = seed_project(client, args.project_name)
+        check_public_data(shotgun_data_snapshot, private_values)
+        print(f"Created {len(shotgun_data_snapshot['entities'])} synthetic entities")
+        query_results = capture_queries(client, shotgun_data_snapshot, private_values)
+    finally:
+        client.close()
+    save_query_results(args.output, query_results)
+    print_query_results(query_results)
+    errors = sum(record["outcome"] == "error" for record in query_results["queries"])
+    print(
+        f"Saved {len(query_results['queries'])} queries "
+        f"({errors} explicit faults) to {args.output.name}"
+    )
+
+
+if __name__ == "__main__":
+    main()
