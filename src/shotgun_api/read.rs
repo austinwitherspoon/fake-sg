@@ -112,6 +112,20 @@ fn filter(
         }
         return text_filter(entity, name, relation, values, parameters);
     }
+    if matches!(field(entity, name)?.data_type, FieldType::Image(_)) {
+        if values.as_slice() != [Value::Null] || !matches!(relation, "is" | "is_not") {
+            return Err(fault("Only image presence filters are implemented"));
+        }
+        let column = field(entity, name)?
+            .value_column
+            .as_ref()
+            .ok_or_else(|| fault("Image field has no stored value"))?;
+        return Ok(format!(
+            "{} IS {}NULL",
+            schema::quote(column),
+            if relation == "is_not" { "NOT " } else { "" }
+        ));
+    }
     if !matches!(relation, "is" | "is_not") {
         return Err(fault(format!("Filter {relation:?} is not implemented")));
     }

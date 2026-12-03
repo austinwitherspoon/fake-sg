@@ -15,7 +15,8 @@ The JSON-RPC info and read methods provide an initial subset of find/find_one:
 checkbox, number, float, currency, duration, percent, integer timecode, list, status-list, and text
 filters and values, single-entity equality filters,
 ID values, ordering, pagination, and retired records. Text case-insensitivity is
-currently ASCII-only. Unsupported reads return faults.
+currently ASCII-only. Image presence filters are supported, but returning image
+values is not. Unsupported reads return faults.
 Authentication and server-side data updates are not implemented. Do not describe
 planned features as already implemented.
 
