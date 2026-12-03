@@ -492,11 +492,14 @@ fn update(
                     )));
                 }
             }
-            let sql_value = if matches!(field.data_type, FieldType::Color(_))
+            let sql_value = if matches!(field.data_type, FieldType::EntityType(_)) {
+                entity_type_value(schema, name, field_name, value)?
+            } else if matches!(field.data_type, FieldType::Color(_))
                 && matches!(
                     (name, field_name),
                     ("Task" | "Project" | "Department" | "Step", "color")
-                ) {
+                )
+            {
                 color_value(name, value)?
             } else {
                 scalar_value(&field.data_type, value)?
@@ -544,6 +547,47 @@ fn update(
     project(schema, transaction, name, id, return_fields, retired)
 }
 
+/// Validate entity-type values against actual source schema entities, not generated joins.
+fn entity_type_value(
+    schema: &Schema,
+    entity: &str,
+    field: &str,
+    value: &Value,
+) -> Result<SqlValue, ReadError> {
+    if value.is_null() {
+        return Ok(SqlValue::Null);
+    }
+    let name = value.as_str().ok_or_else(|| {
+        fault(format!(
+            "API update() {entity}.{field} expected [String, NilClass] data type(s) but got {}:\n{}",
+            ruby_class(value),
+            super::read::ruby_value(value)
+        ))
+    })?;
+    if !schema.entities.get(name).is_some_and(|entity| {
+        entity.official_schema.is_some() || entity.javascript_schema.is_some()
+    }) {
+        return Err(fault(format!(
+            "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: '{name}' is not a valid entity type."
+        )));
+    }
+    Ok(SqlValue::Text(name.to_owned()))
+}
+
+/// Describe a JSON value using the Ruby class names reported by the source API.
+fn ruby_class(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NilClass",
+        Value::Bool(true) => "TrueClass",
+        Value::Bool(false) => "FalseClass",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "Integer",
+        Value::Number(_) => "Float",
+        Value::String(_) => "String",
+        Value::Array(_) => "Array",
+        Value::Object(_) => "Hash",
+    }
+}
+
 /// Validate observed color formats and preserve Task-specific normalization.
 fn color_value(entity: &str, value: &Value) -> Result<SqlValue, ReadError> {
     if entity != "Task" && value.is_null() {
@@ -556,16 +600,11 @@ fn color_value(entity: &str, value: &Value) -> Result<SqlValue, ReadError> {
         )));
     }
     let text = value.as_str().ok_or_else(|| {
-        let class = match value {
-            Value::Bool(true) => "TrueClass",
-            Value::Bool(false) => "FalseClass",
-            Value::Number(number) if number.is_i64() || number.is_u64() => "Integer",
-            Value::Number(_) => "Float",
-            Value::Array(_) => "Array",
-            Value::Object(_) => "Hash",
-            _ => unreachable!("null and strings are handled separately"),
-        };
-        fault(format!("API update() {entity}.color expected [String, NilClass] data type(s) but got {class}:\n{}", super::read::ruby_value(value)))
+        fault(format!(
+            "API update() {entity}.color expected [String, NilClass] data type(s) but got {}:\n{}",
+            ruby_class(value),
+            super::read::ruby_value(value)
+        ))
     })?;
     let input = if entity == "Task" { text.trim() } else { text };
     if entity == "Task" {
@@ -835,9 +874,10 @@ fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, ReadError> 
             .as_f64()
             .filter(|value| value.is_finite())
             .map(SqlValue::Real),
-        FieldType::Text(_) | FieldType::List(_) | FieldType::StatusList(_) => {
-            value.as_str().map(|value| SqlValue::Text(value.to_owned()))
-        }
+        FieldType::Text(_)
+        | FieldType::List(_)
+        | FieldType::StatusList(_)
+        | FieldType::EntityType(_) => value.as_str().map(|value| SqlValue::Text(value.to_owned())),
         FieldType::Date(_) => value
             .as_str()
             .filter(|value| super::read::valid_date(value))

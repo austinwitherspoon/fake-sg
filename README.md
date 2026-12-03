@@ -41,6 +41,8 @@ scalar and single-entity `create`/`update` are supported; unsupported fields
 return faults. Web URL values can be read, set, and cleared; local and uploaded
 URL mutations are not implemented. Task color writes use different source
 validation and normalization rules from Project, Department, and Step colors.
+Entity-type fields accept source schema entity names; invalid-type faults do not
+yet include the source server's ordered list of valid types.
 Asset, Shot, Version, and Task identifiers receive source-style
 defaults when omitted; those types and Note require a project. Routed
 multi-entity `set`, `add`, and `remove` updates preserve

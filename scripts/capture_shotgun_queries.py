@@ -1218,6 +1218,12 @@ def capture_relationship_mutations(
             fault_message("update", entity_type="Task", entity_id=task["id"], data={"color": value})
             for value in (None, "256,2,3", "1, 2, 3")
         ]
+        action = create("ActionMenuItem", {"title": "synthetic mutation action"})
+        action_type = client.update("ActionMenuItem", action["id"], {"entity_type": "Asset"})["entity_type"]
+        invalid_action_type = fault_message(
+            "update", entity_type="ActionMenuItem", entity_id=action["id"],
+            data={"entity_type": "NotAnEntity"},
+        ).startswith("API update() CRUD ERROR #5: Update failed for [ActionMenuItem.entity_type]: 'NotAnEntity' is not a valid entity type.")
         version = create("Version", {"project": project, "code": "relationship mutation version", "entity": entity_link(parent)})
         note = create("Note", {"project": project, "subject": "relationship mutation note", "note_links": [entity_link(parent)]})
         client.delete("Asset", parent["id"])
@@ -1238,6 +1244,8 @@ def capture_relationship_mutations(
             "dependent_revived": dependent_revived,
             "task_colors": task_colors,
             "task_color_errors": task_color_errors,
+            "action_type": action_type,
+            "invalid_action_type": invalid_action_type,
         }
         check_public_data(observations, private_values)
         return observations

@@ -74,6 +74,7 @@ def client(snapshot, tmp_path_factory):
             CREATE TABLE Project (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT, archived INTEGER);
             CREATE TABLE Department (id INTEGER PRIMARY KEY, color TEXT);
             CREATE TABLE Step (id INTEGER PRIMARY KEY, color TEXT);
+            CREATE TABLE ActionMenuItem (id INTEGER PRIMARY KEY, title TEXT, entity_type TEXT);
             INSERT INTO Department VALUES (1, NULL);
             INSERT INTO Step VALUES (1, NULL);
             CREATE TABLE Task (
@@ -110,6 +111,7 @@ def client(snapshot, tmp_path_factory):
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('AssetSiblingConnection', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Project', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Department', '{}'), ('Step', '{}');
+            INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('ActionMenuItem', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Note', '{}'), ('NoteLink', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema)
@@ -254,7 +256,9 @@ def client(snapshot, tmp_path_factory):
             "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column) "
             "VALUES ('Asset', 'sg_creative_brief', 'url', 'sg_creative_brief'), "
             "('Task', 'color', 'color', 'color'), ('Project', 'color', 'color', 'color'), "
-            "('Department', 'color', 'color', 'color'), ('Step', 'color', 'color', 'color')"
+            "('Department', 'color', 'color', 'color'), ('Step', 'color', 'color', 'color'), "
+            "('ActionMenuItem', 'title', 'text', 'title'), "
+            "('ActionMenuItem', 'entity_type', 'entity_type', 'entity_type')"
         )
         database.execute("ALTER TABLE Asset ADD COLUMN cached_display_name TEXT")
         database.execute("UPDATE Asset SET cached_display_name = code")
@@ -1246,6 +1250,19 @@ def test_color_mutations(client, snapshot, kind):
         assert client.update(kind, entity_id, {"color": None})["color"] is None
     finally:
         client.update(kind, entity_id, {"color": None})
+
+
+def test_entity_type_mutations(client):
+    """Return valid entity types and reject names absent from the source schema."""
+    action = client.create("ActionMenuItem", {"title": "entity type test"})
+    try:
+        assert client.update("ActionMenuItem", action["id"], {"entity_type": "Project"})["entity_type"] == "Project"
+        with pytest.raises(Fault, match="not a valid entity type"):
+            client.update("ActionMenuItem", action["id"], {"entity_type": "AssetSiblingConnection"})
+        assert client.find_one("ActionMenuItem", [["id", "is", action["id"]]], ["entity_type"])["entity_type"] == "Project"
+        assert client.update("ActionMenuItem", action["id"], {"entity_type": None})["entity_type"] is None
+    finally:
+        client.delete("ActionMenuItem", action["id"])
 
 
 def test_delete_and_revive(client, snapshot):
