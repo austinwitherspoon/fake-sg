@@ -28,7 +28,11 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> 
     let field = field(entity, name)?;
     if !matches!(
         field.data_type,
-        FieldType::Text(_) | FieldType::Checkbox(_) | FieldType::Number(_) | FieldType::Float(_)
+        FieldType::Text(_)
+            | FieldType::Checkbox(_)
+            | FieldType::Number(_)
+            | FieldType::Float(_)
+            | FieldType::Currency(_)
     ) {
         return Err(fault(format!("Reading field {name:?} is not implemented")));
     }
@@ -78,7 +82,7 @@ fn filter(
     if name == "id"
         || matches!(
             field(entity, name)?.data_type,
-            FieldType::Number(_) | FieldType::Float(_)
+            FieldType::Number(_) | FieldType::Float(_) | FieldType::Currency(_)
         )
     {
         return number_filter(entity_name, entity, name, relation, values, parameters);
@@ -274,12 +278,14 @@ fn number_filter(
     for value in values {
         parameters.push(match value {
             Value::Null => SqlValue::Null,
-            Value::Number(value) if data_type == "float" && value.is_f64() => SqlValue::Real(
-                value
-                    .as_f64()
-                    .filter(|value| value.is_finite())
-                    .ok_or_else(|| fault("Float filter requires finite numbers"))?,
-            ),
+            Value::Number(value) if matches!(data_type, "float" | "currency") && value.is_f64() => {
+                SqlValue::Real(
+                    value
+                        .as_f64()
+                        .filter(|value| value.is_finite())
+                        .ok_or_else(|| fault("Float filter requires finite numbers"))?,
+                )
+            }
             Value::Number(value) if data_type == "number" => SqlValue::Integer(
                 value
                     .as_i64()
@@ -429,8 +435,10 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
                     json!(value)
                 }
                 SqlValue::Real(value)
-                    if matches!(field(entity, field_name)?.data_type, FieldType::Float(_))
-                        && value.is_finite() =>
+                    if matches!(
+                        field(entity, field_name)?.data_type,
+                        FieldType::Float(_) | FieldType::Currency(_)
+                    ) && value.is_finite() =>
                 {
                     json!(value)
                 }
