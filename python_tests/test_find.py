@@ -42,6 +42,7 @@ def client(snapshot, tmp_path_factory):
             );
             CREATE TABLE Asset (
                 id INTEGER PRIMARY KEY, code TEXT, sg_fake_sg_checkbox INTEGER,
+                sg_fake_sg_number INTEGER,
                 project__type TEXT, project__id INTEGER
             );
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Asset', '{}');
@@ -50,6 +51,7 @@ def client(snapshot, tmp_path_factory):
                 VALUES ('Asset', 'id', 'number', 'id', NULL, NULL),
                        ('Asset', 'code', 'text', 'code', NULL, NULL),
                        ('Asset', 'sg_fake_sg_checkbox', 'checkbox', 'sg_fake_sg_checkbox', NULL, NULL),
+                       ('Asset', 'sg_fake_sg_number', 'number', 'sg_fake_sg_number', NULL, NULL),
                        ('Asset', 'project', 'entity', NULL, 'project__type', 'project__id');
         """)
         for operation in snapshot["seed"]["operations"]:
@@ -58,8 +60,9 @@ def client(snapshot, tmp_path_factory):
             data = operation["data"]
             project = data["project"]
             database.execute(
-                "INSERT INTO Asset VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO Asset VALUES (?, ?, ?, ?, ?, ?)",
                 (operation["id"], data["code"], data.get("sg_fake_sg_checkbox"),
+                 data.get("sg_fake_sg_number"),
                  project["type"], project["id"]),
             )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
@@ -84,6 +87,19 @@ def test_checkbox_reference_queries(client, snapshot, query_id):
     """Match both find methods against the exact captured checkbox results."""
     query = next(row for row in snapshot["queries"] if row["query_id"] == query_id)
     assert getattr(client, query["method"])(**query["kwargs"]) == query["result"]
+
+
+def test_number_reference_queries(client, snapshot):
+    """Match all captured number results and exact unsupported-relation faults."""
+    for query in snapshot["queries"]:
+        if query["field_type"] != "number":
+            continue
+        if query["outcome"] == "error":
+            with pytest.raises(Fault) as error:
+                getattr(client, query["method"])(**query["kwargs"])
+            assert str(error.value) == query["error"]["message"], query["query_id"]
+        else:
+            assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
 
 
 def test_read_options_and_faults(client, snapshot):

@@ -26,7 +26,10 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> 
         return Ok("id");
     }
     let field = field(entity, name)?;
-    if !matches!(field.data_type, FieldType::Text(_) | FieldType::Checkbox(_)) {
+    if !matches!(
+        field.data_type,
+        FieldType::Text(_) | FieldType::Checkbox(_) | FieldType::Number(_)
+    ) {
         return Err(fault(format!("Reading field {name:?} is not implemented")));
     }
     field
@@ -37,6 +40,7 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> 
 
 /// Build a parameterized filter expression for supported fields and nested groups.
 fn filter(
+    entity_name: &str,
     entity: &Entity,
     condition: &Value,
     parameters: &mut Vec<SqlValue>,
@@ -55,7 +59,7 @@ fn filter(
         }
         let expressions = conditions
             .iter()
-            .map(|child| filter(entity, child, parameters))
+            .map(|child| filter(entity_name, entity, child, parameters))
             .collect::<schema::Result<Vec<_>>>()?;
         return Ok(format!("({})", expressions.join(operator)));
     }
@@ -67,14 +71,19 @@ fn filter(
         .get("relation")
         .and_then(Value::as_str)
         .ok_or_else(|| fault("Filter relation must be a string"))?;
-    if !matches!(relation, "is" | "is_not") {
-        return Err(fault(format!("Filter {relation:?} is not implemented")));
-    }
     let values = condition
         .get("values")
         .and_then(Value::as_array)
-        .filter(|values| values.len() == 1)
-        .ok_or_else(|| fault("Filter requires one value"))?;
+        .ok_or_else(|| fault("Filter values must be a list"))?;
+    if name == "id" || matches!(field(entity, name)?.data_type, FieldType::Number(_)) {
+        return number_filter(entity_name, entity, name, relation, values, parameters);
+    }
+    if !matches!(relation, "is" | "is_not") {
+        return Err(fault(format!("Filter {relation:?} is not implemented")));
+    }
+    if values.len() != 1 {
+        return Err(fault("Filter requires one value"));
+    }
     let negate = if relation == "is_not" { "NOT " } else { "" };
     if name != "id" && matches!(field(entity, name)?.data_type, FieldType::Entity(_)) {
         let field = field(entity, name)?;
@@ -119,15 +128,74 @@ fn filter(
         {
             SqlValue::Integer(i64::from(*value))
         }
-        Value::Number(value) if name == "id" => SqlValue::Integer(
-            value
-                .as_i64()
-                .ok_or_else(|| fault("ID must be an integer"))?,
-        ),
         _ => return Err(fault(format!("Unsupported filter value for {name:?}"))),
     };
     parameters.push(value);
     Ok(format!("{negate}({} IS ?)", schema::quote(column)))
+}
+
+/// Match number filters with inclusive ranges and null-aware negative membership.
+fn number_filter(
+    entity_name: &str,
+    entity: &Entity,
+    name: &str,
+    relation: &str,
+    values: &[Value],
+    parameters: &mut Vec<SqlValue>,
+) -> schema::Result<String> {
+    if relation == "not_between" {
+        let values = values
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(fault(format!(
+            "API read() {entity_name}.{name}'s 'number' data type doesn't support 'not_between' 'relation':\n{{\"path\" => {name:?},\n \"relation\" => \"not_between\",\n \"values\" => [{values}]}}\nValid relations:\n[\"is\", \"is_not\", \"greater_than\", \"less_than\", \"between\", \"in\", \"not_in\"]"
+        )));
+    }
+    let column = schema::quote(scalar_column(entity, name)?);
+    let expression = match relation {
+        "is" | "is_not" if values.len() == 1 => {
+            format!(
+                "{}({column} IS ?)",
+                if relation == "is_not" { "NOT " } else { "" }
+            )
+        }
+        "greater_than" | "less_than" if values.len() == 1 => {
+            format!(
+                "{column} {} ?",
+                if relation == "greater_than" { ">" } else { "<" }
+            )
+        }
+        "between" if values.len() == 2 => format!("{column} BETWEEN ? AND ?"),
+        "in" | "not_in" => {
+            if values.is_empty() {
+                return Ok(if relation == "in" { "0" } else { "1" }.into());
+            }
+            let parts = vec![format!("{column} IS ?"); values.len()].join(" OR ");
+            format!(
+                "{}({parts})",
+                if relation == "not_in" { "NOT " } else { "" }
+            )
+        }
+        _ => {
+            return Err(fault(format!(
+                "Number filter {relation:?} is not implemented"
+            )));
+        }
+    };
+    for value in values {
+        parameters.push(match value {
+            Value::Null => SqlValue::Null,
+            Value::Number(value) => SqlValue::Integer(
+                value
+                    .as_i64()
+                    .ok_or_else(|| fault("Number filter requires integers"))?,
+            ),
+            _ => return Err(fault("Number filter requires integers")),
+        });
+    }
+    Ok(expression)
 }
 
 /// Read a page of records, returning paging information expected by shotgun_api3.
@@ -162,6 +230,7 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
         .collect::<schema::Result<Vec<_>>>()?;
     let mut parameters = Vec::new();
     let expression = filter(
+        name,
         entity,
         params
             .get("filters")
@@ -261,6 +330,11 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
             let value = match value {
                 SqlValue::Null => Value::Null,
                 SqlValue::Integer(value) if *field_name == "id" => json!(value),
+                SqlValue::Integer(value)
+                    if matches!(field(entity, field_name)?.data_type, FieldType::Number(_)) =>
+                {
+                    json!(value)
+                }
                 SqlValue::Integer(0)
                     if matches!(field(entity, field_name)?.data_type, FieldType::Checkbox(_)) =>
                 {
