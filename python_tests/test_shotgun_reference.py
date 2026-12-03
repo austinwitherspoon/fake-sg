@@ -43,6 +43,23 @@ def test_capture_script_runs_by_path() -> None:
     assert "--output" in result.stdout
 
 
+def test_mutation_reference_outcomes(query_results: dict[str, Any]) -> None:
+    """Keep representative mutation results, relationship modes, and faults in the fixture."""
+    steps = query_results["mutations"]
+    outcomes = {step["label"]: step for step in steps}
+    assert outcomes["create"]["outcome"] == "result"
+    assert outcomes["invalid_list"]["error"]["type"] == "Fault"
+    assert [outcomes[label]["result"] for label in ("delete", "delete_again", "revive", "revive_again")] == [
+        True, False, True, False,
+    ]
+    assert outcomes["delete_missing"]["error"]["type"] == "Fault"
+    assert outcomes["revive_missing"]["error"]["type"] == "Fault"
+    assert {
+        step["kwargs"]["multi_entity_update_modes"]["shots"]
+        for step in steps if "multi_entity_update_modes" in step["kwargs"]
+    } == {"set", "add", "remove"}
+
+
 def has_project_filter(
     filters: list[Any] | dict[str, Any], project: dict[str, Any], mode: str = "all",
 ) -> bool:
@@ -472,6 +489,7 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
     monkeypatch.setattr(capture_shotgun_queries, "Shotgun", lambda *_args, **_kwargs: client)
     monkeypatch.setattr(capture_shotgun_queries, "seed_project", seed)
     monkeypatch.setattr(capture_shotgun_queries, "make_queries", lambda _snapshot: queries)
+    monkeypatch.setattr(capture_shotgun_queries, "capture_mutations", lambda *_args: [])
 
     if authentication_error:
         with pytest.raises(AuthenticationFault):

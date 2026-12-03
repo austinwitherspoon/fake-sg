@@ -6,7 +6,7 @@
 # ]
 # ///
 
-"""Seed synthetic Shotgun data and capture find/find_one behavior in a pickle.
+"""Seed synthetic Shotgun data and capture query and mutation behavior in a pickle.
 
 Custom fields are shared across projects, but every record belongs to this seed
 or has a unique synthetic name. The pickle contains queries, results or faults,
@@ -1062,6 +1062,74 @@ def capture_queries(
     return query_results
 
 
+def capture_mutations(
+    client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture mutation results and faults on disposable records in the secondary project."""
+    project = seed["entities"]["secondary_project"]
+    steps: list[dict[str, Any]] = []
+    asset: dict[str, Any] | None = None
+    shot: dict[str, Any] | None = None
+
+    def run(label: str, method: str, kwargs: dict[str, Any]) -> Any:
+        """Record one source result or its explicit API fault."""
+        record: dict[str, Any] = {"label": label, "method": method, "kwargs": kwargs}
+        try:
+            result = getattr(client, method)(**kwargs)
+        except AuthenticationFault:
+            raise
+        except Fault as error:
+            record.update(outcome="error", error={"type": type(error).__name__, "message": str(error)})
+            result = None
+        else:
+            record.update(outcome="result", result=result)
+        check_public_data(record, private_values)
+        steps.append(record)
+        return result
+
+    try:
+        shot = client.create("Shot", {"project": project, "code": "mutation target"})
+        asset = run("create", "create", {
+            "entity_type": "Asset",
+            "data": {"project": project, "code": "mutation asset"},
+            "return_fields": ["sg_fake_sg_checkbox", "sg_fake_sg_text", "sg_status_list"],
+        })
+        if asset is None:
+            raise RuntimeError("Could not create the synthetic mutation asset")
+        seed["mutation_shot"] = entity_link(shot)
+        seed["mutation_asset"] = entity_link(asset)
+        entity_id = asset["id"]
+        for label, data in (
+            ("update_text", {"sg_fake_sg_text": "mutation"}),
+            ("update_null", {"sg_fake_sg_text": None}),
+            ("update_list", {"sg_fake_sg_list": "Alpha"}),
+            ("invalid_list", {"sg_fake_sg_list": "invalid synthetic value"}),
+        ):
+            run(label, "update", {"entity_type": "Asset", "entity_id": entity_id, "data": data})
+        for mode, links in (
+            ("set", [entity_link(shot)]), ("add", [entity_link(shot)]),
+            ("remove", [entity_link(shot)]), ("set", [entity_link(shot)]),
+        ):
+            run(f"shots_{mode}_{len(steps)}", "update", {
+                "entity_type": "Asset", "entity_id": entity_id, "data": {"shots": links},
+                "multi_entity_update_modes": {"shots": mode},
+            })
+        for label, method, ident in (
+            ("delete", "delete", entity_id), ("delete_again", "delete", entity_id),
+            ("revive", "revive", entity_id), ("revive_again", "revive", entity_id),
+            ("delete_missing", "delete", -1), ("revive_missing", "revive", -1),
+        ):
+            run(label, method, {"entity_type": "Asset", "entity_id": ident})
+    finally:
+        try:
+            if asset is not None:
+                client.delete("Asset", asset["id"])
+        finally:
+            if shot is not None:
+                client.delete("Shot", shot["id"])
+    return steps
+
+
 def save_query_results(path: Path, query_results: dict[str, Any]) -> None:
     """Save completed query results atomically so interrupted captures keep the old file."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1113,6 +1181,8 @@ def main() -> None:
         check_public_data(shotgun_data_snapshot, private_values)
         print(f"Created {len(shotgun_data_snapshot['entities'])} synthetic entities")
         query_results = capture_queries(client, shotgun_data_snapshot, private_values)
+        query_results["mutations"] = capture_mutations(client, query_results["seed"], private_values)
+        check_public_data(query_results, private_values)
     finally:
         client.close()
     save_query_results(args.output, query_results)
