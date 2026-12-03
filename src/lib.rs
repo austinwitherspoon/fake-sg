@@ -4,12 +4,16 @@
 
 use axum::{Router, routing::get};
 
+mod shotgun_api;
+
 #[cfg(feature = "python")]
 mod python;
 
 /// Build the web routes so standalone and Python servers use the same behavior.
 pub fn app() -> Router {
-    Router::new().route("/", get(|| async { "Server running" }))
+    Router::new()
+        .route("/", get(|| async { "Server running" }))
+        .merge(shotgun_api::routes())
 }
 
 /// Gather the Python API metadata so the generator can write types and docs from Rust.

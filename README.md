@@ -12,9 +12,15 @@ not replacing the Python client.
 
 This project currently provides an Axum web server, available as a standalone
 binary or a PyO3 Python extension. `GET /` returns
-`200 OK` with the plain-text body `Server running`. Shotgun API routes,
-SQLite persistence, and the compatibility features below are not implemented
-yet.
+`200 OK` with the plain-text body `Server running`. The fixed HTTP routes used
+by `shotgun_api3` 3.10.5 are scaffolded and return `501 Not Implemented`;
+Shotgun API behavior, SQLite persistence, and the compatibility features below
+are not implemented yet.
+
+The client uses `POST /api3/json` for its JSON-RPC methods (also under a
+configured base URL path), plus upload, thumbnail, and attachment routes.
+Cloud upload URLs and caller-provided attachment URLs are dynamic and may point
+to other services; they are not fixed Shotgun routes.
 
 ## Why not mockgun?
 

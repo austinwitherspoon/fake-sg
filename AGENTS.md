@@ -9,9 +9,10 @@ deep dotted field filtering, and reverse fields maintained through Connection
 entities. Tests should eventually cover all filtering variations and data types.
 The web server lets backend containers and frontend tests share test data.
 
-Currently, only the Axum server and Python startup API are implemented.
-`GET /` returns `Server running`; Shotgun routes and SQLite are still planned.
-Do not describe planned features as already implemented.
+Currently, the Axum server and Python startup API are implemented.
+`GET /` returns `Server running`; Shotgun HTTP routes are stubs returning 501.
+Shotgun behavior and SQLite are still planned. Do not describe planned features
+as already implemented.
 
 ## Shotgun relationship behavior
 
@@ -33,6 +34,7 @@ Do not describe planned features as already implemented.
 ## Layout and entry points
 
 - `src/lib.rs`: shared Axum routes.
+- `src/shotgun_api.rs`: documented Shotgun HTTP endpoint stubs.
 - `src/main.rs`: standalone `fake-sg` executable, listening on `0.0.0.0:3000`.
 - `src/python.rs`: PyO3 module, background server threads, exit cleanup, and
   shared Python usage documentation in `PYTHON_MODULE_DOC`.

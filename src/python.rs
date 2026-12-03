@@ -18,7 +18,8 @@ use crate::app;
 const PYTHON_MODULE_DOC: &str = r#"Run shared fake-sg test servers from Python.
 
 This module starts Rust web servers so Python tests and other containers can
-use the same test session. Shotgun API routes and SQLite are not implemented yet.
+use the same test session. Shotgun API routes are stubs; SQLite and Shotgun
+behavior are not implemented yet.
 
 Usage:
     from fake_sg import start_server

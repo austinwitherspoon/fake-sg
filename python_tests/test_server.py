@@ -12,6 +12,79 @@ import subprocess
 import sys
 from importlib.resources import files
 from typing import get_type_hints
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from xmlrpc.client import ProtocolError
+
+import pytest
+from shotgun_api3 import Shotgun
+
+
+@pytest.fixture(scope="module")
+def server_url() -> str:
+    """Start a server for the HTTP route tests so they exercise the Python entry point."""
+    from fake_sg import start_server
+
+    return f"http://127.0.0.1:{start_server()}"
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("POST", "/api3/json"),
+        ("POST", "/site/api3/json"),
+        ("POST", "/upload/share_thumbnail"),
+        ("POST", "/upload/api_link_file"),
+        ("POST", "/upload/publish_thumbnail"),
+        ("POST", "/upload/upload_file"),
+        ("POST", "/upload/api_get_upload_link_info"),
+        ("POST", "/upload/api_get_upload_link_for_part"),
+        ("POST", "/upload/api_complete_multipart_upload"),
+        ("GET", "/upload/get_thumbnail_url?entity_type=Asset&entity_id=1"),
+        ("GET", "/file_serve/attachment/123"),
+    ],
+)
+def test_shotgun_routes_return_not_implemented(
+    server_url: str, method: str, path: str,
+) -> None:
+    """Ensure every client endpoint exists and fails explicitly instead of returning 404."""
+    request = Request(server_url + path, method=method)
+    with pytest.raises(HTTPError) as error:
+        urlopen(request, timeout=5)
+    assert error.value.code == 501
+    assert error.value.read() == b"Shotgun API endpoint is not implemented"
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "status"),
+    [
+        ("GET", "/api3/json", 405),
+        ("GET", "/site/api3/json", 405),
+        ("GET", "/upload/upload_file", 405),
+        ("POST", "/file_serve/attachment/123", 405),
+        ("POST", "/site/not-api3/json", 404),
+        ("GET", "/unknown", 404),
+    ],
+)
+def test_shotgun_routes_reject_wrong_methods_and_unknown_paths(
+    server_url: str, method: str, path: str, status: int,
+) -> None:
+    """Keep incorrect methods and unknown paths distinct from the stubbed endpoints."""
+    request = Request(server_url + path, method=method)
+    with pytest.raises(HTTPError) as error:
+        urlopen(request, timeout=5)
+    assert error.value.code == status
+
+
+def test_shotgun_client_receives_rpc_error(server_url: str) -> None:
+    """Verify shotgun_api3 observes the stub's HTTP error rather than a successful response."""
+    client = Shotgun(server_url, login="test", password="test", connect=False)
+    try:
+        with pytest.raises(ProtocolError) as error:
+            client.info()
+        assert error.value.errcode == 501
+    finally:
+        client.close()
 
 
 def test_server_starts():
