@@ -1144,9 +1144,7 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
         .get(name)
         .filter(|entity| entity.official_schema.is_some())
         .ok_or_else(|| fault(format!("Unknown entity type {name:?}")))?;
-    if params.get("additional_filter_presets").is_some()
-        || params.get("include_archived_projects") == Some(&Value::Bool(false))
-    {
+    if params.get("additional_filter_presets").is_some() {
         return Err(fault("Requested read options are not implemented"));
     }
     let fields = params
@@ -1221,7 +1219,33 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
     } else {
         "1".into()
     };
-    let predicate = format!("({expression}) AND ({retirement})");
+    let archived = if params.get("include_archived_projects") == Some(&Value::Bool(false)) {
+        let project = schema
+            .entities
+            .get("Project")
+            .ok_or_else(|| fault("Project schema is missing"))?;
+        let archived_column = schema::quote(scalar_column(project, "archived")?);
+        if name == "Project" {
+            format!("t.{archived_column} IS NOT 1")
+        } else if let Some(link) = entity.fields.get("project") {
+            if !matches!(link.data_type, FieldType::Entity(_)) {
+                return Err(fault("Project field is not an entity reference"));
+            }
+            let (kind, id) = entity_columns(link)?;
+            format!(
+                "(t.{} IS NULL OR (t.{} IS 'Project' AND EXISTS (SELECT 1 FROM {} p WHERE p.id = t.{} AND p.{archived_column} IS NOT 1)))",
+                schema::quote(kind),
+                schema::quote(kind),
+                schema::quote("Project"),
+                schema::quote(id)
+            )
+        } else {
+            "1".into()
+        }
+    } else {
+        "1".into()
+    };
+    let predicate = format!("({expression}) AND ({retirement}) AND ({archived})");
     let count: i64 = database.query_row(
         &format!("SELECT count(*) FROM {table} t WHERE {predicate}"),
         params_from_iter(&parameters),

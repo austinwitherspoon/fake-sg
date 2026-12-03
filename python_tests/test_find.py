@@ -60,7 +60,7 @@ def client(snapshot, tmp_path_factory):
                 id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT,
                 project__type TEXT, project__id INTEGER
             );
-            CREATE TABLE Project (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT);
+            CREATE TABLE Project (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT, archived INTEGER);
             CREATE TABLE Task (
                 id INTEGER PRIMARY KEY, content TEXT, entity__type TEXT, entity__id INTEGER,
                 project__type TEXT, project__id INTEGER
@@ -120,6 +120,7 @@ def client(snapshot, tmp_path_factory):
                        ('Shot', 'project', 'entity', NULL, 'project__type', 'project__id'),
                        ('Project', 'code', 'text', 'code', NULL, NULL),
                        ('Project', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
+                       ('Project', 'archived', 'checkbox', 'archived', NULL, NULL),
                        ('Task', 'id', 'number', 'id', NULL, NULL),
                        ('Task', 'content', 'text', 'content', NULL, NULL),
                        ('Task', 'entity', 'entity', NULL, 'entity__type', 'entity__id'),
@@ -212,8 +213,8 @@ def client(snapshot, tmp_path_factory):
                 )
             elif operation.get("entity_type") == "Project":
                 database.execute(
-                    "INSERT INTO Project VALUES (?, ?, ?)",
-                    (operation["id"], data["code"], data["name"]),
+                    "INSERT INTO Project VALUES (?, ?, ?, ?)",
+                    (operation["id"], data["code"], data["name"], 0),
                 )
             elif operation.get("entity_type") == "Task" and operation.get("key") in {"task_0", "task_1", "task_2"}:
                 target = data["entity"]
@@ -484,6 +485,30 @@ def test_dotted_multi_entity_filters(client, snapshot):
             "Note", [["id", "in", ids], ["note_links.Shot.code", relation, value]],
         )
         assert [row["id"] for row in rows] == expected
+
+
+def test_exclude_archived_projects(client, snapshot):
+    """Match captured options and exclude archived projects without losing projectless entities."""
+    for query in snapshot["queries"]:
+        if query["query_id"].startswith("options/exclude_archived/"):
+            assert getattr(client, query["method"])(**query["kwargs"]) == query["result"]
+    project = snapshot["seed"]["entities"]["secondary_project"]["id"]
+    try:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute("UPDATE Project SET archived = 1 WHERE id = ?", (project,))
+            database.execute(
+                "INSERT INTO Asset (id, code, project__type, project__id) VALUES (-99999, 'archived', 'Project', ?)",
+                (project,),
+            )
+        assert client.find_one("Asset", [["id", "is", -99999]]) is not None
+        assert client.find_one("Asset", [["id", "is", -99999]], include_archived_projects=False) is None
+        assert client.find_one("Project", [["id", "is", project]], include_archived_projects=False) is None
+        recipient = snapshot["seed"]["entities"]["recipient"]["id"]
+        assert client.find_one("HumanUser", [["id", "is", recipient]], include_archived_projects=False)["id"] == recipient
+    finally:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute("DELETE FROM Asset WHERE id = -99999")
+            database.execute("UPDATE Project SET archived = 0 WHERE id = ?", (project,))
 
 
 def test_read_options_and_faults(client, snapshot):
