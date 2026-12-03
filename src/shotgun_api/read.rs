@@ -38,6 +38,7 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> 
             | FieldType::Timecode(_)
             | FieldType::List(_)
             | FieldType::StatusList(_)
+            | FieldType::Date(_)
     ) {
         return Err(fault(format!("Reading field {name:?} is not implemented")));
     }
@@ -126,6 +127,9 @@ fn filter(
             if relation == "is_not" { "NOT " } else { "" }
         ));
     }
+    if matches!(field(entity, name)?.data_type, FieldType::Date(_)) {
+        return date_filter(entity, name, relation, values, parameters);
+    }
     if !matches!(relation, "is" | "is_not") {
         return Err(fault(format!("Filter {relation:?} is not implemented")));
     }
@@ -180,6 +184,87 @@ fn filter(
     };
     parameters.push(value);
     Ok(format!("{negate}({} IS ?)", schema::quote(column)))
+}
+
+/// Validate a calendar date before comparing its sortable ISO representation.
+fn valid_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(year) = value[..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = value[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = value[8..].parse::<u32>() else {
+        return false;
+    };
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    year > 0 && (1..=days).contains(&day)
+}
+
+/// Match absolute date filters without interpreting dates as datetimes.
+fn date_filter(
+    entity: &Entity,
+    name: &str,
+    relation: &str,
+    values: &[Value],
+    parameters: &mut Vec<SqlValue>,
+) -> schema::Result<String> {
+    let column = schema::quote(scalar_column(entity, name)?);
+    let expression = match relation {
+        "is" | "is_not" if values.len() == 1 => {
+            format!(
+                "{}({column} IS ?)",
+                if relation == "is_not" { "NOT " } else { "" }
+            )
+        }
+        "greater_than" | "less_than" if values.len() == 1 => {
+            format!(
+                "{column} {} ?",
+                if relation == "greater_than" { ">" } else { "<" }
+            )
+        }
+        "between" if values.len() == 2 => format!("{column} BETWEEN ? AND ?"),
+        "in" | "not_in" => {
+            if values.is_empty() {
+                return Ok(if relation == "in" { "0" } else { "1" }.into());
+            }
+            let parts = vec![format!("{column} IS ?"); values.len()].join(" OR ");
+            format!(
+                "{}({parts})",
+                if relation == "not_in" { "NOT " } else { "" }
+            )
+        }
+        _ => {
+            return Err(fault(format!(
+                "Date filter {relation:?} is not implemented"
+            )));
+        }
+    };
+    for value in values {
+        parameters.push(match value {
+            Value::Null => SqlValue::Null,
+            Value::String(value) if valid_date(value) => SqlValue::Text(value.clone()),
+            _ => return Err(fault("Date filter requires ISO calendar dates")),
+        });
+    }
+    Ok(expression)
 }
 
 /// Match text case-insensitively while treating null and empty text alike.
