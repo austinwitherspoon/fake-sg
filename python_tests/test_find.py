@@ -68,11 +68,20 @@ def client(snapshot, tmp_path_factory):
                 id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
                 target__type TEXT, target__id INTEGER
             );
+            CREATE TABLE GroupEntity (id INTEGER PRIMARY KEY, cached_display_name TEXT);
+            ALTER TABLE GroupEntity RENAME TO "Group";
+            CREATE TABLE HumanUser (id INTEGER PRIMARY KEY, cached_display_name TEXT);
+            CREATE TABLE NoteAddressing (
+                id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
+                target__type TEXT, target__id INTEGER
+            );
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Asset', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Shot', '{}'), ('Task', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Note', '{}'), ('NoteLink', NULL);
+            INSERT INTO _fake_sg_entities (name, official_schema)
+                VALUES ('Group', '{}'), ('HumanUser', '{}'), ('NoteAddressing', NULL);
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
                 VALUES ('Asset', 'id', 'number', 'id', NULL, NULL),
@@ -108,11 +117,23 @@ def client(snapshot, tmp_path_factory):
                        ('Note', 'note_links', 'multi_entity', NULL, NULL, NULL),
                        ('NoteLink', 'source', 'entity', NULL, 'source__type', 'source__id'),
                        ('NoteLink', 'target', 'entity', NULL, 'target__type', 'target__id');
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
+                VALUES ('Group', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
+                       ('HumanUser', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
+                       ('Note', 'addressings_to', 'multi_entity', NULL, NULL, NULL),
+                       ('NoteAddressing', 'source', 'entity', NULL, 'source__type', 'source__id'),
+                       ('NoteAddressing', 'target', 'entity', NULL, 'target__type', 'target__id');
             UPDATE _fake_sg_display_columns
                 SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot"]}}}',
                     inferred_schema = '{"through_join_entity_type":"NoteLink",
                         "fake_sg_source_field":"source","fake_sg_target_field":"target"}'
                 WHERE entity_type = 'Note' AND name = 'note_links';
+            UPDATE _fake_sg_display_columns
+                SET official_schema = '{"properties":{"valid_types":{"value":["Group","HumanUser"]}}}',
+                    inferred_schema = '{"through_join_entity_type":"NoteAddressing",
+                        "fake_sg_source_field":"source","fake_sg_target_field":"target"}'
+                WHERE entity_type = 'Note' AND name = 'addressings_to';
             UPDATE _fake_sg_display_columns
                 SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot"]}}}'
                 WHERE entity_type = 'Task' AND name = 'entity';
@@ -175,6 +196,19 @@ def client(snapshot, tmp_path_factory):
                         "VALUES (?, ?, ?, ?)",
                         ("Note", operation["id"], target["type"], target["id"]),
                     )
+                for target in data["addressings_to"]:
+                    database.execute(
+                        "INSERT INTO NoteAddressing (source__type, source__id, target__type, target__id) "
+                        "VALUES (?, ?, ?, ?)",
+                        ("Note", operation["id"], target["type"], target["id"]),
+                    )
+            elif operation.get("entity_type") == "Group" and operation.get("key") == "group":
+                database.execute('INSERT INTO "Group" VALUES (?, ?)', (operation["id"], data["code"]))
+            elif operation.get("entity_type") == "HumanUser" and operation.get("key") == "recipient":
+                database.execute(
+                    "INSERT INTO HumanUser VALUES (?, ?)",
+                    (operation["id"], f'{data["firstname"]} {data["lastname"]}'),
+                )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
         database.execute("INSERT INTO _fake_sg_retired_entities VALUES ('Asset', ?)", (retired,))
     port = start_server(str(path))
@@ -352,6 +386,19 @@ def test_multi_entity_reference_queries(client, snapshot):
     """Match captured connection-backed multi-entity filters and returned links."""
     for query in snapshot["queries"]:
         if query["field_type"] == "multi_entity":
+            assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
+
+
+def test_addressing_reference_queries(client, snapshot):
+    """Match captured polymorphic addressing links and exact relation faults."""
+    for query in snapshot["queries"]:
+        if query["field_type"] != "addressing":
+            continue
+        if query["outcome"] == "error":
+            with pytest.raises(Fault) as error:
+                getattr(client, query["method"])(**query["kwargs"])
+            assert str(error.value) == query["error"]["message"], query["query_id"]
+        else:
             assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
 
 

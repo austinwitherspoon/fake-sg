@@ -300,14 +300,48 @@ fn multi_filter(
         }
         format!("({})", choices.join(" OR "))
     } else {
+        let values = values.iter().map(ruby_value).collect::<Vec<_>>().join(", ");
         return Err(fault(format!(
-            "Multi-entity filter {relation:?} is not implemented"
+            "API read() {owner}.{name}'s 'multi_entity' data type doesn't support '{relation}' 'relation':\n{{\"path\" => {name:?},\n \"relation\" => {relation:?},\n \"values\" => [{values}]}}\nValid relations:\n[\"is\",\n \"is_not\",\n \"name_contains\",\n \"name_not_contains\",\n \"name_is\",\n \"type_is\",\n \"type_is_not\",\n \"in\",\n \"not_in\"]"
         )));
     };
     Ok(format!(
         "{}EXISTS ({base} AND {predicate})",
         if negate { "NOT " } else { "" }
     ))
+}
+
+/// Format JSON values like the source's Ruby-style relation fault messages.
+fn ruby_value(value: &Value) -> String {
+    match value {
+        Value::Null => "nil".into(),
+        Value::Array(values) => format!(
+            "[{}]",
+            values.iter().map(ruby_value).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(object) => {
+            let mut keys = Vec::new();
+            for name in ["type", "id"] {
+                if object.contains_key(name) {
+                    keys.push(name);
+                }
+            }
+            keys.extend(
+                object
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|key| !matches!(*key, "type" | "id")),
+            );
+            format!(
+                "{{{}}}",
+                keys.into_iter()
+                    .map(|key| format!("{key:?} => {}", ruby_value(&object[key])))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+        _ => value.to_string(),
+    }
 }
 
 /// Return the physical type and ID columns of a single-entity reference.
