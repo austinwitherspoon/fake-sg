@@ -832,3 +832,40 @@ pub(super) fn single_reverse_fields(schema: &Schema) -> BTreeSet<FieldKey> {
         .map(Field::key)
         .collect()
 }
+
+/// Resolve an unambiguous single-entity field backing a dynamic reverse collection.
+pub(crate) fn single_reverse_route(
+    schema: &Schema,
+    owner: &str,
+    name: &str,
+) -> Result<Option<FieldKey>> {
+    let fields = read_fields(schema);
+    let key = (owner.to_owned(), name.to_owned());
+    let Some(reverse) = fields.get(&key).filter(|field| field.is_multi_entity()) else {
+        return Ok(None);
+    };
+    let references = reverse.references();
+    let allowed = reverse.allowed_types()?;
+    let mut candidates = BTreeSet::new();
+    for (candidate_key, candidate) in &fields {
+        if candidate.is_entity()
+            && (references.contains(candidate_key) || candidate.references().contains(&key))
+            && allowed
+                .as_ref()
+                .is_none_or(|types| types.contains(&candidate.entity))
+            && candidate
+                .allowed_types()?
+                .as_ref()
+                .is_none_or(|types| types.contains(owner))
+        {
+            candidates.insert(candidate_key.clone());
+        }
+    }
+    if candidates.len() > 1 {
+        return Err(io::Error::other(format!(
+            "{owner}.{name} has ambiguous single-entity reverse routing"
+        ))
+        .into());
+    }
+    Ok(candidates.into_iter().next())
+}

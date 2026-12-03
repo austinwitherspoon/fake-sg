@@ -110,6 +110,7 @@ impl SqlExpr {
 pub(super) struct MultiRoute<'a> {
     pub(super) join: &'a str,
     pub(super) symmetric: bool,
+    pub(super) reverse_columns: Option<(&'a str, &'a str)>,
     pub(super) source_type: &'a str,
     pub(super) source_id: &'a str,
     pub(super) target_type: &'a str,
@@ -1336,9 +1337,27 @@ pub(super) fn multi_route<'a>(
     let symmetric = metadata
         .javascript_inverse_associations()?
         .is_some_and(|peers| peers.contains(&format!("{owner}.{name}").as_str()));
-    let join = metadata
-        .inferred_connection()?
-        .ok_or_else(|| fault(format!("No connection routing for {owner}.{name}")))?;
+    let Some(join) = metadata.inferred_connection()? else {
+        let Some((target, forward)) =
+            crate::schema_clone::connections::single_reverse_route(schema, owner, name)?
+        else {
+            return Err(fault(format!("No connection routing for {owner}.{name}")));
+        };
+        let (target_name, target_entity) = schema
+            .entities
+            .get_key_value(&target)
+            .ok_or_else(|| fault(format!("Missing reverse entity {target:?}")))?;
+        let (kind, id) = entity_columns(field(target_entity, &forward)?)?;
+        return Ok(MultiRoute {
+            join: target_name,
+            symmetric: false,
+            reverse_columns: Some((kind, id)),
+            source_type: "_fake_sg_reverse_source_type",
+            source_id: "_fake_sg_reverse_source_id",
+            target_type: "_fake_sg_reverse_target_type",
+            target_id: "_fake_sg_reverse_target_id",
+        });
+    };
     let source = metadata
         .inferred_source_field()?
         .ok_or_else(|| fault("Connection source is missing"))?;
@@ -1354,6 +1373,7 @@ pub(super) fn multi_route<'a>(
     Ok(MultiRoute {
         join,
         symmetric,
+        reverse_columns: None,
         source_type,
         source_id,
         target_type,
@@ -1364,6 +1384,18 @@ pub(super) fn multi_route<'a>(
 /// Read a symmetric relationship in both directions without duplicating self-links.
 pub(super) fn route_source(route: &MultiRoute<'_>) -> String {
     let table = schema::quote(route.join);
+    if let Some((kind, id)) = route.reverse_columns {
+        return format!(
+            "(SELECT id, {} AS {}, {} AS {}, '{}' AS {}, id AS {} FROM {table})",
+            schema::quote(kind),
+            schema::quote(route.source_type),
+            schema::quote(id),
+            schema::quote(route.source_id),
+            route.join.replace('\'', "''"),
+            schema::quote(route.target_type),
+            schema::quote(route.target_id),
+        );
+    }
     if !route.symmetric {
         return table;
     }
@@ -1394,8 +1426,14 @@ fn multi_base_query(route: &MultiRoute<'_>, owner: &str, has_retired_table: bool
     expr
 }
 
-/// Hide a connection if it or either endpoint is retired.
+/// Hide retired reverse targets or connections with a retired endpoint.
 pub(super) fn connection_visibility(route: &MultiRoute<'_>, alias: &str) -> String {
+    if route.reverse_columns.is_some() {
+        return format!(
+            " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = '{}' AND r.entity_id = {alias}.id)",
+            route.join.replace('\'', "''"),
+        );
+    }
     format!(
         " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE \
          (r.entity_type = '{}' AND r.entity_id = {alias}.id) OR \

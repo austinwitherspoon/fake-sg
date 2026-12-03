@@ -31,7 +31,7 @@ not yet been verified. Dotted filters support single-entity traversal and
 one routed multi-entity hop; dotted returned fields support single-entity
 traversal. Symmetric multi-entity links are routed in both directions; their
 behavior has not yet been compared with a source site containing such a field.
-Reverse lookups of single-entity links are not yet supported. Unsupported
+Unambiguous reverse lookups of single-entity links are supported. Unsupported
 read fields and filters return errors; authentication is not implemented.
 Cloning can create an SQLite database containing schema and optionally
 API-visible records from an existing Shotgun site, and both servers load its
@@ -39,8 +39,8 @@ schema into memory on startup. Other Shotgun API behavior and the compatibility
 features below are not fully implemented yet. Basic
 scalar and single-entity `create`/`update` are supported; unsupported fields
 return faults. Routed multi-entity `set`, `add`, and `remove` updates preserve
-unchanged Connection rows, including symmetric links. Writes through
-single-entity reverse links remain unsupported. Newly allocated record and Connection IDs are not reused after
+unchanged Connection rows, including symmetric links. Unambiguous single-entity
+reverse links can also be updated. Newly allocated record and Connection IDs are not reused after
 the server removes a Connection row. `delete` and `revive` retire and restore records without removing their data;
 retired Connection endpoints hide their relationships until revival, but other
 retirement side effects have not yet been implemented.

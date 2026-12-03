@@ -124,6 +124,7 @@ def client(snapshot, tmp_path_factory):
                        ('Asset', 'image', 'image', 'image', NULL, NULL),
                        ('Asset', 'sg_fake_sg_date', 'date', 'sg_fake_sg_date', NULL, NULL),
                        ('Asset', 'sg_fake_sg_date_time', 'date_time', 'sg_fake_sg_date_time', NULL, NULL),
+                       ('Asset', 'sg_fake_sg_entity', 'entity', NULL, 'sg_fake_sg_entity__type', 'sg_fake_sg_entity__id'),
                        ('Asset', 'project', 'entity', NULL, 'project__type', 'project__id');
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
@@ -154,6 +155,14 @@ def client(snapshot, tmp_path_factory):
                     '{"properties":{"valid_types":{"value":["Asset"]}}}',
                     '{"inverse_association":"Asset.siblings"}',
                     '{"through_join_entity_type":"AssetSiblingConnection","fake_sg_source_field":"source","fake_sg_target_field":"target"}');
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, official_schema, javascript_schema)
+                VALUES ('Asset', 'sg_assets', 'multi_entity',
+                    '{"properties":{"valid_types":{"value":["Asset"]}}}',
+                    '{"reverse_of":{"entity_type_name":"Asset","name":"sg_fake_sg_entity"}}'),
+                       ('Shot', 'sg_assets', 'multi_entity',
+                    '{"properties":{"valid_types":{"value":["Asset"]}}}',
+                    '{"reverse_of":{"entity_type_name":"Asset","name":"sg_fake_sg_entity"}}');
             UPDATE _fake_sg_display_columns
                 SET official_schema = '{"editable":{"value":false}}',
                     javascript_schema = '{"create_only":true}'
@@ -221,6 +230,8 @@ def client(snapshot, tmp_path_factory):
                  if data.get("sg_fake_sg_date_time") else None,
                  project["type"], project["id"]),
             )
+        database.execute("ALTER TABLE Asset ADD COLUMN sg_fake_sg_entity__type TEXT")
+        database.execute("ALTER TABLE Asset ADD COLUMN sg_fake_sg_entity__id INTEGER")
         database.execute("ALTER TABLE Asset ADD COLUMN cached_display_name TEXT")
         database.execute("UPDATE Asset SET cached_display_name = code")
         database.execute(
@@ -870,6 +881,40 @@ def test_symmetric_connections_read_and_write_both_directions(client, snapshot):
     finally:
         for asset in assets:
             client.delete("Asset", asset["id"])
+
+
+def test_single_entity_reverse_updates_and_polymorphic_owners(client, snapshot):
+    """Reverse writes update the child reference and move it between allowed owner types."""
+    project = snapshot["seed"]["project"]
+    parent = client.create("Asset", {"project": project, "code": "reverse parent"})
+    child = client.create("Asset", {"project": project, "code": "reverse child"})
+    shot = client.create("Shot", {"project": project, "code": "reverse shot"})
+    try:
+        client.update("Asset", child["id"], {"sg_fake_sg_entity": parent})
+        links = client.find_one("Asset", [["id", "is", parent["id"]]], ["sg_assets"])["sg_assets"]
+        assert [link["id"] for link in links] == [child["id"]]
+        assert client.find_one("Asset", [["id", "is", parent["id"]], ["sg_assets", "is", child]])
+        assert client.find_one("Asset", [
+            ["id", "is", parent["id"]], ["sg_assets.Asset.code", "is", "reverse child"],
+        ])
+        client.update("Shot", shot["id"], {"sg_assets": [child]})
+        assert client.find_one("Asset", [["id", "is", child["id"]]], ["sg_fake_sg_entity"])["sg_fake_sg_entity"]["id"] == shot["id"]
+        assert client.find_one("Asset", [["id", "is", parent["id"]]], ["sg_assets"])["sg_assets"] == []
+        client.update("Shot", shot["id"], {"sg_assets": [child]},
+                      multi_entity_update_modes={"sg_assets": "remove"})
+        assert client.find_one("Asset", [["id", "is", child["id"]]], ["sg_fake_sg_entity"])["sg_fake_sg_entity"] is None
+        client.update("Asset", parent["id"], {"sg_assets": [child]})
+        assert client.delete("Asset", parent["id"])
+        links = client.find_one("Asset", [["id", "is", parent["id"]]], ["sg_assets"],
+                                retired_only=True)["sg_assets"]
+        assert [link["id"] for link in links] == [child["id"]]
+        client.update("Asset", parent["id"], {"sg_assets": []})
+        assert client.find_one("Asset", [["id", "is", child["id"]]], ["sg_fake_sg_entity"])["sg_fake_sg_entity"] is None
+    finally:
+        client.revive("Asset", parent["id"])
+        client.delete("Asset", parent["id"])
+        client.delete("Asset", child["id"])
+        client.delete("Shot", shot["id"])
 
 
 def test_batch_atomicity(client, snapshot):

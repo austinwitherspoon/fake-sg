@@ -506,7 +506,13 @@ fn update_multi(
     }
     let route = super::read::multi_route(schema, owner, field_name, field)?;
     let table = schema::quote(route.join);
-    initialize_id_sequence(transaction, route.join)?;
+    if route.reverse_columns.is_none() {
+        initialize_id_sequence(transaction, route.join)?;
+    } else if desired.iter().any(|(kind, _)| kind != route.join) {
+        return Err(fault(format!(
+            "Invalid entity type for {owner}.{field_name}"
+        )));
+    }
     let source_type = schema::quote(route.source_type);
     let source_id = schema::quote(route.source_id);
     let target_type = schema::quote(route.target_type);
@@ -552,7 +558,18 @@ fn update_multi(
                 desired.contains(link)
             };
             if remove && *visible {
-                transaction.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?;
+                if let Some((kind, target)) = route.reverse_columns {
+                    transaction.execute(
+                        &format!(
+                            "UPDATE {table} SET {} = NULL, {} = NULL WHERE id = ?1",
+                            schema::quote(kind),
+                            schema::quote(target)
+                        ),
+                        [id],
+                    )?;
+                } else {
+                    transaction.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?;
+                }
             }
         }
     }
@@ -561,11 +578,22 @@ fn update_multi(
             if existing.contains_key(&(kind.clone(), *id)) {
                 continue;
             }
-            let connection_id = next_id(transaction, route.join)?;
-            transaction.execute(
-                &format!("INSERT INTO {table} (id, {source_type}, {source_id}, {target_type}, {target_id}) VALUES (?1, ?2, ?3, ?4, ?5)"),
-                rusqlite::params![connection_id, owner, owner_id, kind, id],
-            )?;
+            if let Some((kind_column, id_column)) = route.reverse_columns {
+                transaction.execute(
+                    &format!(
+                        "UPDATE {table} SET {} = ?1, {} = ?2 WHERE id = ?3",
+                        schema::quote(kind_column),
+                        schema::quote(id_column)
+                    ),
+                    (owner, owner_id, id),
+                )?;
+            } else {
+                let connection_id = next_id(transaction, route.join)?;
+                transaction.execute(
+                    &format!("INSERT INTO {table} (id, {source_type}, {source_id}, {target_type}, {target_id}) VALUES (?1, ?2, ?3, ?4, ?5)"),
+                    rusqlite::params![connection_id, owner, owner_id, kind, id],
+                )?;
+            }
         }
     }
     Ok(())
