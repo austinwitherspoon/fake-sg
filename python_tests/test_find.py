@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from shotgun_api3 import Shotgun
-from shotgun_api3.shotgun import Fault
+from shotgun_api3.shotgun import Fault, ShotgunError
 
 
 @pytest.fixture(scope="module")
@@ -404,7 +404,7 @@ def test_absolute_date_reference_queries(client, snapshot):
             "is", "is_not", "greater_than", "less_than", "between", "in", "not_in",
         }:
             assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
-    with pytest.raises(Fault, match="ISO calendar dates"):
+    with pytest.raises(Fault, match="Invalid date format"):
         client.find("Asset", [["sg_fake_sg_date", "is", "2026-02-30"]])
 
 
@@ -509,6 +509,17 @@ def test_exclude_archived_projects(client, snapshot):
         with sqlite3.connect(client._fake_sg_test_database) as database:
             database.execute("DELETE FROM Asset WHERE id = -99999")
             database.execute("UPDATE Project SET archived = 0 WHERE id = ?", (project,))
+
+
+def test_invalid_reference_queries(client, snapshot):
+    """Match captured error classes and exact messages for malformed queries."""
+    for query in snapshot["queries"]:
+        if not query["query_id"].startswith("invalid/"):
+            continue
+        with pytest.raises((Fault, ShotgunError)) as error:
+            getattr(client, query["method"])(**query["kwargs"])
+        assert type(error.value).__name__ == query["error"]["type"], query["query_id"]
+        assert str(error.value) == query["error"]["message"], query["query_id"]
 
 
 def test_read_options_and_faults(client, snapshot):

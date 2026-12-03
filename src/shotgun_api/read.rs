@@ -87,6 +87,12 @@ fn filter(
         .get("values")
         .and_then(Value::as_array)
         .ok_or_else(|| fault("Filter values must be a list"))?;
+    if name != "id" && !name.contains('.') && !entity.fields.contains_key(name) {
+        return Err(fault(format!(
+            "API read() {entity_name}.{name} doesn't exist:\n{}",
+            ruby_condition(name, relation, values)
+        )));
+    }
     if name.contains('.') {
         let first = name
             .split('.')
@@ -145,11 +151,41 @@ fn filter(
             FieldType::List(_) | FieldType::StatusList(_)
         ) && !matches!(relation, "is" | "is_not" | "in" | "not_in")
         {
-            return Err(fault(format!(
-                "List filter {relation:?} is not implemented"
-            )));
+            return Err(unsupported_relation(
+                entity_name,
+                name,
+                field(entity, name)?.data_type.as_str(),
+                relation,
+                values,
+            ));
         }
-        return text_filter(entity, name, relation, values, parameters, None);
+        if !matches!(
+            relation,
+            "is" | "is_not"
+                | "contains"
+                | "not_contains"
+                | "starts_with"
+                | "ends_with"
+                | "in"
+                | "not_in"
+        ) {
+            return Err(unsupported_relation(
+                entity_name,
+                name,
+                field(entity, name)?.data_type.as_str(),
+                relation,
+                values,
+            ));
+        }
+        return text_filter(
+            entity_name,
+            entity,
+            name,
+            relation,
+            values,
+            parameters,
+            None,
+        );
     }
     if matches!(field(entity, name)?.data_type, FieldType::Image(_)) {
         if values.as_slice() != [Value::Null] || !matches!(relation, "is" | "is_not") {
@@ -388,9 +424,15 @@ fn scalar_filter(
                 "List filter {relation:?} is not implemented"
             )))
         }
-        Some(FieldType::Text(_) | FieldType::List(_) | FieldType::StatusList(_)) => {
-            text_filter(entity, name, relation, values, parameters, column)
-        }
+        Some(FieldType::Text(_) | FieldType::List(_) | FieldType::StatusList(_)) => text_filter(
+            entity_name,
+            entity,
+            name,
+            relation,
+            values,
+            parameters,
+            column,
+        ),
         Some(FieldType::Date(_) | FieldType::DateTime(_)) => {
             date_filter(entity, name, relation, values, parameters, column)
         }
@@ -608,6 +650,94 @@ fn ruby_value(value: &Value) -> String {
         }
         _ => value.to_string(),
     }
+}
+
+/// Render a source filter condition using its compact or multiline Ruby layout.
+fn ruby_condition(name: &str, relation: &str, values: &[Value]) -> String {
+    let values = format!(
+        "[{}]",
+        values.iter().map(ruby_value).collect::<Vec<_>>().join(", ")
+    );
+    let parts = [
+        format!("\"path\" => {name:?}"),
+        format!("\"relation\" => {relation:?}"),
+        format!("\"values\" => {values}"),
+    ];
+    let compact = format!("{{{}}}", parts.join(", "));
+    if compact.chars().count() <= 79 {
+        compact
+    } else {
+        format!("{{{},\n {},\n {}}}", parts[0], parts[1], parts[2])
+    }
+}
+
+/// Format a source-compatible error for unsupported scalar filter relations.
+fn unsupported_relation(
+    entity: &str,
+    name: &str,
+    data_type: &str,
+    relation: &str,
+    values: &[Value],
+) -> Box<dyn std::error::Error + Send + Sync> {
+    let valid: &[&str] = match data_type {
+        "text" => &[
+            "contains",
+            "not_contains",
+            "is",
+            "is_not",
+            "starts_with",
+            "ends_with",
+            "in",
+            "not_in",
+        ],
+        "list" | "status_list" => &["is", "is_not", "in", "not_in"],
+        _ => &[
+            "is",
+            "is_not",
+            "greater_than",
+            "less_than",
+            "between",
+            "in",
+            "not_in",
+        ],
+    };
+    let rendered = valid
+        .iter()
+        .map(|value| format!("{value:?}"))
+        .collect::<Vec<_>>();
+    let compact = format!("[{}]", rendered.join(", "));
+    let relations = if compact.chars().count() <= 79 {
+        compact
+    } else {
+        format!("[{}]", rendered.join(",\n "))
+    };
+    fault(format!(
+        "API read() {entity}.{name}'s '{data_type}' data type doesn't support '{relation}' 'relation':\n{}\nValid relations:\n{relations}",
+        ruby_condition(name, relation, values)
+    ))
+}
+
+/// Describe an invalid filter value using the source's Ruby type names.
+fn invalid_value(
+    entity: &str,
+    name: &str,
+    expected: &str,
+    value: &Value,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    let kind = match value {
+        Value::Null => "NilClass",
+        Value::Bool(true) => "TrueClass",
+        Value::Bool(false) => "FalseClass",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "Integer",
+        Value::Number(_) => "Float",
+        Value::String(_) => "String",
+        Value::Array(_) => "Array",
+        Value::Object(_) => "Hash",
+    };
+    fault(format!(
+        "API read() {entity}.{name} expected [{expected}, NilClass] data type(s) but got {kind}:\n{}",
+        ruby_value(value)
+    ))
 }
 
 /// Return the physical type and ID columns of a single-entity reference.
@@ -847,6 +977,11 @@ fn date_filter(
             {
                 SqlValue::Text(value.clone())
             }
+            Value::String(value) if !is_datetime => {
+                return Err(fault(format!(
+                    "Invalid date format: {value}. Correct format is: 2011-01-21"
+                )));
+            }
             _ => {
                 return Err(fault(if is_datetime {
                     "Datetime filter requires UTC ISO datetimes"
@@ -861,6 +996,7 @@ fn date_filter(
 
 /// Match text case-insensitively while treating null and empty text alike.
 fn text_filter(
+    entity_name: &str,
     entity: &Entity,
     name: &str,
     relation: &str,
@@ -878,7 +1014,7 @@ fn text_filter(
         operands.push(match value {
             Value::Null => String::new(),
             Value::String(value) => value.clone(),
-            _ => return Err(fault("Text filter requires strings")),
+            _ => return Err(invalid_value(entity_name, name, "String", value)),
         });
     }
     let expression = match relation {
@@ -1013,13 +1149,22 @@ fn number_filter(
             Value::Number(value)
                 if matches!(data_type, "number" | "duration" | "percent" | "timecode") =>
             {
-                SqlValue::Integer(
-                    value
-                        .as_i64()
-                        .ok_or_else(|| fault("Number filter requires integers"))?,
-                )
+                SqlValue::Integer(value.as_i64().ok_or_else(|| {
+                    invalid_value(entity_name, name, "Integer", &Value::Number(value.clone()))
+                })?)
             }
-            _ => return Err(fault(format!("{data_type} filter has an invalid value"))),
+            _ => {
+                return Err(invalid_value(
+                    entity_name,
+                    name,
+                    if matches!(data_type, "float" | "currency") {
+                        "Float"
+                    } else {
+                        "Integer"
+                    },
+                    value,
+                ));
+            }
         });
     }
     Ok(expression)
