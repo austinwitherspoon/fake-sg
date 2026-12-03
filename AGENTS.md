@@ -12,8 +12,8 @@ The web server lets backend containers and frontend tests share test data.
 Currently, the Axum server, Python startup API, and site cloning are implemented.
 `GET /` returns `Server running`; most Shotgun HTTP routes are stubs returning 501.
 The JSON-RPC info and read methods provide an initial subset of find/find_one:
-checkbox, number, float, currency, duration, percent, integer timecode, list, status-list, and text
-filters and values, single-entity equality filters,
+checkbox, number, float, currency, duration, percent, integer timecode, list,
+status-list, text, and single-entity filters and values,
 ID values, ordering, pagination, and retired records. Text case-insensitivity is
 currently ASCII-only. Image presence filters are supported, but returning image
 values is not. Date and UTC datetime fields support absolute comparisons only.

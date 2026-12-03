@@ -51,6 +51,7 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> 
 
 /// Build a parameterized filter expression for supported fields and nested groups.
 fn filter(
+    schema: &Schema,
     entity_name: &str,
     entity: &Entity,
     condition: &Value,
@@ -70,7 +71,7 @@ fn filter(
         }
         let expressions = conditions
             .iter()
-            .map(|child| filter(entity_name, entity, child, parameters))
+            .map(|child| filter(schema, entity_name, entity, child, parameters))
             .collect::<schema::Result<Vec<_>>>()?;
         return Ok(format!("({})", expressions.join(operator)));
     }
@@ -134,6 +135,9 @@ fn filter(
     ) {
         return date_filter(entity, name, relation, values, parameters);
     }
+    if matches!(field(entity, name)?.data_type, FieldType::Entity(_)) {
+        return entity_filter(schema, field(entity, name)?, relation, values, parameters);
+    }
     if !matches!(relation, "is" | "is_not") {
         return Err(fault(format!("Filter {relation:?} is not implemented")));
     }
@@ -141,11 +145,123 @@ fn filter(
         return Err(fault("Filter requires one value"));
     }
     let negate = if relation == "is_not" { "NOT " } else { "" };
-    if name != "id" && matches!(field(entity, name)?.data_type, FieldType::Entity(_)) {
-        let field = field(entity, name)?;
-        let (kind, id) = match &values[0] {
-            Value::Null => (SqlValue::Null, SqlValue::Null),
-            value => (
+    let column = scalar_column(entity, name)?;
+    let value = match &values[0] {
+        Value::Null => SqlValue::Null,
+        Value::Bool(value)
+            if name != "id" && matches!(field(entity, name)?.data_type, FieldType::Checkbox(_)) =>
+        {
+            SqlValue::Integer(i64::from(*value))
+        }
+        _ => return Err(fault(format!("Unsupported filter value for {name:?}"))),
+    };
+    parameters.push(value);
+    Ok(format!("{negate}({} IS ?)", schema::quote(column)))
+}
+
+/// Return the physical type and ID columns of a single-entity reference.
+fn entity_columns(field: &Field) -> schema::Result<(&str, &str)> {
+    match (&field.entity_type_column, &field.entity_id_column) {
+        (Some(kind), Some(id)) => Ok((kind, id)),
+        _ => Err(fault("Entity field has incomplete storage columns")),
+    }
+}
+
+/// Return a target entity's cached display-name column or report missing metadata.
+fn display_column<'a>(schema: &'a Schema, kind: &str) -> schema::Result<&'a str> {
+    let target = schema
+        .entities
+        .get(kind)
+        .ok_or_else(|| fault(format!("Unknown linked entity type {kind:?}")))?;
+    let display = field(target, "cached_display_name")?;
+    display
+        .value_column
+        .as_deref()
+        .ok_or_else(|| fault(format!("No cached display-name column for {kind:?}")))
+}
+
+/// Match entity IDs, types, and cached display names, including null-aware negatives.
+fn entity_filter(
+    schema: &Schema,
+    link: &Field,
+    relation: &str,
+    values: &[Value],
+    parameters: &mut Vec<SqlValue>,
+) -> schema::Result<String> {
+    let (kind, id) = entity_columns(link)?;
+    let kind = format!("t.{}", schema::quote(kind));
+    let id = format!("t.{}", schema::quote(id));
+    if matches!(relation, "name_is" | "name_contains" | "name_not_contains") {
+        let [Value::String(value)] = values else {
+            return Err(fault("Entity name filter requires one string"));
+        };
+        let FieldType::Entity(metadata) = &link.data_type else {
+            return Err(fault("Not an entity field"));
+        };
+        let types = metadata
+            .allowed_types()?
+            .ok_or_else(|| fault("Entity name filter requires allowed target types"))?;
+        let mut choices = Vec::new();
+        for target in types {
+            let display = schema::quote(display_column(schema, target)?);
+            let comparison = if relation == "name_is" {
+                format!("COALESCE(j.{display}, '') = ? COLLATE NOCASE")
+            } else {
+                format!("instr(lower(COALESCE(j.{display}, '')), lower(?)) > 0")
+            };
+            choices.push(format!(
+                "({kind} IS ? AND EXISTS (SELECT 1 FROM {} j WHERE j.id = {id} AND {comparison}))",
+                schema::quote(target)
+            ));
+            parameters.extend([
+                SqlValue::Text(target.to_owned()),
+                SqlValue::Text(value.clone()),
+            ]);
+        }
+        let matched = if choices.is_empty() {
+            "0".into()
+        } else {
+            choices.join(" OR ")
+        };
+        return Ok(format!(
+            "{}({matched})",
+            if relation == "name_not_contains" {
+                "NOT "
+            } else {
+                ""
+            }
+        ));
+    }
+    if matches!(relation, "type_is" | "type_is_not") {
+        let [Value::String(value)] = values else {
+            return Err(fault("Entity type filter requires one type"));
+        };
+        parameters.push(SqlValue::Text(value.clone()));
+        return Ok(format!(
+            "{}({kind} IS ?)",
+            if relation == "type_is_not" {
+                "NOT "
+            } else {
+                ""
+            }
+        ));
+    }
+    if !matches!(relation, "is" | "is_not" | "in" | "not_in")
+        || (matches!(relation, "is" | "is_not") && values.len() != 1)
+    {
+        return Err(fault(format!(
+            "Entity filter {relation:?} is not implemented"
+        )));
+    }
+    if values.is_empty() {
+        return Ok(if relation == "in" { "0" } else { "1" }.into());
+    }
+    let mut choices = Vec::new();
+    for value in values {
+        let (target, target_id) = if value.is_null() {
+            (SqlValue::Null, SqlValue::Null)
+        } else {
+            (
                 SqlValue::Text(
                     value
                         .get("type")
@@ -159,35 +275,20 @@ fn filter(
                         .and_then(Value::as_i64)
                         .ok_or_else(|| fault("Entity filter requires an ID"))?,
                 ),
-            ),
+            )
         };
-        let kind_column = field
-            .entity_type_column
-            .as_ref()
-            .ok_or_else(|| fault("Entity field has no type column"))?;
-        let id_column = field
-            .entity_id_column
-            .as_ref()
-            .ok_or_else(|| fault("Entity field has no ID column"))?;
-        parameters.extend([kind, id]);
-        return Ok(format!(
-            "{negate}({} IS ? AND {} IS ?)",
-            schema::quote(kind_column),
-            schema::quote(id_column)
-        ));
+        parameters.extend([target, target_id]);
+        choices.push(format!("({kind} IS ? AND {id} IS ?)"));
     }
-    let column = scalar_column(entity, name)?;
-    let value = match &values[0] {
-        Value::Null => SqlValue::Null,
-        Value::Bool(value)
-            if name != "id" && matches!(field(entity, name)?.data_type, FieldType::Checkbox(_)) =>
-        {
-            SqlValue::Integer(i64::from(*value))
-        }
-        _ => return Err(fault(format!("Unsupported filter value for {name:?}"))),
-    };
-    parameters.push(value);
-    Ok(format!("{negate}({} IS ?)", schema::quote(column)))
+    Ok(format!(
+        "{}({})",
+        if matches!(relation, "is_not" | "not_in") {
+            "NOT "
+        } else {
+            ""
+        },
+        choices.join(" OR ")
+    ))
 }
 
 /// Validate a calendar date before comparing its sortable ISO representation.
@@ -517,6 +618,12 @@ fn validate_timecodes(
     Ok(())
 }
 
+/// A requested scalar column or the two columns of an entity link.
+enum Projection<'a> {
+    Scalar(&'a str, &'a str),
+    Entity(&'a str, &'a str, &'a str),
+}
+
 /// Read a page of records, returning paging information expected by shotgun_api3.
 pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> schema::Result<Value> {
     let params = params.ok_or_else(|| fault("Missing read parameters"))?;
@@ -544,11 +651,17 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
             let name = value
                 .as_str()
                 .ok_or_else(|| fault("Invalid return field"))?;
-            Ok((name, scalar_column(entity, name)?))
+            if name != "id" && matches!(field(entity, name)?.data_type, FieldType::Entity(_)) {
+                let (kind, id) = entity_columns(field(entity, name)?)?;
+                Ok(Projection::Entity(name, kind, id))
+            } else {
+                Ok(Projection::Scalar(name, scalar_column(entity, name)?))
+            }
         })
         .collect::<schema::Result<Vec<_>>>()?;
     let mut parameters = Vec::new();
     let expression = filter(
+        schema,
         name,
         entity,
         params
@@ -630,7 +743,13 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
         .ok_or_else(|| fault("Page offset is too large"))?;
     let columns = fields
         .iter()
-        .map(|(_, column)| schema::quote(column))
+        .flat_map(|projection| match projection {
+            Projection::Scalar(_, column) => vec![format!("t.{}", schema::quote(column))],
+            Projection::Entity(_, kind, id) => vec![
+                format!("t.{}", schema::quote(kind)),
+                format!("t.{}", schema::quote(id)),
+            ],
+        })
         .collect::<Vec<_>>();
     let select = if columns.is_empty() {
         "t.id".into()
@@ -650,11 +769,39 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
             ("type".into(), Value::String(name.to_owned())),
             ("id".into(), json!(row.get::<_, i64>(0)?)),
         ]);
-        for (index, (field_name, _)) in fields.iter().enumerate() {
-            let value: SqlValue = row.get(index + 1)?;
+        let mut index = 1;
+        for projection in &fields {
+            let field_name = match projection {
+                Projection::Scalar(name, _) => *name,
+                Projection::Entity(name, _, _) => {
+                    let kind: Option<String> = row.get(index)?;
+                    let id: Option<i64> = row.get(index + 1)?;
+                    index += 2;
+                    let value = match (kind, id) {
+                        (None, None) => Value::Null,
+                        (Some(kind), Some(id)) => {
+                            let column = schema::quote(display_column(schema, &kind)?);
+                            let display: Option<String> = database.query_row(
+                                &format!(
+                                    "SELECT {column} FROM {} WHERE id = ?1",
+                                    schema::quote(&kind)
+                                ),
+                                [id],
+                                |row| row.get(0),
+                            )?;
+                            json!({"type": kind, "id": id, "name": display})
+                        }
+                        _ => return Err(fault(format!("Invalid stored reference for {name:?}"))),
+                    };
+                    record.insert((*name).into(), value);
+                    continue;
+                }
+            };
+            let value: SqlValue = row.get(index)?;
+            index += 1;
             let value = match value {
                 SqlValue::Null => Value::Null,
-                SqlValue::Integer(value) if *field_name == "id" => json!(value),
+                SqlValue::Integer(value) if field_name == "id" => json!(value),
                 SqlValue::Integer(value)
                     if matches!(
                         field(entity, field_name)?.data_type,
@@ -702,7 +849,7 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
                 SqlValue::Text(value) => json!(value),
                 _ => return Err(fault(format!("Invalid stored value for {field_name:?}"))),
             };
-            record.insert((*field_name).into(), value);
+            record.insert(field_name.into(), value);
         }
         entities.push(Value::Object(record));
     }

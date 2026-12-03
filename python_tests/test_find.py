@@ -56,7 +56,14 @@ def client(snapshot, tmp_path_factory):
                 sg_fake_sg_date_time TEXT,
                 project__type TEXT, project__id INTEGER
             );
+            CREATE TABLE Shot (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT);
+            CREATE TABLE Task (
+                id INTEGER PRIMARY KEY, content TEXT, entity__type TEXT, entity__id INTEGER,
+                project__type TEXT, project__id INTEGER
+            );
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Asset', '{}');
+            INSERT INTO _fake_sg_entities (name, official_schema)
+                VALUES ('Shot', '{}'), ('Task', '{}');
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
                 VALUES ('Asset', 'id', 'number', 'id', NULL, NULL),
@@ -75,6 +82,18 @@ def client(snapshot, tmp_path_factory):
                        ('Asset', 'sg_fake_sg_date', 'date', 'sg_fake_sg_date', NULL, NULL),
                        ('Asset', 'sg_fake_sg_date_time', 'date_time', 'sg_fake_sg_date_time', NULL, NULL),
                        ('Asset', 'project', 'entity', NULL, 'project__type', 'project__id');
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
+                VALUES ('Shot', 'id', 'number', 'id', NULL, NULL),
+                       ('Shot', 'code', 'text', 'code', NULL, NULL),
+                       ('Shot', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
+                       ('Task', 'id', 'number', 'id', NULL, NULL),
+                       ('Task', 'content', 'text', 'content', NULL, NULL),
+                       ('Task', 'entity', 'entity', NULL, 'entity__type', 'entity__id'),
+                       ('Task', 'project', 'entity', NULL, 'project__type', 'project__id');
+            UPDATE _fake_sg_display_columns
+                SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot"]}}}'
+                WHERE entity_type = 'Task' AND name = 'entity';
         """)
         for operation in snapshot["seed"]["operations"]:
             if operation["method"] != "create" or operation.get("entity_type") != "Asset":
@@ -99,6 +118,29 @@ def client(snapshot, tmp_path_factory):
                  if data.get("sg_fake_sg_date_time") else None,
                  project["type"], project["id"]),
             )
+        database.execute("ALTER TABLE Asset ADD COLUMN cached_display_name TEXT")
+        database.execute("UPDATE Asset SET cached_display_name = code")
+        database.execute(
+            "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column) "
+            "VALUES ('Asset', 'cached_display_name', 'text', 'cached_display_name')"
+        )
+        for operation in snapshot["seed"]["operations"]:
+            if operation["method"] != "create":
+                continue
+            data = operation["data"]
+            if operation.get("entity_type") == "Shot" and operation.get("key") == "shot":
+                database.execute(
+                    "INSERT INTO Shot VALUES (?, ?, ?)",
+                    (operation["id"], data["code"], data["code"]),
+                )
+            elif operation.get("entity_type") == "Task" and operation.get("key") in {"task_0", "task_1", "task_2"}:
+                target = data["entity"]
+                project = data["project"]
+                database.execute(
+                    "INSERT INTO Task VALUES (?, ?, ?, ?, ?, ?)",
+                    (operation["id"], data["content"], target["type"] if target else None,
+                     target["id"] if target else None, project["type"], project["id"]),
+                )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
         database.execute("INSERT INTO _fake_sg_retired_entities VALUES ('Asset', ?)", (retired,))
     port = start_server(str(path))
@@ -263,6 +305,13 @@ def test_absolute_datetime_reference_queries(client, snapshot):
             assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
     with pytest.raises(Fault, match="UTC ISO datetimes"):
         client.find("Asset", [["sg_fake_sg_date_time", "is", "2026-12-03T24:00:00Z"]])
+
+
+def test_entity_reference_queries(client, snapshot):
+    """Match captured polymorphic links, names, nulls, and membership filters."""
+    for query in snapshot["queries"]:
+        if query["field_type"] == "entity":
+            assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
 
 
 def test_read_options_and_faults(client, snapshot):
