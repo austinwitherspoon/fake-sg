@@ -3,6 +3,7 @@
 import json
 import pickle
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -830,6 +831,31 @@ def test_batch_create_and_delete_rollback(client, snapshot):
         ])
     assert client.find_one("Asset", [["code", "is", name]]) is None
     assert client.find_one("Asset", [["id", "is", entity_id]]) is not None
+
+
+def test_concurrent_creates_have_distinct_ids(client, snapshot):
+    """Concurrent clients allocate distinct IDs and retain every committed record."""
+    project = snapshot["seed"]["project"]
+
+    def create(index):
+        """Create a record through a separate client for this worker."""
+        worker = Shotgun(client.base_url, login="test", password="test",
+                         convert_datetimes_to_utc=False)
+        try:
+            return worker.create("Asset", {"project": project, "code": f"concurrent-{index}"})
+        finally:
+            worker.close()
+
+    created = []
+    try:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            created = list(executor.map(create, range(8)))
+        ids = [row["id"] for row in created]
+        assert len(set(ids)) == len(ids)
+        assert {row["id"] for row in client.find("Asset", [["id", "in", ids]])} == set(ids)
+    finally:
+        for row in created:
+            client.delete("Asset", row["id"])
 
 
 def test_create_scalar_entity(client, snapshot):
