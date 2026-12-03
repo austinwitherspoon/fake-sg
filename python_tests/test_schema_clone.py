@@ -137,6 +137,8 @@ def shotgun_site():
                 })
             elif body["method_name"] == "get_session_token":
                 self.respond({"session_id": "test-token", "user_id": 1})
+            elif body["method_name"] == "preferences_read":
+                self.respond({"hours_per_day": state.get("hours_per_day", 8.0)})
             elif body["method_name"] == "read":
                 if state["mode"] == "read-fault":
                     self.respond({"exception": True, "error_code": 103, "message": "Read denied"})
@@ -186,6 +188,49 @@ def shotgun_site():
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+@pytest.mark.parametrize("all_data", [False, True])
+def test_clone_captures_task_workday_preference(shotgun_site, tmp_path, all_data):
+    """Persist the source workday length for both schema-only and data clones."""
+    import fake_sg
+
+    server, requests, state = shotgun_site
+    state["official"]["Task"].update({
+        "start_date": api_field("date"),
+        "due_date": api_field("date"),
+        "duration": api_field("duration"),
+    })
+    state["hours_per_day"] = 7.5
+    output = tmp_path / "workday.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=all_data)
+    with sqlite3.connect(output) as database:
+        assert database.execute(
+            "SELECT value FROM _fake_sg_site_preferences WHERE name = 'hours_per_day'"
+        ).fetchone() == (7.5,)
+    preference_calls = [
+        body for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "preferences_read"
+    ]
+    assert len(preference_calls) == 1
+    assert preference_calls[0]["params"][1] == {"prefs": ["hours_per_day"]}
+
+
+def test_clone_rejects_invalid_task_workday_preference(shotgun_site, tmp_path):
+    """Do not publish a clone whose scheduling preference is missing or invalid."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["official"]["Task"].update({
+        "start_date": api_field("date"),
+        "due_date": api_field("date"),
+        "duration": api_field("duration"),
+    })
+    state["hours_per_day"] = 0
+    output = tmp_path / "invalid-workday.sqlite"
+    with pytest.raises(RuntimeError, match="invalid hours_per_day"):
+        fake_sg.clone_schema(server, str(output), login="tester", password="secret")
+    assert not output.exists()
 
 
 def test_python_clone_preserves_schema_and_relationships(shotgun_site, tmp_path, capfd):

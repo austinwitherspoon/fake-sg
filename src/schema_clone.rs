@@ -90,11 +90,46 @@ pub fn clone_schema_with_data(
     }
     let source = Source::new(server, credentials)?;
     let (schema, mut warnings) = source.fetch_schema()?;
+    let hours_per_day = if schema.entities.get("Task").is_some_and(|entity| {
+        ["start_date", "due_date", "duration"]
+            .iter()
+            .all(|name| entity.fields.contains_key(*name))
+    }) {
+        let preferences = source.rpc(
+            "preferences_read",
+            Some(&json!({"prefs": ["hours_per_day"]})),
+        )?;
+        Some(
+            preferences
+                .get("hours_per_day")
+                .and_then(Value::as_f64)
+                .filter(|hours| hours.is_finite() && *hours > 0.0)
+                .ok_or_else(|| {
+                    io::Error::other("preferences_read returned invalid hours_per_day")
+                })?,
+        )
+    } else {
+        None
+    };
+    let store_preferences = |database: &rusqlite::Transaction<'_>| -> schema::Result<()> {
+        if let Some(hours) = hours_per_day {
+            database.execute_batch(
+                "CREATE TABLE _fake_sg_site_preferences (name TEXT PRIMARY KEY, value REAL NOT NULL)",
+            )?;
+            database.execute(
+                "INSERT INTO _fake_sg_site_preferences (name, value) VALUES ('hours_per_day', ?1)",
+                [hours],
+            )?;
+        }
+        Ok(())
+    };
     match selection {
         DataSelection::SchemaOnly => schema.write_with(output, |database| {
+            store_preferences(database)?;
             records::initialize_empty(&schema, database)
         })?,
         DataSelection::All => schema.write_with(output, |database| {
+            store_preferences(database)?;
             records::copy(&source, &schema, database, &mut warnings, None)
         })?,
         DataSelection::Entities(entities) => {
@@ -114,6 +149,7 @@ pub fn clone_schema_with_data(
                 }
             }
             schema.write_with(output, |database| {
+                store_preferences(database)?;
                 records::copy(&source, &schema, database, &mut warnings, Some(entities))
             })?;
         }
@@ -282,7 +318,9 @@ impl Source {
         }
         if let Some(result) = response.get("results") {
             Ok(result.clone())
-        } else if method == "get_session_token" && response.get("session_id").is_some() {
+        } else if (method == "get_session_token" && response.get("session_id").is_some())
+            || (method == "preferences_read" && response.get("hours_per_day").is_some())
+        {
             Ok(response)
         } else {
             Err(io::Error::other(format!("{method} response is missing results")).into())

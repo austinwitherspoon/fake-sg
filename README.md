@@ -223,6 +223,9 @@ file contains:
   Scalar fields are columns; single-entity links use separate type and ID
   columns. Multi-entity fields are relationships rather than scalar columns.
 - `_fake_sg_entities` with official and JavaScript entity metadata.
+- `_fake_sg_site_preferences` with the site's `hours_per_day` setting when
+  Task scheduling fields are present. Cloning such a site requires
+  `preferences_read`; missing or invalid values fail the clone.
 - `_fake_sg_display_columns`, a synthetic DisplayColumn-like catalog holding
   field names, IDs, descriptions, physical column mappings, and each source's
   full field metadata as JSON. Relationship properties such as
