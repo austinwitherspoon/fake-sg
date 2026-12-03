@@ -17,7 +17,7 @@ by `shotgun_api3` 3.10.5 are mostly scaffolded and return `501 Not Implemented`.
 The JSON-RPC `info` and `read` methods support an initial subset of
 `find`/`find_one`: checkbox, number, float, currency, duration, percent,
 integer timecode, list, status-list, text, single-entity, and routed
-multi-entity filters and values, including polymorphic addressing fields, plus
+multi-entity filters and values, including polymorphic addressing and tags, plus
 ID values, ordering, pagination, and retired records. Text filter
 case-insensitivity currently covers ASCII only. Image presence can be
 filtered, but image values cannot yet be returned. Date and UTC datetime

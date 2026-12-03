@@ -75,6 +75,11 @@ def client(snapshot, tmp_path_factory):
                 id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
                 target__type TEXT, target__id INTEGER
             );
+            CREATE TABLE Tag (id INTEGER PRIMARY KEY, cached_display_name TEXT);
+            CREATE TABLE Tagging (
+                id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
+                target__type TEXT, target__id INTEGER
+            );
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Asset', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Shot', '{}'), ('Task', '{}');
@@ -82,6 +87,8 @@ def client(snapshot, tmp_path_factory):
                 VALUES ('Note', '{}'), ('NoteLink', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Group', '{}'), ('HumanUser', '{}'), ('NoteAddressing', NULL);
+            INSERT INTO _fake_sg_entities (name, official_schema)
+                VALUES ('Tag', '{}'), ('Tagging', NULL);
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
                 VALUES ('Asset', 'id', 'number', 'id', NULL, NULL),
@@ -124,6 +131,12 @@ def client(snapshot, tmp_path_factory):
                        ('Note', 'addressings_to', 'multi_entity', NULL, NULL, NULL),
                        ('NoteAddressing', 'source', 'entity', NULL, 'source__type', 'source__id'),
                        ('NoteAddressing', 'target', 'entity', NULL, 'target__type', 'target__id');
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
+                VALUES ('Tag', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
+                       ('Asset', 'tags', 'multi_entity', NULL, NULL, NULL),
+                       ('Tagging', 'source', 'entity', NULL, 'source__type', 'source__id'),
+                       ('Tagging', 'target', 'entity', NULL, 'target__type', 'target__id');
             UPDATE _fake_sg_display_columns
                 SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot"]}}}',
                     inferred_schema = '{"through_join_entity_type":"NoteLink",
@@ -134,6 +147,11 @@ def client(snapshot, tmp_path_factory):
                     inferred_schema = '{"through_join_entity_type":"NoteAddressing",
                         "fake_sg_source_field":"source","fake_sg_target_field":"target"}'
                 WHERE entity_type = 'Note' AND name = 'addressings_to';
+            UPDATE _fake_sg_display_columns
+                SET official_schema = '{"properties":{"valid_types":{"value":["Tag"]}}}',
+                    inferred_schema = '{"through_join_entity_type":"Tagging",
+                        "fake_sg_source_field":"source","fake_sg_target_field":"target"}'
+                WHERE entity_type = 'Asset' AND name = 'tags';
             UPDATE _fake_sg_display_columns
                 SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot"]}}}'
                 WHERE entity_type = 'Task' AND name = 'entity';
@@ -168,6 +186,13 @@ def client(snapshot, tmp_path_factory):
             "VALUES ('Asset', 'cached_display_name', 'text', 'cached_display_name')"
         )
         for operation in snapshot["seed"]["operations"]:
+            if operation["method"] == "update" and operation.get("entity_type") == "Asset" and "tags" in operation["data"]:
+                for target in operation["data"]["tags"]:
+                    database.execute(
+                        "INSERT INTO Tagging (source__type, source__id, target__type, target__id) "
+                        "VALUES (?, ?, ?, ?)",
+                        ("Asset", operation["id"], target["type"], target["id"]),
+                    )
             if operation["method"] != "create":
                 continue
             data = operation["data"]
@@ -208,6 +233,10 @@ def client(snapshot, tmp_path_factory):
                 database.execute(
                     "INSERT INTO HumanUser VALUES (?, ?)",
                     (operation["id"], f'{data["firstname"]} {data["lastname"]}'),
+                )
+            elif operation.get("entity_type") == "Tag":
+                database.execute(
+                    "INSERT INTO Tag VALUES (?, ?)", (operation["id"], data["name"]),
                 )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
         database.execute("INSERT INTO _fake_sg_retired_entities VALUES ('Asset', ?)", (retired,))
@@ -400,6 +429,22 @@ def test_addressing_reference_queries(client, snapshot):
             assert str(error.value) == query["error"]["message"], query["query_id"]
         else:
             assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
+
+
+def test_tag_reference_queries(client, snapshot):
+    """Match captured tag links, including missing-tag membership behavior."""
+    for query in snapshot["queries"]:
+        if query["field_type"] == "tag_list":
+            assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
+    project = snapshot["seed"]["project"]
+    tag = snapshot["seed"]["entities"]["tag_alpha"]
+    rows = client.find(
+        "Asset", [["project", "is", project], ["tags", "in", [tag, {"type": "Tag", "id": -1}]]],
+    )
+    assert [row["id"] for row in rows] == [
+        snapshot["seed"]["entities"]["asset_alpha"]["id"],
+        snapshot["seed"]["entities"]["asset_gamma"]["id"],
+    ]
 
 
 def test_read_options_and_faults(client, snapshot):

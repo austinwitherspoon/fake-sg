@@ -305,10 +305,33 @@ fn multi_filter(
             "API read() {owner}.{name}'s 'multi_entity' data type doesn't support '{relation}' 'relation':\n{{\"path\" => {name:?},\n \"relation\" => {relation:?},\n \"values\" => [{values}]}}\nValid relations:\n[\"is\",\n \"is_not\",\n \"name_contains\",\n \"name_not_contains\",\n \"name_is\",\n \"type_is\",\n \"type_is_not\",\n \"in\",\n \"not_in\"]"
         )));
     };
-    Ok(format!(
-        "{}EXISTS ({base} AND {predicate})",
-        if negate { "NOT " } else { "" }
-    ))
+    let matched = format!("EXISTS ({base} AND {predicate})");
+    if name == "tags" && join == "Tagging" && matches!(relation, "in" | "not_in") {
+        if !schema.entities.contains_key("Tag") {
+            return Err(fault("Tag entity is missing"));
+        }
+        let mut ids = Vec::new();
+        for value in values {
+            if value.get("type").and_then(Value::as_str) != Some("Tag") {
+                return Err(fault("Tag membership requires Tag references"));
+            }
+            ids.push(
+                value
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| fault("Tag reference requires an ID"))?,
+            );
+        }
+        let placeholders = vec!["?"; ids.len()].join(", ");
+        parameters.extend(ids.into_iter().map(SqlValue::Integer));
+        parameters.push(SqlValue::Text(owner.to_owned()));
+        return Ok(format!(
+            "{}({matched} OR (NOT EXISTS (SELECT 1 FROM {} tags WHERE tags.id IN ({placeholders})) AND NOT EXISTS ({base})))",
+            if negate { "NOT " } else { "" },
+            schema::quote("Tag")
+        ));
+    }
+    Ok(format!("{}({matched})", if negate { "NOT " } else { "" }))
 }
 
 /// Format JSON values like the source's Ruby-style relation fault messages.
