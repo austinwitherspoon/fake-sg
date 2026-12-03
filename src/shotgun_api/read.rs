@@ -109,6 +109,7 @@ impl SqlExpr {
 /// Resolved connection table and physical endpoint column names for a multi-entity field.
 pub(super) struct MultiRoute<'a> {
     pub(super) join: &'a str,
+    pub(super) symmetric: bool,
     pub(super) source_type: &'a str,
     pub(super) source_id: &'a str,
     pub(super) target_type: &'a str,
@@ -1200,7 +1201,7 @@ fn multi_dotted_filter(
     });
     expr.push_sql(&format!(
         "{} c JOIN {} m ON c.{} IS ",
-        schema::quote(route.join),
+        route_source(&route),
         schema::quote(target_name),
         schema::quote(route.target_type),
     ));
@@ -1332,14 +1333,9 @@ pub(super) fn multi_route<'a>(
     let FieldType::MultiEntity(metadata) = &link.data_type else {
         return Err(fault("Not a multi-entity field"));
     };
-    if metadata
+    let symmetric = metadata
         .javascript_inverse_associations()?
-        .is_some_and(|peers| peers.contains(&format!("{owner}.{name}").as_str()))
-    {
-        return Err(fault(
-            "Symmetric multi-entity relationships are not implemented",
-        ));
-    }
+        .is_some_and(|peers| peers.contains(&format!("{owner}.{name}").as_str()));
     let join = metadata
         .inferred_connection()?
         .ok_or_else(|| fault(format!("No connection routing for {owner}.{name}")))?;
@@ -1357,6 +1353,7 @@ pub(super) fn multi_route<'a>(
     let (target_type, target_id) = entity_columns(field(connection, target)?)?;
     Ok(MultiRoute {
         join,
+        symmetric,
         source_type,
         source_id,
         target_type,
@@ -1364,11 +1361,29 @@ pub(super) fn multi_route<'a>(
     })
 }
 
+/// Read a symmetric relationship in both directions without duplicating self-links.
+pub(super) fn route_source(route: &MultiRoute<'_>) -> String {
+    let table = schema::quote(route.join);
+    if !route.symmetric {
+        return table;
+    }
+    let source_type = schema::quote(route.source_type);
+    let source_id = schema::quote(route.source_id);
+    let target_type = schema::quote(route.target_type);
+    let target_id = schema::quote(route.target_id);
+    format!(
+        "(SELECT id, {source_type}, {source_id}, {target_type}, {target_id} FROM {table}
+          UNION ALL
+          SELECT id, {target_type}, {target_id}, {source_type}, {source_id} FROM {table}
+          WHERE NOT ({source_type} IS {target_type} AND {source_id} IS {target_id}))"
+    )
+}
+
 /// Build the base connection-table subquery for one owning entity type.
 fn multi_base_query(route: &MultiRoute<'_>, owner: &str, has_retired_table: bool) -> SqlExpr {
     let mut expr = SqlExpr::raw(format!(
         "SELECT 1 FROM {} c WHERE c.{} IS ",
-        schema::quote(route.join),
+        route_source(route),
         schema::quote(route.source_type),
     ));
     expr.push_param(SqlValue::Text(owner.to_owned()));
@@ -2529,7 +2544,7 @@ fn multi_values(
         "SELECT c.{}, c.{} FROM {} c WHERE c.{} = ?1 AND c.{} = ?2{} ORDER BY c.{}, c.{}",
         schema::quote(route.target_type),
         schema::quote(route.target_id),
-        schema::quote(route.join),
+        route_source(&route),
         schema::quote(route.source_type),
         schema::quote(route.source_id),
         visibility,

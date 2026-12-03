@@ -521,8 +521,9 @@ fn update_multi(
     } else {
         " AND ?3 IS NOT NULL"
     };
+    let source = super::read::route_source(&route);
     let mut statement = transaction.prepare(&format!(
-        "SELECT c.id, c.{target_type}, c.{target_id}, (1 {visibility}) FROM {table} c WHERE c.{source_type} = ?1 AND c.{source_id} = ?2{active_connection}"
+        "SELECT c.id, c.{target_type}, c.{target_id}, (1 {visibility}) FROM {source} c WHERE c.{source_type} = ?1 AND c.{source_id} = ?2{active_connection}"
     ))?;
     let rows = statement
         .query_map((owner, owner_id, route.join), |row| {

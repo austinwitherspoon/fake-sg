@@ -67,6 +67,10 @@ def client(snapshot, tmp_path_factory):
                 id INTEGER PRIMARY KEY, asset__type TEXT, asset__id INTEGER,
                 shot__type TEXT, shot__id INTEGER
             );
+            CREATE TABLE AssetSiblingConnection (
+                id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
+                target__type TEXT, target__id INTEGER
+            );
             CREATE TABLE Project (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT, archived INTEGER);
             CREATE TABLE Task (
                 id INTEGER PRIMARY KEY, content TEXT, entity__type TEXT, entity__id INTEGER,
@@ -95,6 +99,7 @@ def client(snapshot, tmp_path_factory):
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Shot', '{}'), ('Task', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('AssetShotConnection', '{}');
+            INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('AssetSiblingConnection', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Project', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Note', '{}'), ('NoteLink', NULL);
@@ -128,6 +133,8 @@ def client(snapshot, tmp_path_factory):
                        ('Shot', 'project', 'entity', NULL, 'project__type', 'project__id'),
                        ('AssetShotConnection', 'asset', 'entity', NULL, 'asset__type', 'asset__id'),
                        ('AssetShotConnection', 'shot', 'entity', NULL, 'shot__type', 'shot__id'),
+                       ('AssetSiblingConnection', 'source', 'entity', NULL, 'source__type', 'source__id'),
+                       ('AssetSiblingConnection', 'target', 'entity', NULL, 'target__type', 'target__id'),
                        ('Project', 'code', 'text', 'code', NULL, NULL),
                        ('Project', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
                        ('Project', 'archived', 'checkbox', 'archived', NULL, NULL),
@@ -141,6 +148,12 @@ def client(snapshot, tmp_path_factory):
                     '{"through_join_entity_type":"AssetShotConnection","fake_sg_source_field":"asset","fake_sg_target_field":"shot"}'),
                        ('Shot', 'assets', 'multi_entity', '{"properties":{"valid_types":{"value":["Asset"]}}}',
                     '{"through_join_entity_type":"AssetShotConnection","fake_sg_source_field":"shot","fake_sg_target_field":"asset"}');
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, official_schema, javascript_schema, inferred_schema)
+                VALUES ('Asset', 'siblings', 'multi_entity',
+                    '{"properties":{"valid_types":{"value":["Asset"]}}}',
+                    '{"inverse_association":"Asset.siblings"}',
+                    '{"through_join_entity_type":"AssetSiblingConnection","fake_sg_source_field":"source","fake_sg_target_field":"target"}');
             UPDATE _fake_sg_display_columns
                 SET official_schema = '{"editable":{"value":false}}',
                     javascript_schema = '{"create_only":true}'
@@ -823,6 +836,40 @@ def test_direct_connection_uniqueness_and_revival(client, snapshot):
             client.delete("AssetShotConnection", second["id"])
         client.delete("Asset", asset["id"])
         client.delete("Shot", shot["id"])
+
+
+def test_symmetric_connections_read_and_write_both_directions(client, snapshot):
+    """Keep symmetric links bidirectional, unique, and removable from either end."""
+    project = snapshot["seed"]["project"]
+    assets = [
+        client.create("Asset", {"project": project, "code": f"symmetric-{index}"})
+        for index in range(3)
+    ]
+    first, second, third = assets
+    try:
+        client.update("Asset", first["id"], {"siblings": [second]})
+        reverse = client.find_one("Asset", [["id", "is", second["id"]]], ["siblings"])
+        assert [link["id"] for link in reverse["siblings"]] == [first["id"]]
+        assert client.find_one("Asset", [["id", "is", second["id"]], ["siblings", "is", first]])
+        assert client.find_one("Asset", [
+            ["id", "is", second["id"]], ["siblings.Asset.code", "is", "symmetric-0"],
+        ])
+        client.update("Asset", second["id"], {"siblings": [first, third, second]})
+        links = client.find_one("Asset", [["id", "is", second["id"]]], ["siblings"])["siblings"]
+        assert {link["id"] for link in links} == {first["id"], second["id"], third["id"]}
+        assert len(links) == 3
+        client.update("Asset", first["id"], {"siblings": [second]},
+                      multi_entity_update_modes={"siblings": "remove"})
+        links = client.find_one("Asset", [["id", "is", second["id"]]], ["siblings"])["siblings"]
+        assert {link["id"] for link in links} == {second["id"], third["id"]}
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            assert database.execute(
+                "SELECT COUNT(*) FROM AssetSiblingConnection WHERE source__id = ? OR target__id = ?",
+                (second["id"], second["id"]),
+            ).fetchone()[0] == 2
+    finally:
+        for asset in assets:
+            client.delete("Asset", asset["id"])
 
 
 def test_batch_atomicity(client, snapshot):
