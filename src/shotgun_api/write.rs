@@ -86,10 +86,54 @@ pub(super) fn write(
     database.busy_timeout(Duration::from_secs(5))?;
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let params = params.ok_or_else(|| fault("Missing mutation parameters"))?;
-    crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)?;
-    let result = mutate(schema, &transaction, method, params)?;
-    transaction.commit()?;
-    Ok(result)
+    transaction.execute_batch("SAVEPOINT fake_sg_mutation")?;
+    let result = crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)
+        .map_err(ReadError::from)
+        .and_then(|()| mutate(schema, &transaction, method, params));
+    match result {
+        Ok(result) => {
+            transaction.execute_batch("RELEASE fake_sg_mutation")?;
+            transaction.commit()?;
+            Ok(result)
+        }
+        Err(error) => {
+            let sequences = sequence_values(&transaction)?;
+            transaction.execute_batch("ROLLBACK TO fake_sg_mutation; RELEASE fake_sg_mutation")?;
+            if !sequences.is_empty() {
+                transaction.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS _fake_sg_id_sequences (
+                        entity_type TEXT PRIMARY KEY, last_id INTEGER NOT NULL
+                    )",
+                )?;
+                for (name, last_id) in sequences {
+                    transaction.execute(
+                        "INSERT INTO _fake_sg_id_sequences (entity_type, last_id) VALUES (?1, ?2)
+                         ON CONFLICT(entity_type) DO UPDATE SET last_id = MAX(last_id, excluded.last_id)",
+                        (name, last_id),
+                    )?;
+                }
+                transaction.commit()?;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Snapshot allocated IDs before rolling back entity changes inside the outer write lock.
+fn sequence_values(transaction: &Transaction<'_>) -> Result<Vec<(String, i64)>, ReadError> {
+    let exists: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_fake_sg_id_sequences')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    let mut statement =
+        transaction.prepare("SELECT entity_type, last_id FROM _fake_sg_id_sequences")?;
+    Ok(statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?)
 }
 
 /// Apply a single mutation within its caller's transaction.

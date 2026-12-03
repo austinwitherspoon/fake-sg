@@ -1097,6 +1097,37 @@ def test_batch_create_and_delete_rollback(client, snapshot):
     assert client.find_one("Asset", [["id", "is", entity_id]]) is not None
 
 
+def test_failed_creates_consume_ids_without_committing_data(client, snapshot):
+    """Keep source-style ID gaps after failed batches and individual creates."""
+    project = snapshot["seed"]["project"]
+    before = client.create("Asset", {"project": project, "code": "sequence before"})
+    created = [before]
+    try:
+        with pytest.raises(Fault):
+            client.create("Asset", {"code": "missing project"})
+        with pytest.raises(Fault):
+            client.batch([
+                {"request_type": "create", "entity_type": "Asset",
+                 "data": {"project": project, "code": "sequence rolled back"}},
+                {"request_type": "update", "entity_type": "Asset", "entity_id": before["id"],
+                 "data": {"sg_fake_sg_list": "invalid synthetic value"}},
+            ])
+        after = client.create("Asset", {"project": project, "code": "sequence after"})
+        created.append(after)
+        assert after["id"] == before["id"] + 2
+        assert client.find_one("Asset", [["code", "is", "sequence rolled back"]]) is None
+        with pytest.raises(Fault):
+            client.create("Asset", {
+                "project": project, "code": "invalid create", "sg_fake_sg_list": "invalid synthetic value",
+            })
+        last = client.create("Asset", {"project": project, "code": "sequence last"})
+        created.append(last)
+        assert last["id"] == after["id"] + 2
+    finally:
+        for entity in created:
+            client.delete("Asset", entity["id"])
+
+
 def test_concurrent_creates_have_distinct_ids(client, snapshot):
     """Concurrent clients allocate distinct IDs and retain every committed record."""
     project = snapshot["seed"]["project"]

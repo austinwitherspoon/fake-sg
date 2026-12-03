@@ -1205,6 +1205,14 @@ def capture_relationship_mutations(
         generated = create("Asset", {"project": project})
         generated_code = read(generated, ["code"])["code"]
         generated_default = generated_code == f"New Asset {generated['id']}"
+        batch_create_error = fault_message("batch", requests=[
+            {"request_type": "create", "entity_type": "Asset",
+             "data": {"project": project, "code": "sequence rolled back"}},
+            {"request_type": "update", "entity_type": "Asset", "entity_id": generated["id"],
+             "data": {"sg_fake_sg_list": "invalid synthetic value"}},
+        ])
+        after_rollback = create("Asset", {"project": project, "code": "sequence after rollback"})
+        failed_create_consumes_id = after_rollback["id"] == generated["id"] + 2
         child = create("Asset", {"project": project, "code": "relationship mutation child"})
         shot = create("Shot", {"project": project, "code": "relationship mutation shot"})
         client.update("Asset", parent["id"], {"sg_assets": [entity_link(child)]})
@@ -1286,6 +1294,8 @@ def capture_relationship_mutations(
         dependent_revived = [read(entity, []) is not None for entity in (task, version, note)]
         observations = {
             "generated_identifier": generated_default,
+            "failed_create_consumes_id": failed_create_consumes_id,
+            "batch_create_failure": batch_create_error.startswith("API batch() request with index 1 failed."),
             "timestamp_initial": timestamp_initial,
             "timestamp_unchanged": timestamp_unchanged,
             "timestamp_changed": timestamp_changed,

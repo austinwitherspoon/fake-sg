@@ -51,7 +51,7 @@ defaults when omitted; those types and Note require a project. Routed
 multi-entity `set`, `add`, and `remove` updates preserve
 unchanged Connection rows, including symmetric links. Unambiguous single-entity
 reverse links can also be updated. Newly allocated record and Connection IDs are not reused after
-the server removes a Connection row. `delete` and `revive` retire and restore records without removing their data;
+the server removes a Connection row or rolls back a failed mutation. `delete` and `revive` retire and restore records without removing their data;
 retired Connection endpoints hide their relationships until revival, but other
 retirement side effects are only partially implemented. Retiring an Asset or
 Shot also retires linked Tasks and Versions and Notes with no remaining active
