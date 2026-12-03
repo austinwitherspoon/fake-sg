@@ -61,6 +61,7 @@ enum RpcMethod {
     Update,
     Delete,
     Revive,
+    Batch,
 }
 
 impl RpcMethod {
@@ -73,6 +74,7 @@ impl RpcMethod {
             "update" => Some(Self::Update),
             "delete" => Some(Self::Delete),
             "revive" => Some(Self::Revive),
+            "batch" => Some(Self::Batch),
             _ => None,
         }
     }
@@ -143,12 +145,19 @@ async fn json_rpc(
                 }
             }
         }
-        Some(RpcMethod::Create | RpcMethod::Update | RpcMethod::Delete | RpcMethod::Revive) => {
+        Some(
+            RpcMethod::Create
+            | RpcMethod::Update
+            | RpcMethod::Delete
+            | RpcMethod::Revive
+            | RpcMethod::Batch,
+        ) => {
             let params = read_params(&payload).cloned();
             let method = match method {
                 Some(RpcMethod::Create) => "create",
                 Some(RpcMethod::Update) => "update",
                 Some(RpcMethod::Delete) => "delete",
+                Some(RpcMethod::Batch) => "batch",
                 _ => "revive",
             };
             let result = tokio::task::spawn_blocking(move || {

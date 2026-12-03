@@ -43,8 +43,30 @@ fn mutate(
         "delete" | "revive" => retire(schema, transaction, method, params),
         "update" => update(schema, transaction, params),
         "create" => create(schema, transaction, params),
+        "batch" => batch(schema, transaction, params),
         _ => Err(fault(format!("Mutation {method:?} is not implemented"))),
     }
+}
+
+/// Execute ordered batch requests in the shared transaction or roll them all back.
+fn batch(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    params: &Value,
+) -> Result<Value, ReadError> {
+    let calls = params
+        .as_array()
+        .ok_or_else(|| fault("Batch requests must be a list"))?;
+    let mut results = Vec::with_capacity(calls.len());
+    for call in calls {
+        let method = call
+            .get("request_type")
+            .and_then(Value::as_str)
+            .filter(|method| matches!(*method, "create" | "update" | "delete"))
+            .ok_or_else(|| fault("Invalid batch request type"))?;
+        results.push(mutate(schema, transaction, method, call)?);
+    }
+    Ok(Value::Array(results))
 }
 
 /// Create a record and project the requested fields before committing its transaction.

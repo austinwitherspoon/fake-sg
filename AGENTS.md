@@ -29,6 +29,7 @@ symmetric multi-entity links are not supported.
 Unsupported reads return faults.
 Basic scalar and single-entity create/update and delete/revive retirement are
 implemented; relationship writes and retirement side effects are not.
+Batch create/update/delete uses one transaction and supports the same mutation fields.
 Authentication and other server-side data updates are not implemented. Do not describe
 planned features as already implemented.
 

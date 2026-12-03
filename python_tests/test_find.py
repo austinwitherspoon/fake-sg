@@ -628,6 +628,31 @@ def test_invalid_reference_queries(client, snapshot):
         assert str(error.value) == query["error"]["message"], query["query_id"]
 
 
+def test_batch_atomicity(client, snapshot):
+    """Apply ordered writes together and roll back all writes after a fault."""
+    entity_id = snapshot["seed"]["entities"]["asset_beta"]["id"]
+    filters = [["id", "is", entity_id]]
+    before = client.find_one("Asset", filters, ["sg_fake_sg_text"])["sg_fake_sg_text"]
+    try:
+        results = client.batch([
+            {"request_type": "update", "entity_type": "Asset", "entity_id": entity_id,
+             "data": {"sg_fake_sg_text": "first"}},
+            {"request_type": "update", "entity_type": "Asset", "entity_id": entity_id,
+             "data": {"sg_fake_sg_text": "second"}},
+        ])
+        assert [result["sg_fake_sg_text"] for result in results] == ["first", "second"]
+        with pytest.raises(Fault):
+            client.batch([
+                {"request_type": "update", "entity_type": "Asset", "entity_id": entity_id,
+                 "data": {"sg_fake_sg_text": "rolled back"}},
+                {"request_type": "update", "entity_type": "Asset", "entity_id": entity_id,
+                 "data": {"sg_fake_sg_date": "2026-02-30"}},
+            ])
+        assert client.find_one("Asset", filters, ["sg_fake_sg_text"])["sg_fake_sg_text"] == "second"
+    finally:
+        client.update("Asset", entity_id, {"sg_fake_sg_text": before})
+
+
 def test_create_scalar_entity(client, snapshot):
     """Create an entity with scalar and entity-link fields and return requested values."""
     project = snapshot["seed"]["project"]

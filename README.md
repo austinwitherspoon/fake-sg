@@ -39,6 +39,7 @@ updates, and the compatibility features below are not implemented yet. Basic
 scalar and single-entity `create`/`update` are supported; unsupported fields
 return faults. `delete` and `revive` retire and restore records without removing their data;
 retirement side effects on related records have not yet been implemented.
+`batch` executes supported create, update, and delete operations atomically.
 
 The client uses `POST /api3/json` for its JSON-RPC methods (also under a
 configured base URL path), plus upload, thumbnail, and attachment routes.
