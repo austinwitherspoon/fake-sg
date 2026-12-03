@@ -72,6 +72,10 @@ def client(snapshot, tmp_path_factory):
                 target__type TEXT, target__id INTEGER
             );
             CREATE TABLE Project (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT, archived INTEGER);
+            CREATE TABLE Department (id INTEGER PRIMARY KEY, color TEXT);
+            CREATE TABLE Step (id INTEGER PRIMARY KEY, color TEXT);
+            INSERT INTO Department VALUES (1, NULL);
+            INSERT INTO Step VALUES (1, NULL);
             CREATE TABLE Task (
                 id INTEGER PRIMARY KEY, content TEXT, entity__type TEXT, entity__id INTEGER,
                 project__type TEXT, project__id INTEGER
@@ -105,6 +109,7 @@ def client(snapshot, tmp_path_factory):
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('AssetShotConnection', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('AssetSiblingConnection', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Project', '{}');
+            INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Department', '{}'), ('Step', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Note', '{}'), ('NoteLink', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema)
@@ -248,7 +253,8 @@ def client(snapshot, tmp_path_factory):
         database.execute(
             "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column) "
             "VALUES ('Asset', 'sg_creative_brief', 'url', 'sg_creative_brief'), "
-            "('Task', 'color', 'color', 'color'), ('Project', 'color', 'color', 'color')"
+            "('Task', 'color', 'color', 'color'), ('Project', 'color', 'color', 'color'), "
+            "('Department', 'color', 'color', 'color'), ('Step', 'color', 'color', 'color')"
         )
         database.execute("ALTER TABLE Asset ADD COLUMN cached_display_name TEXT")
         database.execute("UPDATE Asset SET cached_display_name = code")
@@ -1227,18 +1233,19 @@ def test_web_url_mutations_and_readback(client, snapshot):
         client.delete("Asset", record["id"])
 
 
-def test_project_color_mutations(client, snapshot):
-    """Preserve Project color strings and reject malformed or out-of-range components."""
-    project_id = snapshot["seed"]["entities"]["secondary_project"]["id"]
+@pytest.mark.parametrize("kind", ["Project", "Department", "Step"])
+def test_color_mutations(client, snapshot, kind):
+    """Preserve color strings and reject malformed or out-of-range components."""
+    entity_id = snapshot["seed"]["entities"]["secondary_project"]["id"] if kind == "Project" else 1
     try:
-        assert client.update("Project", project_id, {"color": "01,2,3"})["color"] == "01,2,3"
+        assert client.update(kind, entity_id, {"color": "01,2,3"})["color"] == "01,2,3"
         for value, category in (("red", "format for"), ("256,2,3", "range in")):
             with pytest.raises(Fault, match=f"invalid {category} color value"):
-                client.update("Project", project_id, {"color": value})
-        assert client.find_one("Project", [["id", "is", project_id]], ["color"])["color"] == "01,2,3"
-        assert client.update("Project", project_id, {"color": None})["color"] is None
+                client.update(kind, entity_id, {"color": value})
+        assert client.find_one(kind, [["id", "is", entity_id]], ["color"])["color"] == "01,2,3"
+        assert client.update(kind, entity_id, {"color": None})["color"] is None
     finally:
-        client.update("Project", project_id, {"color": None})
+        client.update(kind, entity_id, {"color": None})
 
 
 def test_delete_and_revive(client, snapshot):

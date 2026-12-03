@@ -493,9 +493,10 @@ fn update(
                 }
             }
             let sql_value = if matches!(field.data_type, FieldType::Color(_))
-                && ((name == "Task" && field_name == "color")
-                    || (name == "Project" && field_name == "color"))
-            {
+                && matches!(
+                    (name, field_name),
+                    ("Task" | "Project" | "Department" | "Step", "color")
+                ) {
                 color_value(name, value)?
             } else {
                 scalar_value(&field.data_type, value)?
@@ -543,9 +544,9 @@ fn update(
     project(schema, transaction, name, id, return_fields, retired)
 }
 
-/// Validate the observed Task and Project color formats and preserve source normalization.
+/// Validate observed color formats and preserve Task-specific normalization.
 fn color_value(entity: &str, value: &Value) -> Result<SqlValue, ReadError> {
-    if entity == "Project" && value.is_null() {
+    if entity != "Task" && value.is_null() {
         return Ok(SqlValue::Null);
     }
     let task_help = "Unsupported format for Task color field. The Task color can not be nil, the expected format is r,g,b where the values of r,g and b are in the range 0-255. The value of the color can also be set using the legacy color strings which are; Blue, Orange, Pink, Red, Green, Purple, Grey and Black. The value can also be set to the value pipeline_step to indicate that the Gantt bar should render using the color of the Task's Pipeline Step.";
@@ -607,7 +608,7 @@ fn color_value(entity: &str, value: &Value) -> Result<SqlValue, ReadError> {
             text.to_owned()
         }));
     }
-    if entity == "Project" {
+    if entity != "Task" {
         let category = if is_format { "range in" } else { "format for" };
         return Err(fault(format!(
             "API update() invalid {category} color value:\n{}\nCorrect format is '127,127,127' with values from 0 to 255 inclusive.",

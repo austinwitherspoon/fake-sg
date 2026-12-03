@@ -39,8 +39,9 @@ schema into memory on startup. Other Shotgun API behavior and the compatibility
 features below are not fully implemented yet. Basic
 scalar and single-entity `create`/`update` are supported; unsupported fields
 return faults. Web URL values can be read, set, and cleared; local and uploaded
-URL mutations are not implemented. Task and Project color writes use their
-different source validation and normalization rules. Asset, Shot, Version, and Task identifiers receive source-style
+URL mutations are not implemented. Task color writes use different source
+validation and normalization rules from Project, Department, and Step colors.
+Asset, Shot, Version, and Task identifiers receive source-style
 defaults when omitted; those types and Note require a project. Routed
 multi-entity `set`, `add`, and `remove` updates preserve
 unchanged Connection rows, including symmetric links. Unambiguous single-entity
