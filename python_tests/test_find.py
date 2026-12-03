@@ -80,7 +80,8 @@ def client(snapshot, tmp_path_factory):
             INSERT INTO Step VALUES (1, NULL);
             CREATE TABLE Task (
                 id INTEGER PRIMARY KEY, content TEXT, entity__type TEXT, entity__id INTEGER,
-                project__type TEXT, project__id INTEGER
+                project__type TEXT, project__id INTEGER,
+                milestone INTEGER, start_date TEXT, due_date TEXT, duration INTEGER
             );
             CREATE TABLE Version (
                 id INTEGER PRIMARY KEY, code TEXT, entity__type TEXT, entity__id INTEGER,
@@ -156,6 +157,10 @@ def client(snapshot, tmp_path_factory):
                        ('Task', 'content', 'text', 'content', NULL, NULL),
                        ('Task', 'entity', 'entity', NULL, 'entity__type', 'entity__id'),
                        ('Task', 'project', 'entity', NULL, 'project__type', 'project__id'),
+                       ('Task', 'milestone', 'checkbox', 'milestone', NULL, NULL),
+                       ('Task', 'start_date', 'date', 'start_date', NULL, NULL),
+                       ('Task', 'due_date', 'date', 'due_date', NULL, NULL),
+                       ('Task', 'duration', 'duration', 'duration', NULL, NULL),
                        ('Version', 'code', 'text', 'code', NULL, NULL),
                        ('Version', 'entity', 'entity', NULL, 'entity__type', 'entity__id'),
                        ('Version', 'project', 'entity', NULL, 'project__type', 'project__id');
@@ -1318,6 +1323,33 @@ def test_datetime_mutations_normalize_to_utc(client, snapshot):
         assert client.update("Asset", asset["id"], {field: None})[field] is None
     finally:
         client.delete("Asset", asset["id"])
+
+
+def test_task_milestone_mutations(client, snapshot):
+    """Keep milestone dates and duration synchronized and reject contradictory inputs."""
+    project = snapshot["seed"]["project"]
+    fields = ["milestone", "start_date", "due_date", "duration"]
+    task = client.create("Task", {
+        "project": project, "content": "milestone test",
+        "milestone": True, "start_date": "2026-12-07",
+    }, return_fields=fields)
+    filters = [["id", "is", task["id"]]]
+    try:
+        assert [task[field] for field in fields] == [True, "2026-12-07", "2026-12-07", 0]
+        assert client.update("Task", task["id"], {"duration": 480})["duration"] == 0
+        client.update("Task", task["id"], {"due_date": "2026-12-10"})
+        row = client.find_one("Task", filters, fields)
+        assert [row[field] for field in fields] == [True, "2026-12-10", "2026-12-10", 0]
+        with pytest.raises(Fault, match="Task.milestone set with non-matching"):
+            client.update("Task", task["id"], {
+                "milestone": True, "start_date": "2026-12-11", "due_date": "2026-12-12",
+            })
+        assert client.find_one("Task", filters, fields) == row
+        client.update("Task", task["id"], {"start_date": None})
+        row = client.find_one("Task", filters, fields)
+        assert [row[field] for field in fields] == [True, None, None, 0]
+    finally:
+        client.delete("Task", task["id"])
 
 
 def test_web_url_mutations_and_readback(client, snapshot):

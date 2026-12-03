@@ -47,6 +47,7 @@ yet include the source server's ordered list of valid types.
 Project tracking settings support JSON objects; SavedFilter filters support JSON
 objects and arrays. Task scheduling interactions between dates, duration,
 splits, and workday rules are not yet emulated; split mutations return faults.
+Milestone tasks keep their dates synchronized and their duration at zero.
 Asset, Shot, Version, and Task identifiers receive source-style
 defaults when omitted; those types and Note require a project. Routed
 multi-entity `set`, `add`, and `remove` updates preserve

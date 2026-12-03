@@ -640,6 +640,9 @@ fn update(
             params_from_iter(&values),
         )? != 0;
     }
+    if name == "Task" {
+        changed |= apply_milestone_schedule(entity, transaction, id, fields)?;
+    }
     if changed && !creating {
         touch_updated_at(entity, transaction, name, id)?;
     }
@@ -669,6 +672,65 @@ fn update(
         }
     }
     Ok(result)
+}
+
+/// Keep milestone dates synchronized and its duration zero without workday calculations.
+fn apply_milestone_schedule(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+    fields: &[Value],
+) -> Result<bool, ReadError> {
+    let columns = ["milestone", "start_date", "due_date", "duration"].map(|name| {
+        entity
+            .fields
+            .get(name)
+            .and_then(|field| field.storage.scalar_column())
+    });
+    let [Some(milestone), Some(start), Some(due), Some(duration)] = columns else {
+        return Ok(false);
+    };
+    let milestone = schema::quote(milestone);
+    let start = schema::quote(start);
+    let due = schema::quote(due);
+    let duration = schema::quote(duration);
+    let (enabled, old_start, old_due): (Option<bool>, Option<String>, Option<String>) = transaction
+        .query_row(
+            &format!("SELECT {milestone}, {start}, {due} FROM \"Task\" WHERE id = ?1"),
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    if enabled != Some(true) {
+        return Ok(false);
+    }
+    let supplied = |name| {
+        fields.iter().find_map(|field| {
+            (field.get("field_name").and_then(Value::as_str) == Some(name))
+                .then(|| field.get("value"))
+                .flatten()
+        })
+    };
+    let start_value = supplied("start_date");
+    let due_value = supplied("due_date");
+    if supplied("milestone") == Some(&Value::Bool(true))
+        && let (Some(start), Some(due)) = (start_value, due_value)
+        && start != due
+    {
+        return Err(fault(
+            "Task.milestone set with non-matching start_date and due_date.",
+        ));
+    }
+    let date = due_value
+        .or(start_value)
+        .map(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| old_due.or(old_start));
+    Ok(transaction.execute(
+        &format!(
+            "UPDATE \"Task\" SET {start} = ?1, {due} = ?1, {duration} = 0 \
+             WHERE id = ?2 AND ({start} IS NOT ?1 OR {due} IS NOT ?1 OR {duration} IS NOT 0)"
+        ),
+        rusqlite::params![date, id],
+    )? != 0)
 }
 
 /// Match source scalar input classes and date-format errors before writing any values.
