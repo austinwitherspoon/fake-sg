@@ -13,10 +13,11 @@ Currently, the Axum server, Python startup API, and site cloning are implemented
 `GET /` returns `Server running`; most Shotgun HTTP routes are stubs returning 501.
 The JSON-RPC info and read methods provide an initial subset of find/find_one:
 checkbox, number, float, currency, duration, percent, integer timecode, list,
-status-list, text, and single-entity filters and values,
+status-list, text, single-entity, and routed multi-entity filters and values,
 ID values, ordering, pagination, and retired records. Text case-insensitivity is
 currently ASCII-only. Image presence filters are supported, but returning image
 values is not. Date and UTC datetime fields support absolute comparisons only.
+Dotted paths, reverse lookups and symmetric multi-entity links are not supported.
 Unsupported reads return faults.
 Authentication and server-side data updates are not implemented. Do not describe
 planned features as already implemented.
@@ -81,8 +82,8 @@ are merged by endpoint roles, with negative IDs for synthetic records. Warnings
 identify unreadable fields; nonempty relationships with unresolved routing
 abort cloning instead of losing links.
 Clones can contain sensitive site data and must not be committed. Single-entity
-reverse lookups do not use connection tables. The server does not yet query or
-maintain these relationships.
+reverse lookups do not use connection tables. The server can read routed
+multi-entity links but does not yet maintain these relationships.
 `FieldType` has a distinct metadata variant for every known field type; typed
 accessors read from the original JSON without modifying it. Preserve all three
 metadata sources and unfamiliar properties or types across SQLite round trips.

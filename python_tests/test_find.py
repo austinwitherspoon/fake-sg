@@ -61,9 +61,18 @@ def client(snapshot, tmp_path_factory):
                 id INTEGER PRIMARY KEY, content TEXT, entity__type TEXT, entity__id INTEGER,
                 project__type TEXT, project__id INTEGER
             );
+            CREATE TABLE Note (
+                id INTEGER PRIMARY KEY, subject TEXT, project__type TEXT, project__id INTEGER
+            );
+            CREATE TABLE NoteLink (
+                id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
+                target__type TEXT, target__id INTEGER
+            );
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Asset', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Shot', '{}'), ('Task', '{}');
+            INSERT INTO _fake_sg_entities (name, official_schema)
+                VALUES ('Note', '{}'), ('NoteLink', NULL);
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
                 VALUES ('Asset', 'id', 'number', 'id', NULL, NULL),
@@ -91,6 +100,19 @@ def client(snapshot, tmp_path_factory):
                        ('Task', 'content', 'text', 'content', NULL, NULL),
                        ('Task', 'entity', 'entity', NULL, 'entity__type', 'entity__id'),
                        ('Task', 'project', 'entity', NULL, 'project__type', 'project__id');
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
+                VALUES ('Note', 'id', 'number', 'id', NULL, NULL),
+                       ('Note', 'subject', 'text', 'subject', NULL, NULL),
+                       ('Note', 'project', 'entity', NULL, 'project__type', 'project__id'),
+                       ('Note', 'note_links', 'multi_entity', NULL, NULL, NULL),
+                       ('NoteLink', 'source', 'entity', NULL, 'source__type', 'source__id'),
+                       ('NoteLink', 'target', 'entity', NULL, 'target__type', 'target__id');
+            UPDATE _fake_sg_display_columns
+                SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot"]}}}',
+                    inferred_schema = '{"through_join_entity_type":"NoteLink",
+                        "fake_sg_source_field":"source","fake_sg_target_field":"target"}'
+                WHERE entity_type = 'Note' AND name = 'note_links';
             UPDATE _fake_sg_display_columns
                 SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot"]}}}'
                 WHERE entity_type = 'Task' AND name = 'entity';
@@ -141,6 +163,18 @@ def client(snapshot, tmp_path_factory):
                     (operation["id"], data["content"], target["type"] if target else None,
                      target["id"] if target else None, project["type"], project["id"]),
                 )
+            elif operation.get("entity_type") == "Note" and operation.get("key") in {"note_0", "note_1", "note_2", "note_3"}:
+                project = data["project"]
+                database.execute(
+                    "INSERT INTO Note VALUES (?, ?, ?, ?)",
+                    (operation["id"], data["subject"], project["type"], project["id"]),
+                )
+                for target in data["note_links"]:
+                    database.execute(
+                        "INSERT INTO NoteLink (source__type, source__id, target__type, target__id) "
+                        "VALUES (?, ?, ?, ?)",
+                        ("Note", operation["id"], target["type"], target["id"]),
+                    )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
         database.execute("INSERT INTO _fake_sg_retired_entities VALUES ('Asset', ?)", (retired,))
     port = start_server(str(path))
@@ -311,6 +345,13 @@ def test_entity_reference_queries(client, snapshot):
     """Match captured polymorphic links, names, nulls, and membership filters."""
     for query in snapshot["queries"]:
         if query["field_type"] == "entity":
+            assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
+
+
+def test_multi_entity_reference_queries(client, snapshot):
+    """Match captured connection-backed multi-entity filters and returned links."""
+    for query in snapshot["queries"]:
+        if query["field_type"] == "multi_entity":
             assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
 
 

@@ -138,6 +138,17 @@ fn filter(
     if matches!(field(entity, name)?.data_type, FieldType::Entity(_)) {
         return entity_filter(schema, field(entity, name)?, relation, values, parameters);
     }
+    if matches!(field(entity, name)?.data_type, FieldType::MultiEntity(_)) {
+        return multi_filter(
+            schema,
+            entity_name,
+            name,
+            field(entity, name)?,
+            relation,
+            values,
+            parameters,
+        );
+    }
     if !matches!(relation, "is" | "is_not") {
         return Err(fault(format!("Filter {relation:?} is not implemented")));
     }
@@ -157,6 +168,146 @@ fn filter(
     };
     parameters.push(value);
     Ok(format!("{negate}({} IS ?)", schema::quote(column)))
+}
+
+/// Resolve the inferred connection and the two physical endpoint pairs.
+fn multi_route<'a>(
+    schema: &'a Schema,
+    owner: &str,
+    name: &str,
+    link: &'a Field,
+) -> schema::Result<(&'a str, &'a str, &'a str, &'a str, &'a str)> {
+    let FieldType::MultiEntity(metadata) = &link.data_type else {
+        return Err(fault("Not a multi-entity field"));
+    };
+    if metadata
+        .javascript_inverse_associations()?
+        .is_some_and(|peers| peers.contains(&format!("{owner}.{name}").as_str()))
+    {
+        return Err(fault(
+            "Symmetric multi-entity relationships are not implemented",
+        ));
+    }
+    let join = metadata
+        .inferred_connection()?
+        .ok_or_else(|| fault(format!("No connection routing for {owner}.{name}")))?;
+    let source = metadata
+        .inferred_source_field()?
+        .ok_or_else(|| fault("Connection source is missing"))?;
+    let target = metadata
+        .inferred_target_field()?
+        .ok_or_else(|| fault("Connection target is missing"))?;
+    let connection = schema
+        .entities
+        .get(join)
+        .ok_or_else(|| fault(format!("Missing connection entity {join:?}")))?;
+    let (source_type, source_id) = entity_columns(field(connection, source)?)?;
+    let (target_type, target_id) = entity_columns(field(connection, target)?)?;
+    Ok((join, source_type, source_id, target_type, target_id))
+}
+
+/// Filter a connection-backed multi-entity field with any-match semantics.
+fn multi_filter(
+    schema: &Schema,
+    owner: &str,
+    name: &str,
+    link: &Field,
+    relation: &str,
+    values: &[Value],
+    parameters: &mut Vec<SqlValue>,
+) -> schema::Result<String> {
+    let (join, source_type, source_id, target_type, target_id) =
+        multi_route(schema, owner, name, link)?;
+    let kind = format!("c.{}", schema::quote(target_type));
+    let id = format!("c.{}", schema::quote(target_id));
+    let base = format!(
+        "SELECT 1 FROM {} c WHERE c.{} IS ? AND c.{} = t.id",
+        schema::quote(join),
+        schema::quote(source_type),
+        schema::quote(source_id)
+    );
+    parameters.push(SqlValue::Text(owner.to_owned()));
+    if matches!(relation, "is" | "is_not") && values == [Value::Null] {
+        return Ok(format!(
+            "{}EXISTS ({base})",
+            if relation == "is" { "NOT " } else { "" }
+        ));
+    }
+    let negate = matches!(
+        relation,
+        "is_not" | "not_in" | "type_is_not" | "name_not_contains"
+    );
+    let predicate = if matches!(relation, "type_is" | "type_is_not") {
+        let [Value::String(value)] = values else {
+            return Err(fault("Multi-entity type filter requires one type"));
+        };
+        parameters.push(SqlValue::Text(value.clone()));
+        format!("{kind} IS ?")
+    } else if matches!(relation, "name_is" | "name_contains" | "name_not_contains") {
+        let [Value::String(value)] = values else {
+            return Err(fault("Multi-entity name filter requires one string"));
+        };
+        let FieldType::MultiEntity(metadata) = &link.data_type else {
+            return Err(fault("Not a multi-entity field"));
+        };
+        let types = metadata
+            .allowed_types()?
+            .ok_or_else(|| fault("Multi-entity name filter requires allowed target types"))?;
+        let mut choices = Vec::new();
+        for target in types {
+            let display = schema::quote(display_column(schema, target)?);
+            let comparison = if relation == "name_is" {
+                format!("COALESCE(j.{display}, '') = ? COLLATE NOCASE")
+            } else {
+                format!("instr(lower(COALESCE(j.{display}, '')), lower(?)) > 0")
+            };
+            choices.push(format!(
+                "({kind} IS ? AND EXISTS (SELECT 1 FROM {} j WHERE j.id = {id} AND {comparison}))",
+                schema::quote(target)
+            ));
+            parameters.extend([
+                SqlValue::Text(target.to_owned()),
+                SqlValue::Text(value.clone()),
+            ]);
+        }
+        if choices.is_empty() {
+            "0".into()
+        } else {
+            format!("({})", choices.join(" OR "))
+        }
+    } else if matches!(relation, "is" | "is_not" | "in" | "not_in")
+        && (!matches!(relation, "is" | "is_not") || values.len() == 1)
+    {
+        if values.is_empty() {
+            parameters.pop();
+            return Ok(if relation == "in" { "0" } else { "1" }.into());
+        }
+        let mut choices = Vec::new();
+        for value in values {
+            let target = value
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| fault("Multi-entity filter requires a type"))?;
+            let target_id = value
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| fault("Multi-entity filter requires an ID"))?;
+            choices.push(format!("({kind} IS ? AND {id} IS ?)"));
+            parameters.extend([
+                SqlValue::Text(target.to_owned()),
+                SqlValue::Integer(target_id),
+            ]);
+        }
+        format!("({})", choices.join(" OR "))
+    } else {
+        return Err(fault(format!(
+            "Multi-entity filter {relation:?} is not implemented"
+        )));
+    };
+    Ok(format!(
+        "{}EXISTS ({base} AND {predicate})",
+        if negate { "NOT " } else { "" }
+    ))
 }
 
 /// Return the physical type and ID columns of a single-entity reference.
@@ -622,6 +773,49 @@ fn validate_timecodes(
 enum Projection<'a> {
     Scalar(&'a str, &'a str),
     Entity(&'a str, &'a str, &'a str),
+    Multi(&'a str, &'a Field),
+}
+
+/// Read connection endpoints and their display names for one multi-entity value.
+fn multi_values(
+    schema: &Schema,
+    database: &Connection,
+    owner: &str,
+    owner_id: i64,
+    name: &str,
+    link: &Field,
+) -> schema::Result<Value> {
+    let (join, source_type, source_id, target_type, target_id) =
+        multi_route(schema, owner, name, link)?;
+    let mut statement = database.prepare(&format!(
+        "SELECT {}, {} FROM {} WHERE {} = ?1 AND {} = ?2 ORDER BY {}, {}",
+        schema::quote(target_type),
+        schema::quote(target_id),
+        schema::quote(join),
+        schema::quote(source_type),
+        schema::quote(source_id),
+        schema::quote(target_type),
+        schema::quote(target_id)
+    ))?;
+    let links = statement
+        .query_map((owner, owner_id), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut values = Vec::new();
+    for (kind, id) in links {
+        let column = schema::quote(display_column(schema, &kind)?);
+        let display: Option<String> = database.query_row(
+            &format!(
+                "SELECT {column} FROM {} WHERE id = ?1",
+                schema::quote(&kind)
+            ),
+            [id],
+            |row| row.get(0),
+        )?;
+        values.push(json!({"type": kind, "id": id, "name": display}));
+    }
+    Ok(Value::Array(values))
 }
 
 /// Read a page of records, returning paging information expected by shotgun_api3.
@@ -648,14 +842,27 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
     let fields = fields
         .iter()
         .map(|value| {
-            let name = value
+            let field_name = value
                 .as_str()
                 .ok_or_else(|| fault("Invalid return field"))?;
-            if name != "id" && matches!(field(entity, name)?.data_type, FieldType::Entity(_)) {
-                let (kind, id) = entity_columns(field(entity, name)?)?;
-                Ok(Projection::Entity(name, kind, id))
+            if field_name != "id"
+                && matches!(field(entity, field_name)?.data_type, FieldType::Entity(_))
+            {
+                let (kind, id) = entity_columns(field(entity, field_name)?)?;
+                Ok(Projection::Entity(field_name, kind, id))
+            } else if field_name != "id"
+                && matches!(
+                    field(entity, field_name)?.data_type,
+                    FieldType::MultiEntity(_)
+                )
+            {
+                multi_route(schema, name, field_name, field(entity, field_name)?)?;
+                Ok(Projection::Multi(field_name, field(entity, field_name)?))
             } else {
-                Ok(Projection::Scalar(name, scalar_column(entity, name)?))
+                Ok(Projection::Scalar(
+                    field_name,
+                    scalar_column(entity, field_name)?,
+                ))
             }
         })
         .collect::<schema::Result<Vec<_>>>()?;
@@ -749,6 +956,7 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
                 format!("t.{}", schema::quote(kind)),
                 format!("t.{}", schema::quote(id)),
             ],
+            Projection::Multi(_, _) => Vec::new(),
         })
         .collect::<Vec<_>>();
     let select = if columns.is_empty() {
@@ -765,9 +973,10 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
     let mut rows = statement.query(params_from_iter(&parameters))?;
     let mut entities = Vec::new();
     while let Some(row) = rows.next()? {
+        let record_id: i64 = row.get(0)?;
         let mut record = Map::from_iter([
             ("type".into(), Value::String(name.to_owned())),
-            ("id".into(), json!(row.get::<_, i64>(0)?)),
+            ("id".into(), json!(record_id)),
         ]);
         let mut index = 1;
         for projection in &fields {
@@ -794,6 +1003,13 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
                         _ => return Err(fault(format!("Invalid stored reference for {name:?}"))),
                     };
                     record.insert((*name).into(), value);
+                    continue;
+                }
+                Projection::Multi(field_name, link) => {
+                    record.insert(
+                        (*field_name).into(),
+                        multi_values(schema, &database, name, record_id, field_name, link)?,
+                    );
                     continue;
                 }
             };
