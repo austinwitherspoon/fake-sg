@@ -1072,8 +1072,7 @@ fn relative_date_filter(
     };
     let offset = offset
         .as_i64()
-        .ok_or_else(|| fault("Calendar offset must be an integer"))?
-        .signum();
+        .ok_or_else(|| fault("Calendar offset must be an integer"))?;
     let column = if is_datetime {
         format!("date({column})")
     } else {
@@ -1081,20 +1080,35 @@ fn relative_date_filter(
     };
     let expression = match relation {
         "in_calendar_day" => {
-            parameters.push(SqlValue::Text(format!("{offset:+} days")));
+            parameters.push(SqlValue::Text(format!("{:+} days", offset.signum())));
             format!("{column} = date({clock}, ?)")
         }
-        "in_calendar_month" | "in_calendar_year" => {
+        "in_calendar_week" | "in_calendar_month" | "in_calendar_year" => {
             let (start, first, next) = match relation {
+                "in_calendar_week" => {
+                    if !(-52_000..=52_000).contains(&offset) {
+                        return Err(fault("Calendar week offset is too large"));
+                    }
+                    let (first, next) = match offset {
+                        offset if offset < 0 => (offset * 7, 0),
+                        0 => (0, 7),
+                        offset => (7, (offset + 1) * 7),
+                    };
+                    (
+                        "'-6 days', 'weekday 0'",
+                        format!("{first:+} days"),
+                        format!("{next:+} days"),
+                    )
+                }
                 "in_calendar_month" => (
                     "'start of month'",
-                    format!("{offset:+} months"),
-                    format!("{:+} months", offset + 1),
+                    format!("{:+} months", offset.signum()),
+                    format!("{:+} months", offset.signum() + 1),
                 ),
                 _ => (
                     "'start of year'",
-                    format!("{offset:+} years"),
-                    format!("{:+} years", offset + 1),
+                    format!("{:+} years", offset.signum()),
+                    format!("{:+} years", offset.signum() + 1),
                 ),
             };
             parameters.extend([SqlValue::Text(first), SqlValue::Text(next)]);
@@ -1771,17 +1785,68 @@ mod tests {
             matching_dates("in_calendar_year", &[json!(0)], clock).len(),
             5
         );
-        assert!(
-            relative_date_filter(
-                "value",
-                "in_calendar_week",
-                &[json!(0)],
-                &mut vec![],
-                clock,
-                false
+    }
+
+    /// Calendar weeks start Sunday in UTC and offsets cover consecutive whole weeks.
+    #[test]
+    fn calendar_week_boundaries() {
+        let database = Connection::open_in_memory().unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE weeks (date_value TEXT, datetime_value TEXT);
+                 INSERT INTO weeks VALUES
+                   ('2024-12-15', '2024-12-15T00:00:00Z'),
+                   ('2024-12-21', '2024-12-21T23:59:59Z'),
+                   ('2024-12-22', '2024-12-22T00:00:00Z'),
+                   ('2024-12-28', '2024-12-28T23:59:59Z'),
+                   ('2024-12-29', '2024-12-29T00:00:00Z'),
+                   ('2025-01-04', '2025-01-04T23:59:59Z'),
+                   ('2025-01-05', '2025-01-05T00:00:00Z'),
+                   ('2025-01-11', '2025-01-11T23:59:59Z'),
+                   ('2025-01-12', '2025-01-12T00:00:00Z'),
+                   ('2025-01-18', '2025-01-18T23:59:59Z'),
+                   (NULL, NULL);",
             )
-            .is_err()
-        );
+            .unwrap();
+        for clock in ["'2024-12-29 00:00:00'", "'2025-01-04 23:59:59'"] {
+            for (offset, expected) in [
+                (
+                    -2,
+                    vec!["2024-12-15", "2024-12-21", "2024-12-22", "2024-12-28"],
+                ),
+                (-1, vec!["2024-12-22", "2024-12-28"]),
+                (0, vec!["2024-12-29", "2025-01-04"]),
+                (1, vec!["2025-01-05", "2025-01-11"]),
+                (
+                    2,
+                    vec!["2025-01-05", "2025-01-11", "2025-01-12", "2025-01-18"],
+                ),
+            ] {
+                for (column, is_datetime) in [("date_value", false), ("datetime_value", true)] {
+                    let mut parameters = Vec::new();
+                    let expression = relative_date_filter(
+                        column,
+                        "in_calendar_week",
+                        &[json!(offset)],
+                        &mut parameters,
+                        clock,
+                        is_datetime,
+                    )
+                    .unwrap();
+                    let mut statement = database
+                        .prepare(&format!(
+                            "SELECT date_value FROM weeks WHERE {expression} ORDER BY date_value"
+                        ))
+                        .unwrap();
+                    let actual = statement
+                        .query_map(params_from_iter(&parameters), |row| row.get::<_, String>(0))
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                    assert_eq!(actual, expected, "{clock} {column} offset {offset}");
+                }
+            }
+        }
     }
 
     /// Datetime windows use the time of day; calendar periods span entire UTC days.

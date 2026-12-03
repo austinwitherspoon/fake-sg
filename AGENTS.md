@@ -17,8 +17,10 @@ status-list, text, single-entity, and routed multi-entity filters and values,
 ID values, ordering, pagination, retired records, and archived-project exclusion. Text case-insensitivity is
 currently ASCII-only. Image presence filters are supported, but returning image
 values is not. Date and UTC datetime fields also support relative and calendar
-day, month, and year filters in UTC, with a 1,000-year equivalent limit on
-relative ranges. Calendar weeks are not implemented. Month/year
+day, week, month, and year filters in UTC. Calendar weeks start Sunday, and
+nonzero offsets include that many consecutive previous or next weeks. Relative
+ranges have a 1,000-year equivalent limit; calendar week offsets are limited to
+52,000. Month/year
 relative arithmetic uses SQLite floor behavior, not yet verified at source
 month-end boundaries.
 Dotted filters support single-entity traversal and one routed multi-entity hop;

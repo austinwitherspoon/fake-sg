@@ -476,6 +476,55 @@ def test_relative_datetime_filters(client):
             )
 
 
+def test_calendar_week_filters(client):
+    """Match Sunday-based date and datetime weeks, including multiweek offsets."""
+    now = datetime.now(timezone.utc)
+    sunday = now.date() - timedelta(days=(now.weekday() + 1) % 7)
+    with sqlite3.connect(client._fake_sg_test_database) as database:
+        rows = database.execute(
+            "SELECT id, sg_fake_sg_date, sg_fake_sg_date_time FROM Asset ORDER BY id LIMIT 5"
+        ).fetchall()
+        dates = [sunday + timedelta(days=offset) for offset in (-14, -1, 0, 7, 20)]
+        database.executemany(
+            "UPDATE Asset SET sg_fake_sg_date = ?, sg_fake_sg_date_time = ? WHERE id = ?",
+            [
+                (day.isoformat(), f"{day.isoformat()}T23:59:59Z", row[0])
+                for row, day in zip(rows, dates)
+            ],
+        )
+    try:
+        for field in ("sg_fake_sg_date", "sg_fake_sg_date_time"):
+            for offset, indexes in (
+                (-2, (0, 1)), (-1, (1,)), (0, (2,)), (1, (3,)), (2, (3, 4))
+            ):
+                filters = [
+                    ["id", "in", [row[0] for row in rows]],
+                    [field, "in_calendar_week", offset],
+                ]
+                result = client.find("Asset", filters)
+                assert {item["id"] for item in result} == {rows[index][0] for index in indexes}
+                assert client.find_one("Asset", filters)["id"] in {item["id"] for item in result}
+    finally:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.executemany(
+                "UPDATE Asset SET sg_fake_sg_date = ?, sg_fake_sg_date_time = ? WHERE id = ?",
+                [(date, timestamp, entity_id) for entity_id, date, timestamp in rows],
+            )
+
+
+def test_calendar_week_reference_queries(client, snapshot):
+    """Replay captured calendar-week queries while their captured week is current."""
+    captured = datetime.fromisoformat(snapshot["captured_at"]).astimezone(timezone.utc).date()
+    today = datetime.now(timezone.utc).date()
+    captured_week = captured - timedelta(days=(captured.weekday() + 1) % 7)
+    current_week = today - timedelta(days=(today.weekday() + 1) % 7)
+    if captured_week != current_week:
+        pytest.skip("Calendar-week results depend on the capture week")
+    for query in snapshot["queries"]:
+        if query["field_type"] in {"date", "date_time"} and query["operator"] == "in_calendar_week":
+            assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
+
+
 def test_entity_reference_queries(client, snapshot):
     """Match captured polymorphic links, names, nulls, and membership filters."""
     for query in snapshot["queries"]:
