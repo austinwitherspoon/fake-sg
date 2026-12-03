@@ -1233,6 +1233,14 @@ def capture_relationship_mutations(
             "update", entity_type="Project", entity_id=tracking_project["id"],
             data={"tracking_settings": []},
         )
+        saved = create("SavedFilter", {"code": "synthetic mutation filter", "entity_type": "Asset"})
+        saved_filters = [
+            client.update("SavedFilter", saved["id"], {"filters": value})["filters"]
+            for value in ({"nested": [1, None]}, [], [1, 2], None)
+        ]
+        saved_filter_error = fault_message(
+            "update", entity_type="SavedFilter", entity_id=saved["id"], data={"filters": "invalid"},
+        )
         version = create("Version", {"project": project, "code": "relationship mutation version", "entity": entity_link(parent)})
         note = create("Note", {"project": project, "subject": "relationship mutation note", "note_links": [entity_link(parent)]})
         client.delete("Asset", parent["id"])
@@ -1257,6 +1265,8 @@ def capture_relationship_mutations(
             "invalid_action_type": invalid_action_type,
             "tracking_settings": tracking_settings,
             "tracking_error": tracking_error,
+            "saved_filters": saved_filters,
+            "saved_filter_error": saved_filter_error,
         }
         check_public_data(observations, private_values)
         return observations

@@ -760,7 +760,7 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a str> {
     }
     let field = field(entity, name)?;
     match &field.data_type {
-        FieldType::Serializable(_) if name == "tracking_settings" => field
+        FieldType::Serializable(_) if matches!(name, "tracking_settings" | "filters") => field
             .storage
             .scalar_column()
             .ok_or_else(|| fault(format!("Field {name:?} has no stored value"))),
@@ -2674,11 +2674,11 @@ fn decode_scalar_value(
             Ok(parsed)
         }
         (Some(FieldType::Serializable(_)), SqlValue::Text(value))
-            if field_name == "tracking_settings" =>
+            if matches!(field_name, "tracking_settings" | "filters") =>
         {
             let parsed: Value = serde_json::from_str(&value)
                 .map_err(|_| fault(format!("Invalid stored value for {field_name:?}")))?;
-            if !parsed.is_object() {
+            if !parsed.is_object() && !(field_name == "filters" && parsed.is_array()) {
                 return Err(fault(format!("Invalid stored value for {field_name:?}")));
             }
             Ok(parsed)

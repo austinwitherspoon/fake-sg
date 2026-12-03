@@ -75,6 +75,7 @@ def client(snapshot, tmp_path_factory):
             CREATE TABLE Department (id INTEGER PRIMARY KEY, color TEXT);
             CREATE TABLE Step (id INTEGER PRIMARY KEY, color TEXT);
             CREATE TABLE ActionMenuItem (id INTEGER PRIMARY KEY, title TEXT, entity_type TEXT);
+            CREATE TABLE SavedFilter (id INTEGER PRIMARY KEY, code TEXT, entity_type TEXT, filters TEXT);
             INSERT INTO Department VALUES (1, NULL);
             INSERT INTO Step VALUES (1, NULL);
             CREATE TABLE Task (
@@ -112,6 +113,7 @@ def client(snapshot, tmp_path_factory):
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Project', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Department', '{}'), ('Step', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('ActionMenuItem', '{}');
+            INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('SavedFilter', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Note', '{}'), ('NoteLink', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema)
@@ -262,7 +264,9 @@ def client(snapshot, tmp_path_factory):
             "('ActionMenuItem', 'title', 'text', 'title'), "
             "('ActionMenuItem', 'entity_type', 'entity_type', 'entity_type'), "
             "('Project', 'name', 'text', 'name'), "
-            "('Project', 'tracking_settings', 'serializable', 'tracking_settings')"
+            "('Project', 'tracking_settings', 'serializable', 'tracking_settings'), "
+            "('SavedFilter', 'code', 'text', 'code'), ('SavedFilter', 'entity_type', 'text', 'entity_type'), "
+            "('SavedFilter', 'filters', 'serializable', 'filters')"
         )
         database.execute("ALTER TABLE Asset ADD COLUMN cached_display_name TEXT")
         database.execute("UPDATE Asset SET cached_display_name = code")
@@ -1281,6 +1285,20 @@ def test_project_tracking_settings_mutations(client, snapshot):
         assert client.update("Project", project_id, {"tracking_settings": None})["tracking_settings"] is None
     finally:
         client.update("Project", project_id, {"tracking_settings": None})
+
+
+def test_saved_filter_mutations(client):
+    """Round-trip object and array filters without accepting scalar values."""
+    saved = client.create("SavedFilter", {"code": "synthetic filter", "entity_type": "Asset"})
+    try:
+        for value in ({"nested": [1, None]}, [], [1, {"value": True}]):
+            assert client.update("SavedFilter", saved["id"], {"filters": value})["filters"] == value
+            assert client.find_one("SavedFilter", [["id", "is", saved["id"]]], ["filters"])["filters"] == value
+        with pytest.raises(Fault, match="expected \\[Hash"):
+            client.update("SavedFilter", saved["id"], {"filters": "invalid"})
+        assert client.update("SavedFilter", saved["id"], {"filters": None})["filters"] is None
+    finally:
+        client.delete("SavedFilter", saved["id"])
 
 
 def test_delete_and_revive(client, snapshot):

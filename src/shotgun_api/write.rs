@@ -495,10 +495,12 @@ fn update(
             let sql_value = if matches!(field.data_type, FieldType::EntityType(_)) {
                 entity_type_value(schema, name, field_name, value)?
             } else if matches!(field.data_type, FieldType::Serializable(_))
-                && name == "Project"
-                && field_name == "tracking_settings"
+                && matches!(
+                    (name, field_name),
+                    ("Project", "tracking_settings") | ("SavedFilter", "filters")
+                )
             {
-                tracking_settings_value(value)?
+                serializable_value(name, field_name, value)?
             } else if matches!(field.data_type, FieldType::Color(_))
                 && matches!(
                     (name, field_name),
@@ -552,16 +554,17 @@ fn update(
     project(schema, transaction, name, id, return_fields, retired)
 }
 
-/// Store Project tracking settings as a JSON object using the observed API rules.
-fn tracking_settings_value(value: &Value) -> Result<SqlValue, ReadError> {
+/// Store supported serializable fields as JSON using their observed API rules.
+fn serializable_value(entity: &str, field: &str, value: &Value) -> Result<SqlValue, ReadError> {
     match value {
         Value::Null => Ok(SqlValue::Null),
         Value::Object(_) => Ok(SqlValue::Text(value.to_string())),
+        Value::Array(_) if entity == "SavedFilter" => Ok(SqlValue::Text(value.to_string())),
         Value::Array(_) => Err(fault(
             "API update() CRUD ERROR #5: Update failed for [Project.tracking_settings]: no implicit conversion of String into Integer",
         )),
         _ => Err(fault(format!(
-            "API update() Project.tracking_settings expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n Array,\n NilClass] data type(s) but got {}:\n{}",
+            "API update() {entity}.{field} expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n Array,\n NilClass] data type(s) but got {}:\n{}",
             ruby_class(value),
             super::read::ruby_value(value)
         ))),
