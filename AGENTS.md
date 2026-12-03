@@ -12,7 +12,7 @@ The web server lets backend containers and frontend tests share test data.
 Currently, the Axum server, Python startup API, and site cloning are implemented.
 `GET /` returns `Server running`; most Shotgun HTTP routes are stubs returning 501.
 The JSON-RPC info and read methods provide an initial subset of find/find_one:
-checkbox, number, float, currency, duration, and text filters and values, single-entity equality filters,
+checkbox, number, float, currency, duration, percent, and text filters and values, single-entity equality filters,
 ID values, ordering, pagination, and retired records. Text case-insensitivity is
 currently ASCII-only. Unsupported reads return faults.
 Authentication and server-side data updates are not implemented. Do not describe

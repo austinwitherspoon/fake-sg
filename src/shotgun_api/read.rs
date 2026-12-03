@@ -34,6 +34,7 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> 
             | FieldType::Float(_)
             | FieldType::Currency(_)
             | FieldType::Duration(_)
+            | FieldType::Percent(_)
     ) {
         return Err(fault(format!("Reading field {name:?} is not implemented")));
     }
@@ -87,6 +88,7 @@ fn filter(
                 | FieldType::Float(_)
                 | FieldType::Currency(_)
                 | FieldType::Duration(_)
+                | FieldType::Percent(_)
         )
     {
         return number_filter(entity_name, entity, name, relation, values, parameters);
@@ -290,7 +292,7 @@ fn number_filter(
                         .ok_or_else(|| fault("Float filter requires finite numbers"))?,
                 )
             }
-            Value::Number(value) if matches!(data_type, "number" | "duration") => {
+            Value::Number(value) if matches!(data_type, "number" | "duration" | "percent") => {
                 SqlValue::Integer(
                     value
                         .as_i64()
@@ -450,6 +452,19 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
                     ) && value.is_finite() =>
                 {
                     json!(value)
+                }
+                SqlValue::Real(value)
+                    if matches!(field(entity, field_name)?.data_type, FieldType::Percent(_))
+                        && value.is_finite() =>
+                {
+                    if value.fract() == 0.0
+                        && value >= i64::MIN as f64
+                        && value < -(i64::MIN as f64)
+                    {
+                        json!(value as i64)
+                    } else {
+                        json!(value)
+                    }
                 }
                 SqlValue::Integer(0)
                     if matches!(field(entity, field_name)?.data_type, FieldType::Checkbox(_)) =>
