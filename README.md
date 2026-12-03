@@ -43,7 +43,8 @@ unchanged Connection rows, including symmetric links. Unambiguous single-entity
 reverse links can also be updated. Newly allocated record and Connection IDs are not reused after
 the server removes a Connection row. `delete` and `revive` retire and restore records without removing their data;
 retired Connection endpoints hide their relationships until revival, but other
-retirement side effects have not yet been implemented.
+retirement side effects have not yet been implemented. Single-entity references
+to retired records read and filter as null until those records are revived.
 `batch` executes supported create, update, and delete operations atomically.
 Direct Connection records can be retired and replaced, and reviving a retired
 duplicate returns a fault. Exact fault wording is not yet implemented for all

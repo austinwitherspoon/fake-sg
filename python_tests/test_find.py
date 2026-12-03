@@ -905,6 +905,13 @@ def test_single_entity_reverse_updates_and_polymorphic_owners(client, snapshot):
         assert client.find_one("Asset", [["id", "is", child["id"]]], ["sg_fake_sg_entity"])["sg_fake_sg_entity"] is None
         client.update("Asset", parent["id"], {"sg_assets": [child]})
         assert client.delete("Asset", parent["id"])
+        child_filters = [["id", "is", child["id"]]]
+        child_row = client.find_one("Asset", child_filters,
+                                    ["sg_fake_sg_entity", "sg_fake_sg_entity.Asset.code"])
+        assert child_row["sg_fake_sg_entity"] is None
+        assert child_row["sg_fake_sg_entity.Asset.code"] is None
+        assert client.find_one("Asset", child_filters + [["sg_fake_sg_entity", "is", None]])
+        assert client.find_one("Asset", child_filters + [["sg_fake_sg_entity", "is", parent]]) is None
         links = client.find_one("Asset", [["id", "is", parent["id"]]], ["sg_assets"],
                                 retired_only=True)["sg_assets"]
         assert [link["id"] for link in links] == [child["id"]]

@@ -856,7 +856,8 @@ fn filter(
                         has_retired_table,
                     );
                 }
-                let (target, leaf, column) = dotted_scalar(schema, entity, name, "t")?;
+                let (target, leaf, column) =
+                    dotted_scalar(schema, entity, name, "t", has_retired_table)?;
                 return scalar_filter(
                     entity_name,
                     target,
@@ -960,7 +961,9 @@ fn filter(
                 FieldType::DateTime(_) => {
                     date_filter(entity, name, true, relation, values, clock, None)
                 }
-                FieldType::Entity(_) => entity_filter(schema, target_field, relation, values),
+                FieldType::Entity(_) => {
+                    entity_filter(schema, target_field, relation, values, has_retired_table)
+                }
                 FieldType::MultiEntity(_) => multi_filter(
                     schema,
                     entity_name,
@@ -1037,6 +1040,7 @@ fn dotted_scalar<'a>(
     entity: &'a Entity,
     path: &'a str,
     alias: &str,
+    has_retired_table: bool,
 ) -> ReadResult<(&'a Entity, &'a str, SqlExpr)> {
     /// Resolve the remaining hops while using a distinct SQL alias for each target.
     fn resolve<'a>(
@@ -1045,6 +1049,7 @@ fn dotted_scalar<'a>(
         parts: &[&'a str],
         alias: &str,
         depth: usize,
+        has_retired_table: bool,
     ) -> ReadResult<(&'a Entity, &'a str, SqlExpr)> {
         if parts.len() == 1 {
             let column = scalar_column(entity, parts[0])?;
@@ -1078,8 +1083,14 @@ fn dotted_scalar<'a>(
             .get(target_name)
             .ok_or_else(|| fault(format!("Unknown dotted entity type {target_name:?}")))?;
         let child_alias = format!("d{depth}");
-        let (leaf_entity, leaf_name, inner) =
-            resolve(schema, target, &parts[2..], &child_alias, depth + 1)?;
+        let (leaf_entity, leaf_name, inner) = resolve(
+            schema,
+            target,
+            &parts[2..],
+            &child_alias,
+            depth + 1,
+            has_retired_table,
+        )?;
         let mut expr = SqlExpr::raw("(SELECT ");
         expr.push_expr(inner);
         expr.push_sql(&format!(
@@ -1089,13 +1100,20 @@ fn dotted_scalar<'a>(
         ));
         expr.push_param(SqlValue::Text(target_name.to_owned()));
         expr.push_sql(&format!(
-            " AND {child_alias}.id = {alias}.{})",
+            " AND {child_alias}.id = {alias}.{}",
             schema::quote(id_column)
         ));
+        if has_retired_table {
+            expr.push_sql(&format!(
+                " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = {alias}.{} AND r.entity_id = {alias}.{})",
+                schema::quote(kind_column), schema::quote(id_column)
+            ));
+        }
+        expr.push_sql(")");
         Ok((leaf_entity, leaf_name, expr))
     }
     let parts: Vec<_> = path.split('.').collect();
-    resolve(schema, entity, &parts, alias, 0)
+    resolve(schema, entity, &parts, alias, 0, has_retired_table)
 }
 
 /// Match a dotted path through a routed multi-entity field using any-match semantics.
@@ -1135,7 +1153,8 @@ fn multi_dotted_filter(
         .get(target_name)
         .ok_or_else(|| fault(format!("Unknown dotted entity type {target_name:?}")))?;
     let rest = parts[2..].join(".");
-    let (leaf_entity, leaf_name, column) = dotted_scalar(schema, target, &rest, "m")?;
+    let (leaf_entity, leaf_name, column) =
+        dotted_scalar(schema, target, &rest, "m", has_retired_table)?;
     let route = multi_route(schema, owner, field_name, link)?;
     let (positive, negate) = match relation {
         ParsedRelation::Known(Relation::IsNot) if values == [Value::Null] => {
@@ -1785,10 +1804,22 @@ fn entity_filter(
     link: &Field,
     relation: ParsedRelation<'_>,
     values: &[Value],
+    has_retired_table: bool,
 ) -> ReadResult<SqlExpr> {
     let (kind, id) = entity_columns(link)?;
     let kind = format!("t.{}", schema::quote(kind));
     let id = format!("t.{}", schema::quote(id));
+    let (kind, id) = if has_retired_table {
+        let visible = format!(
+            "NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = {kind} AND r.entity_id = {id})"
+        );
+        (
+            format!("(CASE WHEN {visible} THEN {kind} END)"),
+            format!("(CASE WHEN {visible} THEN {id} END)"),
+        )
+    } else {
+        (kind, id)
+    };
     let Some(entity_relation) = EntityRelation::from_parsed(relation) else {
         return Err(fault(format!(
             "Entity filter {:?} is not implemented",
@@ -2671,12 +2702,18 @@ pub(super) fn read_in_transaction(
         .get(name)
         .filter(|entity| entity.official_schema.is_some())
         .ok_or_else(|| fault(format!("Unknown entity type {name:?}")))?;
+    let has_retired_table: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
+        [],
+        |row| row.get(0),
+    )?;
 
     let mut select_columns = vec![SqlExpr::raw("t.id")];
     let mut fields = Vec::with_capacity(request.return_fields.len());
     for &field_name in &request.return_fields {
         if field_name.contains('.') {
-            let (target, leaf, expression) = dotted_scalar(schema, entity, field_name, "t")?;
+            let (target, leaf, expression) =
+                dotted_scalar(schema, entity, field_name, "t", has_retired_table)?;
             if leaf != "id" && matches!(field(target, leaf)?.data_type, FieldType::Timecode(_)) {
                 return Err(fault("Dotted timecode values are not implemented"));
             }
@@ -2732,11 +2769,6 @@ pub(super) fn read_in_transaction(
 
     let clock: String = transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
     let table = schema::quote(name);
-    let has_retired_table: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
-        [],
-        |row| row.get(0),
-    )?;
     let expression = filter(
         schema,
         name,
@@ -2890,8 +2922,18 @@ pub(super) fn read_in_transaction(
                         let value = match (kind, id) {
                             (None, None) => Value::Null,
                             (Some(kind), Some(id)) => {
-                                let display = lookup_display_name(schema, transaction, &kind, id)?;
-                                json!({"type": kind, "id": id, "name": display})
+                                let retired = has_retired_table && transaction.query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2)",
+                                    (&kind, id),
+                                    |row| row.get::<_, bool>(0),
+                                )?;
+                                if retired {
+                                    Value::Null
+                                } else {
+                                    let display =
+                                        lookup_display_name(schema, transaction, &kind, id)?;
+                                    json!({"type": kind, "id": id, "name": display})
+                                }
                             }
                             _ => {
                                 return Err(fault(format!(
