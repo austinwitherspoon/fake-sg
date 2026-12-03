@@ -720,5 +720,148 @@ fn retire(
             (name, id),
         )?
     };
+    if changed != 0 {
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS _fake_sg_automatic_retirements (
+                entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
+                cause_type TEXT NOT NULL, cause_id INTEGER NOT NULL,
+                PRIMARY KEY (entity_type, entity_id)
+            )",
+        )?;
+        if method == "revive" {
+            transaction.execute(
+                "DELETE FROM _fake_sg_automatic_retirements WHERE entity_type = ?1 AND entity_id = ?2",
+                (name, id),
+            )?;
+        }
+        if matches!(name, "Asset" | "Shot") {
+            retire_dependents(schema, transaction, name, id, method == "delete")?;
+        }
+    }
     Ok(json!(changed != 0))
+}
+
+/// Reconcile observed Asset and Shot retirement effects without reviving manually retired rows.
+fn retire_dependents(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    parent: &str,
+    parent_id: i64,
+    deleting: bool,
+) -> Result<(), ReadError> {
+    for kind in ["Task", "Version"] {
+        let Some(entity) = schema.entities.get(kind) else {
+            continue;
+        };
+        let Some((type_column, id_column)) = entity
+            .fields
+            .get("entity")
+            .and_then(|field| field.storage.entity_columns())
+        else {
+            continue;
+        };
+        let mut statement = transaction.prepare(&format!(
+            "SELECT id FROM {} WHERE {} = ?1 AND {} = ?2",
+            schema::quote(kind),
+            schema::quote(type_column),
+            schema::quote(id_column),
+        ))?;
+        let ids = statement
+            .query_map((parent, parent_id), |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        for id in ids {
+            if deleting {
+                mark_automatic_retirement(transaction, kind, id, parent, parent_id)?;
+            } else {
+                restore_automatic_retirement(transaction, kind, id, Some((parent, parent_id)))?;
+            }
+        }
+    }
+    let Some(note) = schema.entities.get("Note") else {
+        return Ok(());
+    };
+    let Some(field) = note.fields.get("note_links") else {
+        return Ok(());
+    };
+    let FieldType::MultiEntity(metadata) = &field.data_type else {
+        return Err(fault("Note.note_links is not a multi-entity field"));
+    };
+    if metadata.inferred_connection()?.is_none() {
+        return Ok(());
+    }
+    let route = super::read::multi_route(schema, "Note", "note_links", field)?;
+    let source = super::read::route_source(&route);
+    let source_type = schema::quote(route.source_type);
+    let source_id = schema::quote(route.source_id);
+    let target_type = schema::quote(route.target_type);
+    let target_id = schema::quote(route.target_id);
+    let mut statement = transaction.prepare(&format!(
+        "SELECT DISTINCT c.{source_id} FROM {source} c WHERE c.{source_type} = 'Note' AND c.{target_type} = ?1 AND c.{target_id} = ?2"
+    ))?;
+    let notes = statement
+        .query_map((parent, parent_id), |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    for id in notes {
+        let active_link: bool = transaction.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {source} c WHERE c.{source_type} = 'Note' AND c.{source_id} = ?1
+                 AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE
+                   (r.entity_type = c.{target_type} AND r.entity_id = c.{target_id})
+                   OR (r.entity_type = ?2 AND r.entity_id = c.id)))"
+            ),
+            (id, route.join),
+            |row| row.get(0),
+        )?;
+        if deleting && !active_link {
+            mark_automatic_retirement(transaction, "Note", id, parent, parent_id)?;
+        } else if !deleting && active_link {
+            restore_automatic_retirement(transaction, "Note", id, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Record an automatic retirement only when the dependent was previously active.
+fn mark_automatic_retirement(
+    transaction: &Transaction<'_>,
+    kind: &str,
+    id: i64,
+    parent: &str,
+    parent_id: i64,
+) -> Result<(), ReadError> {
+    let inserted = transaction.execute(
+        "INSERT OR IGNORE INTO _fake_sg_retired_entities VALUES (?1, ?2)",
+        (kind, id),
+    )?;
+    if inserted != 0 {
+        transaction.execute(
+            "INSERT INTO _fake_sg_automatic_retirements VALUES (?1, ?2, ?3, ?4)",
+            (kind, id, parent, parent_id),
+        )?;
+    }
+    Ok(())
+}
+
+/// Restore a dependent only if it was automatically retired by the relevant cause.
+fn restore_automatic_retirement(
+    transaction: &Transaction<'_>,
+    kind: &str,
+    id: i64,
+    cause: Option<(&str, i64)>,
+) -> Result<(), ReadError> {
+    let (parent, parent_id) = cause.map_or((None, None), |(kind, id)| (Some(kind), Some(id)));
+    let marker = transaction.execute(
+        "DELETE FROM _fake_sg_automatic_retirements WHERE entity_type = ?1 AND entity_id = ?2
+         AND (?3 IS NULL OR (cause_type = ?3 AND cause_id = ?4))",
+        (kind, id, parent, parent_id),
+    )?;
+    if marker != 0 {
+        transaction.execute(
+            "DELETE FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2",
+            (kind, id),
+        )?;
+    }
+    Ok(())
 }

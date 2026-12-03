@@ -76,6 +76,10 @@ def client(snapshot, tmp_path_factory):
                 id INTEGER PRIMARY KEY, content TEXT, entity__type TEXT, entity__id INTEGER,
                 project__type TEXT, project__id INTEGER
             );
+            CREATE TABLE Version (
+                id INTEGER PRIMARY KEY, code TEXT, entity__type TEXT, entity__id INTEGER,
+                project__type TEXT, project__id INTEGER
+            );
             CREATE TABLE Note (
                 id INTEGER PRIMARY KEY, subject TEXT, project__type TEXT, project__id INTEGER
             );
@@ -97,7 +101,7 @@ def client(snapshot, tmp_path_factory):
             );
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Asset', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
-                VALUES ('Shot', '{}'), ('Task', '{}');
+                VALUES ('Shot', '{}'), ('Task', '{}'), ('Version', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('AssetShotConnection', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('AssetSiblingConnection', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Project', '{}');
@@ -142,7 +146,10 @@ def client(snapshot, tmp_path_factory):
                        ('Task', 'id', 'number', 'id', NULL, NULL),
                        ('Task', 'content', 'text', 'content', NULL, NULL),
                        ('Task', 'entity', 'entity', NULL, 'entity__type', 'entity__id'),
-                       ('Task', 'project', 'entity', NULL, 'project__type', 'project__id');
+                       ('Task', 'project', 'entity', NULL, 'project__type', 'project__id'),
+                       ('Version', 'code', 'text', 'code', NULL, NULL),
+                       ('Version', 'entity', 'entity', NULL, 'entity__type', 'entity__id'),
+                       ('Version', 'project', 'entity', NULL, 'project__type', 'project__id');
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, official_schema, inferred_schema)
                 VALUES ('Asset', 'shots', 'multi_entity', '{"properties":{"valid_types":{"value":["Shot"]}}}',
@@ -922,6 +929,43 @@ def test_single_entity_reverse_updates_and_polymorphic_owners(client, snapshot):
         client.delete("Asset", parent["id"])
         client.delete("Asset", child["id"])
         client.delete("Shot", shot["id"])
+
+
+def test_asset_retirement_restores_only_automatically_retired_dependents(client, snapshot):
+    """Cascade to dependent tasks, versions, and notes without reviving manual retirements."""
+    project = snapshot["seed"]["project"]
+    first = client.create("Asset", {"project": project, "code": "cascade first"})
+    second = client.create("Asset", {"project": project, "code": "cascade second"})
+    task = client.create("Task", {"project": project, "content": "cascade task", "entity": first})
+    moved = client.create("Task", {"project": project, "content": "moved task", "entity": first})
+    manual = client.create("Task", {"project": project, "content": "manual task", "entity": first})
+    version = client.create("Version", {"project": project, "code": "cascade version", "entity": first})
+    note = client.create("Note", {"project": project, "subject": "cascade note", "note_links": [first]})
+    shared = client.create("Note", {"project": project, "subject": "shared note", "note_links": [first, second]})
+    try:
+        assert client.delete("Task", manual["id"])
+        assert client.delete("Asset", first["id"])
+        for kind, row in [("Task", task), ("Version", version), ("Note", note)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]]) is None
+            assert client.find_one(kind, [["id", "is", row["id"]]], retired_only=True)
+        client.update("Task", moved["id"], {"entity": second})
+        assert client.find_one("Note", [["id", "is", shared["id"]]])
+        assert client.revive("Asset", first["id"])
+        for kind, row in [("Task", task), ("Version", version), ("Note", note)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]])
+        assert client.find_one("Task", [["id", "is", manual["id"]]], retired_only=True)
+        assert client.find_one("Task", [["id", "is", moved["id"]]], retired_only=True)
+        assert client.delete("Asset", first["id"])
+        assert client.delete("Asset", second["id"])
+        assert client.find_one("Note", [["id", "is", shared["id"]]], retired_only=True)
+        assert client.revive("Asset", first["id"])
+        assert client.find_one("Note", [["id", "is", shared["id"]]])
+    finally:
+        client.revive("Asset", first["id"])
+        client.revive("Asset", second["id"])
+        for kind, row in [("Note", note), ("Note", shared), ("Task", task), ("Task", moved),
+                          ("Task", manual), ("Version", version), ("Asset", first), ("Asset", second)]:
+            client.delete(kind, row["id"])
 
 
 def test_batch_atomicity(client, snapshot):
