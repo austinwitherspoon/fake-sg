@@ -48,6 +48,7 @@ def client(snapshot, tmp_path_factory):
                 sg_fake_sg_currency REAL,
                 sg_fake_sg_duration INTEGER,
                 sg_fake_sg_percent REAL,
+                sg_fake_sg_timecode TEXT,
                 project__type TEXT, project__id INTEGER
             );
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Asset', '{}');
@@ -62,6 +63,7 @@ def client(snapshot, tmp_path_factory):
                        ('Asset', 'sg_fake_sg_currency', 'currency', 'sg_fake_sg_currency', NULL, NULL),
                        ('Asset', 'sg_fake_sg_duration', 'duration', 'sg_fake_sg_duration', NULL, NULL),
                        ('Asset', 'sg_fake_sg_percent', 'percent', 'sg_fake_sg_percent', NULL, NULL),
+                       ('Asset', 'sg_fake_sg_timecode', 'timecode', 'sg_fake_sg_timecode', NULL, NULL),
                        ('Asset', 'project', 'entity', NULL, 'project__type', 'project__id');
         """)
         for operation in snapshot["seed"]["operations"]:
@@ -70,7 +72,7 @@ def client(snapshot, tmp_path_factory):
             data = operation["data"]
             project = data["project"]
             database.execute(
-                "INSERT INTO Asset VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO Asset VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (operation["id"], data["code"], data.get("sg_fake_sg_checkbox"),
                  data.get("sg_fake_sg_number"),
                  data.get("sg_fake_sg_text") or None,
@@ -78,6 +80,7 @@ def client(snapshot, tmp_path_factory):
                  data.get("sg_fake_sg_currency"),
                  data.get("sg_fake_sg_duration"),
                  data.get("sg_fake_sg_percent"),
+                 data.get("sg_fake_sg_timecode"),
                  project["type"], project["id"]),
             )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
@@ -87,6 +90,7 @@ def client(snapshot, tmp_path_factory):
         f"http://127.0.0.1:{port}", login="test", password="test",
         convert_datetimes_to_utc=False,
     )
+    shotgun._fake_sg_test_database = path
     yield shotgun
     shotgun.close()
 
@@ -160,6 +164,37 @@ def test_percent_reference_queries(client, snapshot):
         assert actual == query["result"], query["query_id"]
         rows = actual if isinstance(actual, list) else [actual] if actual else []
         assert all(type(row["sg_fake_sg_percent"]) in (int, type(None)) for row in rows)
+
+
+def test_timecode_reference_queries(client, snapshot):
+    """Match captured integer timecodes rather than comparing their stored text lexically."""
+    for query in snapshot["queries"]:
+        if query["field_type"] == "timecode":
+            assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
+
+
+def test_timecode_numeric_sort_and_invalid_storage(client, snapshot):
+    """Sort integer timecodes numerically and reject unsupported stored representations."""
+    project = snapshot["seed"]["project"]
+    alpha = snapshot["seed"]["entities"]["asset_alpha"]["id"]
+    beta = snapshot["seed"]["entities"]["asset_beta"]["id"]
+    try:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute("UPDATE Asset SET sg_fake_sg_timecode = '2' WHERE id = ?", (alpha,))
+            database.execute("UPDATE Asset SET sg_fake_sg_timecode = '10' WHERE id = ?", (beta,))
+        rows = client.find(
+            "Asset", [["id", "in", [alpha, beta]]], ["sg_fake_sg_timecode"],
+            order=[{"field_name": "sg_fake_sg_timecode", "direction": "asc"}],
+        )
+        assert [row["sg_fake_sg_timecode"] for row in rows] == [2, 10]
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute("UPDATE Asset SET sg_fake_sg_timecode = '01:00:00:00' WHERE id = ?", (alpha,))
+        with pytest.raises(Fault, match="Non-integer timecode"):
+            client.find("Asset", [["project", "is", project]], ["sg_fake_sg_timecode"])
+    finally:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute("UPDATE Asset SET sg_fake_sg_timecode = '-10' WHERE id = ?", (alpha,))
+            database.execute("UPDATE Asset SET sg_fake_sg_timecode = '0' WHERE id = ?", (beta,))
 
 
 def test_read_options_and_faults(client, snapshot):

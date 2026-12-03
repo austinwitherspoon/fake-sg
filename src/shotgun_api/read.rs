@@ -1,6 +1,6 @@
 //! Read supported Shotgun fields from a cloned SQLite database.
 
-use std::{io, path::Path};
+use std::{collections::BTreeSet, io, path::Path};
 
 use rusqlite::{Connection, OpenFlags, params_from_iter, types::Value as SqlValue};
 use serde_json::{Map, Value, json};
@@ -35,6 +35,7 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> 
             | FieldType::Currency(_)
             | FieldType::Duration(_)
             | FieldType::Percent(_)
+            | FieldType::Timecode(_)
     ) {
         return Err(fault(format!("Reading field {name:?} is not implemented")));
     }
@@ -89,6 +90,7 @@ fn filter(
                 | FieldType::Currency(_)
                 | FieldType::Duration(_)
                 | FieldType::Percent(_)
+                | FieldType::Timecode(_)
         )
     {
         return number_filter(entity_name, entity, name, relation, values, parameters);
@@ -250,7 +252,12 @@ fn number_filter(
             "API read() {entity_name}.{name}'s '{data_type}' data type doesn't support 'not_between' 'relation':\n{{\"path\" => {name:?},\n \"relation\" => \"not_between\",\n \"values\" => [{values}]}}\nValid relations:\n[\"is\", \"is_not\", \"greater_than\", \"less_than\", \"between\", \"in\", \"not_in\"]"
         )));
     }
-    let column = schema::quote(scalar_column(entity, name)?);
+    let raw_column = schema::quote(scalar_column(entity, name)?);
+    let column = if data_type == "timecode" {
+        format!("CAST({raw_column} AS INTEGER)")
+    } else {
+        raw_column
+    };
     let expression = match relation {
         "is" | "is_not" if values.len() == 1 => {
             format!(
@@ -292,7 +299,9 @@ fn number_filter(
                         .ok_or_else(|| fault("Float filter requires finite numbers"))?,
                 )
             }
-            Value::Number(value) if matches!(data_type, "number" | "duration" | "percent") => {
+            Value::Number(value)
+                if matches!(data_type, "number" | "duration" | "percent" | "timecode") =>
+            {
                 SqlValue::Integer(
                     value
                         .as_i64()
@@ -303,6 +312,60 @@ fn number_filter(
         });
     }
     Ok(expression)
+}
+
+/// Reject non-integer stored timecodes instead of silently casting them to zero.
+fn validate_timecodes(
+    database: &Connection,
+    entity: &Entity,
+    table: &str,
+    params: &Value,
+) -> schema::Result<()> {
+    let mut names = BTreeSet::new();
+    if let Some(fields) = params.get("return_fields").and_then(Value::as_array) {
+        names.extend(fields.iter().filter_map(Value::as_str));
+    }
+    if let Some(sorts) = params.get("sorts").and_then(Value::as_array) {
+        names.extend(
+            sorts
+                .iter()
+                .filter_map(|sort| sort.get("field_name").and_then(Value::as_str)),
+        );
+    }
+    let mut pending = vec![
+        params
+            .get("filters")
+            .ok_or_else(|| fault("Missing filters"))?,
+    ];
+    while let Some(condition) = pending.pop() {
+        if let Some(path) = condition.get("path").and_then(Value::as_str) {
+            names.insert(path);
+        }
+        if let Some(children) = condition.get("conditions").and_then(Value::as_array) {
+            pending.extend(children);
+        }
+    }
+    for name in names {
+        if name == "id" {
+            continue;
+        }
+        let field = field(entity, name)?;
+        if !matches!(field.data_type, FieldType::Timecode(_)) {
+            continue;
+        }
+        let column = schema::quote(scalar_column(entity, name)?);
+        let invalid: bool = database.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} IS NOT NULL AND CAST(CAST({column} AS INTEGER) AS TEXT) != {column})"),
+            [],
+            |row| row.get(0),
+        )?;
+        if invalid {
+            return Err(fault(format!(
+                "Non-integer timecode values in {name:?} are not implemented"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Read a page of records, returning paging information expected by shotgun_api3.
@@ -345,6 +408,8 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
         &mut parameters,
     )?;
     let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let table = schema::quote(name);
+    validate_timecodes(&database, entity, &table, params)?;
     let has_retired_table: bool = database.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
         [],
@@ -366,7 +431,6 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
     } else {
         "1".into()
     };
-    let table = schema::quote(name);
     let predicate = format!("({expression}) AND ({retirement})");
     let count: i64 = database.query_row(
         &format!("SELECT count(*) FROM {table} t WHERE {predicate}"),
@@ -385,10 +449,15 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
                 Some("desc") => "DESC",
                 _ => return Err(fault("Invalid sort direction")),
             };
-            order.push(format!(
-                "{} {direction}",
-                schema::quote(scalar_column(entity, name)?)
-            ));
+            let column = schema::quote(scalar_column(entity, name)?);
+            let column = if name != "id"
+                && matches!(field(entity, name)?.data_type, FieldType::Timecode(_))
+            {
+                format!("CAST({column} AS INTEGER)")
+            } else {
+                column
+            };
+            order.push(format!("{column} {direction}"));
         }
     }
     if order.is_empty() {
@@ -475,6 +544,11 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
                     if matches!(field(entity, field_name)?.data_type, FieldType::Checkbox(_)) =>
                 {
                     json!(true)
+                }
+                SqlValue::Text(value)
+                    if matches!(field(entity, field_name)?.data_type, FieldType::Timecode(_)) =>
+                {
+                    json!(value.parse::<i64>()?)
                 }
                 SqlValue::Text(value) => json!(value),
                 _ => return Err(fault(format!("Invalid stored value for {field_name:?}"))),
