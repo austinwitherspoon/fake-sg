@@ -16,6 +16,27 @@ fn fault(message: impl Into<String>) -> ReadError {
     ReadError::Fault(message.into())
 }
 
+/// Match the source fault for an entity reference that is not a legal live target.
+fn illegal_link(owner: &str, field_name: &str) -> ReadError {
+    fault(format!(
+        "API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: Value is not legal."
+    ))
+}
+
+/// Return identifier fields for which the source generates an ID-based default.
+fn generated_identifier(entity_type: &str) -> Option<&'static str> {
+    match entity_type {
+        "Asset" | "Shot" | "Version" => Some("code"),
+        "Task" => Some("content"),
+        _ => None,
+    }
+}
+
+/// Identify the common project-scoped entities verified against the source server.
+fn requires_project(entity_type: &str) -> bool {
+    matches!(entity_type, "Asset" | "Shot" | "Version" | "Task" | "Note")
+}
+
 /// Record the current maximum before a connection can be removed or an ID allocated.
 fn initialize_id_sequence(transaction: &Transaction<'_>, name: &str) -> Result<(), ReadError> {
     transaction.execute_batch(
@@ -175,6 +196,29 @@ fn create(
             return_fields.push(field.to_owned());
         }
     }
+    if requires_project(name)
+        && !fields.iter().any(|entry| {
+            entry.get("field_name").and_then(Value::as_str) == Some("project")
+                && entry.get("value").is_some_and(|value| !value.is_null())
+        })
+    {
+        let rendered = super::read::ruby_value(&Value::Array(fields.clone()));
+        let rendered = if rendered.chars().count() > 79 {
+            format!(
+                "[{}]",
+                fields
+                    .iter()
+                    .map(super::read::ruby_value)
+                    .collect::<Vec<_>>()
+                    .join(",\n ")
+            )
+        } else {
+            rendered
+        };
+        return Err(fault(format!(
+            "API create() missing 'project' attribute:\n{rendered}"
+        )));
+    }
     let mut defaults = Vec::new();
     for (field_name, field) in &entity.fields {
         let Some(official) = field.official_schema() else {
@@ -195,7 +239,12 @@ fn create(
             .and_then(|value| value.get("value"))
             .and_then(Value::as_bool)
             == Some(true);
-        if editable && mandatory && default.is_none() && !supplied.contains(field_name.as_str()) {
+        if editable
+            && mandatory
+            && default.is_none()
+            && !supplied.contains(field_name.as_str())
+            && generated_identifier(name) != Some(field_name.as_str())
+        {
             return Err(fault(format!(
                 "Required field {name}.{field_name} is missing"
             )));
@@ -209,6 +258,22 @@ fn create(
     }
     let table = schema::quote(name);
     let id = next_id(transaction, name)?;
+    if let Some(identifier) = generated_identifier(name)
+        && !supplied.contains(identifier)
+        && let Some(field) = entity.fields.get(identifier)
+        && let Some(column) = field.storage.scalar_column()
+        && !defaults.iter().any(|(existing, _)| *existing == column)
+    {
+        let value = SqlValue::Text(format!("New {name} {id}"));
+        defaults.push((column, value.clone()));
+        if let Some(display) = entity
+            .fields
+            .get("cached_display_name")
+            .and_then(|field| field.storage.scalar_column())
+        {
+            defaults.push((display, value));
+        }
+    }
     let mut columns = vec!["id".to_owned()];
     let mut values = vec![SqlValue::Integer(id)];
     for (column, value) in defaults {
@@ -280,6 +345,26 @@ fn update(
         let value = entry
             .get("value")
             .ok_or_else(|| fault("Mutation field value is missing"))?;
+        if !creating && requires_project(name) && field_name == "project" && value.is_null() {
+            return Err(fault(format!(
+                "API update() CRUD ERROR #31: Update failed for [{name}.project]. Project entities must belong to a project."
+            )));
+        }
+        if field_name == "code"
+            && matches!(name, "Asset" | "Shot" | "Version")
+            && (value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty()))
+        {
+            let (method, code) = if creating {
+                ("create", 6)
+            } else {
+                ("update", 5)
+            };
+            return Err(fault(format!(
+                "API {method}() CRUD ERROR #{code}: {} failed for [{name}{}]: Cannot set identifier field to empty. ({name})",
+                if creating { "Create" } else { "Update" },
+                if creating { "" } else { ".code" },
+            )));
+        }
         let field = entity.fields.get(field_name).ok_or_else(|| {
             fault(format!(
                 "API update() {name}.{field_name} doesn't exist:\n{}",
@@ -324,18 +409,18 @@ fn update(
                 let target_id = value
                     .get("id")
                     .and_then(Value::as_i64)
-                    .filter(|id| *id > 0)
                     .ok_or_else(|| fault("Entity reference requires a valid ID"))?;
+                if target_id <= 0 {
+                    return Err(illegal_link(name, field_name));
+                }
                 if metadata
                     .allowed_types()?
                     .is_some_and(|types| !types.contains(&kind))
                 {
-                    return Err(fault(format!(
-                        "Invalid entity type {kind:?} for {name}.{field_name}"
-                    )));
+                    return Err(illegal_link(name, field_name));
                 }
                 if !schema.entities.contains_key(kind) {
-                    return Err(fault(format!("Unknown entity type {kind:?}")));
+                    return Err(illegal_link(name, field_name));
                 }
                 let exists: bool = transaction.query_row(
                     &format!(
@@ -345,8 +430,13 @@ fn update(
                     [target_id],
                     |row| row.get(0),
                 )?;
-                if !exists {
-                    return Err(fault(format!("Linked {kind} {target_id} does not exist")));
+                let retired: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2)",
+                    (kind, target_id),
+                    |row| row.get(0),
+                )?;
+                if !exists || retired {
+                    return Err(illegal_link(name, field_name));
                 }
                 (
                     SqlValue::Text(kind.to_owned()),
@@ -363,6 +453,21 @@ fn update(
                 .storage
                 .scalar_column()
                 .ok_or_else(|| fault(format!("Updating {name}.{field_name} is not implemented")))?;
+            if matches!(field.data_type, FieldType::Checkbox(_)) && !value.is_boolean() {
+                let class = match value {
+                    Value::Null => "NilClass",
+                    Value::Number(number) if number.is_i64() || number.is_u64() => "Integer",
+                    Value::Number(_) => "Float",
+                    Value::String(_) => "String",
+                    Value::Array(_) => "Array",
+                    Value::Object(_) => "Hash",
+                    Value::Bool(_) => unreachable!("boolean values were already accepted"),
+                };
+                return Err(fault(format!(
+                    "API update() {name}.{field_name} expected [FalseClass, TrueClass] data type(s) but got {class}:\n{}",
+                    super::read::ruby_value(value)
+                )));
+            }
             if let (FieldType::List(metadata), Some(text)) = (&field.data_type, value.as_str())
                 && let Some(choices) = metadata.valid_values()?
                 && !choices.contains(&text)
@@ -475,14 +580,15 @@ fn update_multi(
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| fault("Entity reference requires a type"))?;
-        let id = link.get("id").and_then(Value::as_i64).filter(|id| *id > 0)
-            .ok_or_else(|| fault(format!("API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: Value is not legal.")))?;
+        let id = link
+            .get("id")
+            .and_then(Value::as_i64)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| illegal_link(owner, field_name))?;
         if allowed.as_ref().is_some_and(|types| !types.contains(&kind))
             || !schema.entities.contains_key(kind)
         {
-            return Err(fault(format!(
-                "Invalid entity type {kind:?} for {owner}.{field_name}"
-            )));
+            return Err(illegal_link(owner, field_name));
         }
         let exists: bool = transaction.query_row(
             &format!(
@@ -498,9 +604,7 @@ fn update_multi(
             |row| row.get::<_, bool>(0),
         )?;
         if !exists || retired {
-            return Err(fault(format!(
-                "API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: Value is not legal."
-            )));
+            return Err(illegal_link(owner, field_name));
         }
         desired.insert((kind.to_owned(), id));
     }
@@ -509,9 +613,7 @@ fn update_multi(
     if route.reverse_columns.is_none() {
         initialize_id_sequence(transaction, route.join)?;
     } else if desired.iter().any(|(kind, _)| kind != route.join) {
-        return Err(fault(format!(
-            "Invalid entity type for {owner}.{field_name}"
-        )));
+        return Err(illegal_link(owner, field_name));
     }
     let source_type = schema::quote(route.source_type);
     let source_id = schema::quote(route.source_id);

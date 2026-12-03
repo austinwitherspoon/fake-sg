@@ -38,7 +38,9 @@ API-visible records from an existing Shotgun site, and both servers load its
 schema into memory on startup. Other Shotgun API behavior and the compatibility
 features below are not fully implemented yet. Basic
 scalar and single-entity `create`/`update` are supported; unsupported fields
-return faults. Routed multi-entity `set`, `add`, and `remove` updates preserve
+return faults. Asset, Shot, Version, and Task identifiers receive source-style
+defaults when omitted; those types and Note require a project. Routed
+multi-entity `set`, `add`, and `remove` updates preserve
 unchanged Connection rows, including symmetric links. Unambiguous single-entity
 reverse links can also be updated. Newly allocated record and Connection IDs are not reused after
 the server removes a Connection row. `delete` and `revive` retire and restore records without removing their data;

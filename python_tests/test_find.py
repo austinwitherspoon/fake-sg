@@ -174,6 +174,9 @@ def client(snapshot, tmp_path_factory):
                 SET official_schema = '{"editable":{"value":false}}',
                     javascript_schema = '{"create_only":true}'
                 WHERE entity_type = 'AssetShotConnection' AND name IN ('asset', 'shot');
+            UPDATE _fake_sg_display_columns
+                SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot"]}}}'
+                WHERE entity_type = 'Asset' AND name = 'sg_fake_sg_entity';
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
                 VALUES ('Note', 'id', 'number', 'id', NULL, NULL),
@@ -943,6 +946,25 @@ def test_single_entity_reverse_updates_and_polymorphic_owners(client, snapshot):
         client.delete("Shot", shot["id"])
 
 
+def test_single_entity_rejects_retired_or_illegal_targets(client, snapshot):
+    """Reject missing, retired, and incompatible targets without changing the stored link."""
+    project = snapshot["seed"]["project"]
+    parent = client.create("Asset", {"project": project, "code": "illegal target"})
+    child = client.create("Asset", {"project": project, "code": "target validation"})
+    try:
+        client.delete("Asset", parent["id"])
+        message = "API update() CRUD ERROR #5: Update failed for [Asset.sg_fake_sg_entity]: Value is not legal."
+        for value in (parent, {"type": "Asset", "id": -1},
+                      {"type": "Asset", "id": 99999999}, {"type": "HumanUser", "id": 1}):
+            with pytest.raises(Fault) as error:
+                client.update("Asset", child["id"], {"sg_fake_sg_entity": value})
+            assert str(error.value) == message
+        assert client.find_one("Asset", [["id", "is", child["id"]]], ["sg_fake_sg_entity"])["sg_fake_sg_entity"] is None
+    finally:
+        client.delete("Asset", child["id"])
+        client.delete("Asset", parent["id"])
+
+
 def test_asset_retirement_restores_only_automatically_retired_dependents(client, snapshot):
     """Cascade to dependent tasks, versions, and notes without reviving manual retirements."""
     project = snapshot["seed"]["project"]
@@ -1065,6 +1087,66 @@ def test_create_scalar_entity(client, snapshot):
     assert client.delete("Asset", result["id"])
 
 
+@pytest.mark.parametrize("kind,identifier", [
+    ("Asset", "code"), ("Shot", "code"), ("Version", "code"), ("Task", "content"),
+])
+def test_omitted_identifiers_receive_source_style_defaults(client, snapshot, kind, identifier):
+    """Generate an ID-based identifier when the source would supply one."""
+    result = client.create(kind, {"project": snapshot["seed"]["project"]}, return_fields=[identifier])
+    try:
+        assert result[identifier] == f"New {kind} {result['id']}"
+        assert client.find_one(kind, [["id", "is", result["id"]]], [identifier])[identifier] == result[identifier]
+    finally:
+        client.delete(kind, result["id"])
+
+
+@pytest.mark.parametrize("kind", ["Asset", "Shot", "Version"])
+def test_explicit_empty_identifiers_are_rejected(client, snapshot, kind):
+    """Reject explicit empty identifiers while keeping prior records unchanged."""
+    project = snapshot["seed"]["project"]
+    record = client.create(kind, {"project": project, "code": "existing identifier"})
+    try:
+        for value in (None, "", "   "):
+            with pytest.raises(Fault) as error:
+                client.update(kind, record["id"], {"code": value})
+            assert str(error.value) == (
+                f"API update() CRUD ERROR #5: Update failed for [{kind}.code]: "
+                f"Cannot set identifier field to empty. ({kind})"
+            )
+            with pytest.raises(Fault) as error:
+                client.create(kind, {"project": project, "code": value})
+            assert str(error.value) == (
+                f"API create() CRUD ERROR #6: Create failed for [{kind}]: "
+                f"Cannot set identifier field to empty. ({kind})"
+            )
+        assert client.find_one(kind, [["id", "is", record["id"]]], ["code"])["code"] == "existing identifier"
+    finally:
+        client.delete(kind, record["id"])
+
+
+def test_project_scoped_mutations_require_a_project(client, snapshot):
+    """Reject missing and removed projects without changing existing entities."""
+    for data, expected in [
+        ({"code": "probe"}, '[{"field_name" => "code", "value" => "probe"}]'),
+        ({"code": "probe", "project": None},
+         '[{"field_name" => "code", "value" => "probe"},\n {"field_name" => "project", "value" => nil}]'),
+    ]:
+        with pytest.raises(Fault) as error:
+            client.create("Asset", data)
+        assert str(error.value) == f"API create() missing 'project' attribute:\n{expected}"
+    record = client.create("Asset", {"project": snapshot["seed"]["project"], "code": "project check"})
+    try:
+        with pytest.raises(Fault) as error:
+            client.update("Asset", record["id"], {"project": None})
+        assert str(error.value) == (
+            "API update() CRUD ERROR #31: Update failed for [Asset.project]. "
+            "Project entities must belong to a project."
+        )
+        assert client.find_one("Asset", [["id", "is", record["id"]]], ["project"])["project"]["id"] == snapshot["seed"]["project"]["id"]
+    finally:
+        client.delete("Asset", record["id"])
+
+
 def test_update_scalars(client, snapshot):
     """Update scalar values atomically, including on retired entities."""
     entity_id = snapshot["seed"]["entities"]["asset_beta"]["id"]
@@ -1084,6 +1166,21 @@ def test_update_scalars(client, snapshot):
     finally:
         client.revive("Asset", entity_id)
         client.update("Asset", entity_id, {field: before[field] for field in fields})
+
+
+def test_checkbox_update_rejects_non_booleans_atomically(client, snapshot):
+    """Checkboxes reject null and numeric values without committing other updates."""
+    entity_id = snapshot["seed"]["entities"]["asset_beta"]["id"]
+    filters = [["id", "is", entity_id]]
+    before = client.find_one("Asset", filters, ["sg_fake_sg_text", "sg_fake_sg_checkbox"])
+    for value, type_name, rendered in [(None, "NilClass", "nil"), (0, "Integer", "0")]:
+        with pytest.raises(Fault) as error:
+            client.update("Asset", entity_id, {"sg_fake_sg_text": "not saved", "sg_fake_sg_checkbox": value})
+        assert str(error.value) == (
+            "API update() Asset.sg_fake_sg_checkbox expected [FalseClass, TrueClass] "
+            f"data type(s) but got {type_name}:\n{rendered}"
+        )
+        assert client.find_one("Asset", filters, ["sg_fake_sg_text", "sg_fake_sg_checkbox"]) == before
 
 
 def test_delete_and_revive(client, snapshot):
