@@ -1,5 +1,6 @@
 """Replay captured query cases against a small local SQLite-backed server."""
 
+import json
 import pickle
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -61,6 +62,10 @@ def client(snapshot, tmp_path_factory):
                 id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT,
                 project__type TEXT, project__id INTEGER
             );
+            CREATE TABLE AssetShotConnection (
+                id INTEGER PRIMARY KEY, asset__type TEXT, asset__id INTEGER,
+                shot__type TEXT, shot__id INTEGER
+            );
             CREATE TABLE Project (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT, archived INTEGER);
             CREATE TABLE Task (
                 id INTEGER PRIMARY KEY, content TEXT, entity__type TEXT, entity__id INTEGER,
@@ -88,6 +93,7 @@ def client(snapshot, tmp_path_factory):
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Asset', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Shot', '{}'), ('Task', '{}');
+            INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('AssetShotConnection', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Project', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Note', '{}'), ('NoteLink', NULL);
@@ -119,6 +125,8 @@ def client(snapshot, tmp_path_factory):
                        ('Shot', 'code', 'text', 'code', NULL, NULL),
                        ('Shot', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
                        ('Shot', 'project', 'entity', NULL, 'project__type', 'project__id'),
+                       ('AssetShotConnection', 'asset', 'entity', NULL, 'asset__type', 'asset__id'),
+                       ('AssetShotConnection', 'shot', 'entity', NULL, 'shot__type', 'shot__id'),
                        ('Project', 'code', 'text', 'code', NULL, NULL),
                        ('Project', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
                        ('Project', 'archived', 'checkbox', 'archived', NULL, NULL),
@@ -126,6 +134,12 @@ def client(snapshot, tmp_path_factory):
                        ('Task', 'content', 'text', 'content', NULL, NULL),
                        ('Task', 'entity', 'entity', NULL, 'entity__type', 'entity__id'),
                        ('Task', 'project', 'entity', NULL, 'project__type', 'project__id');
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, official_schema, inferred_schema)
+                VALUES ('Asset', 'shots', 'multi_entity', '{"properties":{"valid_types":{"value":["Shot"]}}}',
+                    '{"through_join_entity_type":"AssetShotConnection","fake_sg_source_field":"asset","fake_sg_target_field":"shot"}'),
+                       ('Shot', 'assets', 'multi_entity', '{"properties":{"valid_types":{"value":["Asset"]}}}',
+                    '{"through_join_entity_type":"AssetShotConnection","fake_sg_source_field":"shot","fake_sg_target_field":"asset"}');
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
                 VALUES ('Note', 'id', 'number', 'id', NULL, NULL),
@@ -254,6 +268,26 @@ def client(snapshot, tmp_path_factory):
                 database.execute(
                     "INSERT INTO Tag VALUES (?, ?)", (operation["id"], data["name"]),
                 )
+        mutation_shot = snapshot["seed"]["mutation_shot"]
+        secondary = snapshot["seed"]["entities"]["secondary_project"]
+        database.execute(
+            "INSERT INTO Shot VALUES (?, ?, ?, ?, ?)",
+            (mutation_shot["id"], "mutation target", "mutation target", secondary["type"], secondary["id"]),
+        )
+        create_result = snapshot["mutations"][0]["result"]
+        for field in ("sg_fake_sg_checkbox", "sg_status_list"):
+            metadata = {
+                "editable": {"value": True},
+                "properties": {"default_value": {"value": create_result[field]}},
+            }
+            database.execute(
+                "UPDATE _fake_sg_display_columns SET official_schema = ? WHERE entity_type = 'Asset' AND name = ?",
+                (json.dumps(metadata), field),
+            )
+        database.execute(
+            "UPDATE _fake_sg_display_columns SET official_schema = ? WHERE entity_type = 'Asset' AND name = 'sg_fake_sg_list'",
+            (json.dumps({"properties": {"valid_values": {"value": ["Alpha", "Beta", "Gamma"]}}}),),
+        )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
         database.execute("INSERT INTO _fake_sg_retired_entities VALUES ('Asset', ?)", (retired,))
     port = start_server(str(path))
@@ -626,6 +660,52 @@ def test_invalid_reference_queries(client, snapshot):
             getattr(client, query["method"])(**query["kwargs"])
         assert type(error.value).__name__ == query["error"]["type"], query["query_id"]
         assert str(error.value) == query["error"]["message"], query["query_id"]
+
+
+def test_mutation_reference_cases(client, snapshot):
+    """Replay captured source mutations with the created entity ID remapped."""
+    steps = snapshot["mutations"]
+    first = steps[0]
+    actual = client.create(**first["kwargs"])
+    source_id = first["result"]["id"]
+    entity_id = actual["id"]
+    expected = dict(first["result"], id=entity_id)
+    assert actual == expected
+    try:
+        for step in steps[1:]:
+            kwargs = dict(step["kwargs"])
+            if kwargs.get("entity_id") == source_id:
+                kwargs["entity_id"] = entity_id
+            if "requests" in kwargs:
+                kwargs["requests"] = [
+                    dict(request, entity_id=entity_id)
+                    if request.get("entity_id") == source_id else request
+                    for request in kwargs["requests"]
+                ]
+            if step["label"] == "batch_after_failure":
+                kwargs["filters"] = [["id", "is", entity_id]]
+            if step["outcome"] == "error":
+                with pytest.raises(Fault) as error:
+                    getattr(client, step["method"])(**kwargs)
+                expected_message = step["error"]["message"].replace(
+                    f"id={source_id}", f"id={entity_id}"
+                )
+                assert str(error.value) == expected_message, step["label"]
+            else:
+                actual = getattr(client, step["method"])(**kwargs)
+                expected = step["result"]
+                if isinstance(expected, dict) and expected.get("id") == source_id:
+                    expected = dict(expected, id=entity_id)
+                elif isinstance(expected, list):
+                    expected = [
+                        dict(item, id=entity_id)
+                        if isinstance(item, dict) and item.get("type") == "Asset"
+                        and item.get("id") == source_id else item
+                        for item in expected
+                    ]
+                assert actual == expected, step["label"]
+    finally:
+        client.delete("Asset", entity_id)
 
 
 def test_multi_entity_update_modes(client, snapshot):

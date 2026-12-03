@@ -1114,6 +1114,22 @@ def capture_mutations(
                 "entity_type": "Asset", "entity_id": entity_id, "data": {"shots": links},
                 "multi_entity_update_modes": {"shots": mode},
             })
+        def batch_update(data: dict[str, Any]) -> dict[str, Any]:
+            """Describe one synthetic asset update for a batch request."""
+            return {"request_type": "update", "entity_type": "Asset", "entity_id": entity_id, "data": data}
+
+        run("batch_success", "batch", {"requests": [
+            batch_update({"sg_fake_sg_text": "batch first"}),
+            batch_update({"sg_fake_sg_text": "batch committed"}),
+        ]})
+        run("batch_failure", "batch", {"requests": [
+            batch_update({"sg_fake_sg_text": "batch rolled back"}),
+            batch_update({"sg_fake_sg_list": "invalid synthetic value"}),
+        ]})
+        run("batch_after_failure", "find_one", {
+            "entity_type": "Asset", "filters": [["id", "is", entity_id]],
+            "fields": ["sg_fake_sg_text"],
+        })
         for label, method, ident in (
             ("delete", "delete", entity_id), ("delete_again", "delete", entity_id),
             ("revive", "revive", entity_id), ("revive_again", "revive", entity_id),

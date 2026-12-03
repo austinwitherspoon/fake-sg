@@ -58,13 +58,21 @@ fn batch(
         .as_array()
         .ok_or_else(|| fault("Batch requests must be a list"))?;
     let mut results = Vec::with_capacity(calls.len());
-    for call in calls {
+    for (index, call) in calls.iter().enumerate() {
         let method = call
             .get("request_type")
             .and_then(Value::as_str)
             .filter(|method| matches!(*method, "create" | "update" | "delete"))
             .ok_or_else(|| fault("Invalid batch request type"))?;
-        results.push(mutate(schema, transaction, method, call)?);
+        match mutate(schema, transaction, method, call) {
+            Ok(result) => results.push(result),
+            Err(ReadError::Fault(message)) => {
+                return Err(fault(format!(
+                    "API batch() request with index {index} failed.  All requests rolled back.\n{message}"
+                )));
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(Value::Array(results))
 }
