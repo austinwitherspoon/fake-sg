@@ -2521,6 +2521,19 @@ fn decode_scalar_value(
 
 /// Read a page of records, returning paging information expected by shotgun_api3.
 pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> ReadResult<Value> {
+    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let transaction = database.transaction()?;
+    let result = read_in_transaction(schema, &transaction, params)?;
+    transaction.commit()?;
+    Ok(result)
+}
+
+/// Read using an existing transaction so writes can project their uncommitted results.
+pub(super) fn read_in_transaction(
+    schema: &Schema,
+    transaction: &Connection,
+    params: Option<&Value>,
+) -> ReadResult<Value> {
     let request = ReadRequest::parse(params)?;
     let name = request.entity_type;
     let entity = schema
@@ -2587,12 +2600,10 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> Read
         }
     }
 
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let transaction = database.transaction()?;
     let clock: String = transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
     let expression = filter(schema, name, entity, &request.filters, &clock)?;
     let table = schema::quote(name);
-    validate_timecodes(&transaction, entity, &table, &request)?;
+    validate_timecodes(transaction, entity, &table, &request)?;
     let has_retired_table: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
         [],
@@ -2739,7 +2750,7 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> Read
                         let value = match (kind, id) {
                             (None, None) => Value::Null,
                             (Some(kind), Some(id)) => {
-                                let display = lookup_display_name(schema, &transaction, &kind, id)?;
+                                let display = lookup_display_name(schema, transaction, &kind, id)?;
                                 json!({"type": kind, "id": id, "name": display})
                             }
                             _ => {
@@ -2756,7 +2767,7 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> Read
                     } => {
                         record.insert(
                             (*field_name).into(),
-                            multi_values(schema, &transaction, name, record_id, field_name, link)?,
+                            multi_values(schema, transaction, name, record_id, field_name, link)?,
                         );
                     }
                 }
@@ -2764,7 +2775,6 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> Read
             entities.push(Value::Object(record));
         }
     }
-    transaction.commit()?;
     Ok(json!({
         "entities": entities,
         "paging_info": {
