@@ -1540,7 +1540,7 @@ fn multi_filter(
 }
 
 /// Format JSON values like the source's Ruby-style relation fault messages.
-fn ruby_value(value: &Value) -> String {
+pub(super) fn ruby_value(value: &Value) -> String {
     match value {
         Value::Null => "nil".into(),
         Value::Array(values) => format!(
@@ -1792,7 +1792,7 @@ fn entity_filter(
 }
 
 /// Validate a calendar date before comparing its sortable ISO representation.
-fn valid_date(value: &str) -> bool {
+pub(super) fn valid_date(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 10
         || bytes[4] != b'-'
@@ -1824,7 +1824,7 @@ fn valid_date(value: &str) -> bool {
 }
 
 /// Validate the UTC second-precision datetime format used by the Python client.
-fn valid_datetime(value: &str) -> bool {
+pub(super) fn valid_datetime(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() != 20
         || bytes[10] != b'T'

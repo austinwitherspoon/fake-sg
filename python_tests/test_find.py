@@ -628,6 +628,45 @@ def test_invalid_reference_queries(client, snapshot):
         assert str(error.value) == query["error"]["message"], query["query_id"]
 
 
+def test_create_scalar_entity(client, snapshot):
+    """Create an entity with scalar and entity-link fields and return requested values."""
+    project = snapshot["seed"]["project"]
+    result = client.create(
+        "Asset",
+        {"project": project, "code": "created for testing", "sg_fake_sg_text": "hello"},
+        return_fields=["sg_fake_sg_number"],
+    )
+    assert result["type"] == "Asset"
+    assert result["id"] > 0
+    assert result["code"] == "created for testing"
+    assert result["sg_fake_sg_text"] == "hello"
+    assert result["sg_fake_sg_number"] is None
+    assert result["project"]["id"] == project["id"]
+    assert client.find_one("Asset", [["id", "is", result["id"]]], ["code"])["code"] == "created for testing"
+    assert client.delete("Asset", result["id"])
+
+
+def test_update_scalars(client, snapshot):
+    """Update scalar values atomically, including on retired entities."""
+    entity_id = snapshot["seed"]["entities"]["asset_beta"]["id"]
+    filters = [["id", "is", entity_id]]
+    fields = ["code", "sg_fake_sg_text", "sg_fake_sg_date"]
+    before = client.find_one("Asset", filters, fields)
+    try:
+        result = client.update("Asset", entity_id, {"code": "changed", "sg_fake_sg_text": "new"})
+        assert result == {"type": "Asset", "id": entity_id, "code": "changed", "sg_fake_sg_text": "new"}
+        with pytest.raises(Fault):
+            client.update("Asset", entity_id, {"sg_fake_sg_text": "not saved", "sg_fake_sg_date": "2026-02-30"})
+        assert client.find_one("Asset", filters, ["sg_fake_sg_text"])["sg_fake_sg_text"] == "new"
+        assert client.delete("Asset", entity_id)
+        assert client.update("Asset", entity_id, {"sg_fake_sg_text": None})["sg_fake_sg_text"] is None
+        assert client.find_one("Asset", filters, ["sg_fake_sg_text"], retired_only=True)["sg_fake_sg_text"] is None
+        assert client.revive("Asset", entity_id)
+    finally:
+        client.revive("Asset", entity_id)
+        client.update("Asset", entity_id, {field: before[field] for field in fields})
+
+
 def test_delete_and_revive(client, snapshot):
     """Retirement toggles visibility without losing values and reports missing records."""
     entity_id = snapshot["seed"]["entities"]["asset_beta"]["id"]

@@ -27,7 +27,8 @@ Dotted filters support single-entity traversal and one routed multi-entity hop;
 dotted returned fields support single-entity traversal. Reverse lookups and
 symmetric multi-entity links are not supported.
 Unsupported reads return faults.
-Basic delete/revive retirement is implemented, without related-record side effects.
+Basic scalar and single-entity create/update and delete/revive retirement are
+implemented; relationship writes and retirement side effects are not.
 Authentication and other server-side data updates are not implemented. Do not describe
 planned features as already implemented.
 

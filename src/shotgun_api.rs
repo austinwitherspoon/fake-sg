@@ -57,6 +57,8 @@ fn not_implemented() -> (StatusCode, &'static str) {
 enum RpcMethod {
     Info,
     Read,
+    Create,
+    Update,
     Delete,
     Revive,
 }
@@ -67,6 +69,8 @@ impl RpcMethod {
         match name {
             "info" => Some(Self::Info),
             "read" => Some(Self::Read),
+            "create" => Some(Self::Create),
+            "update" => Some(Self::Update),
             "delete" => Some(Self::Delete),
             "revive" => Some(Self::Revive),
             _ => None,
@@ -139,12 +143,13 @@ async fn json_rpc(
                 }
             }
         }
-        Some(RpcMethod::Delete | RpcMethod::Revive) => {
+        Some(RpcMethod::Create | RpcMethod::Update | RpcMethod::Delete | RpcMethod::Revive) => {
             let params = read_params(&payload).cloned();
-            let method = if method == Some(RpcMethod::Delete) {
-                "delete"
-            } else {
-                "revive"
+            let method = match method {
+                Some(RpcMethod::Create) => "create",
+                Some(RpcMethod::Update) => "update",
+                Some(RpcMethod::Delete) => "delete",
+                _ => "revive",
             };
             let result = tokio::task::spawn_blocking(move || {
                 write::write(&schema, &database, method, params.as_ref())
