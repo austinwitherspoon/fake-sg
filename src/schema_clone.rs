@@ -1,16 +1,17 @@
-//! Copy Shotgun schema metadata into a new SQLite database without copying records.
+//! Copy Shotgun schema metadata and records into a new SQLite database.
 //!
 //! The official API supplies field definitions; the web application's schema
 //! supplements them with hidden fields and relationship metadata.
 
-use std::{collections::BTreeSet, error::Error, io, path::Path, time::Duration};
+use std::{collections::BTreeSet, error::Error, fmt, io, path::Path, time::Duration};
 
 use reqwest::{Url, blocking::Client, header::COOKIE, redirect::Policy};
 use serde_json::{Map, Value, json};
 
-use crate::schema::{self, Entity, Field, Schema};
+use crate::schema::{self, Entity, Field, FieldType, Metadata, Schema};
 
 mod connections;
+mod records;
 
 /// Credentials for either of the authentication methods supported by Shotgun.
 pub enum Credentials {
@@ -36,7 +37,34 @@ pub fn credentials(
     }
 }
 
-/// Clone schema into a new file, returning warnings for computed or unknown fields.
+/// Select whether to clone no records, all records, or records of specific entity types.
+pub enum DataSelection {
+    SchemaOnly,
+    All,
+    Entities(BTreeSet<String>),
+}
+
+impl DataSelection {
+    /// Validate optional data-selection arguments before contacting the source site.
+    pub fn from_options(
+        all_data: bool,
+        entities: Option<Vec<String>>,
+    ) -> Result<Self, &'static str> {
+        match (all_data, entities) {
+            (true, Some(_)) => Err("all_data and entity_types cannot be combined"),
+            (true, None) => Ok(Self::All),
+            (false, None) => Ok(Self::SchemaOnly),
+            (false, Some(entities))
+                if !entities.is_empty() && entities.iter().all(|e| !e.is_empty()) =>
+            {
+                Ok(Self::Entities(entities.into_iter().collect()))
+            }
+            (false, Some(_)) => Err("entity_types must contain at least one nonempty entity type"),
+        }
+    }
+}
+
+/// Clone only the schema into a new file, returning warnings for unsupported fields.
 ///
 /// The destination must not already exist. Network, authentication, schema,
 /// and database errors are returned without leaving a partial destination file.
@@ -45,13 +73,49 @@ pub fn clone_schema(
     output: &Path,
     credentials: &Credentials,
 ) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
+    clone_schema_with_data(server, output, credentials, &DataSelection::SchemaOnly)
+}
+
+/// Clone schema and the requested records into a new file without publishing partial output.
+pub fn clone_schema_with_data(
+    server: &str,
+    output: &Path,
+    credentials: &Credentials,
+    selection: &DataSelection,
+) -> schema::Result<Vec<String>> {
     if output.exists() {
         return Err(
             io::Error::new(io::ErrorKind::AlreadyExists, "output file already exists").into(),
         );
     }
-    let (schema, warnings) = fetch_schema(server, credentials)?;
-    schema.write(output)?;
+    let source = Source::new(server, credentials)?;
+    let (schema, mut warnings) = source.fetch_schema()?;
+    match selection {
+        DataSelection::SchemaOnly => schema.write(output)?,
+        DataSelection::All => schema.write_with(output, |database| {
+            records::copy(&source, &schema, database, &mut warnings, None)
+        })?,
+        DataSelection::Entities(entities) => {
+            if entities.is_empty() || entities.iter().any(|name| name.is_empty()) {
+                return Err(io::Error::other("entity types must not be empty").into());
+            }
+            for name in entities {
+                if !schema
+                    .entities
+                    .get(name)
+                    .is_some_and(|entity| entity.official_schema.is_some())
+                {
+                    return Err(io::Error::other(format!(
+                        "entity type {name:?} is not available through the official API"
+                    ))
+                    .into());
+                }
+            }
+            schema.write_with(output, |database| {
+                records::copy(&source, &schema, database, &mut warnings, Some(entities))
+            })?;
+        }
+    }
     Ok(warnings)
 }
 
@@ -63,114 +127,164 @@ pub fn fetch_schema(
     server: &str,
     credentials: &Credentials,
 ) -> schema::Result<(Schema, Vec<String>)> {
-    let mut base = Url::parse(server)?;
-    if !matches!(base.scheme(), "http" | "https")
-        || base.host_str().is_none()
-        || !base.username().is_empty()
-        || base.password().is_some()
-        || base.query().is_some()
-        || base.fragment().is_some()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "server URL must be an HTTP(S) URL without credentials, query, or fragment",
-        )
-        .into());
-    }
-    if !base.path().ends_with('/') {
-        base.set_path(&format!("{}/", base.path()));
-    }
-    let client = Client::builder()
-        .redirect(Policy::none())
-        .timeout(Duration::from_secs(120))
-        .build()?;
-    let auth = match credentials {
-        Credentials::Script { name, key } => json!({"script_name": name, "script_key": key}),
-        Credentials::User { login, password } => {
-            json!({"user_login": login, "user_password": password})
-        }
-    };
-    let api_url = base.join("api3/json")?;
-    let official = rpc(&client, &api_url, "schema_read", &auth)?;
-    let entities = rpc(&client, &api_url, "schema_entity_read", &auth)?;
-    let token_result = rpc(&client, &api_url, "get_session_token", &auth)?;
-    let token = token_result
-        .get("session_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| io::Error::other("get_session_token did not return a session_id"))?;
-    let response = client
-        .get(base.join("page/reload_schema")?)
-        .header(COOKIE, format!("_session_id={token}"))
-        .send()
-        .map_err(reqwest::Error::without_url)?;
-    if !response.status().is_success() {
-        return Err(io::Error::other(format!(
-            "reload_schema failed with HTTP {}",
-            response.status()
-        ))
-        .into());
-    }
-    let javascript: Value = response.json().map_err(reqwest::Error::without_url)?;
-    let schema = javascript
-        .get("schema")
-        .ok_or_else(|| io::Error::other("reload_schema response is missing schema"))?;
-
-    parse_schema(&official, &entities, schema)
+    Source::new(server, credentials)?.fetch_schema()
 }
 
-/// Send an authenticated JSON-RPC call and report HTTP or API faults explicitly.
-fn rpc(
-    client: &Client,
-    url: &Url,
-    method: &str,
-    auth: &Value,
-) -> Result<Value, Box<dyn Error + Send + Sync>> {
-    let response = client
-        .post(url.clone())
-        .json(&json!({"method_name": method, "params": [auth]}))
-        .send()
-        .map_err(reqwest::Error::without_url)?;
-    if !response.status().is_success() {
-        return Err(
-            io::Error::other(format!("{method} failed with HTTP {}", response.status())).into(),
-        );
-    }
-    let response: Value = response.json().map_err(reqwest::Error::without_url)?;
-    if response
-        .get("exception")
-        .is_some_and(|value| !value.is_null() && value != false)
-    {
-        let code = response
-            .get("error_code")
-            .and_then(Value::as_i64)
+/// Authenticated HTTP client used only for cloning a Shotgun site.
+struct Source {
+    client: Client,
+    base: Url,
+    api_url: Url,
+    auth: Value,
+}
+
+/// An API fault with redacted text and its machine-readable error code.
+#[derive(Debug)]
+struct ApiFault {
+    method: String,
+    code: Option<i64>,
+    message: String,
+}
+
+impl fmt::Display for ApiFault {
+    /// Render the server's fault without including credentials.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let code = self
+            .code
             .map(|code| code.to_string())
             .unwrap_or_else(|| "unknown".into());
-        let mut message = response
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("no message supplied")
-            .to_owned();
-        if let Some(values) = auth.as_object() {
-            for value in values
-                .values()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                message = message.replace(value, "[redacted]");
-            }
-        }
-        return Err(io::Error::other(format!(
-            "{method} returned a Shotgun API fault (code {code}): {message}"
-        ))
-        .into());
+        write!(
+            formatter,
+            "{} returned a Shotgun API fault (code {code}): {}",
+            self.method, self.message
+        )
     }
-    if let Some(result) = response.get("results") {
-        Ok(result.clone())
-    } else if method == "get_session_token" && response.get("session_id").is_some() {
-        Ok(response)
-    } else {
-        Err(io::Error::other(format!("{method} response is missing results")).into())
+}
+
+impl Error for ApiFault {}
+
+impl Source {
+    /// Validate the URL and prepare a client without exposing credentials in errors.
+    fn new(server: &str, credentials: &Credentials) -> schema::Result<Self> {
+        let mut base = Url::parse(server)?;
+        if !matches!(base.scheme(), "http" | "https")
+            || base.host_str().is_none()
+            || !base.username().is_empty()
+            || base.password().is_some()
+            || base.query().is_some()
+            || base.fragment().is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "server URL must be an HTTP(S) URL without credentials, query, or fragment",
+            )
+            .into());
+        }
+        if !base.path().ends_with('/') {
+            base.set_path(&format!("{}/", base.path()));
+        }
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(120))
+            .build()?;
+        let auth = match credentials {
+            Credentials::Script { name, key } => json!({"script_name": name, "script_key": key}),
+            Credentials::User { login, password } => {
+                json!({"user_login": login, "user_password": password})
+            }
+        };
+        let api_url = base.join("api3/json")?;
+        Ok(Self {
+            client,
+            base,
+            api_url,
+            auth,
+        })
+    }
+
+    /// Read both schemas and construct their unified in-memory model.
+    fn fetch_schema(&self) -> schema::Result<(Schema, Vec<String>)> {
+        let official = self.rpc("schema_read", None)?;
+        let entities = self.rpc("schema_entity_read", None)?;
+        let token_result = self.rpc("get_session_token", None)?;
+        let token = token_result
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| io::Error::other("get_session_token did not return a session_id"))?;
+        let response = self
+            .client
+            .get(self.base.join("page/reload_schema")?)
+            .header(COOKIE, format!("_session_id={token}"))
+            .send()
+            .map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            return Err(io::Error::other(format!(
+                "reload_schema failed with HTTP {}",
+                response.status()
+            ))
+            .into());
+        }
+        let javascript: Value = response.json().map_err(reqwest::Error::without_url)?;
+        let schema = javascript
+            .get("schema")
+            .ok_or_else(|| io::Error::other("reload_schema response is missing schema"))?;
+
+        parse_schema(&official, &entities, schema)
+    }
+
+    /// Send an authenticated JSON-RPC call and report HTTP or API faults explicitly.
+    fn rpc(&self, method: &str, params: Option<&Value>) -> schema::Result<Value> {
+        let mut arguments = vec![self.auth.clone()];
+        if let Some(params) = params {
+            arguments.push(params.clone());
+        }
+        let response = self
+            .client
+            .post(self.api_url.clone())
+            .json(&json!({"method_name": method, "params": arguments}))
+            .send()
+            .map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            return Err(io::Error::other(format!(
+                "{method} failed with HTTP {}",
+                response.status()
+            ))
+            .into());
+        }
+        let response: Value = response.json().map_err(reqwest::Error::without_url)?;
+        if response
+            .get("exception")
+            .is_some_and(|value| !value.is_null() && value != false)
+        {
+            let code = response.get("error_code").and_then(Value::as_i64);
+            let mut message = response
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("no message supplied")
+                .to_owned();
+            if let Some(values) = self.auth.as_object() {
+                for value in values
+                    .values()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    message = message.replace(value, "[redacted]");
+                }
+            }
+            return Err(Box::new(ApiFault {
+                method: method.to_owned(),
+                code,
+                message,
+            }));
+        }
+        if let Some(result) = response.get("results") {
+            Ok(result.clone())
+        } else if method == "get_session_token" && response.get("session_id").is_some() {
+            Ok(response)
+        } else {
+            Err(io::Error::other(format!("{method} response is missing results")).into())
+        }
     }
 }
 
@@ -244,6 +358,7 @@ fn parse_schema(
     let mut table_names = BTreeSet::from([
         "_fake_sg_entities".to_owned(),
         "_fake_sg_display_columns".to_owned(),
+        "_fake_sg_retired_entities".to_owned(),
     ]);
     for entity in all_entities {
         if entity.is_empty()
@@ -307,8 +422,16 @@ fn parse_schema(
                 id_column = Some(id);
             } else if data_type != "multi_entity" {
                 if schema::scalar_type(data_type).is_none() {
+                    let label = if matches!(
+                        FieldType::new(data_type, Metadata::default())?,
+                        FieldType::Unknown(_)
+                    ) {
+                        "unknown"
+                    } else {
+                        "unsupported"
+                    };
                     warnings.push(format!(
-                        "{entity}.{name} has unknown type {data_type}; stored as TEXT"
+                        "{entity}.{name} has {label} type {data_type}; stored as TEXT"
                     ));
                 }
                 value_column = Some(name.to_owned());
@@ -331,21 +454,22 @@ fn parse_schema(
                 name.to_owned(),
                 Field {
                     display_column_id: js.and_then(|v| v.get("id")).and_then(Value::as_i64),
-                    data_type: data_type.to_owned(),
+                    data_type: FieldType::new(
+                        data_type,
+                        Metadata::new(api.cloned(), js.cloned(), None),
+                    )?,
                     display_name: display_name.map(str::to_owned),
                     description: description.map(str::to_owned),
                     value_column,
                     entity_type_column: type_column,
                     entity_id_column: id_column,
-                    official_schema: api.cloned(),
-                    javascript_schema: js.cloned(),
-                    inferred_schema: None,
                 },
             );
         }
         schema.entities.insert(entity.to_owned(), entity_schema);
     }
     connections::create_hidden_connections(&mut schema, &mut warnings)?;
+    connections::route_exposed_connections(&mut schema)?;
     Ok((schema, warnings))
 }
 
@@ -355,6 +479,7 @@ mod tests {
 
     use super::*;
     use rusqlite::Connection;
+    use std::collections::HashSet;
 
     /// Build a small schema with raw metadata, inferred links, and computed fields.
     fn sample_schema() -> Schema {
@@ -400,6 +525,252 @@ mod tests {
                 .keys()
                 .any(|name| name.starts_with("FakeSg_Project_members_"))
         );
+    }
+
+    /// Keep every source's JSON unchanged while exposing type-specific metadata.
+    #[test]
+    fn typed_metadata_preserves_source_json_across_sqlite_round_trips() {
+        let mut official_fields = json!({
+            "id": {"data_type": {"value": "number"}, "properties": {"default_value": {"value": 7, "editable": false}}},
+            "choices": {
+                "data_type": {"value": "list"},
+                "properties": {
+                    "valid_values": {"value": ["one", "two"], "editable": true, "extra": null},
+                    "default_value": {"value": "one"}
+                },
+                "unknown": {"nested": [true, null, {"value": 1.25}]}
+            },
+            "status": {
+                "data_type": {"value": "status_list"},
+                "properties": {
+                    "valid_values": {"value": ["ip", "fin"]},
+                    "display_values": {"value": {"ip": "In progress", "fin": "Finished"}},
+                    "hidden_values": {"value": ["fin"]},
+                    "default_value": {"value": "ip"}
+                }
+            },
+            "owners": {
+                "data_type": {"value": "multi_entity"},
+                "properties": {"valid_types": {"value": ["User", "Group"]}}
+            },
+            "formula": {
+                "data_type": {"value": "calculated"},
+                "properties": {
+                    "calculated_function": {"value": "YEAR({created_at})"},
+                    "renderer": {"value": "text"}
+                }
+            },
+            "total": {
+                "data_type": {"value": "summary"},
+                "properties": {"summary_field": {"value": "amount"}, "query": {"value": {"filters": [1, null]}}}
+            },
+            "future": {"data_type": {"value": "future_type"}, "custom": [null, {"x": "y"}]}
+        });
+        official_fields["choices"]["precise"] = serde_json::from_str(
+            r#"{"large":123456789012345678901234567890,"decimal":1.2345678901234567890123456789}"#,
+        )
+        .unwrap();
+        let js_fields = json!({
+            "choices": {"data_type": "list", "values": ["other"], "unknown": [3, null]},
+            "owners": {"data_type": "multi_entity", "allowed_entity_types": ["User"]},
+            "formula": {"data_type": "calculated", "calculated_function": "OTHER()", "renderer": "number"},
+            "total": {"data_type": "summary", "query": {"filters": ["different"]}},
+            "pivot": {"data_type": "pivot_column", "query": {"entity_type": "Task", "sorts": []}},
+            "future": {"data_type": "future_type", "extension": {"x": null}}
+        });
+        let official = json!({"Example": official_fields});
+        let entities = json!({"Example": {"name": {"value": "Example"}, "extra": [null]}});
+        let javascript = json!({
+            "entity_types": {"Example": {"name": "Example", "custom": {"x": true}}},
+            "entity_fields": {"Example": js_fields}
+        });
+        let (schema, _) = parse_schema(&official, &entities, &javascript).unwrap();
+        let fields = &schema.entities["Example"].fields;
+
+        let FieldType::Number(number) = &fields["id"].data_type else {
+            panic!("expected number")
+        };
+        assert_eq!(number.default_value().unwrap(), Some(7));
+        let FieldType::List(list) = &fields["choices"].data_type else {
+            panic!("expected list")
+        };
+        assert_eq!(list.valid_values().unwrap().unwrap(), ["one", "two"]);
+        assert_eq!(list.javascript_values().unwrap().unwrap(), ["other"]);
+        assert_eq!(list.default_value().unwrap(), Some("one"));
+        let FieldType::StatusList(status) = &fields["status"].data_type else {
+            panic!("expected status")
+        };
+        assert_eq!(status.hidden_values().unwrap().unwrap(), ["fin"]);
+        assert_eq!(
+            status.display_values().unwrap().unwrap()["ip"],
+            "In progress"
+        );
+        let FieldType::MultiEntity(owners) = &fields["owners"].data_type else {
+            panic!("expected multi-entity")
+        };
+        assert_eq!(owners.valid_types().unwrap().unwrap(), ["User", "Group"]);
+        assert_eq!(owners.allowed_types().unwrap().unwrap(), ["User"]);
+        assert!(owners.inferred_connection().unwrap().is_some());
+        let FieldType::Calculated(formula) = &fields["formula"].data_type else {
+            panic!("expected calculated")
+        };
+        assert_eq!(formula.function().unwrap(), Some("YEAR({created_at})"));
+        let FieldType::Summary(total) = &fields["total"].data_type else {
+            panic!("expected summary")
+        };
+        assert_eq!(total.summary_field().unwrap(), Some("amount"));
+        assert_eq!(total.query().unwrap().unwrap()["filters"], json!([1, null]));
+        let FieldType::PivotColumn(pivot) = &fields["pivot"].data_type else {
+            panic!("expected pivot")
+        };
+        assert_eq!(pivot.query().unwrap().unwrap()["entity_type"], "Task");
+        assert!(matches!(&fields["future"].data_type, FieldType::Unknown(_)));
+        for (name, value) in official["Example"].as_object().unwrap() {
+            assert_eq!(fields[name].official_schema(), Some(value));
+        }
+        for (name, value) in javascript["entity_fields"]["Example"].as_object().unwrap() {
+            assert_eq!(fields[name].javascript_schema(), Some(value));
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.sqlite");
+        let second = directory.path().join("second.sqlite");
+        schema.write(&first).unwrap();
+        let loaded = Schema::load(&first).unwrap();
+        assert_eq!(schema, loaded);
+        loaded.write(&second).unwrap();
+        assert_eq!(stored_metadata(&first), stored_metadata(&second));
+        let database = Connection::open(&second).unwrap();
+        let saved: String = database
+            .query_row(
+                "SELECT official_schema FROM _fake_sg_display_columns WHERE entity_type='Example' AND name='choices'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(saved.contains("123456789012345678901234567890"));
+        assert!(saved.contains("1.2345678901234567890123456789"));
+    }
+
+    /// Read all catalog JSON values for a content-level comparison between databases.
+    fn stored_metadata(path: &Path) -> Vec<(String, Vec<Option<Value>>)> {
+        let db = Connection::open(path).unwrap();
+        let mut result = Vec::new();
+        for (sql, count) in [
+            (
+                "SELECT name, official_schema, javascript_schema, inferred_schema FROM _fake_sg_entities ORDER BY name",
+                3,
+            ),
+            (
+                "SELECT entity_type || '.' || name, official_schema, javascript_schema, inferred_schema FROM _fake_sg_display_columns ORDER BY entity_type, name",
+                3,
+            ),
+        ] {
+            let mut query = db.prepare(sql).unwrap();
+            let mut rows = query.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                let values = (1..=count)
+                    .map(|column| {
+                        row.get::<_, Option<String>>(column)
+                            .unwrap()
+                            .map(|value| serde_json::from_str(&value).unwrap())
+                    })
+                    .collect();
+                result.push((row.get(0).unwrap(), values));
+            }
+        }
+        result
+    }
+
+    /// Preserve unfamiliar types and reject malformed typed properties without changing JSON.
+    #[test]
+    fn typed_accessors_validate_values_and_keep_unknown_types() {
+        let original = json!({"properties": {"valid_values": {"value": ["valid", 5]}}});
+        let list =
+            FieldType::new("list", Metadata::new(Some(original.clone()), None, None)).unwrap();
+        let FieldType::List(value) = &list else {
+            panic!("expected list")
+        };
+        assert!(value.valid_values().is_err());
+        assert_eq!(list.metadata().official.as_ref(), Some(&original));
+        let js_only = FieldType::new(
+            "calculated",
+            Metadata::new(
+                None,
+                Some(json!({"calculated_function": "X + 1", "renderer": "number"})),
+                None,
+            ),
+        )
+        .unwrap();
+        let FieldType::Calculated(value) = &js_only else {
+            panic!("expected calculated")
+        };
+        assert_eq!(value.function().unwrap(), Some("X + 1"));
+        assert_eq!(value.renderer().unwrap(), Some("number"));
+        let js_list = FieldType::new(
+            "list",
+            Metadata::new(None, Some(json!({"values": ["alpha", "beta"]})), None),
+        )
+        .unwrap();
+        let FieldType::List(value) = &js_list else {
+            panic!("expected list")
+        };
+        assert_eq!(value.valid_values().unwrap().unwrap(), ["alpha", "beta"]);
+        assert!(value.official_valid_values().unwrap().is_none());
+        let unknown = FieldType::new(
+            "new_type",
+            Metadata::new(None, None, Some(json!({"extra": 1}))),
+        )
+        .unwrap();
+        let FieldType::Unknown(value) = unknown else {
+            panic!("expected unknown")
+        };
+        assert_eq!(value.name(), "new_type");
+        assert_eq!(value.metadata().inferred, Some(json!({"extra": 1})));
+    }
+
+    /// Recognize every documented or observed data type instead of treating it as unknown.
+    #[test]
+    fn known_field_types_have_distinct_variants() {
+        let names = [
+            "number",
+            "checkbox",
+            "duration",
+            "float",
+            "percent",
+            "currency",
+            "text",
+            "date",
+            "date_time",
+            "image",
+            "list",
+            "status_list",
+            "url",
+            "serializable",
+            "entity_type",
+            "color",
+            "uuid",
+            "password",
+            "jsonb",
+            "timecode",
+            "entity",
+            "multi_entity",
+            "addressing",
+            "tag_list",
+            "footage",
+            "system_task_type",
+            "calculated",
+            "summary",
+            "pivot_column",
+        ];
+        let mut variants = HashSet::new();
+        for name in names {
+            let kind = FieldType::new(name, Metadata::default()).unwrap();
+            assert!(!matches!(kind, FieldType::Unknown(_)), "{name}");
+            variants.insert(std::mem::discriminant(&kind));
+        }
+        assert_eq!(variants.len(), names.len());
+        assert!(FieldType::new("", Metadata::default()).is_err());
     }
 
     /// Reject malformed stored metadata and entity tables instead of loading partial schemas.

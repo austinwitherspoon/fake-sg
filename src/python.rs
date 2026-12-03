@@ -21,9 +21,9 @@ use crate::{app, schema::Schema, schema_clone};
 const PYTHON_MODULE_DOC: &str = r#"Run shared fake-sg test servers from Python.
 
 This module starts Rust web servers so Python tests and other containers can
-use the same test session. You can also clone a Shotgun site's schema into a
-new SQLite file. Servers load the schema into memory at startup; Shotgun API
-routes remain stubs and do not yet query or update the database.
+use the same test session. You can clone a Shotgun site's schema into a new
+SQLite file, optionally including all records or selected entity types. Servers
+load the schema into memory at startup; Shotgun API routes remain stubs.
 
 Usage:
     from fake_sg import start_server
@@ -96,16 +96,26 @@ fn start_server(py: Python<'_>, database: String, port: Option<u16>) -> PyResult
     })
 }
 
-/// Clone a Shotgun site's schema to a new SQLite file without copying entity records.
+/// Clone a Shotgun site's schema and optionally its records into a new SQLite file.
 ///
 /// Supply either script_name and api_key or login and password. The destination
 /// must not already exist. Network, authentication, and database failures raise
-/// exceptions. Computed or unknown fields emit warnings to standard error while
-/// retaining their metadata. The server loads this schema but its API routes
-/// do not yet query or update the database.
+/// exceptions. By default no records are copied. Set all_data=True to copy all
+/// records, or provide a nonempty entity_types list to copy selected types.
+/// These options are mutually exclusive. Selected clones omit references to
+/// records not copied and include connections between copied entities.
+/// Data copies include active and retired records and archived projects.
+/// Computed or unreadable fields emit warnings. Nonempty relationships without
+/// unambiguous routing fail the clone rather than discarding links.
+/// The file can contain sensitive site data; protect it accordingly. The server
+/// loads the schema but its API routes do not yet query or update the database.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
-#[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None))]
+#[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None, all_data=false, entity_types=None))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The Python API exposes credentials and data selection as separate keywords"
+)]
 fn clone_schema(
     py: Python<'_>,
     server: String,
@@ -114,11 +124,22 @@ fn clone_schema(
     api_key: Option<String>,
     login: Option<String>,
     password: Option<String>,
+    all_data: bool,
+    entity_types: Option<Vec<String>>,
 ) -> PyResult<()> {
     let credentials = schema_clone::credentials(script_name, api_key, login, password)
         .map_err(PyValueError::new_err)?;
+    let selection = schema_clone::DataSelection::from_options(all_data, entity_types)
+        .map_err(PyValueError::new_err)?;
     let warnings = py
-        .detach(|| schema_clone::clone_schema(&server, std::path::Path::new(&output), &credentials))
+        .detach(|| {
+            schema_clone::clone_schema_with_data(
+                &server,
+                std::path::Path::new(&output),
+                &credentials,
+                &selection,
+            )
+        })
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     for warning in warnings {
         eprintln!("Warning: {warning}");

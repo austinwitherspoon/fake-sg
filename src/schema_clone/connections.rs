@@ -11,7 +11,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::schema::{Entity, Field as SchemaField, Schema};
+use crate::schema::{Entity, Field as SchemaField, FieldType, Metadata, Schema};
 
 use super::is_computed;
 
@@ -123,9 +123,9 @@ fn read_fields(schema: &Schema) -> BTreeMap<FieldKey, Field> {
             let field = Field {
                 entity: entity.clone(),
                 name: name.clone(),
-                data_type: original.data_type.clone(),
-                official: original.official_schema.clone(),
-                javascript: original.javascript_schema.clone(),
+                data_type: original.data_type.as_str().to_owned(),
+                official: original.official_schema().cloned(),
+                javascript: original.javascript_schema().cloned(),
             };
             fields.insert(field.key(), field);
         }
@@ -241,15 +241,12 @@ fn insert_field(
         .fields;
     let field = SchemaField {
         display_column_id: None,
-        data_type: data_type.to_owned(),
+        data_type: FieldType::new(data_type, Metadata::new(None, None, Some(metadata.clone())))?,
         display_name: None,
         description: None,
         value_column: None,
         entity_type_column: type_column.map(str::to_owned),
         entity_id_column: id_column.map(str::to_owned),
-        official_schema: None,
-        javascript_schema: None,
-        inferred_schema: Some(metadata.clone()),
     };
     if fields.insert(name.to_owned(), field).is_some() {
         return Err(io::Error::other(format!("duplicate inferred field {entity}.{name}")).into());
@@ -426,7 +423,7 @@ fn set_routing(
         .get_mut(&field.entity)
         .and_then(|entity| entity.fields.get_mut(&field.name))
         .ok_or_else(|| io::Error::other(format!("missing field {}.{}", field.entity, field.name)))?
-        .inferred_schema = Some(metadata);
+        .set_inferred_schema(metadata);
     Ok(())
 }
 
@@ -570,4 +567,213 @@ pub(super) fn create_hidden_connections(
         }
     }
     Ok(())
+}
+
+/// Attach endpoint routing for exposed joins when the web schema identifies both sides.
+pub(super) fn route_exposed_connections(schema: &mut Schema) -> Result<()> {
+    let fields = read_fields(schema);
+    for field in fields.values().filter(|field| {
+        field.data_type == "multi_entity"
+            && field.join().is_some()
+            && !is_computed(&field.data_type, field.javascript.as_ref())
+    }) {
+        let join = field.join().expect("filtered for a join");
+        let Some(entity) = schema.entities.get(join) else {
+            continue;
+        };
+        let endpoints: Vec<_> = entity
+            .fields
+            .iter()
+            .filter(|(_, endpoint)| matches!(endpoint.data_type, FieldType::Entity(_)))
+            .collect();
+        let source_key = format!("{}.{}", field.entity, field.name);
+        let matching: Vec<_> = endpoints
+            .iter()
+            .filter(|(_, endpoint)| {
+                [endpoint.javascript_schema(), endpoint.inferred_schema()]
+                    .into_iter()
+                    .flatten()
+                    .any(|metadata| match metadata.get("inverse_association") {
+                        Some(Value::String(value)) => value == &source_key,
+                        Some(Value::Array(values)) => values.iter().any(|v| v == &source_key),
+                        _ => false,
+                    })
+            })
+            .collect();
+        if matching.len() != 1 {
+            continue;
+        }
+        let source = matching[0].0.clone();
+        let opposite: BTreeSet<String> = field
+            .references()
+            .iter()
+            .map(|(entity, name)| format!("{entity}.{name}"))
+            .collect();
+        let targets: Vec<_> = endpoints
+            .iter()
+            .filter(|(name, endpoint)| {
+                **name != source
+                    && [endpoint.javascript_schema(), endpoint.inferred_schema()]
+                        .into_iter()
+                        .flatten()
+                        .any(|metadata| match metadata.get("inverse_association") {
+                            Some(Value::String(value)) => opposite.contains(value),
+                            Some(Value::Array(values)) => values
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .any(|value| opposite.contains(value)),
+                            _ => false,
+                        })
+            })
+            .collect();
+        let target = match targets.as_slice() {
+            [target] => target.0.clone(),
+            [] if endpoints.len() == 2 => endpoints
+                .iter()
+                .find(|(name, _)| **name != source)
+                .expect("two distinct endpoints")
+                .0
+                .clone(),
+            _ => continue,
+        };
+        if let Some(original) = schema
+            .entities
+            .get_mut(&field.entity)
+            .and_then(|entity| entity.fields.get_mut(&field.name))
+            && original.inferred_schema().is_none()
+        {
+            original.set_inferred_schema(json!({
+                "through_join_entity_type": join,
+                "through_join_field": field.javascript.as_ref().and_then(|js| js.get("through_join_field")),
+                "fake_sg_source_field": source,
+                "fake_sg_target_field": target,
+                "fake_sg_inferred": true,
+            }));
+        }
+    }
+
+    let mut groups: BTreeMap<String, Vec<&Field>> = BTreeMap::new();
+    for field in fields.values().filter(|field| {
+        field.data_type == "multi_entity"
+            && field.join().is_some()
+            && !is_computed(&field.data_type, field.javascript.as_ref())
+    }) {
+        groups
+            .entry(field.join().expect("filtered for a join").to_owned())
+            .or_default()
+            .push(field);
+    }
+    for (join, group) in groups {
+        let existing = group.iter().find_map(|field| {
+            let routing = schema
+                .entities
+                .get(&field.entity)?
+                .fields
+                .get(&field.name)?
+                .inferred_schema()?;
+            Some((
+                *field,
+                routing.get("fake_sg_source_field")?.as_str()?.to_owned(),
+                routing.get("fake_sg_target_field")?.as_str()?.to_owned(),
+            ))
+        });
+        let (source, target, owners, destinations) = if let Some((seed, source, target)) = existing
+        {
+            let owners = BTreeSet::from([seed.entity.clone()]);
+            let Some(destinations) = seed.allowed_types()? else {
+                continue;
+            };
+            (source, target, owners, destinations)
+        } else {
+            let owner_types: BTreeSet<String> =
+                group.iter().map(|field| field.entity.clone()).collect();
+            let mut common: Option<BTreeSet<String>> = None;
+            let mut destinations = BTreeSet::new();
+            let mut complete = true;
+            for field in &group {
+                let Some(allowed) = field.allowed_types()? else {
+                    complete = false;
+                    break;
+                };
+                destinations.extend(allowed.iter().cloned());
+                common = Some(match common {
+                    Some(previous) => previous.intersection(&allowed).cloned().collect(),
+                    None => allowed,
+                });
+            }
+            if !complete
+                || common.as_ref().is_none_or(|types| types.len() != 1)
+                || !owner_types.is_disjoint(&destinations)
+                || schema
+                    .entities
+                    .get(&join)
+                    .is_some_and(|entity| entity.official_schema.is_some())
+            {
+                continue;
+            }
+            if !schema.entities.contains_key(&join) {
+                create_entity(schema, &join, false)?;
+            }
+            let source = add_endpoint(
+                schema,
+                &join,
+                "_fake_sg_source",
+                Some(&owner_types),
+                &group
+                    .iter()
+                    .map(|field| format!("{}.{}", field.entity, field.name))
+                    .collect::<Vec<_>>(),
+            )?;
+            let target = add_endpoint(schema, &join, "_fake_sg_target", Some(&destinations), &[])?;
+            (source, target, owner_types, destinations)
+        };
+        for field in group {
+            let allowed = field.allowed_types()?;
+            let Some(allowed) = allowed else { continue };
+            let forward =
+                !destinations.contains(&field.entity) && !allowed.is_disjoint(&destinations);
+            let reverse = destinations.contains(&field.entity) && !allowed.is_disjoint(&owners);
+            let (field_source, field_target) = match (forward, reverse) {
+                (true, false) => (&source, &target),
+                (false, true) => (&target, &source),
+                _ => continue,
+            };
+            let original = &mut schema
+                .entities
+                .get_mut(&field.entity)
+                .expect("source entity exists")
+                .fields
+                .get_mut(&field.name)
+                .expect("source field exists");
+            if original.inferred_schema().is_none() {
+                original.set_inferred_schema(json!({
+                    "through_join_entity_type": join,
+                    "through_join_field": field.javascript.as_ref().and_then(|js| js.get("through_join_field")),
+                    "fake_sg_source_field": field_source,
+                    "fake_sg_target_field": field_target,
+                    "fake_sg_inferred": true,
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Identify dynamic reverse collections that derive from single-entity references.
+pub(super) fn single_reverse_fields(schema: &Schema) -> BTreeSet<FieldKey> {
+    let fields = read_fields(schema);
+    fields
+        .values()
+        .filter(|field| {
+            field.data_type == "multi_entity"
+                && (field.references().iter().any(|key| {
+                    fields
+                        .get(key)
+                        .is_some_and(|other| other.data_type == "entity")
+                }) || fields.values().any(|other| {
+                    other.data_type == "entity" && other.references().contains(&field.key())
+                }))
+        })
+        .map(Field::key)
+        .collect()
 }

@@ -1,4 +1,4 @@
-//! Standalone entry point for running the server or cloning a Shotgun schema.
+//! Standalone entry point for running the server or cloning a Shotgun site.
 //!
 //! Start the shared Axum server on port 3000 with a cloned SQLite schema.
 
@@ -10,7 +10,7 @@ use fake_sg_core::{app, schema::Schema, schema_clone};
 /// Parse the optional standalone command without changing the default server behavior.
 #[derive(Parser)]
 #[command(
-    about = "Run a fake-sg server or clone a Shotgun schema",
+    about = "Run a fake-sg server or clone a Shotgun site's schema and records",
     subcommand_negates_reqs = true
 )]
 struct Arguments {
@@ -24,7 +24,7 @@ struct Arguments {
 /// Define the schema-cloning command and its authentication options.
 #[derive(Subcommand)]
 enum Command {
-    /// Create an empty SQLite database from a Shotgun site's schema.
+    /// Create a new SQLite database with schema and optionally records.
     CloneSchema {
         /// Shotgun server base URL.
         #[arg(long, env = "SHOTGUN_SERVER")]
@@ -44,6 +44,12 @@ enum Command {
         /// Shotgun user password.
         #[arg(long, env = "SHOTGUN_PASSWORD", hide_env_values = true)]
         password: Option<String>,
+        /// Copy all API-visible entity records (default: schema only).
+        #[arg(long, conflicts_with = "entity_types")]
+        all_data: bool,
+        /// Copy records for this entity type; repeat for more types (default: schema only).
+        #[arg(long = "entity-type")]
+        entity_types: Vec<String>,
     },
 }
 
@@ -60,12 +66,22 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             api_key,
             login,
             password,
+            all_data,
+            entity_types,
         }) => {
             let credentials = schema_clone::credentials(script_name, api_key, login, password)?;
-            for warning in schema_clone::clone_schema(&server, &output, &credentials)? {
+            let entity_types = if entity_types.is_empty() {
+                None
+            } else {
+                Some(entity_types)
+            };
+            let selection = schema_clone::DataSelection::from_options(all_data, entity_types)?;
+            for warning in
+                schema_clone::clone_schema_with_data(&server, &output, &credentials, &selection)?
+            {
                 eprintln!("Warning: {warning}");
             }
-            println!("Created schema database: {}", output.display());
+            println!("Created clone database: {}", output.display());
         }
         None => {
             let path = arguments.database.ok_or("a schema database is required")?;

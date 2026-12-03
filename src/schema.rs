@@ -6,8 +6,11 @@
 
 use std::{collections::BTreeMap, error::Error, io, path::Path};
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, Transaction, params};
 use serde_json::Value;
+
+mod field_type;
+pub use field_type::*;
 
 /// A schema operation can fail on malformed metadata, filesystem errors, or SQLite errors.
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -31,15 +34,34 @@ pub struct Entity {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
     pub display_column_id: Option<i64>,
-    pub data_type: String,
+    pub data_type: FieldType,
     pub display_name: Option<String>,
     pub description: Option<String>,
     pub value_column: Option<String>,
     pub entity_type_column: Option<String>,
     pub entity_id_column: Option<String>,
-    pub official_schema: Option<Value>,
-    pub javascript_schema: Option<Value>,
-    pub inferred_schema: Option<Value>,
+}
+
+impl Field {
+    /// Return the unchanged official field metadata, if it was supplied.
+    pub fn official_schema(&self) -> Option<&Value> {
+        self.data_type.metadata().official.as_ref()
+    }
+
+    /// Return the unchanged JavaScript field metadata, if it was supplied.
+    pub fn javascript_schema(&self) -> Option<&Value> {
+        self.data_type.metadata().javascript.as_ref()
+    }
+
+    /// Return inferred field metadata independently of the source metadata.
+    pub fn inferred_schema(&self) -> Option<&Value> {
+        self.data_type.metadata().inferred.as_ref()
+    }
+
+    /// Set generated routing without modifying the server's original metadata.
+    pub(crate) fn set_inferred_schema(&mut self, metadata: Value) {
+        self.data_type.metadata_mut().inferred = Some(metadata);
+    }
 }
 
 /// Quote identifiers because remote schema names are not trusted SQL.
@@ -72,7 +94,7 @@ fn columns(entity: &Entity) -> Result<BTreeMap<String, &'static str>> {
     let mut columns = BTreeMap::from([("id".to_owned(), "INTEGER")]);
     let mut names = BTreeMap::from([("id".to_owned(), "id".to_owned())]);
     for (field_name, field) in &entity.fields {
-        if field.data_type.is_empty() {
+        if field.data_type.as_str().is_empty() {
             return Err(io::Error::other(format!("field {field_name:?} has no data type")).into());
         }
         if field.entity_type_column.is_some() != field.entity_id_column.is_some() {
@@ -84,7 +106,7 @@ fn columns(entity: &Entity) -> Result<BTreeMap<String, &'static str>> {
         for (name, data_type) in [
             (
                 field.value_column.as_ref(),
-                scalar_type(&field.data_type).unwrap_or("TEXT"),
+                scalar_type(field.data_type.as_str()).unwrap_or("TEXT"),
             ),
             (field.entity_type_column.as_ref(), "TEXT"),
             (field.entity_id_column.as_ref(), "INTEGER"),
@@ -114,6 +136,15 @@ impl Schema {
     ///
     /// Existing destinations are never overwritten, and failures leave no partial output.
     pub fn write(&self, output: &Path) -> Result<()> {
+        self.write_with(output, |_| Ok(()))
+    }
+
+    /// Create the schema and additional contents in one atomic database publication.
+    pub(crate) fn write_with(
+        &self,
+        output: &Path,
+        populate: impl FnOnce(&Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
         if output.exists() {
             return Err(
                 io::Error::new(io::ErrorKind::AlreadyExists, "output file already exists").into(),
@@ -168,10 +199,11 @@ impl Schema {
             for (field_name, field) in &entity.fields {
                 transaction.execute(
                     "INSERT INTO _fake_sg_display_columns (entity_type, name, display_column_id, data_type, display_name, description, value_column, entity_type_column, entity_id_column, official_schema, javascript_schema, inferred_schema) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                    params![name, field_name, field.display_column_id, field.data_type, field.display_name, field.description, field.value_column, field.entity_type_column, field.entity_id_column, field.official_schema.as_ref().map(Value::to_string), field.javascript_schema.as_ref().map(Value::to_string), field.inferred_schema.as_ref().map(Value::to_string)],
+                    params![name, field_name, field.display_column_id, field.data_type.as_str(), field.display_name, field.description, field.value_column, field.entity_type_column, field.entity_id_column, field.official_schema().map(Value::to_string), field.javascript_schema().map(Value::to_string), field.inferred_schema().map(Value::to_string)],
                 )?;
             }
         }
+        populate(&transaction)?;
         transaction.commit()?;
         database.close().map_err(|(_, error)| error)?;
         temporary.persist_noclobber(output)?;
@@ -222,15 +254,19 @@ impl Schema {
                 let field_name: String = row.get(1)?;
                 let field = Field {
                     display_column_id: row.get(2)?,
-                    data_type: row.get(3)?,
+                    data_type: FieldType::new(
+                        &row.get::<_, String>(3)?,
+                        Metadata::new(
+                            parse_metadata(row.get(9)?)?,
+                            parse_metadata(row.get(10)?)?,
+                            parse_metadata(row.get(11)?)?,
+                        ),
+                    )?,
                     display_name: row.get(4)?,
                     description: row.get(5)?,
                     value_column: row.get(6)?,
                     entity_type_column: row.get(7)?,
                     entity_id_column: row.get(8)?,
-                    official_schema: parse_metadata(row.get(9)?)?,
-                    javascript_schema: parse_metadata(row.get(10)?)?,
-                    inferred_schema: parse_metadata(row.get(11)?)?,
                 };
                 let entity = entities.get_mut(&entity_name).ok_or_else(|| {
                     io::Error::other(format!("field {entity_name}.{field_name} has no entity"))

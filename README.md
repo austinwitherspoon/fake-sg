@@ -14,10 +14,10 @@ This project currently provides an Axum web server, available as a standalone
 binary or a PyO3 Python extension. `GET /` returns
 `200 OK` with the plain-text body `Server running`. The fixed HTTP routes used
 by `shotgun_api3` 3.10.5 are scaffolded and return `501 Not Implemented`.
-Schema cloning can create an SQLite database from an existing Shotgun site,
-and both servers load its schema into memory on startup. Shotgun API behavior,
-entity-data persistence, and the compatibility features below are not
-implemented yet.
+Cloning can create an SQLite database containing schema and optionally
+API-visible records from an existing Shotgun site, and both servers load its
+schema into memory on startup. Shotgun API behavior, server-side data updates,
+and the compatibility features below are not implemented yet.
 
 The client uses `POST /api3/json` for its JSON-RPC methods (also under a
 configured base URL path), plus upload, thumbnail, and attachment routes.
@@ -111,12 +111,18 @@ uv sync --reinstall-package fake-sg
 
 ## Cloning a Shotgun schema
 
-The standalone executable can create a **new** SQLite database containing a
-site's schema, without copying its entity records:
+The standalone executable creates a **new** SQLite database containing a site's
+schema. It does not copy records unless requested:
 
 ```sh
 # Set SHOTGUN_SERVER, SHOTGUN_LOGIN, and SHOTGUN_PASSWORD in your environment.
 cargo run -- clone-schema --output schema.sqlite
+
+# Copy all API-visible records instead.
+cargo run -- clone-schema --output all.sqlite --all-data
+
+# Copy records for selected entity types.
+cargo run -- clone-schema --output selected.sqlite --entity-type Project --entity-type HumanUser
 ```
 
 Alternatively, set `SHOTGUN_SCRIPT_NAME` and `SHOTGUN_API_KEY` instead of the
@@ -131,7 +137,21 @@ from fake_sg import clone_schema
 
 clone_schema(server, "schema.sqlite", login=login, password=password)
 # Or use: clone_schema(server, "schema.sqlite", script_name=name, api_key=key)
+clone_schema(server, "all.sqlite", login=login, password=password, all_data=True)
+clone_schema(
+    server, "selected.sqlite", login=login, password=password,
+    entity_types=["Project", "HumanUser"],
+)
 ```
+
+`--all-data` and `--entity-type` are mutually exclusive, as are `all_data=True`
+and `entity_types` in Python. `entity_types` must be a nonempty list of
+API-visible entity type names. Every mode retains the complete schema.
+For selected data, entity references to records not copied are removed, and
+exposed Connection entities between copied types are included automatically.
+Only connection rows whose two endpoint records were copied are retained;
+their IDs and custom fields are preserved. Selecting a Connection type alone
+does not copy rows whose endpoints were not selected.
 
 The output must not already exist. Authentication, HTTP, schema, and SQLite
 errors are reported and do not leave a partial output. The account must have
@@ -160,6 +180,21 @@ file contains:
   an identifiable server Connection entity. Known reverse fields share a table,
   including polymorphic and self-referencing links. Reverse lookups of a
   single-entity field do not need a Connection table.
+- When requested, active and retired records for entity types visible in the official API,
+  including records in archived projects. `_fake_sg_retired_entities` records
+  the identities of retired records. JavaScript-only entity types cannot be
+  read through the official API.
+- When copying data, Connection records read directly when available, merged with links from
+  multi-entity fields using their endpoint roles. Direct IDs and custom fields
+  are retained; synthesized connections use negative IDs. A unique index
+  prevents duplicate endpoint pairs for each resolved relationship.
+
+The in-memory Rust schema uses a `FieldType` variant for each known field type.
+Type-specific accessors expose metadata such as list choices, allowed link
+types, and calculated functions. They report malformed values rather than
+guessing. Official, JavaScript, and inferred JSON remain separate and unchanged
+in content through SQLite round trips, including unrecognized properties and
+field types; JSON whitespace and object-key order may be normalized.
 
 Generated entities and fields are marked in the catalogs' `inferred_schema`
 JSON, separate from the unchanged official and JavaScript metadata. Inferred
@@ -177,14 +212,21 @@ tables.
 
 Computed, aggregate, and pivot fields are preserved in metadata but not
 represented as stored columns; each emits a warning. Unknown scalar types
-are stored as text with a warning. This inferred structure is not an exact
-copy of Shotgun's internal database, and no relationship maintenance or
-querying behavior is implemented yet.
+are stored as text with a warning, as are known legacy types whose storage is
+not yet implemented. Structured scalar values are stored as JSON.
+If a specific field causes a source read fault, the cloner warns and skips
+its remaining values. Nonempty relationship payloads without unambiguous routing
+abort the clone instead of discarding links. Other API faults also abort the
+clone. Duplicate directly queried connection pairs cause an error instead of
+silently discarding a record. The copy is not a transactional snapshot: changes
+on the source while it is being read may affect its consistency. This inferred
+structure is not an exact copy of Shotgun's internal database, and no
+relationship maintenance or querying behavior is implemented yet.
 
-The schema can include site-specific names and configuration values. Protect
-the database accordingly and do not commit it or credentials. The cloner does
-not explicitly store the supplied credentials, session token, or the JavaScript
-response's `permitted_projects` data.
+The database contains site records and can include sensitive information,
+including account fields and configuration values. Store it securely and never
+commit it. The cloner does not explicitly store the supplied credentials,
+session token, or the JavaScript response's `permitted_projects` data.
 
 ## Editor support
 

@@ -1,0 +1,830 @@
+//! Fetch source records and store their values in the cloned SQLite database.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
+
+use rusqlite::{Transaction, params_from_iter, types::Value as SqlValue};
+use serde_json::{Value, json};
+
+use crate::schema::{self, Entity, FieldType, Schema};
+
+use super::{ApiFault, Source, connections, is_computed};
+
+/// An entity identity as returned by the source API.
+type Link = (String, i64);
+/// Connection endpoint names and their corresponding entity identities.
+type Edge = (String, Link, String, Link);
+
+/// Routing through two named entity-reference fields in a connection table.
+#[derive(Clone)]
+struct Route {
+    join: String,
+    source: String,
+    target: String,
+    symmetric: bool,
+}
+
+/// Collected connection records and relationship payloads for a single clone.
+struct Edges<'a> {
+    routes: &'a BTreeMap<(String, String), Route>,
+    layouts: &'a BTreeMap<String, BTreeSet<(String, String)>>,
+    single_reverses: &'a BTreeSet<(String, String)>,
+    inferred: BTreeMap<String, BTreeSet<Edge>>,
+    direct: BTreeMap<String, BTreeMap<Edge, i64>>,
+    unresolved: BTreeMap<(String, String), BTreeSet<Link>>,
+}
+
+/// Collect connection routes that schema inference could identify unambiguously.
+fn routes(schema: &Schema) -> BTreeMap<(String, String), Route> {
+    let mut routes = BTreeMap::new();
+    for (entity_name, entity) in &schema.entities {
+        for (name, field) in &entity.fields {
+            let Some(metadata) = field.inferred_schema() else {
+                continue;
+            };
+            let (Some(join), Some(source), Some(target)) = (
+                metadata
+                    .get("through_join_entity_type")
+                    .and_then(Value::as_str),
+                metadata.get("fake_sg_source_field").and_then(Value::as_str),
+                metadata.get("fake_sg_target_field").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            routes.insert(
+                (entity_name.clone(), name.clone()),
+                Route {
+                    join: join.to_owned(),
+                    source: source.to_owned(),
+                    target: target.to_owned(),
+                    symmetric: field.javascript_schema().is_some_and(|metadata| {
+                        metadata.get("inverse_association").and_then(Value::as_str)
+                            == Some(format!("{entity_name}.{name}").as_str())
+                    }),
+                },
+            );
+        }
+    }
+    routes
+}
+
+/// Put endpoint names in a stable order without losing their direction or roles.
+fn edge(source: &str, mut a: Link, target: &str, mut b: Link, symmetric: bool) -> Edge {
+    let (source, target) = if source < target {
+        (source, target)
+    } else {
+        std::mem::swap(&mut a, &mut b);
+        (target, source)
+    };
+    if symmetric && a > b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    (source.to_owned(), a, target.to_owned(), b)
+}
+
+/// Extract an identity from a validated entity reference.
+fn link(value: &Value) -> schema::Result<Link> {
+    match reference(value)? {
+        (SqlValue::Text(kind), SqlValue::Integer(id)) => Ok((kind, id)),
+        _ => Err(io::Error::other("expected a non-null entity reference").into()),
+    }
+}
+
+/// Include exposed connection types when both endpoint types are in the selected set.
+fn selected_types(
+    schema: &Schema,
+    routes: &BTreeMap<(String, String), Route>,
+    layouts: &BTreeMap<String, BTreeSet<(String, String)>>,
+    selected: &BTreeSet<String>,
+) -> schema::Result<BTreeSet<String>> {
+    let mut included: BTreeSet<String> = selected
+        .iter()
+        .filter(|name| !layouts.contains_key(*name))
+        .cloned()
+        .collect();
+    loop {
+        let mut added = false;
+        for (join, pairs) in layouts {
+            let Some(entity) = schema.entities.get(join) else {
+                return Err(io::Error::other(format!("missing connection entity {join}")).into());
+            };
+            if entity.official_schema.is_none() || included.contains(join) {
+                continue;
+            }
+            if !routes
+                .iter()
+                .any(|((owner, _), route)| route.join == *join && included.contains(owner))
+            {
+                continue;
+            }
+            for (source, target) in pairs {
+                if endpoint_type_included(entity, join, source, routes, &included)?
+                    && endpoint_type_included(entity, join, target, routes, &included)?
+                {
+                    included.insert(join.clone());
+                    added = true;
+                    break;
+                }
+            }
+        }
+        if !added {
+            return Ok(included);
+        }
+    }
+}
+
+/// Check whether an endpoint can refer to an included type using schema and route metadata.
+fn endpoint_type_included(
+    entity: &Entity,
+    join: &str,
+    endpoint: &str,
+    routes: &BTreeMap<(String, String), Route>,
+    included: &BTreeSet<String>,
+) -> schema::Result<bool> {
+    if routes.iter().any(|((owner, _), route)| {
+        route.join == join && route.source == endpoint && included.contains(owner)
+    }) {
+        return Ok(true);
+    }
+    let field = entity
+        .fields
+        .get(endpoint)
+        .ok_or_else(|| io::Error::other(format!("connection {join} has no endpoint {endpoint}")))?;
+    let FieldType::Entity(metadata) = &field.data_type else {
+        return Err(io::Error::other(format!(
+            "connection {join}.{endpoint} is not an entity field"
+        ))
+        .into());
+    };
+    Ok(metadata
+        .allowed_types()?
+        .is_some_and(|types| types.into_iter().any(|kind| included.contains(kind))))
+}
+
+/// Determine whether the exact referenced entity record has been copied.
+fn is_copied(copied: &BTreeMap<String, BTreeSet<i64>>, link: &Link) -> bool {
+    copied.get(&link.0).is_some_and(|ids| ids.contains(&link.1))
+}
+
+/// Keep a direct connection only when a complete endpoint pair was copied.
+fn connection_endpoints_copied(
+    row: &Value,
+    layouts: &BTreeSet<(String, String)>,
+    copied: &BTreeMap<String, BTreeSet<i64>>,
+) -> schema::Result<bool> {
+    for (source, target) in layouts {
+        let a = row.get(source).ok_or_else(|| {
+            io::Error::other(format!("connection record is missing endpoint {source}"))
+        })?;
+        let b = row.get(target).ok_or_else(|| {
+            io::Error::other(format!("connection record is missing endpoint {target}"))
+        })?;
+        if a.is_null() || b.is_null() {
+            continue;
+        }
+        if is_copied(copied, &link(a)?) && is_copied(copied, &link(b)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Clear single-entity links whose exact destination records were not copied.
+fn prune_references(
+    database: &Transaction<'_>,
+    schema: &Schema,
+    copied: &BTreeMap<String, BTreeSet<i64>>,
+) -> schema::Result<()> {
+    for entity_name in copied.keys() {
+        let entity = &schema.entities[entity_name];
+        for field in entity.fields.values() {
+            if matches!(
+                field.data_type,
+                FieldType::Addressing(_) | FieldType::TagList(_)
+            ) {
+                if let Some(column) = &field.value_column {
+                    prune_legacy_links(database, entity_name, column, copied)?;
+                }
+                continue;
+            }
+            let (Some(kind), Some(id)) = (&field.entity_type_column, &field.entity_id_column)
+            else {
+                continue;
+            };
+            let table = schema::quote(entity_name);
+            let kind = schema::quote(kind);
+            let id = schema::quote(id);
+            let mut query = database.prepare(&format!(
+                "SELECT id, {kind}, {id} FROM {table} WHERE {kind} IS NOT NULL"
+            ))?;
+            let rows = query
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for (record, target_type, target_id) in rows {
+                if !is_copied(copied, &(target_type, target_id)) {
+                    database.execute(
+                        &format!("UPDATE {table} SET {kind}=NULL, {id}=NULL WHERE id=?1"),
+                        [record],
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Filter legacy multi-link JSON fields while preserving their stored representation.
+fn prune_legacy_links(
+    database: &Transaction<'_>,
+    entity: &str,
+    column: &str,
+    copied: &BTreeMap<String, BTreeSet<i64>>,
+) -> schema::Result<()> {
+    let table = schema::quote(entity);
+    let column = schema::quote(column);
+    let mut statement = database.prepare(&format!(
+        "SELECT id, {column} FROM {table} WHERE {column} IS NOT NULL"
+    ))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    for (id, value) in rows {
+        let value: Value = serde_json::from_str(&value)?;
+        let values = value.as_array().ok_or_else(|| {
+            io::Error::other(format!(
+                "read {entity}.{column}: expected a list of entities"
+            ))
+        })?;
+        let mut retained = Vec::new();
+        for value in values {
+            if is_copied(copied, &link(value)?) {
+                retained.push(value);
+            }
+        }
+        if retained.len() != values.len() {
+            database.execute(
+                &format!("UPDATE {table} SET {column}=?1 WHERE id=?2"),
+                (serde_json::to_string(&retained)?, id),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Read all API-visible entity types and insert their active and retired records.
+pub(super) fn copy(
+    source: &Source,
+    schema: &Schema,
+    database: &Transaction<'_>,
+    warnings: &mut Vec<String>,
+    selected: Option<&BTreeSet<String>>,
+) -> schema::Result<()> {
+    let routes = routes(schema);
+    let mut layouts: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+    for route in routes.values() {
+        let pair = if route.source < route.target {
+            (route.source.clone(), route.target.clone())
+        } else {
+            (route.target.clone(), route.source.clone())
+        };
+        layouts.entry(route.join.clone()).or_default().insert(pair);
+    }
+    let single_reverses = connections::single_reverse_fields(schema);
+    let mut edges = Edges {
+        routes: &routes,
+        layouts: &layouts,
+        single_reverses: &single_reverses,
+        inferred: BTreeMap::new(),
+        direct: BTreeMap::new(),
+        unresolved: BTreeMap::new(),
+    };
+    let included = selected
+        .map(|selected| selected_types(schema, &routes, &layouts, selected))
+        .transpose()?;
+    let mut copied: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+    let mut pending = Vec::new();
+    database.execute_batch(
+        "CREATE TABLE _fake_sg_retired_entities (
+            entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
+            PRIMARY KEY (entity_type, entity_id)
+        );",
+    )?;
+    for (name, entity) in &schema.entities {
+        if entity.official_schema.is_none()
+            || included
+                .as_ref()
+                .is_some_and(|included| !included.contains(name))
+        {
+            continue;
+        }
+        let mut fields: Vec<&str> = entity
+            .fields
+            .iter()
+            .filter(|(_, field)| {
+                field.official_schema().is_some()
+                    && !is_computed(field.data_type.as_str(), field.javascript_schema())
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let mut states = vec!["active"];
+        if entity
+            .javascript_schema
+            .as_ref()
+            .and_then(|v| v.get("retireable"))
+            .and_then(Value::as_bool)
+            != Some(false)
+        {
+            states.push("retired");
+        }
+        for state in states {
+            let mut page = 1u64;
+            loop {
+                let result = read_page(source, name, state, page, &mut fields, warnings)?;
+                let rows = result
+                    .get("entities")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| io::Error::other(format!("read {name}: missing entities")))?;
+                for row in rows {
+                    if selected.is_some() && layouts.contains_key(name) {
+                        validate_record(name, row, &fields)?;
+                        pending.push((
+                            name,
+                            entity,
+                            row.clone(),
+                            state == "retired",
+                            fields.clone(),
+                        ));
+                        continue;
+                    }
+                    insert_record(database, name, entity, row, state == "retired", &fields)?;
+                    edges.collect(name, entity, row)?;
+                    if selected.is_some() {
+                        copied
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(row["id"].as_i64().expect("record ID was validated"));
+                    }
+                }
+                let paging = result.get("paging_info").ok_or_else(|| {
+                    io::Error::other(format!("read {name}: missing paging information"))
+                })?;
+                let current = paging.get("current_page").and_then(Value::as_u64);
+                let count = paging.get("page_count").and_then(Value::as_u64);
+                if page == 1 && count == Some(0) && current == Some(0) && rows.is_empty() {
+                    break;
+                }
+                if current != Some(page) || count.is_none() {
+                    return Err(io::Error::other(format!(
+                        "read {name}: invalid paging information"
+                    ))
+                    .into());
+                }
+                if page >= count.expect("checked page count") {
+                    break;
+                }
+                if rows.is_empty() {
+                    return Err(io::Error::other(format!(
+                        "read {name}: empty page before the last page"
+                    ))
+                    .into());
+                }
+                page += 1;
+            }
+        }
+    }
+    if selected.is_some() {
+        loop {
+            let mut remaining = Vec::new();
+            let mut inserted = false;
+            for (name, entity, row, retired, fields) in pending {
+                if connection_endpoints_copied(&row, &layouts[name], &copied)? {
+                    insert_record(database, name, entity, &row, retired, &fields)?;
+                    edges.collect(name, entity, &row)?;
+                    copied
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(row["id"].as_i64().expect("record ID was validated"));
+                    inserted = true;
+                } else {
+                    remaining.push((name, entity, row, retired, fields));
+                }
+            }
+            if !inserted {
+                break;
+            }
+            pending = remaining;
+        }
+    }
+    for (join, inferred) in edges.inferred {
+        let entity = schema.entities.get(&join).ok_or_else(|| {
+            io::Error::other(format!(
+                "connection entity {join} is missing from the schema"
+            ))
+        })?;
+        let mut next_id = -1;
+        for edge in inferred {
+            if selected.is_some() && (!is_copied(&copied, &edge.1) || !is_copied(&copied, &edge.3))
+            {
+                continue;
+            }
+            if edges
+                .direct
+                .get(&join)
+                .is_some_and(|rows| rows.contains_key(&edge))
+            {
+                continue;
+            }
+            insert_edge(database, &join, entity, &edge, next_id)?;
+            if selected.is_some() {
+                copied.entry(join.clone()).or_default().insert(next_id);
+            }
+            next_id -= 1;
+        }
+    }
+    if selected.is_some() {
+        prune_references(database, schema, &copied)?;
+    }
+    let mut index_names: BTreeSet<String> = schema
+        .entities
+        .keys()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    for (number, (join, pair)) in layouts
+        .iter()
+        .flat_map(|(join, pairs)| pairs.iter().map(move |pair| (join, pair)))
+        .enumerate()
+    {
+        let entity = &schema.entities[join];
+        let (source_type, source_id) = endpoint_columns(join, entity, &pair.0)?;
+        let (target_type, target_id) = endpoint_columns(join, entity, &pair.1)?;
+        let mut name = format!("_fake_sg_connection_unique_{number}");
+        while !index_names.insert(name.to_ascii_lowercase()) {
+            name.push('_');
+        }
+        let columns = [source_type, source_id, target_type, target_id].map(schema::quote);
+        let condition = columns
+            .iter()
+            .map(|name| format!("{name} IS NOT NULL"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let symmetric = routes.values().any(|route| {
+            route.join == *join
+                && route.symmetric
+                && ((route.source == pair.0 && route.target == pair.1)
+                    || (route.source == pair.1 && route.target == pair.0))
+        });
+        let expressions = if symmetric {
+            let [a_type, a_id, b_type, b_id] = &columns;
+            let swap = format!("{a_type} > {b_type} OR ({a_type} = {b_type} AND {a_id} > {b_id})");
+            [
+                format!("CASE WHEN {swap} THEN {b_type} ELSE {a_type} END"),
+                format!("CASE WHEN {swap} THEN {b_id} ELSE {a_id} END"),
+                format!("CASE WHEN {swap} THEN {a_type} ELSE {b_type} END"),
+                format!("CASE WHEN {swap} THEN {a_id} ELSE {b_id} END"),
+            ]
+            .join(", ")
+        } else {
+            columns.join(", ")
+        };
+        database.execute_batch(&format!(
+            "CREATE UNIQUE INDEX {} ON {} ({}) WHERE {condition}",
+            schema::quote(&name),
+            schema::quote(join),
+            expressions
+        ))?;
+    }
+    let unresolved: Vec<_> = edges
+        .unresolved
+        .into_iter()
+        .filter(|(_, links)| {
+            selected.is_none() || links.iter().any(|link| is_copied(&copied, link))
+        })
+        .map(|((entity, field), _)| format!("{entity}.{field}"))
+        .collect();
+    if !unresolved.is_empty() {
+        let fields = unresolved.join(", ");
+        return Err(io::Error::other(format!(
+            "relationship data has no unambiguous connection routing: {fields}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// Request one page, isolating built-in fields that cause a specific source read fault.
+fn read_page(
+    source: &Source,
+    entity: &str,
+    state: &str,
+    page: u64,
+    fields: &mut Vec<&str>,
+    warnings: &mut Vec<String>,
+) -> schema::Result<Value> {
+    let request = |fields: &[&str]| {
+        source.rpc(
+            "read",
+            Some(&json!({
+                "type": entity,
+                "return_fields": fields,
+                "filters": {"logical_operator": "and", "conditions": []},
+                "return_only": state,
+                "paging": {"entities_per_page": 500, "current_page": page},
+                "return_paging_info": true,
+            })),
+        )
+    };
+    match request(fields) {
+        Ok(result) => Ok(result),
+        Err(original) => {
+            let is_read_fault = |error: &schema::Result<Value>| {
+                error.as_ref().err().is_some_and(|error| {
+                    error.downcast_ref::<ApiFault>().is_some_and(|fault| {
+                        fault.code == Some(104)
+                            && fault.message.starts_with("API read() CRUD ERROR #10:")
+                    })
+                })
+            };
+            if !original.downcast_ref::<ApiFault>().is_some_and(|fault| {
+                fault.code == Some(104) && fault.message.starts_with("API read() CRUD ERROR #10:")
+            }) {
+                return Err(original);
+            }
+            let mut failed = Vec::new();
+            for field in fields.iter().copied().filter(|field| *field != "id") {
+                let result = request(&[field]);
+                if is_read_fault(&result) {
+                    failed.push(field);
+                } else {
+                    result?;
+                }
+            }
+            if failed.is_empty() {
+                return Err(original);
+            }
+            for field in &failed {
+                warnings.push(format!(
+                    "{entity}.{field} caused a source read fault; its values could not be copied"
+                ));
+            }
+            fields.retain(|field| !failed.contains(field));
+            request(fields)
+        }
+    }
+}
+
+impl Edges<'_> {
+    /// Collect both directly queried connection records and multi-entity payloads.
+    fn collect(&mut self, entity: &str, entity_schema: &Entity, row: &Value) -> schema::Result<()> {
+        let id = row
+            .get("id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| io::Error::other(format!("read {entity}: invalid record ID")))?;
+        if let Some(layouts) = self.layouts.get(entity) {
+            for (source, target) in layouts {
+                let (Some(a), Some(b)) = (row.get(source), row.get(target)) else {
+                    continue;
+                };
+                if a.is_null() || b.is_null() {
+                    continue;
+                }
+                let symmetric = self.routes.values().any(|route| {
+                    route.join == entity
+                        && route.symmetric
+                        && ((route.source == *source && route.target == *target)
+                            || (route.source == *target && route.target == *source))
+                });
+                let key = edge(source, link(a)?, target, link(b)?, symmetric);
+                if self
+                    .direct
+                    .entry(entity.to_owned())
+                    .or_default()
+                    .insert(key, id)
+                    .is_some()
+                {
+                    return Err(io::Error::other(format!(
+                        "read {entity}: multiple connection records have the same endpoints"
+                    ))
+                    .into());
+                }
+            }
+        }
+        for (name, value) in row.as_object().expect("record was validated") {
+            let key = (entity.to_owned(), name.clone());
+            if !entity_schema
+                .fields
+                .get(name)
+                .is_some_and(|field| matches!(field.data_type, FieldType::MultiEntity(_)))
+            {
+                continue;
+            }
+            if value.is_null() {
+                continue;
+            }
+            let values = value.as_array().ok_or_else(|| {
+                io::Error::other(format!("read {entity}.{name}: expected a list of entities"))
+            })?;
+            let Some(route) = self.routes.get(&key) else {
+                for value in values {
+                    let target = link(value)?;
+                    if !self.single_reverses.contains(&key) {
+                        self.unresolved
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(target);
+                    }
+                }
+                continue;
+            };
+            for value in values {
+                self.inferred
+                    .entry(route.join.clone())
+                    .or_default()
+                    .insert(edge(
+                        &route.source,
+                        (entity.to_owned(), id),
+                        &route.target,
+                        link(value)?,
+                        route.symmetric,
+                    ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Insert one inferred connection using a negative ID so source IDs remain unchanged.
+fn insert_edge(
+    database: &Transaction<'_>,
+    join: &str,
+    entity: &Entity,
+    (source, a, target, b): &Edge,
+    id: i64,
+) -> schema::Result<()> {
+    let (a_type, a_id) = endpoint_columns(join, entity, source)?;
+    let (b_type, b_id) = endpoint_columns(join, entity, target)?;
+    database.execute(
+        &format!(
+            "INSERT INTO {} (id, {}, {}, {}, {}) VALUES (?1, ?2, ?3, ?4, ?5)",
+            schema::quote(join),
+            schema::quote(a_type),
+            schema::quote(a_id),
+            schema::quote(b_type),
+            schema::quote(b_id),
+        ),
+        rusqlite::params![id, a.0, a.1, b.0, b.1],
+    )?;
+    Ok(())
+}
+
+/// Find the physical columns belonging to a connection endpoint.
+fn endpoint_columns<'a>(
+    join: &str,
+    entity: &'a Entity,
+    name: &str,
+) -> schema::Result<(&'a str, &'a str)> {
+    let field = entity
+        .fields
+        .get(name)
+        .ok_or_else(|| io::Error::other(format!("connection {join} has no endpoint {name}")))?;
+    match (&field.entity_type_column, &field.entity_id_column) {
+        (Some(kind), Some(id)) => Ok((kind, id)),
+        _ => {
+            Err(io::Error::other(format!("connection {join}.{name} has no entity columns")).into())
+        }
+    }
+}
+
+/// Convert a server value into a SQLite value, retaining structured values as JSON.
+fn scalar(value: &Value) -> schema::Result<SqlValue> {
+    Ok(match value {
+        Value::Null => SqlValue::Null,
+        Value::Bool(value) => SqlValue::Integer(i64::from(*value)),
+        Value::Number(value) => {
+            if let Some(value) = value.as_i64() {
+                SqlValue::Integer(value)
+            } else if value.as_u64().is_some() {
+                return Err(io::Error::other("integer exceeds SQLite's range").into());
+            } else if let Some(value) = value.as_f64() {
+                SqlValue::Real(value)
+            } else {
+                return Err(io::Error::other("number cannot be stored in SQLite").into());
+            }
+        }
+        Value::String(value) => SqlValue::Text(value.clone()),
+        Value::Array(_) | Value::Object(_) => SqlValue::Text(serde_json::to_string(value)?),
+    })
+}
+
+/// Validate a single-entity reference and split it into its type and ID columns.
+fn reference(value: &Value) -> schema::Result<(SqlValue, SqlValue)> {
+    if value.is_null() {
+        return Ok((SqlValue::Null, SqlValue::Null));
+    }
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|kind| !kind.is_empty())
+        .ok_or_else(|| io::Error::other("entity reference is missing its type"))?;
+    let id = value
+        .get("id")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+        .ok_or_else(|| io::Error::other("entity reference is missing a valid ID"))?;
+    Ok((SqlValue::Text(kind.to_owned()), SqlValue::Integer(id)))
+}
+
+/// Validate the identity and requested fields even when a record will be filtered out.
+fn validate_record<'a>(
+    entity_name: &str,
+    row: &'a Value,
+    requested_fields: &[&str],
+) -> schema::Result<(&'a serde_json::Map<String, Value>, i64)> {
+    let object = row
+        .as_object()
+        .ok_or_else(|| io::Error::other(format!("read {entity_name}: record is not an object")))?;
+    let id = object
+        .get("id")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+        .ok_or_else(|| io::Error::other(format!("read {entity_name}: invalid record ID")))?;
+    if object.get("type").and_then(Value::as_str) != Some(entity_name) {
+        return Err(io::Error::other(format!("read {entity_name}: invalid record type")).into());
+    }
+    for name in requested_fields {
+        if !object.contains_key(*name) {
+            return Err(io::Error::other(format!(
+                "read {entity_name}: record is missing field {name}"
+            ))
+            .into());
+        }
+    }
+    Ok((object, id))
+}
+
+/// Insert one source record using only the schema's physical column mappings.
+fn insert_record(
+    database: &Transaction<'_>,
+    entity_name: &str,
+    entity: &Entity,
+    row: &Value,
+    retired: bool,
+    requested_fields: &[&str],
+) -> schema::Result<()> {
+    let (object, id) = validate_record(entity_name, row, requested_fields)?;
+    let mut columns = BTreeMap::from([("id".to_owned(), SqlValue::Integer(id))]);
+    for (name, field) in &entity.fields {
+        if name == "id"
+            || field.official_schema().is_none()
+            || !requested_fields.contains(&name.as_str())
+        {
+            continue;
+        }
+        let Some(value) = object.get(name) else {
+            if !is_computed(field.data_type.as_str(), field.javascript_schema()) {
+                return Err(io::Error::other(format!(
+                    "read {entity_name}: record is missing field {name}"
+                ))
+                .into());
+            }
+            continue;
+        };
+        if let Some(column) = &field.value_column {
+            columns.insert(column.clone(), scalar(value)?);
+        } else if let (Some(kind), Some(id)) = (&field.entity_type_column, &field.entity_id_column)
+        {
+            let (kind_value, id_value) = reference(value)?;
+            columns.insert(kind.clone(), kind_value);
+            columns.insert(id.clone(), id_value);
+        }
+    }
+    let names = columns
+        .keys()
+        .map(|name| schema::quote(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let placeholders = vec!["?"; columns.len()].join(", ");
+    database.execute(
+        &format!(
+            "INSERT INTO {} ({names}) VALUES ({placeholders})",
+            schema::quote(entity_name)
+        ),
+        params_from_iter(columns.values()),
+    )?;
+    if retired {
+        database.execute(
+            "INSERT INTO _fake_sg_retired_entities (entity_type, entity_id) VALUES (?1, ?2)",
+            (entity_name, id),
+        )?;
+    }
+    Ok(())
+}

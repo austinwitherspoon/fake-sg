@@ -73,6 +73,16 @@ def shotgun_site():
                 "reverse_fields": {"Asset": "tasks", "Shot": "tasks"},
             }
         },
+        "ProjectUserConnection": {
+            "project": {
+                "data_type": "entity", "inverse_association": "Project.users",
+                "allowed_entity_types": ["Project"],
+            },
+            "user": {
+                "data_type": "entity", "inverse_association": "HumanUser.projects",
+                "allowed_entity_types": ["HumanUser"],
+            },
+        },
         "HiddenEntity": {
             "hidden": {
                 "id": 106,
@@ -83,7 +93,10 @@ def shotgun_site():
         },
     }
     requests = []
-    state = {"mode": "success", "official": official, "javascript": javascript}
+    state = {
+        "mode": "success", "official": official, "javascript": javascript,
+        "records": {}, "page_size": 500,
+    }
 
     class Handler(BaseHTTPRequestHandler):
         """Return synthetic schemas and record requests to check wire compatibility."""
@@ -101,7 +114,7 @@ def shotgun_site():
             self.wfile.write(data)
 
         def do_POST(self):
-            """Implement the three RPC calls and a representative authentication fault."""
+            """Implement schema, token, and paginated data reads with representative faults."""
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append((self.path, body))
             if state["mode"] == "fault":
@@ -124,6 +137,29 @@ def shotgun_site():
                 })
             elif body["method_name"] == "get_session_token":
                 self.respond({"session_id": "test-token", "user_id": 1})
+            elif body["method_name"] == "read":
+                if state["mode"] == "read-fault":
+                    self.respond({"exception": True, "error_code": 103, "message": "Read denied"})
+                    return
+                params = body["params"][1]
+                if state["mode"] == "dynamic-fault" and "sg_custom" in params["return_fields"]:
+                    self.respond({
+                        "exception": True, "error_code": 104,
+                        "message": "API read() CRUD ERROR #10: Read failed",
+                    })
+                    return
+                page = params["paging"]["current_page"]
+                size = min(state["page_size"], params["paging"]["entities_per_page"])
+                rows = state["records"].get((params["type"], params["return_only"]), [])
+                start = (page - 1) * size
+                self.respond({"results": {
+                    "entities": rows[start:start + size],
+                    "paging_info": {
+                        "current_page": page if rows else 0, "entities_per_page": size,
+                        "page_count": (len(rows) + size - 1) // size,
+                        "entity_count": len(rows),
+                    },
+                }})
             else:
                 self.respond({}, 404)
 
@@ -156,14 +192,17 @@ def test_python_clone_preserves_schema_and_relationships(shotgun_site, tmp_path,
     """Verify metadata, relationships, computed warnings, and empty entity tables."""
     import fake_sg
 
-    server, requests, _ = shotgun_site
+    server, requests, state = shotgun_site
+    state["records"][("Project", "active")] = [{
+        "type": "Project", "id": 11, "name": "not copied", "sg_custom": None, "users": [],
+    }]
     output = tmp_path / "schema.sqlite"
     fake_sg.clone_schema(server, str(output), login="tester", password="secret")
     assert [entry[0] for entry in requests] == [
         "/site/api3/json", "/site/api3/json", "/site/api3/json", "/site/page/reload_schema",
     ]
     assert requests[0][1]["params"] == [{"user_login": "tester", "user_password": "secret"}]
-    assert requests[-1][1] == "_session_id=test-token"
+    assert requests[3][1] == "_session_id=test-token"
     warnings = capfd.readouterr().err
     assert "Project.step_0 is computed" in warnings
     assert "HiddenEntity.future has unknown type future_type" in warnings
@@ -197,10 +236,420 @@ def test_python_clone_preserves_schema_and_relationships(shotgun_site, tmp_path,
         }
         assert hidden_columns["future"] == "TEXT"
         assert db.execute('SELECT count(*) FROM "ProjectUserConnection"').fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == 0
         assert db.execute('SELECT "field""name" FROM "Weird""Entity"').fetchall() == []
         assert b"must not be copied" not in output.read_bytes()
         assert b"test-token" not in output.read_bytes()
         assert b"secret" not in output.read_bytes()
+
+
+def test_clone_merges_connection_records_and_paginates(shotgun_site, tmp_path):
+    """Keep source IDs and metadata while deduplicating links from both directions."""
+    import fake_sg
+
+    server, requests, state = shotgun_site
+    state["page_size"] = 1
+    def project(id):
+        """Create a Project reference for the sample connections."""
+        return {"type": "Project", "id": id}
+
+    user = {"type": "HumanUser", "id": 22}
+    state["records"] = {
+        ("Project", "active"): [
+            {**project(11), "name": "First", "sg_custom": "x", "users": [user, user]},
+            {**project(12), "name": "Second", "sg_custom": None, "users": [user]},
+        ],
+        ("Project", "retired"): [
+            {**project(13), "name": "Retired", "sg_custom": None, "users": []},
+        ],
+        ("HumanUser", "active"): [
+            {**user, "projects": [project(11), project(12)]},
+        ],
+        ("ProjectUserConnection", "active"): [
+            {"type": "ProjectUserConnection", "id": 33, "project": project(11),
+             "user": user, "sg_role": "Lead"},
+        ],
+    }
+    output = tmp_path / "data.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    with sqlite3.connect(output) as db:
+        assert db.execute('SELECT id, name FROM "Project" ORDER BY id').fetchall() == [
+            (11, "First"), (12, "Second"), (13, "Retired"),
+        ]
+        assert db.execute(
+            "SELECT entity_type, entity_id FROM _fake_sg_retired_entities"
+        ).fetchall() == [("Project", 13)]
+        assert db.execute(
+            'SELECT id, project__id, user__id, sg_role FROM "ProjectUserConnection" '
+            'ORDER BY project__id'
+        ).fetchall() == [(33, 11, 22, "Lead"), (-1, 12, 22, None)]
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(
+                'INSERT INTO "ProjectUserConnection" '
+                '(id, project__type, project__id, user__type, user__id) '
+                "VALUES (99, 'Project', 11, 'HumanUser', 22)"
+            )
+    reads = [body["params"][1] for _, body in requests if isinstance(body, dict)
+             and body.get("method_name") == "read"]
+    assert [r["paging"]["current_page"] for r in reads
+            if r["type"] == "Project" and r["return_only"] == "active"] == [1, 2]
+
+
+@pytest.mark.parametrize("include_users", [False, True])
+def test_selected_types_filter_references_and_include_connections(
+    shotgun_site, tmp_path, include_users
+):
+    """Keep only copied endpoints, automatically preserving matching connection metadata."""
+    import fake_sg
+
+    server, requests, state = shotgun_site
+    state["official"]["Project"].update({
+        "owner": api_field("entity"), "related": api_field("entity"),
+    })
+    state["official"]["ProjectUserConnection"]["reviewer"] = api_field("entity")
+    project = {"type": "Project", "id": 11}
+    missing_project = {"type": "Project", "id": 99}
+    user = {"type": "HumanUser", "id": 22}
+    missing_user = {"type": "HumanUser", "id": 23}
+    state["records"] = {
+        ("Project", "active"): [{
+            **project, "name": "First", "sg_custom": None,
+            "owner": user, "related": missing_project, "users": [user, missing_user],
+        }],
+        ("HumanUser", "active"): [{**user, "projects": [project, missing_project]}],
+        ("ProjectUserConnection", "active"): [
+            {"type": "ProjectUserConnection", "id": 33, "project": project,
+             "user": user, "sg_role": "Lead", "reviewer": {"type": "Task", "id": 9}},
+            {"type": "ProjectUserConnection", "id": 34, "project": project,
+             "user": missing_user, "sg_role": "Not copied", "reviewer": None},
+        ],
+    }
+    output = tmp_path / "selected.sqlite"
+    selected = ["Project", "HumanUser"] if include_users else ["Project"]
+    fake_sg.clone_schema(
+        server, str(output), login="tester", password="secret", entity_types=selected,
+    )
+    with sqlite3.connect(output) as db:
+        owner = ("HumanUser", 22) if include_users else (None, None)
+        assert db.execute(
+            'SELECT owner__type, owner__id, related__type, related__id FROM "Project"'
+        ).fetchone() == (*owner, None, None)
+        rows = db.execute(
+            'SELECT id, project__id, user__id, sg_role, reviewer__type, reviewer__id '
+            'FROM "ProjectUserConnection"'
+        ).fetchall()
+        assert rows == ([(33, 11, 22, "Lead", None, None)] if include_users else [])
+        assert db.execute('SELECT count(*) FROM "HumanUser"').fetchone()[0] == int(include_users)
+        assert db.execute('SELECT count(*) FROM "Task"').fetchone()[0] == 0
+    reads = {
+        body["params"][1]["type"] for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "read"
+    }
+    assert reads == ({"Project", "HumanUser", "ProjectUserConnection"}
+                     if include_users else {"Project"})
+
+
+def test_selected_hidden_connection_excludes_uncopied_targets(shotgun_site, tmp_path):
+    """Build hidden polymorphic connections only for target records actually copied."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["official"]["Project"]["addressings"] = api_field("multi_entity")
+    state["official"]["Group"] = {}
+    state["javascript"]["Project"]["addressings"] = {
+        "data_type": "multi_entity", "allowed_entity_types": ["HumanUser", "Group"],
+    }
+    user = {"type": "HumanUser", "id": 22}
+    group = {"type": "Group", "id": 23}
+    state["records"] = {
+        ("Project", "active"): [{
+            "type": "Project", "id": 11, "name": "P", "sg_custom": None,
+            "users": [], "addressings": [user, group],
+        }],
+        ("HumanUser", "active"): [{**user, "projects": []}],
+        ("Group", "active"): [group],
+    }
+    output = tmp_path / "hidden.sqlite"
+    fake_sg.clone_schema(
+        server, str(output), login="tester", password="secret",
+        entity_types=["Project", "HumanUser"],
+    )
+    with sqlite3.connect(output) as db:
+        assert db.execute(
+            'SELECT _fake_sg_source__id, _fake_sg_target__type, _fake_sg_target__id '
+            'FROM "FakeSg_Project_addressings_Connection"'
+        ).fetchall() == [(11, "HumanUser", 22)]
+        assert db.execute('SELECT count(*) FROM "Group"').fetchone()[0] == 0
+
+
+def test_selecting_connection_alone_does_not_copy_orphans(shotgun_site, tmp_path):
+    """A selected connection cannot retain links when neither endpoint was selected."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["records"] = {
+        ("ProjectUserConnection", "active"): [{
+            "type": "ProjectUserConnection", "id": 33,
+            "project": {"type": "Project", "id": 11},
+            "user": {"type": "HumanUser", "id": 22}, "sg_role": "Lead",
+        }],
+    }
+    output = tmp_path / "connection.sqlite"
+    fake_sg.clone_schema(
+        server, str(output), login="tester", password="secret",
+        entity_types=["ProjectUserConnection"],
+    )
+    with sqlite3.connect(output) as db:
+        assert db.execute('SELECT count(*) FROM "ProjectUserConnection"').fetchone()[0] == 0
+
+
+def test_selected_connection_is_copied_without_multi_field_payloads(shotgun_site, tmp_path):
+    """Include directly visible connection metadata even if multi-fields return no links."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    project = {"type": "Project", "id": 11}
+    user = {"type": "HumanUser", "id": 22}
+    state["records"] = {
+        ("Project", "active"): [{**project, "name": "P", "sg_custom": None, "users": []}],
+        ("HumanUser", "active"): [{**user, "projects": []}],
+        ("ProjectUserConnection", "active"): [{
+            "type": "ProjectUserConnection", "id": 33, "project": project,
+            "user": user, "sg_role": "Lead",
+        }],
+    }
+    output = tmp_path / "direct.sqlite"
+    fake_sg.clone_schema(
+        server, str(output), login="tester", password="secret",
+        entity_types=["Project", "HumanUser"],
+    )
+    with sqlite3.connect(output) as db:
+        assert db.execute(
+            'SELECT id, sg_role FROM "ProjectUserConnection"'
+        ).fetchall() == [(33, "Lead")]
+
+
+def test_selected_clone_filters_legacy_multilink_values(shotgun_site, tmp_path):
+    """Remove excluded entity links from legacy JSON-backed multi-link fields."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["official"]["Project"]["legacy"] = api_field("addressing")
+    state["official"]["Group"] = {}
+    user = {"type": "HumanUser", "id": 22, "name": "Included"}
+    group = {"type": "Group", "id": 23, "name": "Excluded"}
+    state["records"] = {
+        ("Project", "active"): [{
+            "type": "Project", "id": 11, "name": "P", "sg_custom": None,
+            "users": [], "legacy": [user, group],
+        }],
+        ("HumanUser", "active"): [{**user, "projects": []}],
+        ("Group", "active"): [group],
+    }
+    output = tmp_path / "legacy.sqlite"
+    fake_sg.clone_schema(
+        server, str(output), login="tester", password="secret",
+        entity_types=["Project", "HumanUser"],
+    )
+    with sqlite3.connect(output) as db:
+        assert json.loads(db.execute('SELECT legacy FROM "Project"').fetchone()[0]) == [user]
+
+
+def test_selected_clone_ignores_unresolved_links_to_excluded_types(shotgun_site, tmp_path):
+    """Do not reject an unresolved relationship when all of its targets are excluded."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["official"]["Project"]["mystery"] = api_field("multi_entity")
+    state["javascript"]["Project"]["mystery"] = {
+        "data_type": "multi_entity", "allowed_entity_types": None,
+        "through_join_entity_type": "UnknownJoin",
+    }
+    state["records"] = {
+        ("Project", "active"): [{
+            "type": "Project", "id": 1, "name": "P", "sg_custom": None, "users": [],
+            "mystery": [{"type": "Asset", "id": 2}],
+        }],
+    }
+    output = tmp_path / "selected.sqlite"
+    fake_sg.clone_schema(
+        server, str(output), login="tester", password="secret", entity_types=["Project"],
+    )
+    with sqlite3.connect(output) as db:
+        assert db.execute('SELECT id FROM "Project"').fetchall() == [(1,)]
+
+
+def test_read_failure_leaves_no_database(shotgun_site, tmp_path):
+    """A failed data read must not publish the already-created schema."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["mode"] = "read-fault"
+    output = tmp_path / "data.sqlite"
+    with pytest.raises(RuntimeError, match="Read denied"):
+        fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    assert not output.exists()
+
+
+def test_duplicate_direct_connections_abort_without_data_loss(shotgun_site, tmp_path):
+    """Do not silently discard source records when direct endpoint pairs conflict."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    pair = {
+        "type": "ProjectUserConnection", "project": {"type": "Project", "id": 1},
+        "user": {"type": "HumanUser", "id": 2}, "sg_role": "Lead",
+    }
+    state["records"] = {
+        ("ProjectUserConnection", "active"): [{**pair, "id": 1}, {**pair, "id": 2}],
+    }
+    output = tmp_path / "duplicate.sqlite"
+    with pytest.raises(RuntimeError, match="multiple connection records have the same endpoints"):
+        fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    assert not output.exists()
+
+
+def test_unresolved_relationship_aborts_without_losing_links(shotgun_site, tmp_path):
+    """Reject a nonempty relationship when its connection endpoints are unknown."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["official"]["Project"]["mystery"] = api_field("multi_entity")
+    state["javascript"]["Project"]["mystery"] = {
+        "data_type": "multi_entity", "allowed_entity_types": None,
+        "through_join_entity_type": "UnknownJoin",
+    }
+    state["records"] = {
+        ("Project", "active"): [{
+            "type": "Project", "id": 1, "name": "P", "sg_custom": None, "users": [],
+            "mystery": [{"type": "Asset", "id": 2}],
+        }],
+    }
+    output = tmp_path / "unresolved.sqlite"
+    with pytest.raises(RuntimeError, match=r"no unambiguous connection routing: Project\.mystery"):
+        fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    assert not output.exists()
+
+
+def test_clone_preserves_scalar_and_entity_values(shotgun_site, tmp_path):
+    """Keep JSON, dates, booleans, nulls, and polymorphic entity references."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["official"]["Task"].update({
+        "when": api_field("date"), "enabled": api_field("checkbox"),
+        "settings": api_field("serializable"),
+    })
+    state["records"] = {
+        ("Task", "active"): [{
+            "type": "Task", "id": 5, "entity": {"type": "Asset", "id": 9},
+            "entity__id": 73, "when": "2025-01-02", "enabled": True,
+            "settings": {"items": [1, None]},
+        }],
+    }
+    output = tmp_path / "values.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    with sqlite3.connect(output) as db:
+        ref_column = db.execute(
+            "SELECT entity_id_column FROM _fake_sg_display_columns "
+            "WHERE entity_type='Task' AND name='entity'"
+        ).fetchone()[0]
+        row = db.execute(
+            f'SELECT entity__type, "{ref_column}", entity__id, "when", enabled, settings '
+            'FROM "Task"'
+        ).fetchone()
+        assert row[:5] == ("Asset", 9, 73, "2025-01-02", 1)
+        assert json.loads(row[5]) == {"items": [1, None]}
+
+
+def test_unreadable_dynamic_field_warns_and_other_fields_are_copied(
+    shotgun_site, tmp_path, capfd
+):
+    """Isolate a source-side field fault without hiding the record or other values."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["mode"] = "dynamic-fault"
+    state["records"] = {
+        ("Project", "active"): [
+            {"type": "Project", "id": 1, "name": "Copied", "users": []},
+        ],
+    }
+    output = tmp_path / "data.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    assert "Project.sg_custom caused a source read fault" in capfd.readouterr().err
+    with sqlite3.connect(output) as db:
+        assert db.execute('SELECT name, sg_custom FROM "Project"').fetchall() == [
+            ("Copied", None),
+        ]
+
+
+def test_hidden_shared_join_preserves_distinct_sources(shotgun_site, tmp_path):
+    """Copy links into a hidden join when multiple source types share one target type."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["official"]["Project"]["tags"] = api_field("multi_entity")
+    state["official"]["Asset"] = {"tags": api_field("multi_entity")}
+    for entity in ("Project", "Asset"):
+        state["javascript"].setdefault(entity, {})["tags"] = {
+            "data_type": "multi_entity", "allowed_entity_types": ["Tag"],
+            "through_join_entity_type": "Tagging", "through_join_field": "taggings",
+        }
+    state["javascript"]["Tagging"] = {
+        "created_by": {"data_type": "entity"},
+        "updated_by": {"data_type": "entity"},
+    }
+    tag = {"type": "Tag", "id": 7}
+    state["records"] = {
+        ("Project", "active"): [
+            {"type": "Project", "id": 1, "name": "P", "sg_custom": None,
+             "users": [], "tags": [tag, tag]},
+        ],
+        ("Asset", "active"): [{"type": "Asset", "id": 1, "tags": [tag]}],
+    }
+    output = tmp_path / "data.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    with sqlite3.connect(output) as db:
+        assert db.execute(
+            'SELECT _fake_sg_source__type, _fake_sg_source__id, '
+            '_fake_sg_target__type, _fake_sg_target__id FROM "Tagging" '
+            'ORDER BY _fake_sg_source__type'
+        ).fetchall() == [("Asset", 1, "Tag", 7), ("Project", 1, "Tag", 7)]
+
+
+def test_symmetric_self_links_are_merged(shotgun_site, tmp_path):
+    """Keep only one connection when the same self-relation is returned from both ends."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["official"]["Asset"] = {"siblings": api_field("multi_entity")}
+    state["javascript"]["Asset"] = {
+        "siblings": {
+            "data_type": "multi_entity", "allowed_entity_types": ["Asset"],
+            "inverse_association": "Asset.siblings",
+        },
+    }
+    state["records"] = {
+        ("Asset", "active"): [
+            {"type": "Asset", "id": 1, "siblings": [{"type": "Asset", "id": 2}]},
+            {"type": "Asset", "id": 2, "siblings": [{"type": "Asset", "id": 1}]},
+        ],
+    }
+    output = tmp_path / "data.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", entity_types=["Asset"])
+    with sqlite3.connect(output) as db:
+        assert db.execute(
+            'SELECT _fake_sg_source__id, _fake_sg_target__id '
+            'FROM "FakeSg_Asset_siblings_Connection"'
+        ).fetchall() == [(1, 2)]
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute(
+                'INSERT INTO "FakeSg_Asset_siblings_Connection" '
+                '(_fake_sg_source__type, _fake_sg_source__id, '
+                '_fake_sg_target__type, _fake_sg_target__id) '
+                "VALUES ('Asset', 2, 'Asset', 1)"
+            )
 
 
 def test_hidden_connections_have_individual_tables_and_routing(shotgun_site, tmp_path, capfd):
@@ -374,9 +823,23 @@ def test_ambiguous_relationships_warn_without_inventing_routes(shotgun_site, tmp
         assert all(inferred is None for _, inferred in rows)
 
 
-def test_cli_clone_supports_script_credentials(shotgun_site, tmp_path):
-    """Check the executable sends script credentials and writes the same SQLite format."""
-    server, requests, _ = shotgun_site
+@pytest.mark.parametrize(
+    ("flags", "expected_reads", "expected_projects"),
+    [
+        ([], set(), 0),
+        (["--all-data"], {"Project", "HumanUser", "Task", "ProjectUserConnection", 'Weird"Entity'}, 1),
+        (["--entity-type", "Project", "--entity-type", "HumanUser"],
+         {"Project", "HumanUser", "ProjectUserConnection"}, 1),
+    ],
+)
+def test_cli_clone_supports_data_modes(
+    shotgun_site, tmp_path, flags, expected_reads, expected_projects
+):
+    """Check CLI data modes, repeated selections, and script credential handling."""
+    server, requests, state = shotgun_site
+    state["records"][("Project", "active")] = [{
+        "type": "Project", "id": 1, "name": "P", "sg_custom": None, "users": [],
+    }]
     output = tmp_path / "cli.sqlite"
     env = os.environ.copy()
     for key in (
@@ -389,6 +852,7 @@ def test_cli_clone_supports_script_credentials(shotgun_site, tmp_path):
             "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
             "--server", server, "--output", str(output),
             "--script-name", "test-script", "--api-key", "test-key",
+            *flags,
         ],
         cwd=Path(__file__).resolve().parents[1],
         env=env,
@@ -398,8 +862,14 @@ def test_cli_clone_supports_script_credentials(shotgun_site, tmp_path):
     )
     assert result.returncode == 0, result.stderr
     assert requests[0][1]["params"] == [{"script_name": "test-script", "script_key": "test-key"}]
+    reads = {
+        body["params"][1]["type"] for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "read"
+    }
+    assert reads == expected_reads
     with sqlite3.connect(output) as db:
         assert db.execute("SELECT count(*) FROM _fake_sg_display_columns").fetchone()[0] > 0
+        assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == expected_projects
 
 
 @pytest.mark.parametrize("mode", ["fault", "js-error", "bad-schema", "empty-schema"])
@@ -438,6 +908,30 @@ def test_invalid_credentials_and_existing_file_are_rejected(shotgun_site, tmp_pa
         fake_sg.clone_schema(server, str(output), login="tester", password="secret")
     assert output.read_bytes() == b"keep"
     assert requests == []
+
+
+def test_invalid_data_selection_is_rejected(shotgun_site, tmp_path):
+    """Reject conflicting, empty, and unavailable selections without publishing output."""
+    import fake_sg
+
+    server, requests, _ = shotgun_site
+    output = tmp_path / "invalid.sqlite"
+    for options in (
+        {"all_data": True, "entity_types": ["Project"]},
+        {"entity_types": []},
+        {"entity_types": [""]},
+    ):
+        with pytest.raises(ValueError):
+            fake_sg.clone_schema(server, str(output), login="tester", password="secret", **options)
+    assert requests == []
+    for entity in ("NotAType", "HiddenEntity"):
+        with pytest.raises(RuntimeError, match="not available through the official API"):
+            fake_sg.clone_schema(
+                server, str(output), login="tester", password="secret", entity_types=[entity],
+            )
+        assert not output.exists()
+    assert not any(isinstance(body, dict) and body.get("method_name") == "read"
+                   for _, body in requests)
 
 
 def test_clone_has_generated_editor_metadata():

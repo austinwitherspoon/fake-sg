@@ -9,10 +9,10 @@ deep dotted field filtering, and reverse fields maintained through Connection
 entities. Tests should eventually cover all filtering variations and data types.
 The web server lets backend containers and frontend tests share test data.
 
-Currently, the Axum server, Python startup API, and schema cloning are implemented.
+Currently, the Axum server, Python startup API, and site cloning are implemented.
 `GET /` returns `Server running`; Shotgun HTTP routes are stubs returning 501.
 Servers load the cloned SQLite schema into memory at startup, but the Shotgun
-routes do not use it yet. Shotgun behavior and entity-data persistence are still
+routes do not use it yet. Shotgun behavior and server-side data updates are still
 planned. Do not describe planned features as already implemented.
 
 ## Shotgun relationship behavior
@@ -36,8 +36,8 @@ planned. Do not describe planned features as already implemented.
 
 - `src/lib.rs`: shared Axum routes.
 - `src/shotgun_api.rs`: documented Shotgun HTTP endpoint stubs.
-- `src/schema.rs`: in-memory schema and SQLite serialization and loading.
-- `src/schema_clone.rs`: isolated official API and JavaScript schema cloning to SQLite.
+- `src/schema.rs` and `src/schema/field_type.rs`: typed in-memory schema and lossless SQLite serialization and loading.
+- `src/schema_clone.rs` and `src/schema_clone/`: isolated site schema and record cloning to SQLite.
 - `src/main.rs`: standalone `fake-sg` server and `clone-schema` command.
 - `src/python.rs`: PyO3 module, background server threads, exit cleanup, and
   shared Python usage documentation in `PYTHON_MODULE_DOC`.
@@ -60,14 +60,26 @@ planned. Do not describe planned features as already implemented.
 and returns the bound port. Omitted ports and port 0 choose a free port. Servers
 bind on all interfaces and shut down through `atexit` on normal Python exit.
 Forced termination bypasses these hooks.
-`fake_sg.clone_schema` creates a new SQLite schema database, not entity data.
+`fake_sg.clone_schema` creates a new SQLite database with the full schema.
+It copies no records by default; `all_data=True` copies all API-visible active
+and retired records, and `entity_types` selects types. The CLI uses `--all-data`
+or repeated `--entity-type` flags. Selected copies discard references to
+uncopied records and automatically include connections between copied endpoints.
+Data copies include archived projects.
 Its `_fake_sg_display_columns` catalog retains official and JavaScript field
 metadata, including reverse and Connection relationship properties. Computed
 fields are metadata-only. Hidden multi-entity relationships receive individual
 synthetic Connection tables or reuse identifiable joins, with generated routing
-and fields recorded separately in `inferred_schema`. Single-entity reverse
-lookups do not use connection tables. Do not imply that the server currently
-queries or maintains these relationships.
+and fields recorded separately in `inferred_schema`. Direct and inferred connections
+are merged by endpoint roles, with negative IDs for synthetic records. Warnings
+identify unreadable fields; nonempty relationships with unresolved routing
+abort cloning instead of losing links.
+Clones can contain sensitive site data and must not be committed. Single-entity
+reverse lookups do not use connection tables. Do not imply that the server
+currently queries or maintains these relationships.
+`FieldType` has a distinct metadata variant for every known field type; typed
+accessors read from the original JSON without modifying it. Preserve all three
+metadata sources and unfamiliar properties or types across SQLite round trips.
 
 ## Code standards
 
