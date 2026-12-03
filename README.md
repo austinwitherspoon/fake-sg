@@ -44,6 +44,9 @@ the server removes a Connection row. `delete` and `revive` retire and restore re
 retired Connection endpoints hide their relationships until revival, but other
 retirement side effects have not yet been implemented.
 `batch` executes supported create, update, and delete operations atomically.
+Direct Connection creation and retirement are not fully compatible: in
+particular, the current uniqueness constraint also includes retired rows,
+whereas Shotgun allows a new Connection after the previous one is retired.
 
 The client uses `POST /api3/json` for its JSON-RPC methods (also under a
 configured base URL path), plus upload, thumbnail, and attachment routes.
