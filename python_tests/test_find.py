@@ -363,6 +363,24 @@ def client(snapshot, tmp_path_factory):
                     "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column) "
                     "VALUES (?, ?, 'date_time', ?)", (kind, name, name),
                 )
+        for kind in (
+            "Sequence", "Episode", "Playlist", "PublishedFile", "Composition", "Cut", "CutItem",
+            "Level", "MocapPass", "MocapSetup", "MocapTake", "MocapTakeRange",
+            "Performer", "Routine", "TimeLog", "WorkDayRule",
+        ):
+            database.execute(
+                f'CREATE TABLE "{kind}" (id INTEGER PRIMARY KEY, code TEXT, '
+                'project__type TEXT, project__id INTEGER)'
+            )
+            database.execute(
+                "INSERT INTO _fake_sg_entities (name, official_schema) VALUES (?, '{}')", (kind,),
+            )
+            database.execute(
+                "INSERT INTO _fake_sg_display_columns "
+                "(entity_type, name, data_type, value_column, entity_type_column, entity_id_column) "
+                "VALUES (?, 'code', 'text', 'code', NULL, NULL), "
+                "(?, 'project', 'entity', NULL, 'project__type', 'project__id')", (kind, kind),
+            )
     port = start_server(str(path))
     shotgun = Shotgun(
         f"http://127.0.0.1:{port}", login="test", password="test",
@@ -1383,6 +1401,34 @@ def test_reverse_and_cascade_timestamps(client, snapshot):
         client.delete("Task", task["id"])
         client.delete("Asset", child["id"])
         client.delete("Asset", parent["id"])
+
+
+@pytest.mark.parametrize("kind,revive_previous", [
+    ("Sequence", False), ("Episode", False), ("Playlist", False), ("PublishedFile", False),
+    ("Composition", False), ("Cut", False), ("CutItem", False), ("Level", False),
+    ("MocapPass", False), ("MocapSetup", False), ("MocapTake", False),
+    ("MocapTakeRange", True), ("Performer", True), ("Routine", True),
+    ("TimeLog", True), ("WorkDayRule", True),
+])
+def test_project_retirement_children(client, kind, revive_previous):
+    """Match the type-specific treatment of previously retired project records."""
+    project = client.create("Project", {"name": "project retirement test"})
+    child = client.create(kind, {"project": project, "code": "project retirement child"})
+    active = client.create(kind, {"project": project, "code": "active project retirement child"})
+    filters = [["id", "is", child["id"]]]
+    try:
+        client.delete(kind, child["id"])
+        client.delete("Project", project["id"])
+        assert client.find_one(kind, filters, [], retired_only=True, include_archived_projects=True)
+        assert client.find_one(kind, [["id", "is", active["id"]]], [],
+                               retired_only=True, include_archived_projects=True)
+        client.revive("Project", project["id"])
+        assert bool(client.find_one(kind, filters, [], include_archived_projects=True)) is revive_previous
+        assert client.find_one(kind, [["id", "is", active["id"]]], [], include_archived_projects=True)
+    finally:
+        client.delete(kind, child["id"])
+        client.delete(kind, active["id"])
+        client.delete("Project", project["id"])
 
 
 def test_delete_and_revive(client, snapshot):

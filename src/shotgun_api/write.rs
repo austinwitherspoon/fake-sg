@@ -1122,9 +1122,99 @@ fn retire(
         }
         if matches!(name, "Asset" | "Shot") {
             retire_dependents(schema, transaction, name, id, method == "delete")?;
+        } else if name == "Project" {
+            retire_project_entities(schema, transaction, id, method == "delete")?;
         }
     }
     Ok(json!(changed != 0))
+}
+
+/// Retire observed project-owned entities and restore them when the project is revived.
+fn retire_project_entities(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    project_id: i64,
+    deleting: bool,
+) -> Result<(), ReadError> {
+    for kind in [
+        "Asset",
+        "Shot",
+        "Sequence",
+        "Episode",
+        "Playlist",
+        "PublishedFile",
+        "Composition",
+        "Cut",
+        "CutItem",
+        "Level",
+        "MocapPass",
+        "MocapSetup",
+        "MocapTake",
+        "MocapTakeRange",
+        "Performer",
+        "Routine",
+        "TimeLog",
+        "WorkDayRule",
+        "Task",
+        "Version",
+        "Note",
+    ] {
+        let Some(entity) = schema.entities.get(kind) else {
+            continue;
+        };
+        let Some((type_column, id_column)) = entity
+            .fields
+            .get("project")
+            .and_then(|field| field.storage.entity_columns())
+        else {
+            continue;
+        };
+        let mut statement = transaction.prepare(&format!(
+            "SELECT id FROM {} WHERE {} = 'Project' AND {} = ?1",
+            schema::quote(kind),
+            schema::quote(type_column),
+            schema::quote(id_column),
+        ))?;
+        let ids = statement
+            .query_map([project_id], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        for id in ids {
+            let changed = if deleting {
+                mark_automatic_retirement(transaction, kind, id, "Project", project_id)?
+            } else if matches!(
+                kind,
+                "Asset"
+                    | "Shot"
+                    | "Task"
+                    | "Version"
+                    | "Note"
+                    | "MocapTakeRange"
+                    | "Performer"
+                    | "Routine"
+                    | "TimeLog"
+                    | "WorkDayRule"
+            ) {
+                transaction.execute(
+                    "DELETE FROM _fake_sg_automatic_retirements WHERE entity_type = ?1 AND entity_id = ?2",
+                    (kind, id),
+                )?;
+                transaction.execute(
+                    "DELETE FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2",
+                    (kind, id),
+                )? != 0
+            } else {
+                restore_automatic_retirement(transaction, kind, id, Some(("Project", project_id)))?
+            };
+            if changed {
+                touch_updated_at(entity, transaction, kind, id)?;
+                if matches!(kind, "Asset" | "Shot") {
+                    retire_dependents(schema, transaction, kind, id, deleting)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reconcile observed Asset and Shot retirement effects without reviving manually retired rows.

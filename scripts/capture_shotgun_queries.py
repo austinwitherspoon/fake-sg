@@ -1172,7 +1172,10 @@ def capture_relationship_mutations(
 
     def read(entity: dict[str, Any], fields: list[str], retired: bool = False) -> dict[str, Any] | None:
         """Read a disposable entity in the requested retirement state."""
-        return client.find_one(entity["type"], [["id", "is", entity["id"]]], fields, retired_only=retired)
+        return client.find_one(
+            entity["type"], [["id", "is", entity["id"]]], fields,
+            retired_only=retired, include_archived_projects=True,
+        )
 
     def fault_message(method: str, **kwargs: Any) -> str:
         """Capture a required source fault without masking authentication errors."""
@@ -1248,6 +1251,26 @@ def capture_relationship_mutations(
         saved_filter_error = fault_message(
             "update", entity_type="SavedFilter", entity_id=saved["id"], data={"filters": "invalid"},
         )
+        cascade_project = create("Project", {"name": "synthetic cascade project"})
+        cascade_asset = create("Asset", {"project": cascade_project, "code": "project cascade asset"})
+        retired_asset = create("Asset", {"project": cascade_project, "code": "project cascade retired"})
+        cascade_shot = create("Shot", {"project": cascade_project, "code": "project cascade shot"})
+        retired_task = create("Task", {
+            "project": cascade_project, "content": "project cascade task", "entity": entity_link(cascade_asset),
+        })
+        cascade_version = create("Version", {
+            "project": cascade_project, "code": "project cascade version", "entity": entity_link(cascade_asset),
+        })
+        cascade_note = create("Note", {
+            "project": cascade_project, "subject": "project cascade note", "note_links": [entity_link(cascade_asset)],
+        })
+        cascade_entities = (cascade_asset, retired_asset, cascade_shot, retired_task, cascade_version, cascade_note)
+        client.delete("Asset", retired_asset["id"])
+        client.delete("Task", retired_task["id"])
+        client.delete("Project", cascade_project["id"])
+        project_retired = [read(entity, [], retired=True) is not None for entity in cascade_entities]
+        client.revive("Project", cascade_project["id"])
+        project_revived = [read(entity, []) is not None for entity in cascade_entities]
         version = create("Version", {"project": project, "code": "relationship mutation version", "entity": entity_link(parent)})
         note = create("Note", {"project": project, "subject": "relationship mutation note", "note_links": [entity_link(parent)]})
         client.delete("Asset", parent["id"])
@@ -1277,6 +1300,8 @@ def capture_relationship_mutations(
             "tracking_error": tracking_error,
             "saved_filters": saved_filters,
             "saved_filter_error": saved_filter_error,
+            "project_retired": project_retired,
+            "project_revived": project_revived,
         }
         check_public_data(observations, private_values)
         return observations
