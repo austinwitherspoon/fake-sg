@@ -159,18 +159,20 @@ The capture script declares its own dependencies, which uv installs as needed;
 `uv sync` is only needed for the project tests.
 
 Use only a disposable test site with schema-editing permissions. Seeding adds
-11 prefixed custom Asset fields, reusing compatible fields on subsequent runs.
+11 prefixed custom Asset fields and a custom ProjectUserConnection role field,
+reusing compatible fields on subsequent runs.
 It never changes existing records, but schema fields are shared site-wide.
-The seed creates a new Project and only 19 synthetic entities:
+The seed creates two new Projects and 22 synthetic entities, plus generated
+connection rows:
 
 | Entities | Purpose |
 | --- | --- |
-| 1 Project | Isolates all project-based queries. |
+| 2 Projects | Exercise memberships across different projects. |
 | 6 Assets | Shared lower/equal/higher, null, empty, and retired rows across scalar types. |
 | 1 Shot | Alternate link target and reverse Asset/Shot relationships. |
 | 3 Tasks | Asset, Shot, and null single links for type checks and deep field hopping. |
 | 4 Notes | Single/mixed/empty entity links and addressing memberships. |
-| 1 Group and 1 disabled HumanUser | Distinct addressing types without an active user seat. |
+| 1 Group and 3 disabled HumanUsers | Addressing and varied project memberships without active user seats. |
 | 2 Tags | Single, multiple, and absent tag memberships on the existing Assets. |
 
 A tiny synthetic thumbnail on one Asset tests image presence without recording
@@ -203,6 +205,10 @@ operators accept only `None`.
 Observed doc/server disagreements remain fault records, not empty results.
 The suite also exercises nested AND/OR, ordering, pagination, defaults,
 retirement, deep links, and reverse relationships.
+Connection queries cover both relationship directions, multi-entity dotted
+filters, direct ProjectUserConnection and AssetShotConnection queries, dotted
+connection fields, and custom connection metadata. The replay operations include
+lookups for generated connection IDs before updating their metadata.
 
 Future emulator tests must replay the seed, remap entity IDs, and control the
 clock at each query's timestamp for relative-date filters. Do not compare timings

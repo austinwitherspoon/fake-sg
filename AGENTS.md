@@ -13,6 +13,23 @@ Currently, only the Axum server and Python startup API are implemented.
 `GET /` returns `Server running`; Shotgun routes and SQLite are still planned.
 Do not describe planned features as already implemented.
 
+## Shotgun relationship behavior
+
+- Single-entity fields store a reference to one entity, potentially from several
+  allowed entity types. Their multi-entity reverse fields dynamically find
+  records referencing that entity; a polymorphic field may have reverse fields
+  on several entity types.
+- Multi-entity to multi-entity relationships are represented by Connection
+  entities linking both sides. Updating either side is reflected on the other.
+  Most such fields target one entity type, though fields such as addressings can
+  be polymorphic. Both sides can also have the same entity type.
+- Connection entities can have custom metadata fields and can be queried
+  directly when exposed. Assume the intermediate connection exists even when
+  the server does not expose it for a particular relationship.
+- Filtering through a multi-entity field can match when any linked entity
+  satisfies the dotted-field condition. Record observed server behavior rather
+  than assuming every dotted path or operator is supported.
+
 ## Layout and entry points
 
 - `src/lib.rs`: shared Axum routes.

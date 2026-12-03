@@ -552,6 +552,85 @@ def make_queries(shotgun_data_snapshot: dict[str, Any]) -> list[dict[str, Any]]:
         ],
         ["code", "assets"],
     )
+    secondary = entities["secondary_project"]
+    recipient = entities["recipient"]
+    second_recipient = entities["second_recipient"]
+    user_ids = [recipient["id"], second_recipient["id"], entities["unlinked_recipient"]["id"]]
+    project_ids = [project["id"], secondary["id"]]
+    user_scope = [["id", "in", user_ids]]
+    project_scope = [["id", "in", project_ids]]
+    project_user_scope = [["project", "is", project]]
+    asset_shot_scope = [["asset", "is", entities["asset_alpha"]]]
+    connection_queries = [
+        (
+            "project_user/role",
+            "ProjectUserConnection",
+            [*project_user_scope, ["sg_fake_sg_role", "is", "Lead"]],
+            ["project", "user", "sg_fake_sg_role"],
+        ),
+        (
+            "project_user/dotted_project",
+            "ProjectUserConnection",
+            [*project_user_scope, ["project.Project.code", "is", shotgun_data_snapshot["project_code"]]],
+            ["project.Project.code", "user.HumanUser.name", "sg_fake_sg_role"],
+        ),
+        (
+            "project_user/dotted_user",
+            "ProjectUserConnection",
+            [*project_user_scope, ["user.HumanUser.name", "contains", "Beta"]],
+            ["project", "user", "sg_fake_sg_role"],
+        ),
+        (
+            "asset_shot/dotted_shot",
+            "AssetShotConnection",
+            [*asset_shot_scope, ["shot.Shot.code", "contains", "Beta"]],
+            ["asset", "shot", "asset.Asset.code", "shot.Shot.code"],
+        ),
+        (
+            "user/all_memberships",
+            "HumanUser",
+            user_scope,
+            ["name", "projects"],
+        ),
+        (
+            "user/projects_primary",
+            "HumanUser",
+            [*user_scope, ["projects", "is", project]],
+            ["name", "projects"],
+        ),
+        (
+            "user/projects_secondary_dotted",
+            "HumanUser",
+            [*user_scope, ["projects.Project.code", "is", shotgun_data_snapshot["secondary_project_code"]]],
+            ["name", "projects"],
+        ),
+        (
+            "user/projects_missing_dotted",
+            "HumanUser",
+            [*user_scope, ["projects.Project.code", "is", "missing synthetic project"]],
+            ["name", "projects"],
+        ),
+        (
+            "project/users_dotted",
+            "Project",
+            [*project_scope, ["users.HumanUser.name", "contains", "Beta"]],
+            ["code", "users"],
+        ),
+        (
+            "asset/shots_dotted",
+            "Asset",
+            [*scope, ["shots.Shot.code", "contains", "Beta"]],
+            ["code", "shots"],
+        ),
+        (
+            "asset/shots_missing_dotted",
+            "Asset",
+            [*scope, ["shots.Shot.code", "contains", "missing synthetic shot"]],
+            ["code", "shots"],
+        ),
+    ]
+    for name, entity_type, filters, fields in connection_queries:
+        add(f"connection/{name}", entity_type, filters, fields)
     list_field = shotgun_data_snapshot["fields"]["list"]["field"]
     date_field = shotgun_data_snapshot["fields"]["date"]["field"]
     invalid_filters = [
@@ -664,6 +743,19 @@ def find_test_fields(
     for kind, operators in VALID_FILTERS.items():
         if operators and kind not in fields:
             raise ValueError(f"No seed field is available for documented type {kind}")
+    connection_fields = client.schema_field_read("ProjectUserConnection")
+    role_field = "sg_fake_sg_role"
+    if role_field not in connection_fields:
+        role_field = client.schema_field_create("ProjectUserConnection", "text", "Fake SG Role")
+        if role_field != "sg_fake_sg_role":
+            raise ValueError(f"Unexpected synthetic connection field name: {role_field}")
+        connection_fields.update(client.schema_field_read("ProjectUserConnection", role_field))
+    if connection_fields[role_field]["data_type"]["value"] != "text":
+        raise ValueError(f"Existing synthetic field {role_field} has the wrong data type")
+    definitions.append({
+        "entity_type": "ProjectUserConnection", "field": role_field,
+        "data_type": "text", "display_name": "Fake SG Role", "properties": {},
+    })
     return fields, definitions
 
 
@@ -716,17 +808,32 @@ def seed_project(
         )
         return result
 
-    def update(entity: dict[str, Any], data: dict[str, Any]) -> None:
+    def update(
+        entity: dict[str, Any], data: dict[str, Any],
+        multi_entity_update_modes: dict[str, str] | None = None,
+    ) -> None:
         """Record explicit relationship changes so an emulator can reconstruct the same graph."""
-        client.update(entity["type"], entity["id"], data)
-        shotgun_data_snapshot["operations"].append(
-            {
-                "method": "update",
-                "entity_type": entity["type"],
-                "id": entity["id"],
-                "data": data,
-            }
-        )
+        options = {}
+        if multi_entity_update_modes is not None:
+            options["multi_entity_update_modes"] = multi_entity_update_modes
+        client.update(entity["type"], entity["id"], data, **options)
+        shotgun_data_snapshot["operations"].append({
+            "method": "update", "entity_type": entity["type"], "id": entity["id"],
+            "data": data, **options,
+        })
+
+    def remember_connection(key: str, entity_type: str, filters: list[Any]) -> dict[str, Any]:
+        """Find the generated connection and record how to remap its ID during replay."""
+        connections = client.find(entity_type, filters, ["id"], limit=2)
+        if len(connections) != 1:
+            raise ValueError(f"Expected one synthetic {entity_type} for {key}")
+        connection = entity_link(connections[0])
+        shotgun_data_snapshot["entities"][key] = connection
+        shotgun_data_snapshot["operations"].append({
+            "method": "find_one", "entity_type": entity_type, "key": key,
+            "id": connection["id"], "filters": filters, "fields": ["id"],
+        })
+        return connection
 
     project = create(
         "project",
@@ -737,6 +844,11 @@ def seed_project(
         },
     )
     shotgun_data_snapshot["project"] = project
+    secondary_code = f"FAKE_SG_FILTERS_SECONDARY_{suffix}"
+    shotgun_data_snapshot["secondary_project_code"] = secondary_code
+    secondary = create("secondary_project", "Project", {
+        "name": f"fake-sg filter reference secondary {suffix}", "code": secondary_code,
+    })
     status = client.schema_field_read("Asset", "sg_status_list")["sg_status_list"]
     statuses = status["properties"]["valid_values"]["value"][:3]
     if len(statuses) < 2:
@@ -782,6 +894,38 @@ def seed_project(
             "lastname": "Delta",
             "sg_status_list": "dis",
         },
+    )
+    second_recipient = create("second_recipient", "HumanUser", {
+        "login": f"fake_sg_reference_second_{suffix}", "firstname": "Gamma",
+        "lastname": "Example", "sg_status_list": "dis",
+    })
+    unlinked_recipient = create("unlinked_recipient", "HumanUser", {
+        "login": f"fake_sg_reference_unlinked_{suffix}", "firstname": "Unlinked",
+        "lastname": "Example", "sg_status_list": "dis",
+    })
+    for entity, field in (
+        (project, "users"), (secondary, "users"), (recipient, "projects"),
+        (second_recipient, "projects"), (unlinked_recipient, "projects"),
+    ):
+        existing = client.find_one(entity["type"], [["id", "is", entity["id"]]], [field])
+        if existing is None or existing[field]:
+            raise ValueError(f"Synthetic {entity['type']} must start with an empty {field} field")
+    update(project, {"users": [recipient]}, {"users": "add"})
+    update(recipient, {"projects": [secondary]}, {"projects": "add"})
+    update(project, {"users": [second_recipient]}, {"users": "add"})
+    for key, linked_project, linked_user, role in (
+        ("primary_user_connection", project, recipient, "Lead"),
+        ("secondary_user_connection", secondary, recipient, "Reviewer"),
+        ("second_user_connection", project, second_recipient, "Artist"),
+    ):
+        connection = remember_connection(
+            key, "ProjectUserConnection",
+            [["project", "is", linked_project], ["user", "is", linked_user]],
+        )
+        update(connection, {"sg_fake_sg_role": role})
+    remember_connection(
+        "asset_shot_connection", "AssetShotConnection",
+        [["asset", "is", rows[0]], ["shot", "is", shot]],
     )
     tags = [
         create("tag_alpha", "Tag", {"name": f"Alpha {suffix} middle Omega"}),

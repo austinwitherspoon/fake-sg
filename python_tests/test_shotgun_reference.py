@@ -88,12 +88,27 @@ def test_queries_cover_documented_filters(query_results: dict[str, Any]) -> None
 
 
 def test_queries_stay_in_seed_project(query_results: dict[str, Any]) -> None:
-    """Keep recorded queries isolated from unrelated data on the reference site."""
-    project = query_results["seed"]["project"]
-    for query in make_queries(query_results["seed"]):
-        assert has_project_filter(
-            query["kwargs"]["filters"], project, query["kwargs"]["filter_operator"],
-        )
+    """Keep project, user, and connection queries restricted to synthetic records."""
+    seed = query_results["seed"]
+    project = seed["project"]
+    entities = seed["entities"]
+    for query in make_queries(seed):
+        filters = query["kwargs"]["filters"]
+        entity_type = query["kwargs"]["entity_type"]
+        if entity_type == "HumanUser":
+            assert query["kwargs"]["filter_operator"] == "all"
+            assert ["id", "in", [
+                entities["recipient"]["id"], entities["second_recipient"]["id"],
+                entities["unlinked_recipient"]["id"],
+            ]] in filters
+        elif entity_type == "Project":
+            assert query["kwargs"]["filter_operator"] == "all"
+            assert ["id", "in", [project["id"], entities["secondary_project"]["id"]]] in filters
+        elif entity_type == "AssetShotConnection":
+            assert query["kwargs"]["filter_operator"] == "all"
+            assert ["asset", "is", entities["asset_alpha"]] in filters
+        else:
+            assert has_project_filter(filters, project, query["kwargs"]["filter_operator"])
         if query["method"] == "find_one":
             assert "limit" not in query["kwargs"] and "page" not in query["kwargs"]
         else:
@@ -146,6 +161,102 @@ def test_invalid_queries_record_exceptions(query_results: dict[str, Any]) -> Non
     for row in invalid:
         expected = "ShotgunError" if row.get("client_validation_error") else "Fault"
         assert row["error"]["type"] == expected
+
+
+def test_connection_queries_capture_relationships_and_metadata(
+    query_results: dict[str, Any],
+) -> None:
+    """Verify actual connection rows, reverse links, and multi-entity dotted matches."""
+    seed = query_results["seed"]
+    entities = seed["entities"]
+    queries = {row["query_id"]: row for row in query_results["queries"]}
+    expected = {
+        "project_user/role": {entities["primary_user_connection"]["id"]},
+        "project_user/dotted_project": {
+            entities["primary_user_connection"]["id"], entities["second_user_connection"]["id"],
+        },
+        "project_user/dotted_user": {entities["primary_user_connection"]["id"]},
+        "asset_shot/dotted_shot": {entities["asset_shot_connection"]["id"]},
+        "user/all_memberships": {
+            entities["recipient"]["id"], entities["second_recipient"]["id"],
+            entities["unlinked_recipient"]["id"],
+        },
+        "user/projects_primary": {entities["recipient"]["id"], entities["second_recipient"]["id"]},
+        "user/projects_secondary_dotted": {entities["recipient"]["id"]},
+        "user/projects_missing_dotted": set(),
+        "project/users_dotted": {seed["project"]["id"], entities["secondary_project"]["id"]},
+        "asset/shots_dotted": {entities["asset_alpha"]["id"]},
+        "asset/shots_missing_dotted": set(),
+    }
+    for name, ids in expected.items():
+        find = queries[f"connection/{name}/find"]
+        find_one = queries[f"connection/{name}/find_one"]
+        assert find["outcome"] == "result", (name, find.get("error"))
+        assert {row["id"] for row in find["result"]} == ids
+        assert find_one["outcome"] == "result", (name, find_one.get("error"))
+        assert (find_one["result"]["id"] if find_one["result"] else None) == (
+            min(ids) if ids else None
+        )
+    connection = queries["connection/project_user/role/find"]["result"][0]
+    assert connection["sg_fake_sg_role"] == "Lead"
+    dotted = queries["connection/project_user/dotted_project/find"]["result"]
+    assert all(row["project.Project.code"] == seed["project_code"] for row in dotted)
+    assert any(row["user.HumanUser.name"] == "Beta Delta" for row in dotted)
+    users = {
+        row["id"]: {project["id"] for project in row["projects"]}
+        for row in queries["connection/user/all_memberships/find"]["result"]
+    }
+    assert users == {
+        entities["recipient"]["id"]: {seed["project"]["id"], entities["secondary_project"]["id"]},
+        entities["second_recipient"]["id"]: {seed["project"]["id"]},
+        entities["unlinked_recipient"]["id"]: set(),
+    }
+    projects = {
+        row["id"]: {user["id"] for user in row["users"]}
+        for row in queries["connection/project/users_dotted/find"]["result"]
+    }
+    assert projects == {
+        seed["project"]["id"]: {entities["recipient"]["id"], entities["second_recipient"]["id"]},
+        entities["secondary_project"]["id"]: {entities["recipient"]["id"]},
+    }
+
+
+def test_connection_seed_operations_can_be_replayed(query_results: dict[str, Any]) -> None:
+    """Retain the schema, both-sided updates, and generated connection lookup instructions."""
+    seed = query_results["seed"]
+    entities = seed["entities"]
+    assert any(
+        field["entity_type"] == "ProjectUserConnection"
+        and field["field"] == "sg_fake_sg_role" and field["data_type"] == "text"
+        for field in seed["schema_fields"]
+    )
+    operations = seed["operations"]
+    assert any(
+        op["method"] == "update" and op["entity_type"] == "Project"
+        and op["id"] == seed["project"]["id"] and op["data"]["users"] == [entities["recipient"]]
+        and op["multi_entity_update_modes"] == {"users": "add"}
+        for op in operations if "users" in op.get("data", {})
+    )
+    assert any(
+        op["method"] == "update" and op["entity_type"] == "HumanUser"
+        and op["id"] == entities["recipient"]["id"]
+        and op["data"]["projects"] == [entities["secondary_project"]]
+        and op["multi_entity_update_modes"] == {"projects": "add"}
+        for op in operations if "projects" in op.get("data", {})
+    )
+    for key in ("primary_user_connection", "secondary_user_connection",
+                "second_user_connection", "asset_shot_connection"):
+        assert any(
+            op["method"] == "find_one" and op.get("key") == key
+            and op["id"] == entities[key]["id"] and op["filters"]
+            for op in operations
+        )
+    assert any(
+        op["method"] == "update" and op["entity_type"] == "ProjectUserConnection"
+        and op["id"] == entities["primary_user_connection"]["id"]
+        and op["data"] == {"sg_fake_sg_role": "Lead"}
+        for op in operations
+    )
 
 
 def test_supported_filters_have_matching_seed_data(query_results: dict[str, Any]) -> None:
