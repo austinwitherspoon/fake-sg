@@ -771,12 +771,12 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a str> {
         | FieldType::List(_)
         | FieldType::StatusList(_)
         | FieldType::Date(_)
-        | FieldType::DateTime(_) => field
+        | FieldType::DateTime(_)
+        | FieldType::Url(_) => field
             .storage
             .scalar_column()
             .ok_or_else(|| fault(format!("Field {name:?} has no stored value"))),
         FieldType::Image(_)
-        | FieldType::Url(_)
         | FieldType::Serializable(_)
         | FieldType::EntityType(_)
         | FieldType::Color(_)
@@ -2661,6 +2661,14 @@ fn decode_scalar_value(
         }
         (Some(FieldType::Checkbox(_)), SqlValue::Integer(0)) => Ok(json!(false)),
         (Some(FieldType::Checkbox(_)), SqlValue::Integer(1)) => Ok(json!(true)),
+        (Some(FieldType::Url(_)), SqlValue::Text(value)) => {
+            let parsed: Value = serde_json::from_str(&value)
+                .map_err(|_| fault(format!("Invalid stored URL for {field_name:?}")))?;
+            if !parsed.is_object() {
+                return Err(fault(format!("Invalid stored URL for {field_name:?}")));
+            }
+            Ok(parsed)
+        }
         (Some(FieldType::Timecode(_)), SqlValue::Text(value)) => {
             Ok(json!(value.parse::<i64>().map_err(|_| fault(format!(
                 "Invalid stored value for {field_name:?}"

@@ -49,6 +49,10 @@ def test_mutation_reference_outcomes(query_results: dict[str, Any]) -> None:
     outcomes = {step["label"]: step for step in steps}
     assert outcomes["create"]["outcome"] == "result"
     assert outcomes["invalid_list"]["error"]["type"] == "Fault"
+    assert outcomes["url_default_name"]["result"]["sg_creative_brief"] == {
+        "url": "https://example.invalid/test", "name": "https://example.invalid/test",
+        "content_type": None, "link_type": "web",
+    }
     assert [outcomes[label]["result"] for label in ("delete", "delete_again", "revive", "revive_again")] == [
         True, False, True, False,
     ]

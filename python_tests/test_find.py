@@ -242,6 +242,11 @@ def client(snapshot, tmp_path_factory):
             )
         database.execute("ALTER TABLE Asset ADD COLUMN sg_fake_sg_entity__type TEXT")
         database.execute("ALTER TABLE Asset ADD COLUMN sg_fake_sg_entity__id INTEGER")
+        database.execute("ALTER TABLE Asset ADD COLUMN sg_creative_brief TEXT")
+        database.execute(
+            "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column) "
+            "VALUES ('Asset', 'sg_creative_brief', 'url', 'sg_creative_brief')"
+        )
         database.execute("ALTER TABLE Asset ADD COLUMN cached_display_name TEXT")
         database.execute("UPDATE Asset SET cached_display_name = code")
         database.execute(
@@ -1181,6 +1186,41 @@ def test_checkbox_update_rejects_non_booleans_atomically(client, snapshot):
             f"data type(s) but got {type_name}:\n{rendered}"
         )
         assert client.find_one("Asset", filters, ["sg_fake_sg_text", "sg_fake_sg_checkbox"]) == before
+
+
+def test_web_url_mutations_and_readback(client, snapshot):
+    """Round-trip web URL objects and reject malformed URLs without changing the value."""
+    project = snapshot["seed"]["project"]
+    record = client.create("Asset", {
+        "project": project, "code": "web URL",
+        "sg_creative_brief": {"url": "https://example.invalid/test"},
+    })
+    filters = [["id", "is", record["id"]]]
+    expected = {
+        "url": "https://example.invalid/test", "name": "https://example.invalid/test",
+        "content_type": None, "link_type": "web",
+    }
+    try:
+        assert record["sg_creative_brief"] == expected
+        expected["name"] = "Example"
+        expected["content_type"] = "text/plain"
+        result = client.update("Asset", record["id"], {"sg_creative_brief": {
+            "url": expected["url"], "name": "Example", "content_type": "text/plain",
+        }})
+        assert result["sg_creative_brief"] == expected
+        with pytest.raises(Fault, match="invalid/missing url hash string 'url'"):
+            client.update("Asset", record["id"], {
+                "sg_fake_sg_text": "must roll back", "sg_creative_brief": {"url": "not-url"},
+            })
+        assert client.find_one("Asset", filters, ["sg_creative_brief"])["sg_creative_brief"] == expected
+        assert client.find_one("Asset", filters, ["sg_fake_sg_text"])["sg_fake_sg_text"] is None
+        with pytest.raises(Fault, match="Local and uploaded URL mutations are not implemented"):
+            client.update("Asset", record["id"], {
+                "sg_creative_brief": {"link_type": "local", "url": "file://host/test"},
+            })
+        assert client.update("Asset", record["id"], {"sg_creative_brief": None})["sg_creative_brief"] is None
+    finally:
+        client.delete("Asset", record["id"])
 
 
 def test_delete_and_revive(client, snapshot):

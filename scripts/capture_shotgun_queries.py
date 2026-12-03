@@ -1107,6 +1107,11 @@ def capture_mutations(
             ("invalid_checkbox_null", {"sg_fake_sg_checkbox": None}),
             ("invalid_checkbox_integer", {"sg_fake_sg_checkbox": 0}),
             ("invalid_single_link", {"sg_fake_sg_entity": {"type": "Asset", "id": -1}}),
+            ("url_default_name", {"sg_creative_brief": {"url": "https://example.invalid/test"}}),
+            ("url_named", {"sg_creative_brief": {
+                "url": "https://example.invalid/test", "name": "Example", "content_type": "text/plain",
+            }}),
+            ("url_clear", {"sg_creative_brief": None}),
         ):
             run(label, "update", {"entity_type": "Asset", "entity_id": entity_id, "data": data})
         run("missing_project", "create", {

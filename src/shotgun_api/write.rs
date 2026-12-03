@@ -754,6 +754,7 @@ fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, ReadError> 
         FieldType::Timecode(_) => value
             .as_i64()
             .map(|value| SqlValue::Text(value.to_string())),
+        FieldType::Url(_) => return web_url_value(value),
         _ => {
             return Err(fault(format!(
                 "Updating {} fields is not implemented",
@@ -762,6 +763,72 @@ fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, ReadError> 
         }
     }
     .ok_or_else(|| fault(format!("Invalid value for {} field", kind.as_str())))
+}
+
+/// Normalize a web URL to the object returned by Shotgun, rejecting unsupported uploads.
+fn web_url_value(value: &Value) -> Result<SqlValue, ReadError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| fault("URL mutations require a URL object or null"))?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "url" | "name" | "content_type" | "link_type") {
+            return Err(fault(format!(
+                "API update() unrecognized {key:?} key:\n{}",
+                super::read::ruby_value(value)
+            )));
+        }
+    }
+    if object
+        .get("link_type")
+        .is_some_and(|kind| !kind.is_null() && !kind.is_string())
+    {
+        return Err(fault("URL link_type must be a string or null"));
+    }
+    if object
+        .get("link_type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| matches!(kind, "local" | "upload"))
+    {
+        return Err(fault(
+            "Local and uploaded URL mutations are not implemented",
+        ));
+    }
+    let url = object
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| {
+            !url.chars().any(char::is_whitespace)
+                && url.contains("://")
+                && reqwest::Url::parse(url)
+                    .ok()
+                    .is_some_and(|url| url.host_str().is_some())
+        })
+        .ok_or_else(|| {
+            fault(format!(
+                "API update() invalid/missing url hash string 'url':\n{}",
+                super::read::ruby_value(value)
+            ))
+        })?;
+    let optional_string = |key: &str| -> Result<Option<&str>, ReadError> {
+        match object.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value)),
+            _ => Err(fault(format!(
+                "API update() invalid/missing url hash string '{key}':\n{}",
+                super::read::ruby_value(value)
+            ))),
+        }
+    };
+    let name = optional_string("name")?
+        .filter(|name| !name.is_empty())
+        .unwrap_or(url);
+    let content_type = optional_string("content_type")?;
+    Ok(SqlValue::Text(
+        json!({
+            "url": url, "name": name, "content_type": content_type, "link_type": "web"
+        })
+        .to_string(),
+    ))
 }
 
 /// Retire or revive an existing record without destroying its stored values.
