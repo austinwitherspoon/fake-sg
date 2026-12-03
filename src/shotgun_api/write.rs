@@ -16,6 +16,44 @@ fn fault(message: impl Into<String>) -> ReadError {
     ReadError::Fault(message.into())
 }
 
+/// Record the current maximum before a connection can be removed or an ID allocated.
+fn initialize_id_sequence(transaction: &Transaction<'_>, name: &str) -> Result<(), ReadError> {
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _fake_sg_id_sequences (
+            entity_type TEXT PRIMARY KEY, last_id INTEGER NOT NULL
+        )",
+    )?;
+    let maximum: i64 = transaction.query_row(
+        &format!("SELECT COALESCE(MAX(id), 0) FROM {}", schema::quote(name)),
+        [],
+        |row| row.get(0),
+    )?;
+    transaction.execute(
+        "INSERT INTO _fake_sg_id_sequences (entity_type, last_id) VALUES (?1, ?2)
+         ON CONFLICT(entity_type) DO UPDATE SET last_id = MAX(last_id, excluded.last_id)",
+        (name, maximum.max(0)),
+    )?;
+    Ok(())
+}
+
+/// Allocate an ID without reusing IDs of physically removed connection rows.
+fn next_id(transaction: &Transaction<'_>, name: &str) -> Result<i64, ReadError> {
+    initialize_id_sequence(transaction, name)?;
+    let previous: i64 = transaction.query_row(
+        "SELECT last_id FROM _fake_sg_id_sequences WHERE entity_type = ?1",
+        [name],
+        |row| row.get(0),
+    )?;
+    let id = previous
+        .checked_add(1)
+        .ok_or_else(|| fault("Entity ID space exhausted"))?;
+    transaction.execute(
+        "UPDATE _fake_sg_id_sequences SET last_id = ?1 WHERE entity_type = ?2",
+        (id, name),
+    )?;
+    Ok(id)
+}
+
 /// Execute a mutation in an immediate transaction so concurrent writes serialize.
 pub(super) fn write(
     schema: &Schema,
@@ -155,15 +193,7 @@ fn create(
         }
     }
     let table = schema::quote(name);
-    let previous: i64 = transaction.query_row(
-        &format!("SELECT COALESCE(MAX(id), 0) FROM {table}"),
-        [],
-        |row| row.get(0),
-    )?;
-    let id = previous
-        .max(0)
-        .checked_add(1)
-        .ok_or_else(|| fault("Entity ID space exhausted"))?;
+    let id = next_id(transaction, name)?;
     let mut columns = vec!["id".to_owned()];
     let mut values = vec![SqlValue::Integer(id)];
     for (column, value) in defaults {
@@ -437,6 +467,7 @@ fn update_multi(
     }
     let route = super::read::multi_route(schema, owner, field_name, field)?;
     let table = schema::quote(route.join);
+    initialize_id_sequence(transaction, route.join)?;
     let source_type = schema::quote(route.source_type);
     let source_id = schema::quote(route.source_id);
     let target_type = schema::quote(route.target_type);
@@ -479,15 +510,7 @@ fn update_multi(
             if existing.contains_key(&(kind.clone(), *id)) {
                 continue;
             }
-            let max_id: i64 = transaction.query_row(
-                &format!("SELECT COALESCE(MAX(id), 0) FROM {table}"),
-                [],
-                |row| row.get(0),
-            )?;
-            let connection_id = max_id
-                .max(0)
-                .checked_add(1)
-                .ok_or_else(|| fault("Connection ID space exhausted"))?;
+            let connection_id = next_id(transaction, route.join)?;
             transaction.execute(
                 &format!("INSERT INTO {table} (id, {source_type}, {source_id}, {target_type}, {target_id}) VALUES (?1, ?2, ?3, ?4, ?5)"),
                 rusqlite::params![connection_id, owner, owner_id, kind, id],

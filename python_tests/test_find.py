@@ -738,6 +738,23 @@ def test_multi_entity_update_modes(client, snapshot):
         client.update("Note", note_id, {"note_links": [asset]})
 
 
+def test_relink_allocates_a_new_connection_id(client, snapshot):
+    """Unlinking and relinking the latest connection must not reuse its identity."""
+    project = snapshot["seed"]["project"]
+    shot = client.create("Shot", {"project": project, "code": "connection identity"})
+    asset = client.create("Asset", {"project": project, "code": "connection identity", "shots": [shot]})
+    filters = [["asset", "is", asset], ["shot", "is", shot]]
+    try:
+        original = client.find_one("AssetShotConnection", filters, [])["id"]
+        client.update("Asset", asset["id"], {"shots": []})
+        client.update("Asset", asset["id"], {"shots": [shot]})
+        replacement = client.find_one("AssetShotConnection", filters, [])["id"]
+        assert replacement > original
+    finally:
+        client.delete("Asset", asset["id"])
+        client.delete("Shot", shot["id"])
+
+
 def test_batch_atomicity(client, snapshot):
     """Apply ordered writes together and roll back all writes after a fault."""
     entity_id = snapshot["seed"]["entities"]["asset_beta"]["id"]
@@ -761,6 +778,23 @@ def test_batch_atomicity(client, snapshot):
         assert client.find_one("Asset", filters, ["sg_fake_sg_text"])["sg_fake_sg_text"] == "second"
     finally:
         client.update("Asset", entity_id, {"sg_fake_sg_text": before})
+
+
+def test_batch_create_and_delete_rollback(client, snapshot):
+    """A later fault rolls back earlier creates and deletes in the batch."""
+    project = snapshot["seed"]["project"]
+    entity_id = snapshot["seed"]["entities"]["asset_beta"]["id"]
+    name = "batch rollback temporary asset"
+    with pytest.raises(Fault):
+        client.batch([
+            {"request_type": "create", "entity_type": "Asset",
+             "data": {"project": project, "code": name}},
+            {"request_type": "delete", "entity_type": "Asset", "entity_id": entity_id},
+            {"request_type": "update", "entity_type": "Asset", "entity_id": entity_id,
+             "data": {"sg_fake_sg_date": "2026-02-30"}},
+        ])
+    assert client.find_one("Asset", [["code", "is", name]]) is None
+    assert client.find_one("Asset", [["id", "is", entity_id]]) is not None
 
 
 def test_create_scalar_entity(client, snapshot):
