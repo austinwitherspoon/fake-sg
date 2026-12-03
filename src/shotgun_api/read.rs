@@ -28,7 +28,7 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> 
     let field = field(entity, name)?;
     if !matches!(
         field.data_type,
-        FieldType::Text(_) | FieldType::Checkbox(_) | FieldType::Number(_)
+        FieldType::Text(_) | FieldType::Checkbox(_) | FieldType::Number(_) | FieldType::Float(_)
     ) {
         return Err(fault(format!("Reading field {name:?} is not implemented")));
     }
@@ -75,7 +75,12 @@ fn filter(
         .get("values")
         .and_then(Value::as_array)
         .ok_or_else(|| fault("Filter values must be a list"))?;
-    if name == "id" || matches!(field(entity, name)?.data_type, FieldType::Number(_)) {
+    if name == "id"
+        || matches!(
+            field(entity, name)?.data_type,
+            FieldType::Number(_) | FieldType::Float(_)
+        )
+    {
         return number_filter(entity_name, entity, name, relation, values, parameters);
     }
     if matches!(field(entity, name)?.data_type, FieldType::Text(_)) {
@@ -211,7 +216,7 @@ fn text_filter(
     Ok(expression)
 }
 
-/// Match number filters with inclusive ranges and null-aware negative membership.
+/// Match numeric filters with inclusive ranges and null-aware negative membership.
 fn number_filter(
     entity_name: &str,
     entity: &Entity,
@@ -220,6 +225,11 @@ fn number_filter(
     values: &[Value],
     parameters: &mut Vec<SqlValue>,
 ) -> schema::Result<String> {
+    let data_type = if name == "id" {
+        "number"
+    } else {
+        field(entity, name)?.data_type.as_str()
+    };
     if relation == "not_between" {
         let values = values
             .iter()
@@ -227,7 +237,7 @@ fn number_filter(
             .collect::<Vec<_>>()
             .join(", ");
         return Err(fault(format!(
-            "API read() {entity_name}.{name}'s 'number' data type doesn't support 'not_between' 'relation':\n{{\"path\" => {name:?},\n \"relation\" => \"not_between\",\n \"values\" => [{values}]}}\nValid relations:\n[\"is\", \"is_not\", \"greater_than\", \"less_than\", \"between\", \"in\", \"not_in\"]"
+            "API read() {entity_name}.{name}'s '{data_type}' data type doesn't support 'not_between' 'relation':\n{{\"path\" => {name:?},\n \"relation\" => \"not_between\",\n \"values\" => [{values}]}}\nValid relations:\n[\"is\", \"is_not\", \"greater_than\", \"less_than\", \"between\", \"in\", \"not_in\"]"
         )));
     }
     let column = schema::quote(scalar_column(entity, name)?);
@@ -264,12 +274,18 @@ fn number_filter(
     for value in values {
         parameters.push(match value {
             Value::Null => SqlValue::Null,
-            Value::Number(value) => SqlValue::Integer(
+            Value::Number(value) if data_type == "float" && value.is_f64() => SqlValue::Real(
+                value
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| fault("Float filter requires finite numbers"))?,
+            ),
+            Value::Number(value) if data_type == "number" => SqlValue::Integer(
                 value
                     .as_i64()
                     .ok_or_else(|| fault("Number filter requires integers"))?,
             ),
-            _ => return Err(fault("Number filter requires integers")),
+            _ => return Err(fault(format!("{data_type} filter has an invalid value"))),
         });
     }
     Ok(expression)
@@ -409,6 +425,12 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
                 SqlValue::Integer(value) if *field_name == "id" => json!(value),
                 SqlValue::Integer(value)
                     if matches!(field(entity, field_name)?.data_type, FieldType::Number(_)) =>
+                {
+                    json!(value)
+                }
+                SqlValue::Real(value)
+                    if matches!(field(entity, field_name)?.data_type, FieldType::Float(_))
+                        && value.is_finite() =>
                 {
                     json!(value)
                 }
