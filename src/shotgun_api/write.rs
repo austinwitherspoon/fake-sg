@@ -1155,6 +1155,10 @@ fn retire_project_entities(
         "Routine",
         "TimeLog",
         "WorkDayRule",
+        "Booking",
+        "Attachment",
+        "FilesystemLocation",
+        "PipelineConfiguration",
         "Task",
         "Version",
         "Note",
@@ -1194,6 +1198,10 @@ fn retire_project_entities(
                     | "Routine"
                     | "TimeLog"
                     | "WorkDayRule"
+                    | "Booking"
+                    | "Attachment"
+                    | "FilesystemLocation"
+                    | "PipelineConfiguration"
             ) {
                 transaction.execute(
                     "DELETE FROM _fake_sg_automatic_retirements WHERE entity_type = ?1 AND entity_id = ?2",

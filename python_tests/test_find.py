@@ -366,7 +366,8 @@ def client(snapshot, tmp_path_factory):
         for kind in (
             "Sequence", "Episode", "Playlist", "PublishedFile", "Composition", "Cut", "CutItem",
             "Level", "MocapPass", "MocapSetup", "MocapTake", "MocapTakeRange",
-            "Performer", "Routine", "TimeLog", "WorkDayRule",
+            "Performer", "Routine", "TimeLog", "WorkDayRule", "Booking", "Attachment",
+            "FilesystemLocation", "PipelineConfiguration",
         ):
             database.execute(
                 f'CREATE TABLE "{kind}" (id INTEGER PRIMARY KEY, code TEXT, '
@@ -1408,7 +1409,8 @@ def test_reverse_and_cascade_timestamps(client, snapshot):
     ("Composition", False), ("Cut", False), ("CutItem", False), ("Level", False),
     ("MocapPass", False), ("MocapSetup", False), ("MocapTake", False),
     ("MocapTakeRange", True), ("Performer", True), ("Routine", True),
-    ("TimeLog", True), ("WorkDayRule", True),
+    ("TimeLog", True), ("WorkDayRule", True), ("Booking", True), ("Attachment", True),
+    ("FilesystemLocation", True), ("PipelineConfiguration", True),
 ])
 def test_project_retirement_children(client, kind, revive_previous):
     """Match the type-specific treatment of previously retired project records."""
