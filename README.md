@@ -19,7 +19,7 @@ The JSON-RPC `info` and `read` methods support an initial subset of
 integer timecode, list, status-list, and text filters and values, single-entity
 equality filters, ID values, ordering, pagination, and retired records. Text
 filter case-insensitivity currently covers ASCII only. Image presence can be
-filtered, but image values cannot yet be returned. Date fields support absolute
+filtered, but image values cannot yet be returned. Date and UTC datetime fields support absolute
 comparisons only; relative and calendar date filters are not yet implemented. Unsupported
 read fields and filters return errors; authentication is not implemented.
 Cloning can create an SQLite database containing schema and optionally

@@ -16,7 +16,8 @@ checkbox, number, float, currency, duration, percent, integer timecode, list, st
 filters and values, single-entity equality filters,
 ID values, ordering, pagination, and retired records. Text case-insensitivity is
 currently ASCII-only. Image presence filters are supported, but returning image
-values is not. Date fields support absolute comparisons only. Unsupported reads return faults.
+values is not. Date and UTC datetime fields support absolute comparisons only.
+Unsupported reads return faults.
 Authentication and server-side data updates are not implemented. Do not describe
 planned features as already implemented.
 

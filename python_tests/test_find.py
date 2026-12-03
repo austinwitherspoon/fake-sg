@@ -53,6 +53,7 @@ def client(snapshot, tmp_path_factory):
                 sg_status_list TEXT,
                 image TEXT,
                 sg_fake_sg_date TEXT,
+                sg_fake_sg_date_time TEXT,
                 project__type TEXT, project__id INTEGER
             );
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Asset', '{}');
@@ -72,6 +73,7 @@ def client(snapshot, tmp_path_factory):
                        ('Asset', 'sg_status_list', 'status_list', 'sg_status_list', NULL, NULL),
                        ('Asset', 'image', 'image', 'image', NULL, NULL),
                        ('Asset', 'sg_fake_sg_date', 'date', 'sg_fake_sg_date', NULL, NULL),
+                       ('Asset', 'sg_fake_sg_date_time', 'date_time', 'sg_fake_sg_date_time', NULL, NULL),
                        ('Asset', 'project', 'entity', NULL, 'project__type', 'project__id');
         """)
         for operation in snapshot["seed"]["operations"]:
@@ -80,7 +82,7 @@ def client(snapshot, tmp_path_factory):
             data = operation["data"]
             project = data["project"]
             database.execute(
-                "INSERT INTO Asset VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO Asset VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (operation["id"], data["code"], data.get("sg_fake_sg_checkbox"),
                  data.get("sg_fake_sg_number"),
                  data.get("sg_fake_sg_text") or None,
@@ -93,6 +95,8 @@ def client(snapshot, tmp_path_factory):
                  data.get("sg_status_list"),
                  "synthetic-thumbnail" if operation["key"] == "asset_alpha" else None,
                  data.get("sg_fake_sg_date"),
+                 data["sg_fake_sg_date_time"].strftime("%Y-%m-%dT%H:%M:%SZ")
+                 if data.get("sg_fake_sg_date_time") else None,
                  project["type"], project["id"]),
             )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
@@ -248,6 +252,17 @@ def test_absolute_date_reference_queries(client, snapshot):
             assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
     with pytest.raises(Fault, match="ISO calendar dates"):
         client.find("Asset", [["sg_fake_sg_date", "is", "2026-02-30"]])
+
+
+def test_absolute_datetime_reference_queries(client, snapshot):
+    """Match captured UTC datetime comparisons and Python datetime results."""
+    for query in snapshot["queries"]:
+        if query["field_type"] == "date_time" and query["operator"] in {
+            "is", "is_not", "greater_than", "less_than", "between", "in", "not_in",
+        }:
+            assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
+    with pytest.raises(Fault, match="UTC ISO datetimes"):
+        client.find("Asset", [["sg_fake_sg_date_time", "is", "2026-12-03T24:00:00Z"]])
 
 
 def test_read_options_and_faults(client, snapshot):

@@ -39,6 +39,7 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> 
             | FieldType::List(_)
             | FieldType::StatusList(_)
             | FieldType::Date(_)
+            | FieldType::DateTime(_)
     ) {
         return Err(fault(format!("Reading field {name:?} is not implemented")));
     }
@@ -127,7 +128,10 @@ fn filter(
             if relation == "is_not" { "NOT " } else { "" }
         ));
     }
-    if matches!(field(entity, name)?.data_type, FieldType::Date(_)) {
+    if matches!(
+        field(entity, name)?.data_type,
+        FieldType::Date(_) | FieldType::DateTime(_)
+    ) {
         return date_filter(entity, name, relation, values, parameters);
     }
     if !matches!(relation, "is" | "is_not") {
@@ -218,7 +222,27 @@ fn valid_date(value: &str) -> bool {
     year > 0 && (1..=days).contains(&day)
 }
 
-/// Match absolute date filters without interpreting dates as datetimes.
+/// Validate the UTC second-precision datetime format used by the Python client.
+fn valid_datetime(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 20
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+        || !bytes.iter().enumerate().all(|(index, byte)| {
+            matches!(index, 4 | 7 | 10 | 13 | 16 | 19) || byte.is_ascii_digit()
+        })
+    {
+        return false;
+    }
+    valid_date(&value[..10])
+        && value[11..13].parse::<u32>().is_ok_and(|hour| hour < 24)
+        && value[14..16].parse::<u32>().is_ok_and(|minute| minute < 60)
+        && value[17..19].parse::<u32>().is_ok_and(|second| second < 60)
+}
+
+/// Match absolute date or datetime filters using their sortable ISO representation.
 fn date_filter(
     entity: &Entity,
     name: &str,
@@ -227,6 +251,7 @@ fn date_filter(
     parameters: &mut Vec<SqlValue>,
 ) -> schema::Result<String> {
     let column = schema::quote(scalar_column(entity, name)?);
+    let is_datetime = matches!(field(entity, name)?.data_type, FieldType::DateTime(_));
     let expression = match relation {
         "is" | "is_not" if values.len() == 1 => {
             format!(
@@ -260,8 +285,19 @@ fn date_filter(
     for value in values {
         parameters.push(match value {
             Value::Null => SqlValue::Null,
-            Value::String(value) if valid_date(value) => SqlValue::Text(value.clone()),
-            _ => return Err(fault("Date filter requires ISO calendar dates")),
+            Value::String(value)
+                if (!is_datetime && valid_date(value))
+                    || (is_datetime && valid_datetime(value)) =>
+            {
+                SqlValue::Text(value.clone())
+            }
+            _ => {
+                return Err(fault(if is_datetime {
+                    "Datetime filter requires UTC ISO datetimes"
+                } else {
+                    "Date filter requires ISO calendar dates"
+                }));
+            }
         });
     }
     Ok(expression)
