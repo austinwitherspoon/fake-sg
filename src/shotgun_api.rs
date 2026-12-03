@@ -51,6 +51,32 @@ fn not_implemented() -> (StatusCode, &'static str) {
     )
 }
 
+/// Supported Shotgun JSON-RPC method names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RpcMethod {
+    Info,
+    Read,
+}
+
+impl RpcMethod {
+    /// Parse a JSON-RPC `method_name` into a supported method variant.
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "info" => Some(Self::Info),
+            "read" => Some(Self::Read),
+            _ => None,
+        }
+    }
+}
+
+/// Extract the read parameters object from the expected `[auth, read_params]` tuple.
+fn read_params(payload: &Value) -> Option<&Value> {
+    let [_, params] = payload.get("params")?.as_array()?.as_slice() else {
+        return None;
+    };
+    Some(params)
+}
+
 /// Handle JSON-RPC requests carrying a `method_name` and parameters.
 ///
 /// `Shotgun._call_rpc` uses this single endpoint for `info`, `find`/`find_one`
@@ -80,14 +106,14 @@ async fn json_rpc(
         Ok(payload) => payload,
         Err(_) => return (StatusCode::BAD_REQUEST, "Invalid JSON").into_response(),
     };
-    match payload.get("method_name").and_then(Value::as_str) {
-        Some("info") => Json(json!({"results": {"version": [7, 3, 0]}})).into_response(),
-        Some("read") => {
-            let params = payload
-                .get("params")
-                .and_then(Value::as_array)
-                .and_then(|params| params.last())
-                .cloned();
+    match payload
+        .get("method_name")
+        .and_then(Value::as_str)
+        .and_then(RpcMethod::parse)
+    {
+        Some(RpcMethod::Info) => Json(json!({"results": {"version": [7, 3, 0]}})).into_response(),
+        Some(RpcMethod::Read) => {
+            let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
                 read::read(&schema, &database, params.as_ref())
             })
@@ -104,7 +130,7 @@ async fn json_rpc(
                 }
             }
         }
-        _ => not_implemented().into_response(),
+        None => not_implemented().into_response(),
     }
 }
 
@@ -218,4 +244,21 @@ async fn thumbnail_url() -> (StatusCode, &'static str) {
 async fn download_attachment() -> (StatusCode, &'static str) {
     // TODO: Authenticate and serve the requested Attachment.
     not_implemented()
+}
+
+#[cfg(test)]
+mod tests {
+    //! Verify JSON-RPC envelope parsing and parameter validation.
+
+    use super::*;
+
+    /// Reject a read RPC call that omits the second read-parameters element.
+    #[test]
+    fn extract_read_params_rejects_auth_only_array() {
+        let payload = json!({
+            "method_name": "read",
+            "params": [{"script_name": "s", "script_key": "k"}]
+        });
+        assert!(read_params(&payload).is_none());
+    }
 }
