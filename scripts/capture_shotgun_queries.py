@@ -1104,8 +1104,14 @@ def capture_mutations(
             ("update_null", {"sg_fake_sg_text": None}),
             ("update_list", {"sg_fake_sg_list": "Alpha"}),
             ("invalid_list", {"sg_fake_sg_list": "invalid synthetic value"}),
+            ("invalid_checkbox_null", {"sg_fake_sg_checkbox": None}),
+            ("invalid_checkbox_integer", {"sg_fake_sg_checkbox": 0}),
+            ("invalid_single_link", {"sg_fake_sg_entity": {"type": "Asset", "id": -1}}),
         ):
             run(label, "update", {"entity_type": "Asset", "entity_id": entity_id, "data": data})
+        run("missing_project", "create", {
+            "entity_type": "Asset", "data": {"code": "missing project"},
+        })
         for mode, links in (
             ("set", [entity_link(shot)]), ("add", [entity_link(shot)]),
             ("remove", [entity_link(shot)]), ("set", [entity_link(shot)]),
@@ -1175,6 +1181,9 @@ def capture_relationship_mutations(
 
     try:
         parent = create("Asset", {"project": project, "code": "relationship mutation parent"})
+        generated = create("Asset", {"project": project})
+        generated_code = read(generated, ["code"])["code"]
+        generated_default = generated_code == f"New Asset {generated['id']}"
         child = create("Asset", {"project": project, "code": "relationship mutation child"})
         shot = create("Shot", {"project": project, "code": "relationship mutation shot"})
         client.update("Asset", parent["id"], {"sg_assets": [entity_link(child)]})
@@ -1203,6 +1212,7 @@ def capture_relationship_mutations(
         client.revive("Asset", parent["id"])
         dependent_revived = [read(entity, []) is not None for entity in (task, version, note)]
         observations = {
+            "generated_identifier": generated_default,
             "reverse_assigned": reverse_assigned,
             "retired_target_is_null": child_hidden,
             "retired_owner_reverse_visible": reverse_visible_on_retired_owner,
