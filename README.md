@@ -15,8 +15,9 @@ binary or a PyO3 Python extension. `GET /` returns
 `200 OK` with the plain-text body `Server running`. The fixed HTTP routes used
 by `shotgun_api3` 3.10.5 are mostly scaffolded and return `501 Not Implemented`.
 The JSON-RPC `info` and `read` methods support an initial subset of
-`find`/`find_one`: checkbox and number filters and values, single-entity
-equality filters, text and ID values, ordering, pagination, and retired records. Unsupported
+`find`/`find_one`: checkbox, number, and text filters and values, single-entity
+equality filters, ID values, ordering, pagination, and retired records. Text
+filter case-insensitivity currently covers ASCII only. Unsupported
 read fields and filters return errors; authentication is not implemented.
 Cloning can create an SQLite database containing schema and optionally
 API-visible records from an existing Shotgun site, and both servers load its

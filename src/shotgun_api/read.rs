@@ -78,6 +78,9 @@ fn filter(
     if name == "id" || matches!(field(entity, name)?.data_type, FieldType::Number(_)) {
         return number_filter(entity_name, entity, name, relation, values, parameters);
     }
+    if matches!(field(entity, name)?.data_type, FieldType::Text(_)) {
+        return text_filter(entity, name, relation, values, parameters);
+    }
     if !matches!(relation, "is" | "is_not") {
         return Err(fault(format!("Filter {relation:?} is not implemented")));
     }
@@ -132,6 +135,80 @@ fn filter(
     };
     parameters.push(value);
     Ok(format!("{negate}({} IS ?)", schema::quote(column)))
+}
+
+/// Match text case-insensitively while treating null and empty text alike.
+fn text_filter(
+    entity: &Entity,
+    name: &str,
+    relation: &str,
+    values: &[Value],
+    parameters: &mut Vec<SqlValue>,
+) -> schema::Result<String> {
+    let column = format!(
+        "COALESCE({}, '')",
+        schema::quote(scalar_column(entity, name)?)
+    );
+    let mut operands = Vec::new();
+    for value in values {
+        operands.push(match value {
+            Value::Null => String::new(),
+            Value::String(value) => value.clone(),
+            _ => return Err(fault("Text filter requires strings")),
+        });
+    }
+    let expression = match relation {
+        "is" | "is_not" if values.len() == 1 => {
+            parameters.push(SqlValue::Text(operands[0].clone()));
+            format!(
+                "{}({column} = ? COLLATE NOCASE)",
+                if relation == "is_not" { "NOT " } else { "" }
+            )
+        }
+        "in" | "not_in" => {
+            if values.is_empty() {
+                return Ok(if relation == "in" { "0" } else { "1" }.into());
+            }
+            parameters.extend(operands.into_iter().map(SqlValue::Text));
+            let parts = vec![format!("{column} = ? COLLATE NOCASE"); values.len()].join(" OR ");
+            format!(
+                "{}({parts})",
+                if relation == "not_in" { "NOT " } else { "" }
+            )
+        }
+        "contains" | "not_contains" | "starts_with" if values.len() == 1 => {
+            parameters.push(SqlValue::Text(operands[0].clone()));
+            let comparison = if relation == "starts_with" {
+                "= 1"
+            } else {
+                "> 0"
+            };
+            format!(
+                "{}(instr(lower({column}), lower(?)) {comparison})",
+                if relation == "not_contains" {
+                    "NOT "
+                } else {
+                    ""
+                }
+            )
+        }
+        "ends_with" if values.len() == 1 => {
+            if operands[0].is_empty() {
+                return Ok("1".into());
+            }
+            parameters.extend([
+                SqlValue::Text(operands[0].clone()),
+                SqlValue::Text(operands[0].clone()),
+            ]);
+            format!("substr(lower({column}), -length(?)) = lower(?)")
+        }
+        _ => {
+            return Err(fault(format!(
+                "Text filter {relation:?} is not implemented"
+            )));
+        }
+    };
+    Ok(expression)
 }
 
 /// Match number filters with inclusive ranges and null-aware negative membership.

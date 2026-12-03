@@ -43,6 +43,7 @@ def client(snapshot, tmp_path_factory):
             CREATE TABLE Asset (
                 id INTEGER PRIMARY KEY, code TEXT, sg_fake_sg_checkbox INTEGER,
                 sg_fake_sg_number INTEGER,
+                sg_fake_sg_text TEXT,
                 project__type TEXT, project__id INTEGER
             );
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Asset', '{}');
@@ -52,6 +53,7 @@ def client(snapshot, tmp_path_factory):
                        ('Asset', 'code', 'text', 'code', NULL, NULL),
                        ('Asset', 'sg_fake_sg_checkbox', 'checkbox', 'sg_fake_sg_checkbox', NULL, NULL),
                        ('Asset', 'sg_fake_sg_number', 'number', 'sg_fake_sg_number', NULL, NULL),
+                       ('Asset', 'sg_fake_sg_text', 'text', 'sg_fake_sg_text', NULL, NULL),
                        ('Asset', 'project', 'entity', NULL, 'project__type', 'project__id');
         """)
         for operation in snapshot["seed"]["operations"]:
@@ -60,9 +62,10 @@ def client(snapshot, tmp_path_factory):
             data = operation["data"]
             project = data["project"]
             database.execute(
-                "INSERT INTO Asset VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO Asset VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (operation["id"], data["code"], data.get("sg_fake_sg_checkbox"),
                  data.get("sg_fake_sg_number"),
+                 data.get("sg_fake_sg_text") or None,
                  project["type"], project["id"]),
             )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
@@ -99,6 +102,13 @@ def test_number_reference_queries(client, snapshot):
                 getattr(client, query["method"])(**query["kwargs"])
             assert str(error.value) == query["error"]["message"], query["query_id"]
         else:
+            assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
+
+
+def test_text_reference_queries(client, snapshot):
+    """Match captured case-insensitive and literal-wildcard text comparisons."""
+    for query in snapshot["queries"]:
+        if query["field_type"] == "text":
             assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
 
 
