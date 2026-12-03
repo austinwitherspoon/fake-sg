@@ -1292,6 +1292,34 @@ def test_scalar_mutation_type_validation(client, snapshot):
         client.delete("Asset", asset["id"])
 
 
+def test_datetime_mutations_normalize_to_utc(client, snapshot):
+    """Return source-style update strings while storing normalized UTC datetimes."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {
+        "project": project, "code": "datetime mutation test",
+        "sg_fake_sg_date_time": "2026-02-01T04:30:45+02:30",
+    })
+    filters = [["id", "is", asset["id"]]]
+    field = "sg_fake_sg_date_time"
+    try:
+        assert asset[field] == datetime(2026, 2, 1, 2, 0, 45)
+        for value, expected in [
+            ("2026-02-01T04:30:45+02:30", "2026-02-01 02:00:45 UTC"),
+            ("2026-02-30T00:00:00Z", "2026-03-02 00:00:00 UTC"),
+            ("2026-01-01T23:59:60Z", "2026-01-02 00:00:00 UTC"),
+            ("2026-01-01T00:00:00-14:00", "2026-01-01 14:00:00 UTC"),
+        ]:
+            assert client.update("Asset", asset["id"], {field: value})[field] == expected
+            actual = client.find_one("Asset", filters, [field])[field]
+            assert actual == datetime.strptime(expected, "%Y-%m-%d %H:%M:%S UTC")
+        for value in ("2026-01-01T24:01:00Z", "2026-01-01T00:00:00+25:00"):
+            with pytest.raises(Fault, match="Invalid date time format"):
+                client.update("Asset", asset["id"], {field: value})
+        assert client.update("Asset", asset["id"], {field: None})[field] is None
+    finally:
+        client.delete("Asset", asset["id"])
+
+
 def test_web_url_mutations_and_readback(client, snapshot):
     """Round-trip web URL objects and reject malformed URLs without changing the value."""
     project = snapshot["seed"]["project"]

@@ -1112,9 +1112,13 @@ def capture_mutations(
             ("invalid_currency_integer", {"sg_fake_sg_currency": 1}),
             ("invalid_percent_fraction", {"sg_fake_sg_percent": 1.5}),
             ("invalid_text_type", {"sg_fake_sg_text": 123}),
+            ("invalid_status", {"sg_status_list": "not-valid"}),
             ("invalid_date_format", {"sg_fake_sg_date": "2026-02-30"}),
             ("invalid_datetime_format", {"sg_fake_sg_date_time": "not-a-date"}),
             ("duration_fraction", {"sg_fake_sg_duration": -1.9}),
+            ("datetime_offset", {"sg_fake_sg_date_time": "2026-02-01T04:30:45+02:30"}),
+            ("datetime_calendar_overflow", {"sg_fake_sg_date_time": "2026-02-30T00:00:00Z"}),
+            ("datetime_clear", {"sg_fake_sg_date_time": None}),
             ("url_default_name", {"sg_creative_brief": {"url": "https://example.invalid/test"}}),
             ("url_named", {"sg_creative_brief": {
                 "url": "https://example.invalid/test", "name": "Example", "content_type": "text/plain",

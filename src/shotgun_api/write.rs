@@ -559,7 +559,10 @@ fn update(
                     )));
                 }
             }
-            let sql_value = if matches!(field.data_type, FieldType::EntityType(_)) {
+            let sql_value = if matches!(field.data_type, FieldType::DateTime(_)) && !value.is_null()
+            {
+                datetime_value(transaction, name, field_name, value)?
+            } else if matches!(field.data_type, FieldType::EntityType(_)) {
                 entity_type_value(schema, name, field_name, value)?
             } else if matches!(field.data_type, FieldType::Url(_)) && !value.is_null() {
                 let stored: Option<String> = transaction.query_row(
@@ -648,7 +651,24 @@ fn update(
         "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2)",
         (name, id), |row| row.get::<_, bool>(0),
     )?;
-    project(schema, transaction, name, id, return_fields, retired)
+    let mut result = project(schema, transaction, name, id, return_fields, retired)?;
+    if !creating {
+        for entry in fields {
+            let Some(field_name) = entry.get("field_name").and_then(Value::as_str) else {
+                continue;
+            };
+            if entity
+                .fields
+                .get(field_name)
+                .is_some_and(|field| matches!(field.data_type, FieldType::DateTime(_)))
+                && let Some(value) = result.get_mut(field_name)
+                && let Some(datetime) = value.as_str()
+            {
+                *value = Value::String(format!("{} {} UTC", &datetime[..10], &datetime[11..19]));
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// Match source scalar input classes and date-format errors before writing any values.
@@ -684,19 +704,88 @@ fn validate_scalar_input(
             super::read::ruby_value(value)
         )));
     }
-    if let Some(text) = value.as_str() {
-        if matches!(kind, FieldType::Date(_)) && !super::read::valid_date(text) {
-            return Err(fault(format!(
-                "Invalid date format: {text}. Correct format is: 2011-01-21"
-            )));
-        }
-        if matches!(kind, FieldType::DateTime(_)) && !super::read::valid_datetime(text) {
-            return Err(fault(format!(
-                "Invalid date time format: {text}. Correct format is 2011-01-21T13:26:09Z (UTC) or 2011-01-21T13:26:09-07:00 (UTC Offset)"
-            )));
-        }
+    if let Some(text) = value.as_str()
+        && matches!(kind, FieldType::Date(_))
+        && !super::read::valid_date(text)
+    {
+        return Err(fault(format!(
+            "Invalid date format: {text}. Correct format is: 2011-01-21"
+        )));
     }
     Ok(())
+}
+
+/// Normalize source-compatible second-precision datetimes and offsets to UTC storage.
+fn datetime_value(
+    transaction: &Transaction<'_>,
+    entity: &str,
+    field: &str,
+    value: &Value,
+) -> Result<SqlValue, ReadError> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| fault(format!("Invalid datetime value for {entity}.{field}")))?;
+    let invalid = || {
+        fault(format!(
+            "Invalid date time format: {text}. Correct format is 2011-01-21T13:26:09Z (UTC) or 2011-01-21T13:26:09-07:00 (UTC Offset)"
+        ))
+    };
+    let bytes = text.as_bytes();
+    if !matches!(bytes.len(), 20 | 25)
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || (bytes.len() == 20 && bytes[19] != b'Z')
+        || (bytes.len() == 25 && (!matches!(bytes[19], b'+' | b'-') || bytes[22] != b':'))
+        || !bytes.iter().enumerate().all(|(index, byte)| {
+            matches!(index, 4 | 7 | 10 | 13 | 16 | 19 | 22) || byte.is_ascii_digit()
+        })
+    {
+        return Err(invalid());
+    }
+    let number = |start, end| text[start..end].parse::<i64>().map_err(|_| invalid());
+    let year = number(0, 4)?;
+    let month = number(5, 7)?;
+    let day = number(8, 10)?;
+    let hour = number(11, 13)?;
+    let minute = number(14, 16)?;
+    let second = number(17, 19)?;
+    let offset = if bytes.len() == 25 {
+        let minutes = number(20, 22)? * 60 + number(23, 25)?;
+        if minutes >= 24 * 60 {
+            return Err(invalid());
+        }
+        if bytes[19] == b'+' { minutes } else { -minutes }
+    } else {
+        0
+    };
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 24
+        || minute > 59
+        || second > 60
+        || (hour == 24 && (minute != 0 || second != 0))
+    {
+        return Err(invalid());
+    }
+    let normalized: Option<String> = transaction.query_row(
+        "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?1, ?2, ?3)",
+        (
+            format!("{year:04}-{month:02}-01 00:00:00"),
+            format!("{} days", day - 1),
+            format!(
+                "{} seconds",
+                hour * 3600 + minute * 60 + second - offset * 60
+            ),
+        ),
+        |row| row.get(0),
+    )?;
+    let normalized = normalized.filter(|value| super::read::valid_datetime(value)).ok_or_else(|| {
+        fault(format!("API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: Invalid statement."))
+    })?;
+    Ok(SqlValue::Text(normalized))
 }
 
 /// Update an entity's stored modification time when its schema exposes one.
