@@ -36,6 +36,7 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> 
             | FieldType::Duration(_)
             | FieldType::Percent(_)
             | FieldType::Timecode(_)
+            | FieldType::List(_)
     ) {
         return Err(fault(format!("Reading field {name:?} is not implemented")));
     }
@@ -95,7 +96,17 @@ fn filter(
     {
         return number_filter(entity_name, entity, name, relation, values, parameters);
     }
-    if matches!(field(entity, name)?.data_type, FieldType::Text(_)) {
+    if matches!(
+        field(entity, name)?.data_type,
+        FieldType::Text(_) | FieldType::List(_)
+    ) {
+        if matches!(field(entity, name)?.data_type, FieldType::List(_))
+            && !matches!(relation, "is" | "is_not" | "in" | "not_in")
+        {
+            return Err(fault(format!(
+                "List filter {relation:?} is not implemented"
+            )));
+        }
         return text_filter(entity, name, relation, values, parameters);
     }
     if !matches!(relation, "is" | "is_not") {
