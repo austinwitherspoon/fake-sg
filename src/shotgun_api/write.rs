@@ -435,6 +435,11 @@ fn update_multi(
         ))
     })?;
     let allowed = metadata.allowed_types()?;
+    let has_retirement: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
+        [],
+        |row| row.get(0),
+    )?;
     let mut desired = std::collections::BTreeSet::new();
     for link in links {
         let kind = link
@@ -458,7 +463,12 @@ fn update_multi(
             [id],
             |row| row.get(0),
         )?;
-        if !exists {
+        let retired = has_retirement && transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2)",
+            (kind, id),
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !exists || retired {
             return Err(fault(format!(
                 "API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: Value is not legal."
             )));
@@ -472,8 +482,13 @@ fn update_multi(
     let source_id = schema::quote(route.source_id);
     let target_type = schema::quote(route.target_type);
     let target_id = schema::quote(route.target_id);
+    let visibility = if has_retirement {
+        super::read::connection_visibility(&route, "c")
+    } else {
+        String::new()
+    };
     let mut statement = transaction.prepare(&format!(
-        "SELECT id, {target_type}, {target_id} FROM {table} WHERE {source_type} = ?1 AND {source_id} = ?2"
+        "SELECT c.id, c.{target_type}, c.{target_id}, (1 {visibility}) FROM {table} c WHERE c.{source_type} = ?1 AND c.{source_id} = ?2"
     ))?;
     let rows = statement
         .query_map((owner, owner_id), |row| {
@@ -481,26 +496,27 @@ fn update_multi(
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, i64>(2)?,
+                row.get::<_, bool>(3)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
     let mut existing = std::collections::BTreeMap::new();
-    for (id, kind, target) in rows {
-        if existing.insert((kind, target), id).is_some() {
+    for (id, kind, target, visible) in rows {
+        if existing.insert((kind, target), (id, visible)).is_some() {
             return Err(fault(format!(
                 "Duplicate connection for {owner}.{field_name}"
             )));
         }
     }
     if mode != "add" {
-        for (link, id) in &existing {
+        for (link, (id, visible)) in &existing {
             let remove = if mode == "set" {
                 !desired.contains(link)
             } else {
                 desired.contains(link)
             };
-            if remove {
+            if remove && *visible {
                 transaction.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?;
             }
         }

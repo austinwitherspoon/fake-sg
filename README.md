@@ -41,7 +41,8 @@ return faults. Routed multi-entity `set`, `add`, and `remove` updates preserve
 unchanged Connection rows; symmetric and single-entity reverse links remain
 unsupported. Newly allocated record and Connection IDs are not reused after
 the server removes a Connection row. `delete` and `revive` retire and restore records without removing their data;
-retirement side effects on related records have not yet been implemented.
+retired Connection endpoints hide their relationships until revival, but other
+retirement side effects have not yet been implemented.
 `batch` executes supported create, update, and delete operations atomically.
 
 The client uses `POST /api3/json` for its JSON-RPC methods (also under a

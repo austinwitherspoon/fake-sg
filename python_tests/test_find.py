@@ -755,6 +755,41 @@ def test_relink_allocates_a_new_connection_id(client, snapshot):
         client.delete("Shot", shot["id"])
 
 
+@pytest.mark.parametrize("retired_type", ["Shot", "Asset"])
+def test_retired_connection_endpoints_hide_links_until_revived(client, snapshot, retired_type):
+    """Retirement hides both relationship directions and the connection without deleting it."""
+    project = snapshot["seed"]["project"]
+    shot = client.create("Shot", {"project": project, "code": "retirement visibility"})
+    asset = client.create("Asset", {"project": project, "code": "retirement visibility", "shots": [shot]})
+    filters = [["asset", "is", asset], ["shot", "is", shot]]
+    retired = shot if retired_type == "Shot" else asset
+    try:
+        original = client.find_one("AssetShotConnection", filters, [])["id"]
+        assert client.delete(retired_type, retired["id"])
+        asset_row = client.find_one("Asset", [["id", "is", asset["id"]]], ["shots"],
+                                    retired_only=retired_type == "Asset")
+        shot_row = client.find_one("Shot", [["id", "is", shot["id"]]], ["assets"],
+                                   retired_only=retired_type == "Shot")
+        assert asset_row["shots"] == []
+        assert shot_row["assets"] == []
+        assert client.find_one("AssetShotConnection", filters) is None
+        assert client.find_one("AssetShotConnection", filters, retired_only=True) is None
+        assert client.find_one("Asset", [["shots", "is", shot]]) is None
+        assert client.find_one("Asset", [["shots.Shot.code", "is", "retirement visibility"]]) is None
+        client.update("Asset", asset["id"], {"shots": []})
+        if retired_type == "Shot":
+            with pytest.raises(Fault, match="Value is not legal"):
+                client.update("Asset", asset["id"], {"shots": [shot]},
+                              multi_entity_update_modes={"shots": "remove"})
+        assert client.revive(retired_type, retired["id"])
+        assert client.find_one("AssetShotConnection", filters, [])["id"] == original
+        assert client.find_one("Asset", [["id", "is", asset["id"]]], ["shots"])["shots"][0]["id"] == shot["id"]
+    finally:
+        client.revive(retired_type, retired["id"])
+        client.delete("Asset", asset["id"])
+        client.delete("Shot", shot["id"])
+
+
 def test_batch_atomicity(client, snapshot):
     """Apply ordered writes together and roll back all writes after a fault."""
     entity_id = snapshot["seed"]["entities"]["asset_beta"]["id"]

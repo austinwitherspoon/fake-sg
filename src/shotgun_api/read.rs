@@ -801,6 +801,7 @@ fn filter(
     entity: &Entity,
     node: &FilterNode<'_>,
     clock: &str,
+    has_retired_table: bool,
 ) -> ReadResult<SqlExpr> {
     match node {
         FilterNode::Group {
@@ -812,7 +813,7 @@ fn filter(
             }
             let expressions = conditions
                 .iter()
-                .map(|child| filter(schema, entity_name, entity, child, clock))
+                .map(|child| filter(schema, entity_name, entity, child, clock, has_retired_table))
                 .collect::<ReadResult<Vec<_>>>()?;
             Ok(SqlExpr::wrap(
                 "(",
@@ -850,6 +851,7 @@ fn filter(
                         relation,
                         values,
                         clock,
+                        has_retired_table,
                     );
                 }
                 let (target, leaf, column) = dotted_scalar(schema, entity, name, "t")?;
@@ -957,9 +959,15 @@ fn filter(
                     date_filter(entity, name, true, relation, values, clock, None)
                 }
                 FieldType::Entity(_) => entity_filter(schema, target_field, relation, values),
-                FieldType::MultiEntity(_) => {
-                    multi_filter(schema, entity_name, name, target_field, relation, values)
-                }
+                FieldType::MultiEntity(_) => multi_filter(
+                    schema,
+                    entity_name,
+                    name,
+                    target_field,
+                    relation,
+                    values,
+                    has_retired_table,
+                ),
                 FieldType::Checkbox(_) => checkbox_filter(entity, name, relation, values, None),
                 FieldType::Url(_)
                 | FieldType::Serializable(_)
@@ -1102,6 +1110,7 @@ fn multi_dotted_filter(
     relation: ParsedRelation<'_>,
     values: &[Value],
     clock: &str,
+    has_retired_table: bool,
 ) -> ReadResult<SqlExpr> {
     let parts: Vec<_> = path.split('.').collect();
     if parts.len() < 3 || parts.len().is_multiple_of(2) {
@@ -1202,10 +1211,11 @@ fn multi_dotted_filter(
         schema::quote(route.source_type),
     ));
     expr.push_param(SqlValue::Text(owner.to_owned()));
-    expr.push_sql(&format!(
-        " AND c.{} = t.id AND (",
-        schema::quote(route.source_id)
-    ));
+    expr.push_sql(&format!(" AND c.{} = t.id", schema::quote(route.source_id)));
+    if has_retired_table {
+        expr.push_sql(&connection_visibility(&route, "c"));
+    }
+    expr.push_sql(" AND (");
     expr.push_expr(predicate);
     expr.push_sql("))");
     Ok(expr)
@@ -1355,7 +1365,7 @@ pub(super) fn multi_route<'a>(
 }
 
 /// Build the base connection-table subquery for one owning entity type.
-fn multi_base_query(route: &MultiRoute<'_>, owner: &str) -> SqlExpr {
+fn multi_base_query(route: &MultiRoute<'_>, owner: &str, has_retired_table: bool) -> SqlExpr {
     let mut expr = SqlExpr::raw(format!(
         "SELECT 1 FROM {} c WHERE c.{} IS ",
         schema::quote(route.join),
@@ -1363,7 +1373,66 @@ fn multi_base_query(route: &MultiRoute<'_>, owner: &str) -> SqlExpr {
     ));
     expr.push_param(SqlValue::Text(owner.to_owned()));
     expr.push_sql(&format!(" AND c.{} = t.id", schema::quote(route.source_id)));
+    if has_retired_table {
+        expr.push_sql(&connection_visibility(route, "c"));
+    }
     expr
+}
+
+/// Hide a connection if it or either endpoint is retired.
+pub(super) fn connection_visibility(route: &MultiRoute<'_>, alias: &str) -> String {
+    format!(
+        " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE \
+         (r.entity_type = '{}' AND r.entity_id = {alias}.id) OR \
+         (r.entity_type = {alias}.{} AND r.entity_id = {alias}.{}) OR \
+         (r.entity_type = {alias}.{} AND r.entity_id = {alias}.{}))",
+        route.join.replace('\'', "''"),
+        schema::quote(route.source_type),
+        schema::quote(route.source_id),
+        schema::quote(route.target_type),
+        schema::quote(route.target_id),
+    )
+}
+
+/// Hide directly queried connection records whose routed endpoints are retired.
+fn connection_endpoint_visibility(
+    schema: &Schema,
+    name: &str,
+    entity: &Entity,
+) -> ReadResult<String> {
+    let mut clauses = std::collections::BTreeSet::new();
+    for owner in schema.entities.values() {
+        for candidate in owner.fields.values() {
+            let FieldType::MultiEntity(metadata) = &candidate.data_type else {
+                continue;
+            };
+            if metadata.inferred_connection()? != Some(name) {
+                continue;
+            }
+            let (Some(source), Some(target)) = (
+                metadata.inferred_source_field()?,
+                metadata.inferred_target_field()?,
+            ) else {
+                continue;
+            };
+            for endpoint in [source, target] {
+                let (kind, id) = entity_columns(field(entity, endpoint)?)?;
+                clauses.insert(format!(
+                    "(r.entity_type = t.{} AND r.entity_id = t.{})",
+                    schema::quote(kind),
+                    schema::quote(id)
+                ));
+            }
+        }
+    }
+    if clauses.is_empty() {
+        Ok(String::new())
+    } else {
+        Ok(format!(
+            " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE {})",
+            clauses.into_iter().collect::<Vec<_>>().join(" OR ")
+        ))
+    }
 }
 
 /// Filter a connection-backed multi-entity field with any-match semantics.
@@ -1374,6 +1443,7 @@ fn multi_filter(
     link: &Field,
     relation: ParsedRelation<'_>,
     values: &[Value],
+    has_retired_table: bool,
 ) -> ReadResult<SqlExpr> {
     let route = multi_route(schema, owner, name, link)?;
     let Some(entity_relation) = EntityRelation::from_parsed(relation) else {
@@ -1407,7 +1477,7 @@ fn multi_filter(
             } else {
                 "EXISTS ("
             },
-            multi_base_query(&route, owner),
+            multi_base_query(&route, owner, has_retired_table),
             ")",
         ));
     }
@@ -1492,7 +1562,7 @@ fn multi_filter(
         }
     };
     let mut matched = SqlExpr::raw("EXISTS (");
-    matched.push_expr(multi_base_query(&route, owner));
+    matched.push_expr(multi_base_query(&route, owner, has_retired_table));
     matched.push_sql(" AND ");
     matched.push_expr(predicate);
     matched.push_sql(")");
@@ -1528,7 +1598,7 @@ fn multi_filter(
             expr.push_param(SqlValue::Integer(tag_id));
         }
         expr.push_sql(")) AND NOT EXISTS (");
-        expr.push_expr(multi_base_query(&route, owner));
+        expr.push_expr(multi_base_query(&route, owner, has_retired_table));
         expr.push_sql(")))");
         return Ok(expr);
     }
@@ -2447,15 +2517,22 @@ fn multi_values(
     owner_id: i64,
     name: &str,
     link: &Field,
+    has_retired_table: bool,
 ) -> ReadResult<Value> {
     let route = multi_route(schema, owner, name, link)?;
+    let visibility = if has_retired_table {
+        connection_visibility(&route, "c")
+    } else {
+        String::new()
+    };
     let mut statement = database.prepare(&format!(
-        "SELECT {}, {} FROM {} WHERE {} = ?1 AND {} = ?2 ORDER BY {}, {}",
+        "SELECT c.{}, c.{} FROM {} c WHERE c.{} = ?1 AND c.{} = ?2{} ORDER BY c.{}, c.{}",
         schema::quote(route.target_type),
         schema::quote(route.target_id),
         schema::quote(route.join),
         schema::quote(route.source_type),
         schema::quote(route.source_id),
+        visibility,
         schema::quote(route.target_type),
         schema::quote(route.target_id)
     ))?;
@@ -2601,14 +2678,21 @@ pub(super) fn read_in_transaction(
     }
 
     let clock: String = transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
-    let expression = filter(schema, name, entity, &request.filters, &clock)?;
     let table = schema::quote(name);
-    validate_timecodes(transaction, entity, &table, &request)?;
     let has_retired_table: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
         [],
         |row| row.get(0),
     )?;
+    let expression = filter(
+        schema,
+        name,
+        entity,
+        &request.filters,
+        &clock,
+        has_retired_table,
+    )?;
+    validate_timecodes(transaction, entity, &table, &request)?;
     let retired = request.return_only == ReturnOnly::Retired;
     let retirement = if has_retired_table {
         let mut expr = SqlExpr::raw(if retired {
@@ -2657,6 +2741,9 @@ pub(super) fn read_in_transaction(
     predicate.push_sql(") AND (");
     predicate.push_expr(archived);
     predicate.push_sql(")");
+    if has_retired_table {
+        predicate.push_sql(&connection_endpoint_visibility(schema, name, entity)?);
+    }
 
     let mut count_query = SqlExpr::raw(format!("SELECT count(*) FROM {table} t WHERE "));
     count_query.push_expr(predicate.clone());
@@ -2767,7 +2854,15 @@ pub(super) fn read_in_transaction(
                     } => {
                         record.insert(
                             (*field_name).into(),
-                            multi_values(schema, transaction, name, record_id, field_name, link)?,
+                            multi_values(
+                                schema,
+                                transaction,
+                                name,
+                                record_id,
+                                field_name,
+                                link,
+                                has_retired_table,
+                            )?,
                         );
                     }
                 }
