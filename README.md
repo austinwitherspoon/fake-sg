@@ -20,9 +20,12 @@ integer timecode, list, status-list, text, single-entity, and routed
 multi-entity filters and values, including polymorphic addressing and tags, plus
 ID values, ordering, pagination, retired records, and archived-project exclusion. Text filter
 case-insensitivity currently covers ASCII only. Image presence can be
-filtered, but image values cannot yet be returned. Date and UTC datetime
-fields support absolute comparisons only; relative and calendar date filters
-are not yet implemented. Dotted filters support single-entity traversal and
+filtered, but image values cannot yet be returned. Date fields support relative
+and calendar day, month, and year filters using UTC; calendar weeks and relative
+datetime filters are not yet implemented. Relative date ranges beyond 1,000 years
+(or the equivalent in other units) return a fault. Month/year arithmetic uses
+SQLite's floor behavior at month ends; source behavior at these boundaries has
+not yet been verified. Dotted filters support single-entity traversal and
 one routed multi-entity hop; dotted returned fields support single-entity
 traversal. Reverse lookups and symmetric multi-entity links are not yet
 supported. Unsupported

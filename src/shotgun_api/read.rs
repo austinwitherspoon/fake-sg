@@ -924,7 +924,7 @@ fn valid_datetime(value: &str) -> bool {
         && value[17..19].parse::<u32>().is_ok_and(|second| second < 60)
 }
 
-/// Match absolute date or datetime filters using their sortable ISO representation.
+/// Match supported date and datetime filters using their sortable ISO representation.
 fn date_filter(
     entity: &Entity,
     name: &str,
@@ -938,6 +938,15 @@ fn date_filter(
         None => schema::quote(scalar_column(entity, name)?),
     };
     let is_datetime = matches!(field(entity, name)?.data_type, FieldType::DateTime(_));
+    if !is_datetime
+        && (relation.starts_with("in_calendar_")
+            || matches!(
+                relation,
+                "in_last" | "not_in_last" | "in_next" | "not_in_next"
+            ))
+    {
+        return relative_date_filter(&column, relation, values, parameters, "'now'");
+    }
     let expression = match relation {
         "is" | "is_not" if values.len() == 1 => {
             format!(
@@ -991,6 +1000,103 @@ fn date_filter(
             }
         });
     }
+    Ok(expression)
+}
+
+/// Match clock-relative date ranges in UTC, including nulls in negative filters.
+fn relative_date_filter(
+    column: &str,
+    relation: &str,
+    values: &[Value],
+    parameters: &mut Vec<SqlValue>,
+    clock: &str,
+) -> schema::Result<String> {
+    if matches!(
+        relation,
+        "in_last" | "not_in_last" | "in_next" | "not_in_next"
+    ) {
+        let [Value::Number(count), Value::String(unit)] = values else {
+            return Err(fault("Relative date filter requires a count and unit"));
+        };
+        let count = count
+            .as_i64()
+            .filter(|count| *count >= 0)
+            .ok_or_else(|| fault("Relative date count must be a nonnegative integer"))?;
+        let (count, unit) = match unit.as_str() {
+            "HOUR" => (count, "hours"),
+            "DAY" => (count, "days"),
+            "WEEK" => (
+                count
+                    .checked_mul(7)
+                    .ok_or_else(|| fault("Relative date count is too large"))?,
+                "days",
+            ),
+            "MONTH" => (count, "months"),
+            "YEAR" => (count, "years"),
+            _ => return Err(fault("Invalid relative date unit")),
+        };
+        let maximum = match unit {
+            "hours" => 8_760_000,
+            "days" => 365_000,
+            "months" => 12_000,
+            _ => 1_000,
+        };
+        if count > maximum {
+            return Err(fault("Relative date count is too large"));
+        }
+        let past = matches!(relation, "in_last" | "not_in_last");
+        let negative = matches!(relation, "not_in_last" | "not_in_next");
+        let modifier = format!("{}{count} {unit}", if past { "-" } else { "+" });
+        parameters.push(SqlValue::Text(modifier));
+        let boundary = format!("date({clock}, ?, 'floor')");
+        let today = format!("date({clock})");
+        let range = if past {
+            format!("({column} >= {boundary} AND {column} <= {today})")
+        } else {
+            format!("({column} <= {boundary} AND {column} >= {today})")
+        };
+        return Ok(if negative {
+            format!("NOT COALESCE({range}, 0)")
+        } else {
+            range
+        });
+    }
+    let [Value::Number(offset)] = values else {
+        return Err(fault("Calendar filter requires one offset"));
+    };
+    let offset = offset
+        .as_i64()
+        .ok_or_else(|| fault("Calendar offset must be an integer"))?
+        .signum();
+    let expression = match relation {
+        "in_calendar_day" => {
+            parameters.push(SqlValue::Text(format!("{offset:+} days")));
+            format!("{column} = date({clock}, ?)")
+        }
+        "in_calendar_month" | "in_calendar_year" => {
+            let (start, first, next) = match relation {
+                "in_calendar_month" => (
+                    "'start of month'",
+                    format!("{offset:+} months"),
+                    format!("{:+} months", offset + 1),
+                ),
+                _ => (
+                    "'start of year'",
+                    format!("{offset:+} years"),
+                    format!("{:+} years", offset + 1),
+                ),
+            };
+            parameters.extend([SqlValue::Text(first), SqlValue::Text(next)]);
+            format!(
+                "({column} >= date({clock}, {start}, ?) AND {column} < date({clock}, {start}, ?))"
+            )
+        }
+        _ => {
+            return Err(fault(format!(
+                "Calendar date filter {relation:?} is not implemented"
+            )));
+        }
+    };
     Ok(expression)
 }
 
@@ -1581,4 +1687,82 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
             "has_next_page": count > offset + size
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Exercise relative date SQL with a fixed clock and boundary values.
+
+    use super::*;
+
+    /// Run one generated relative-date expression against known nullable dates.
+    fn matching_dates(relation: &str, values: &[Value], clock: &str) -> Vec<Option<String>> {
+        let database = Connection::open_in_memory().unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE dates (value TEXT);
+                 INSERT INTO dates VALUES
+                   ('2024-02-28'), ('2024-02-29'), ('2024-03-30'),
+                   ('2024-03-31'), ('2024-04-01'), (NULL);",
+            )
+            .unwrap();
+        let mut parameters = Vec::new();
+        let expression =
+            relative_date_filter("value", relation, values, &mut parameters, clock).unwrap();
+        let mut statement = database
+            .prepare(&format!(
+                "SELECT value FROM dates WHERE {expression} ORDER BY value"
+            ))
+            .unwrap();
+        statement
+            .query_map(params_from_iter(&parameters), |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    /// Relative windows include their endpoints and negative filters include nulls.
+    #[test]
+    fn relative_date_windows() {
+        let clock = "'2024-03-31 12:00:00'";
+        let values = [json!(1), json!("MONTH")];
+        assert_eq!(
+            matching_dates("in_last", &values, clock),
+            vec![
+                Some("2024-02-29".into()),
+                Some("2024-03-30".into()),
+                Some("2024-03-31".into())
+            ]
+        );
+        assert_eq!(
+            matching_dates("not_in_last", &values, clock),
+            vec![None, Some("2024-02-28".into()), Some("2024-04-01".into())]
+        );
+        assert_eq!(
+            matching_dates("in_next", &[json!(1), json!("DAY")], clock),
+            vec![Some("2024-03-31".into()), Some("2024-04-01".into())]
+        );
+    }
+
+    /// Calendar offsets choose the previous, current, or next period by sign.
+    #[test]
+    fn calendar_date_offsets() {
+        let clock = "'2024-03-31 12:00:00'";
+        assert_eq!(
+            matching_dates("in_calendar_day", &[json!(-2)], clock),
+            vec![Some("2024-03-30".into())]
+        );
+        assert_eq!(
+            matching_dates("in_calendar_month", &[json!(2)], clock),
+            vec![Some("2024-04-01".into())]
+        );
+        assert_eq!(
+            matching_dates("in_calendar_year", &[json!(0)], clock).len(),
+            5
+        );
+        assert!(
+            relative_date_filter("value", "in_calendar_week", &[json!(0)], &mut vec![], clock)
+                .is_err()
+        );
+    }
 }

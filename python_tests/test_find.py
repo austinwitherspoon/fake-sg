@@ -2,6 +2,7 @@
 
 import pickle
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -406,6 +407,34 @@ def test_absolute_date_reference_queries(client, snapshot):
             assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
     with pytest.raises(Fault, match="Invalid date format"):
         client.find("Asset", [["sg_fake_sg_date", "is", "2026-02-30"]])
+
+
+def test_relative_date_filters(client):
+    """Evaluate live date filters through the Python client, including nulls and offset signs."""
+    today = datetime.now(timezone.utc).date()
+    with sqlite3.connect(client._fake_sg_test_database) as database:
+        rows = database.execute("SELECT id, sg_fake_sg_date FROM Asset ORDER BY id").fetchall()
+        database.executemany(
+            "UPDATE Asset SET sg_fake_sg_date = ? WHERE id = ?",
+            [
+                (today.isoformat(), rows[0][0]),
+                ((today + timedelta(days=1)).isoformat(), rows[1][0]),
+                (None, rows[2][0]),
+            ],
+        )
+    try:
+        current = client.find("Asset", [["sg_fake_sg_date", "in_calendar_day", 0]])
+        next_day = client.find("Asset", [["sg_fake_sg_date", "in_calendar_day", 2]])
+        outside = client.find("Asset", [["sg_fake_sg_date", "not_in_next", 0, "DAY"]])
+        assert rows[0][0] in {item["id"] for item in current}
+        assert rows[1][0] in {item["id"] for item in next_day}
+        assert rows[2][0] in {item["id"] for item in outside}
+    finally:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.executemany(
+                "UPDATE Asset SET sg_fake_sg_date = ? WHERE id = ?",
+                [(value, entity_id) for entity_id, value in rows],
+            )
 
 
 def test_absolute_datetime_reference_queries(client, snapshot):
