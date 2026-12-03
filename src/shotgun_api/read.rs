@@ -88,7 +88,23 @@ fn filter(
         .and_then(Value::as_array)
         .ok_or_else(|| fault("Filter values must be a list"))?;
     if name.contains('.') {
-        let (target, leaf, column) = dotted_scalar(schema, entity, name)?;
+        let first = name
+            .split('.')
+            .next()
+            .ok_or_else(|| fault("Invalid dotted path"))?;
+        if matches!(field(entity, first)?.data_type, FieldType::MultiEntity(_)) {
+            return multi_dotted_filter(
+                schema,
+                entity_name,
+                first,
+                field(entity, first)?,
+                name,
+                relation,
+                values,
+                parameters,
+            );
+        }
+        let (target, leaf, column) = dotted_scalar(schema, entity, name, "t")?;
         return scalar_filter(
             entity_name,
             target,
@@ -195,6 +211,7 @@ fn dotted_scalar<'a>(
     schema: &'a Schema,
     entity: &'a Entity,
     path: &'a str,
+    alias: &str,
 ) -> schema::Result<(&'a Entity, &'a str, String)> {
     /// Resolve the remaining hops while using a distinct SQL alias for each target.
     fn resolve<'a>(
@@ -251,7 +268,85 @@ fn dotted_scalar<'a>(
         ))
     }
     let parts: Vec<_> = path.split('.').collect();
-    resolve(schema, entity, &parts, "t", 0)
+    resolve(schema, entity, &parts, alias, 0)
+}
+
+/// Match a dotted path through a routed multi-entity field using any-match semantics.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The filter needs schema, route, path, operation and SQL parameters"
+)]
+fn multi_dotted_filter(
+    schema: &Schema,
+    owner: &str,
+    field_name: &str,
+    link: &Field,
+    path: &str,
+    relation: &str,
+    values: &[Value],
+    parameters: &mut Vec<SqlValue>,
+) -> schema::Result<String> {
+    let parts: Vec<_> = path.split('.').collect();
+    if parts.len() < 3 || parts.len().is_multiple_of(2) {
+        return Err(fault("Invalid dotted field path"));
+    }
+    let target_name = parts[1];
+    let FieldType::MultiEntity(metadata) = &link.data_type else {
+        return Err(fault("Not a multi-entity field"));
+    };
+    if metadata
+        .allowed_types()?
+        .is_some_and(|types| !types.contains(&target_name))
+    {
+        return Err(fault(format!(
+            "Entity type {target_name:?} is not allowed in dotted path"
+        )));
+    }
+    let target = schema
+        .entities
+        .get(target_name)
+        .ok_or_else(|| fault(format!("Unknown dotted entity type {target_name:?}")))?;
+    let rest = parts[2..].join(".");
+    let (leaf_entity, leaf_name, column) = dotted_scalar(schema, target, &rest, "m")?;
+    let (join, source_type, source_id, target_type, target_id) =
+        multi_route(schema, owner, field_name, link)?;
+    let (positive, negate) = match relation {
+        "is_not" if values == [Value::Null] => ("is_not", false),
+        "is" if values == [Value::Null] => ("is_not", true),
+        "is_not" => ("is", true),
+        "not_contains" => ("contains", true),
+        "not_in" => ("in", true),
+        "is" | "contains" | "starts_with" | "ends_with" | "greater_than" | "less_than"
+        | "between" | "in" => (relation, false),
+        _ => {
+            return Err(fault(format!(
+                "Dotted multi-entity filter {relation:?} is not implemented"
+            )));
+        }
+    };
+    parameters.extend([
+        SqlValue::Text(target_name.to_owned()),
+        SqlValue::Text(owner.to_owned()),
+    ]);
+    let predicate = scalar_filter(
+        owner,
+        leaf_entity,
+        leaf_name,
+        positive,
+        values,
+        parameters,
+        Some(&column),
+    )?;
+    Ok(format!(
+        "{}EXISTS (SELECT 1 FROM {} c JOIN {} m ON c.{} IS ? AND m.id = c.{} WHERE c.{} IS ? AND c.{} = t.id AND ({predicate}))",
+        if negate { "NOT " } else { "" },
+        schema::quote(join),
+        schema::quote(target_name),
+        schema::quote(target_type),
+        schema::quote(target_id),
+        schema::quote(source_type),
+        schema::quote(source_id)
+    ))
 }
 
 /// Apply supported scalar filters to a resolved dotted field expression.
@@ -1065,7 +1160,7 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
                 .as_str()
                 .ok_or_else(|| fault("Invalid return field"))?;
             if field_name.contains('.') {
-                let (target, leaf, expression) = dotted_scalar(schema, entity, field_name)?;
+                let (target, leaf, expression) = dotted_scalar(schema, entity, field_name, "t")?;
                 if leaf != "id" && matches!(field(target, leaf)?.data_type, FieldType::Timecode(_))
                 {
                     return Err(fault("Dotted timecode values are not implemented"));

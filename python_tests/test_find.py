@@ -470,6 +470,22 @@ def test_deep_single_entity_reference_queries(client, snapshot):
         client.find("Task", [["entity.Project.code", "is", "test"]])
 
 
+def test_dotted_multi_entity_filters(client, snapshot):
+    """Match any linked target and negate only after testing all linked targets."""
+    notes = snapshot["seed"]["entities"]
+    ids = [notes[f"note_{index}"]["id"] for index in range(4)]
+    for relation, value, expected in (
+        ("contains", "Beta", [ids[1], ids[2]]),
+        ("not_contains", "Beta", [ids[0], ids[3]]),
+        ("is", None, [ids[0], ids[3]]),
+        ("is_not", None, [ids[1], ids[2]]),
+    ):
+        rows = client.find(
+            "Note", [["id", "in", ids], ["note_links.Shot.code", relation, value]],
+        )
+        assert [row["id"] for row in rows] == expected
+
+
 def test_read_options_and_faults(client, snapshot):
     """Preserve paging, retired filtering and explicit errors for unsupported filters."""
     project = snapshot["seed"]["project"]

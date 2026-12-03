@@ -17,8 +17,9 @@ status-list, text, single-entity, and routed multi-entity filters and values,
 ID values, ordering, pagination, and retired records. Text case-insensitivity is
 currently ASCII-only. Image presence filters are supported, but returning image
 values is not. Date and UTC datetime fields support absolute comparisons only.
-Dotted paths support single-entity traversal; multi-entity traversal, reverse
-lookups and symmetric multi-entity links are not supported.
+Dotted filters support single-entity traversal and one routed multi-entity hop;
+dotted returned fields support single-entity traversal. Reverse lookups and
+symmetric multi-entity links are not supported.
 Unsupported reads return faults.
 Authentication and server-side data updates are not implemented. Do not describe
 planned features as already implemented.

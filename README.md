@@ -22,9 +22,10 @@ ID values, ordering, pagination, and retired records. Text filter
 case-insensitivity currently covers ASCII only. Image presence can be
 filtered, but image values cannot yet be returned. Date and UTC datetime
 fields support absolute comparisons only; relative and calendar date filters
-are not yet implemented. Dotted paths support single-entity traversal;
-multi-entity traversal, reverse lookups and symmetric multi-entity links are
-not yet supported. Unsupported
+are not yet implemented. Dotted filters support single-entity traversal and
+one routed multi-entity hop; dotted returned fields support single-entity
+traversal. Reverse lookups and symmetric multi-entity links are not yet
+supported. Unsupported
 read fields and filters return errors; authentication is not implemented.
 Cloning can create an SQLite database containing schema and optionally
 API-visible records from an existing Shotgun site, and both servers load its
