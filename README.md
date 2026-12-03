@@ -35,7 +35,9 @@ read fields and filters return errors; authentication is not implemented.
 Cloning can create an SQLite database containing schema and optionally
 API-visible records from an existing Shotgun site, and both servers load its
 schema into memory on startup. Other Shotgun API behavior, server-side data
-updates, and the compatibility features below are not implemented yet.
+updates, and the compatibility features below are not implemented yet. Basic
+`delete` and `revive` retire and restore records without removing their data;
+retirement side effects on related records have not yet been implemented.
 
 The client uses `POST /api3/json` for its JSON-RPC methods (also under a
 configured base URL path), plus upload, thumbnail, and attachment routes.

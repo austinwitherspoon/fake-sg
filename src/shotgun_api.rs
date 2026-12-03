@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::schema::Schema;
 
 mod read;
+mod write;
 
 /// Register the client's fixed server routes so both server entry points share them.
 pub fn routes() -> Router {
@@ -56,6 +57,8 @@ fn not_implemented() -> (StatusCode, &'static str) {
 enum RpcMethod {
     Info,
     Read,
+    Delete,
+    Revive,
 }
 
 impl RpcMethod {
@@ -64,6 +67,8 @@ impl RpcMethod {
         match name {
             "info" => Some(Self::Info),
             "read" => Some(Self::Read),
+            "delete" => Some(Self::Delete),
+            "revive" => Some(Self::Revive),
             _ => None,
         }
     }
@@ -106,11 +111,11 @@ async fn json_rpc(
         Ok(payload) => payload,
         Err(_) => return (StatusCode::BAD_REQUEST, "Invalid JSON").into_response(),
     };
-    match payload
+    let method = payload
         .get("method_name")
         .and_then(Value::as_str)
-        .and_then(RpcMethod::parse)
-    {
+        .and_then(RpcMethod::parse);
+    match method {
         Some(RpcMethod::Info) => Json(json!({"results": {"version": [7, 3, 0]}})).into_response(),
         Some(RpcMethod::Read) => {
             let params = read_params(&payload).cloned();
@@ -130,6 +135,33 @@ async fn json_rpc(
                 }
                 Err(error) => {
                     eprintln!("Shotgun read task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(RpcMethod::Delete | RpcMethod::Revive) => {
+            let params = read_params(&payload).cloned();
+            let method = if method == Some(RpcMethod::Delete) {
+                "delete"
+            } else {
+                "revive"
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                write::write(&schema, &database, method, params.as_ref())
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 104, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun {method} internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun {method} task failed: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
             }

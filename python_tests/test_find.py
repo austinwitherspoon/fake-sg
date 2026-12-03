@@ -628,6 +628,26 @@ def test_invalid_reference_queries(client, snapshot):
         assert str(error.value) == query["error"]["message"], query["query_id"]
 
 
+def test_delete_and_revive(client, snapshot):
+    """Retirement toggles visibility without losing values and reports missing records."""
+    entity_id = snapshot["seed"]["entities"]["asset_beta"]["id"]
+    filters = [["id", "is", entity_id]]
+    before = client.find_one("Asset", filters, ["code"])
+    try:
+        assert client.delete("Asset", entity_id) is True
+        assert client.delete("Asset", entity_id) is False
+        assert client.find_one("Asset", filters, ["code"]) is None
+        assert client.find_one("Asset", filters, ["code"], retired_only=True) == before
+        assert client.revive("Asset", entity_id) is True
+        assert client.revive("Asset", entity_id) is False
+        assert client.find_one("Asset", filters, ["code"]) == before
+        for operation in (client.delete, client.revive):
+            with pytest.raises(Fault, match="CRUD ERROR #3"):
+                operation("Asset", -1)
+    finally:
+        client.revive("Asset", entity_id)
+
+
 def test_read_options_and_faults(client, snapshot):
     """Preserve paging, retired filtering and explicit errors for unsupported filters."""
     project = snapshot["seed"]["project"]
