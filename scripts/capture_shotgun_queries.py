@@ -25,7 +25,7 @@ from pathlib import Path
 from pprint import pformat
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from textwrap import indent
-from time import perf_counter
+from time import perf_counter, sleep
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -1186,6 +1186,13 @@ def capture_relationship_mutations(
 
     try:
         parent = create("Asset", {"project": project, "code": "relationship mutation parent"})
+        timestamps = read(parent, ["created_at", "updated_at"])
+        timestamp_initial = timestamps["created_at"] is not None and timestamps["created_at"] == timestamps["updated_at"]
+        sleep(1.1)
+        client.update("Asset", parent["id"], {"code": "relationship mutation parent"})
+        timestamp_unchanged = read(parent, ["updated_at"])["updated_at"] == timestamps["updated_at"]
+        client.update("Asset", parent["id"], {"code": "relationship mutation parent changed"})
+        timestamp_changed = read(parent, ["updated_at"])["updated_at"] > timestamps["updated_at"]
         generated = create("Asset", {"project": project})
         generated_code = read(generated, ["code"])["code"]
         generated_default = generated_code == f"New Asset {generated['id']}"
@@ -1249,6 +1256,9 @@ def capture_relationship_mutations(
         dependent_revived = [read(entity, []) is not None for entity in (task, version, note)]
         observations = {
             "generated_identifier": generated_default,
+            "timestamp_initial": timestamp_initial,
+            "timestamp_unchanged": timestamp_unchanged,
+            "timestamp_changed": timestamp_changed,
             "reverse_assigned": reverse_assigned,
             "retired_target_is_null": child_hidden,
             "retired_owner_reverse_visible": reverse_visible_on_retired_owner,

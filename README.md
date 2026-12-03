@@ -58,6 +58,8 @@ links; revival restores records retired automatically by this server, not
 records retired independently. Automatic-retirement history is not available
 for records already retired in a clone. Single-entity references to retired
 records read and filter as null until those records are revived.
+Created and updated timestamps are maintained for supported mutations when
+present in the schema; authentication-based author fields are not populated.
 `batch` executes supported create, update, and delete operations atomically.
 Direct Connection records can be retired and replaced, and reviving a retired
 duplicate returns a fault. Exact fault wording is not yet implemented for all

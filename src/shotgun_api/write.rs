@@ -274,6 +274,20 @@ fn create(
             defaults.push((display, value));
         }
     }
+    let timestamp: String =
+        transaction.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')", [], |row| {
+            row.get(0)
+        })?;
+    for field_name in ["created_at", "updated_at"] {
+        if !supplied.contains(field_name)
+            && let Some(field) = entity.fields.get(field_name)
+            && matches!(field.data_type, FieldType::DateTime(_))
+            && let Some(column) = field.storage.scalar_column()
+            && !defaults.iter().any(|(existing, _)| *existing == column)
+        {
+            defaults.push((column, SqlValue::Text(timestamp.clone())));
+        }
+    }
     let mut columns = vec!["id".to_owned()];
     let mut values = vec![SqlValue::Integer(id)];
     for (column, value) in defaults {
@@ -335,8 +349,10 @@ fn update(
         .and_then(Value::as_array)
         .ok_or_else(|| fault("Mutation fields must be a list"))?;
     let mut assignments = Vec::new();
+    let mut changed_columns = Vec::new();
     let mut values = Vec::new();
     let mut return_fields = Vec::new();
+    let mut changed = false;
     for entry in fields {
         let field_name = entry
             .get("field_name")
@@ -393,7 +409,7 @@ fn update(
             return Err(fault(format!("Field {name}.{field_name} is not editable")));
         }
         if matches!(field.data_type, FieldType::MultiEntity(_)) {
-            update_multi(schema, transaction, name, id, field_name, field, entry)?;
+            changed |= update_multi(schema, transaction, name, id, field_name, field, entry)?;
         } else if let FieldType::Entity(metadata) = &field.data_type {
             let (kind_column, id_column) = field
                 .storage
@@ -447,6 +463,7 @@ fn update(
                 format!("{} = ?", schema::quote(kind_column)),
                 format!("{} = ?", schema::quote(id_column)),
             ]);
+            changed_columns.extend([schema::quote(kind_column), schema::quote(id_column)]);
             values.extend([kind, target_id]);
         } else {
             let column = field
@@ -512,6 +529,7 @@ fn update(
                 scalar_value(&field.data_type, value)?
             };
             assignments.push(format!("{} = ?", schema::quote(column)));
+            changed_columns.push(schema::quote(column));
             values.push(sql_value);
             let display_source = match name {
                 "Asset" | "Shot" => Some("code"),
@@ -527,21 +545,32 @@ fn update(
                     .and_then(|field| field.storage.scalar_column())
             {
                 assignments.push(format!("{} = ?", schema::quote(display)));
+                changed_columns.push(schema::quote(display));
                 values.push(scalar_value(&field.data_type, value)?);
             }
         }
         return_fields.push(field_name.to_owned());
     }
     if !assignments.is_empty() {
+        let comparison_values = values.clone();
         values.push(SqlValue::Integer(id));
-        transaction.execute(
+        values.extend(comparison_values);
+        changed |= transaction.execute(
             &format!(
-                "UPDATE {} SET {} WHERE id = ?",
+                "UPDATE {} SET {} WHERE id = ? AND ({})",
                 schema::quote(name),
-                assignments.join(", ")
+                assignments.join(", "),
+                changed_columns
+                    .iter()
+                    .map(|column| format!("{column} IS NOT ?"))
+                    .collect::<Vec<_>>()
+                    .join(" OR ")
             ),
             params_from_iter(&values),
-        )?;
+        )? != 0;
+    }
+    if changed && !creating {
+        touch_updated_at(entity, transaction, name, id)?;
     }
     let has_retirement: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
@@ -552,6 +581,29 @@ fn update(
         (name, id), |row| row.get::<_, bool>(0),
     )?;
     project(schema, transaction, name, id, return_fields, retired)
+}
+
+/// Update an entity's stored modification time when its schema exposes one.
+fn touch_updated_at(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    name: &str,
+    id: i64,
+) -> Result<(), ReadError> {
+    if let Some(field) = entity.fields.get("updated_at")
+        && matches!(field.data_type, FieldType::DateTime(_))
+        && let Some(column) = field.storage.scalar_column()
+    {
+        transaction.execute(
+            &format!(
+                "UPDATE {} SET {} = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1",
+                schema::quote(name),
+                schema::quote(column)
+            ),
+            [id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Store supported serializable fields as JSON using their observed API rules.
@@ -703,7 +755,7 @@ fn update_multi(
     field_name: &str,
     field: &schema::Field,
     entry: &Value,
-) -> Result<(), ReadError> {
+) -> Result<bool, ReadError> {
     let FieldType::MultiEntity(metadata) = &field.data_type else {
         return Err(fault("Not a multi-entity field"));
     };
@@ -810,6 +862,7 @@ fn update_multi(
             )));
         }
     }
+    let mut changed = false;
     if mode != "add" {
         for (link, (id, visible)) in &existing {
             let remove = if mode == "set" {
@@ -827,9 +880,11 @@ fn update_multi(
                         ),
                         [id],
                     )?;
+                    touch_updated_at(&schema.entities[route.join], transaction, route.join, *id)?;
                 } else {
                     transaction.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?;
                 }
+                changed = true;
             }
         }
     }
@@ -847,6 +902,7 @@ fn update_multi(
                     ),
                     (owner, owner_id, id),
                 )?;
+                touch_updated_at(&schema.entities[route.join], transaction, route.join, *id)?;
             } else {
                 let connection_id = next_id(transaction, route.join)?;
                 transaction.execute(
@@ -854,9 +910,10 @@ fn update_multi(
                     rusqlite::params![connection_id, owner, owner_id, kind, id],
                 )?;
             }
+            changed = true;
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Read a mutation result on the same connection before publishing its transaction.
@@ -1049,6 +1106,7 @@ fn retire(
         )?
     };
     if changed != 0 {
+        touch_updated_at(entity, transaction, name, id)?;
         transaction.execute_batch(
             "CREATE TABLE IF NOT EXISTS _fake_sg_automatic_retirements (
                 entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
@@ -1099,10 +1157,13 @@ fn retire_dependents(
             .collect::<Result<Vec<_>, _>>()?;
         drop(statement);
         for id in ids {
-            if deleting {
-                mark_automatic_retirement(transaction, kind, id, parent, parent_id)?;
+            let changed = if deleting {
+                mark_automatic_retirement(transaction, kind, id, parent, parent_id)?
             } else {
-                restore_automatic_retirement(transaction, kind, id, Some((parent, parent_id)))?;
+                restore_automatic_retirement(transaction, kind, id, Some((parent, parent_id)))?
+            };
+            if changed {
+                touch_updated_at(entity, transaction, kind, id)?;
             }
         }
     }
@@ -1142,10 +1203,15 @@ fn retire_dependents(
             (id, route.join),
             |row| row.get(0),
         )?;
-        if deleting && !active_link {
-            mark_automatic_retirement(transaction, "Note", id, parent, parent_id)?;
+        let changed = if deleting && !active_link {
+            mark_automatic_retirement(transaction, "Note", id, parent, parent_id)?
         } else if !deleting && active_link {
-            restore_automatic_retirement(transaction, "Note", id, None)?;
+            restore_automatic_retirement(transaction, "Note", id, None)?
+        } else {
+            false
+        };
+        if changed {
+            touch_updated_at(note, transaction, "Note", id)?;
         }
     }
     Ok(())
@@ -1158,7 +1224,7 @@ fn mark_automatic_retirement(
     id: i64,
     parent: &str,
     parent_id: i64,
-) -> Result<(), ReadError> {
+) -> Result<bool, ReadError> {
     let inserted = transaction.execute(
         "INSERT OR IGNORE INTO _fake_sg_retired_entities VALUES (?1, ?2)",
         (kind, id),
@@ -1169,7 +1235,7 @@ fn mark_automatic_retirement(
             (kind, id, parent, parent_id),
         )?;
     }
-    Ok(())
+    Ok(inserted != 0)
 }
 
 /// Restore a dependent only if it was automatically retired by the relevant cause.
@@ -1178,7 +1244,7 @@ fn restore_automatic_retirement(
     kind: &str,
     id: i64,
     cause: Option<(&str, i64)>,
-) -> Result<(), ReadError> {
+) -> Result<bool, ReadError> {
     let (parent, parent_id) = cause.map_or((None, None), |(kind, id)| (Some(kind), Some(id)));
     let marker = transaction.execute(
         "DELETE FROM _fake_sg_automatic_retirements WHERE entity_type = ?1 AND entity_id = ?2
@@ -1191,5 +1257,5 @@ fn restore_automatic_retirement(
             (kind, id),
         )?;
     }
-    Ok(())
+    Ok(marker != 0)
 }

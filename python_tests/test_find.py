@@ -356,6 +356,13 @@ def client(snapshot, tmp_path_factory):
         )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
         database.execute("INSERT INTO _fake_sg_retired_entities VALUES ('Asset', ?)", (retired,))
+        for kind in ("Asset", "Task"):
+            for name in ("created_at", "updated_at"):
+                database.execute(f'ALTER TABLE "{kind}" ADD COLUMN "{name}" TEXT')
+                database.execute(
+                    "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column) "
+                    "VALUES (?, ?, 'date_time', ?)", (kind, name, name),
+                )
     port = start_server(str(path))
     shotgun = Shotgun(
         f"http://127.0.0.1:{port}", login="test", password="test",
@@ -1299,6 +1306,83 @@ def test_saved_filter_mutations(client):
         assert client.update("SavedFilter", saved["id"], {"filters": None})["filters"] is None
     finally:
         client.delete("SavedFilter", saved["id"])
+
+
+def test_mutation_timestamps(client, snapshot):
+    """Set creation timestamps and advance modification time only for real changes."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "timestamp test"},
+                          return_fields=["created_at", "updated_at"])
+    old = "2001-01-01T00:00:00Z"
+    shot = snapshot["seed"]["mutation_shot"]
+    filters = [["id", "is", asset["id"]]]
+
+    def backdate(kind, ident):
+        """Set a known old timestamp without waiting for wall-clock seconds."""
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute(f'UPDATE "{kind}" SET updated_at = ? WHERE id = ?', (old, ident))
+
+    def modified(retired=False):
+        """Read the current timestamp from the selected retirement state."""
+        return client.find_one("Asset", filters, ["updated_at"], retired_only=retired)["updated_at"]
+
+    try:
+        assert asset["created_at"] is not None and asset["updated_at"] is not None
+        assert asset["created_at"] == asset["updated_at"]
+        backdate("Asset", asset["id"])
+        baseline = modified()
+        client.update("Asset", asset["id"], {"code": "timestamp test"})
+        assert modified() == baseline
+        client.update("Asset", asset["id"], {"code": "timestamp changed"})
+        assert modified() > baseline
+        backdate("Asset", asset["id"])
+        client.update("Asset", asset["id"], {"shots": [shot]})
+        assert modified() > baseline
+        backdate("Asset", asset["id"])
+        client.update("Asset", asset["id"], {"shots": [shot]})
+        assert modified() == baseline
+        with pytest.raises(Fault):
+            client.batch([
+                {"request_type": "update", "entity_type": "Asset", "entity_id": asset["id"],
+                 "data": {"code": "rolled back"}},
+                {"request_type": "update", "entity_type": "Asset", "entity_id": asset["id"],
+                 "data": {"sg_fake_sg_list": "invalid synthetic value"}},
+            ])
+        assert modified() == baseline
+        client.delete("Asset", asset["id"])
+        assert modified(True) > baseline
+        backdate("Asset", asset["id"])
+        assert client.delete("Asset", asset["id"]) is False
+        assert modified(True) == baseline
+        client.revive("Asset", asset["id"])
+        assert modified() > baseline
+    finally:
+        client.delete("Asset", asset["id"])
+
+
+def test_reverse_and_cascade_timestamps(client, snapshot):
+    """Touch reverse-linked children and automatically retired dependents."""
+    project = snapshot["seed"]["project"]
+    parent = client.create("Asset", {"project": project, "code": "timestamp parent"})
+    child = client.create("Asset", {"project": project, "code": "timestamp child"})
+    task = client.create("Task", {"project": project, "content": "timestamp task", "entity": parent})
+    old = "2001-01-01T00:00:00Z"
+    try:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute("UPDATE Asset SET updated_at = ? WHERE id = ?", (old, child["id"]))
+            database.execute("UPDATE Task SET updated_at = ? WHERE id = ?", (old, task["id"]))
+        client.update("Asset", parent["id"], {"sg_assets": [child]})
+        assert client.find_one("Asset", [["id", "is", child["id"]]], ["updated_at"])["updated_at"].year > 2001
+        client.delete("Asset", parent["id"])
+        assert client.find_one("Task", [["id", "is", task["id"]]], ["updated_at"], retired_only=True)["updated_at"].year > 2001
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute("UPDATE Task SET updated_at = ? WHERE id = ?", (old, task["id"]))
+        client.revive("Asset", parent["id"])
+        assert client.find_one("Task", [["id", "is", task["id"]]], ["updated_at"])["updated_at"].year > 2001
+    finally:
+        client.delete("Task", task["id"])
+        client.delete("Asset", child["id"])
+        client.delete("Asset", parent["id"])
 
 
 def test_delete_and_revive(client, snapshot):
