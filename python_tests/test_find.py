@@ -46,6 +46,7 @@ def client(snapshot, tmp_path_factory):
                 sg_fake_sg_text TEXT,
                 sg_fake_sg_float REAL,
                 sg_fake_sg_currency REAL,
+                sg_fake_sg_duration INTEGER,
                 project__type TEXT, project__id INTEGER
             );
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Asset', '{}');
@@ -58,6 +59,7 @@ def client(snapshot, tmp_path_factory):
                        ('Asset', 'sg_fake_sg_text', 'text', 'sg_fake_sg_text', NULL, NULL),
                        ('Asset', 'sg_fake_sg_float', 'float', 'sg_fake_sg_float', NULL, NULL),
                        ('Asset', 'sg_fake_sg_currency', 'currency', 'sg_fake_sg_currency', NULL, NULL),
+                       ('Asset', 'sg_fake_sg_duration', 'duration', 'sg_fake_sg_duration', NULL, NULL),
                        ('Asset', 'project', 'entity', NULL, 'project__type', 'project__id');
         """)
         for operation in snapshot["seed"]["operations"]:
@@ -66,12 +68,13 @@ def client(snapshot, tmp_path_factory):
             data = operation["data"]
             project = data["project"]
             database.execute(
-                "INSERT INTO Asset VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO Asset VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (operation["id"], data["code"], data.get("sg_fake_sg_checkbox"),
                  data.get("sg_fake_sg_number"),
                  data.get("sg_fake_sg_text") or None,
                  data.get("sg_fake_sg_float"),
                  data.get("sg_fake_sg_currency"),
+                 data.get("sg_fake_sg_duration"),
                  project["type"], project["id"]),
             )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
@@ -135,6 +138,13 @@ def test_currency_reference_queries(client, snapshot):
                 getattr(client, query["method"])(**query["kwargs"])
             assert str(error.value) == query["error"]["message"], query["query_id"]
         else:
+            assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
+
+
+def test_duration_reference_queries(client, snapshot):
+    """Match captured duration comparisons and null handling."""
+    for query in snapshot["queries"]:
+        if query["field_type"] == "duration":
             assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
 
 

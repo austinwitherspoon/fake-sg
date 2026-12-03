@@ -33,6 +33,7 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> 
             | FieldType::Number(_)
             | FieldType::Float(_)
             | FieldType::Currency(_)
+            | FieldType::Duration(_)
     ) {
         return Err(fault(format!("Reading field {name:?} is not implemented")));
     }
@@ -82,7 +83,10 @@ fn filter(
     if name == "id"
         || matches!(
             field(entity, name)?.data_type,
-            FieldType::Number(_) | FieldType::Float(_) | FieldType::Currency(_)
+            FieldType::Number(_)
+                | FieldType::Float(_)
+                | FieldType::Currency(_)
+                | FieldType::Duration(_)
         )
     {
         return number_filter(entity_name, entity, name, relation, values, parameters);
@@ -286,11 +290,13 @@ fn number_filter(
                         .ok_or_else(|| fault("Float filter requires finite numbers"))?,
                 )
             }
-            Value::Number(value) if data_type == "number" => SqlValue::Integer(
-                value
-                    .as_i64()
-                    .ok_or_else(|| fault("Number filter requires integers"))?,
-            ),
+            Value::Number(value) if matches!(data_type, "number" | "duration") => {
+                SqlValue::Integer(
+                    value
+                        .as_i64()
+                        .ok_or_else(|| fault("Number filter requires integers"))?,
+                )
+            }
             _ => return Err(fault(format!("{data_type} filter has an invalid value"))),
         });
     }
@@ -430,7 +436,10 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
                 SqlValue::Null => Value::Null,
                 SqlValue::Integer(value) if *field_name == "id" => json!(value),
                 SqlValue::Integer(value)
-                    if matches!(field(entity, field_name)?.data_type, FieldType::Number(_)) =>
+                    if matches!(
+                        field(entity, field_name)?.data_type,
+                        FieldType::Number(_) | FieldType::Duration(_)
+                    ) =>
                 {
                     json!(value)
                 }
