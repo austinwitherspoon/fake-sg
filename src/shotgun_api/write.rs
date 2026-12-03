@@ -511,6 +511,24 @@ fn update(
             }
             let sql_value = if matches!(field.data_type, FieldType::EntityType(_)) {
                 entity_type_value(schema, name, field_name, value)?
+            } else if matches!(field.data_type, FieldType::Url(_)) && !value.is_null() {
+                let stored: Option<String> = transaction.query_row(
+                    &format!(
+                        "SELECT {} FROM {} WHERE id = ?1",
+                        schema::quote(column),
+                        schema::quote(name)
+                    ),
+                    [id],
+                    |row| row.get(0),
+                )?;
+                let existing: Option<Value> = stored
+                    .map(|stored| serde_json::from_str(&stored))
+                    .transpose()
+                    .map_err(|_| fault(format!("Invalid stored URL for {field_name:?}")))?;
+                if existing.as_ref().is_some_and(|value| !value.is_object()) {
+                    return Err(fault(format!("Invalid stored URL for {field_name:?}")));
+                }
+                web_url_value(value, existing.as_ref())?
             } else if matches!(field.data_type, FieldType::Serializable(_))
                 && matches!(
                     (name, field_name),
@@ -970,7 +988,7 @@ fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, ReadError> 
         FieldType::Timecode(_) => value
             .as_i64()
             .map(|value| SqlValue::Text(value.to_string())),
-        FieldType::Url(_) => return web_url_value(value),
+        FieldType::Url(_) => return web_url_value(value, None),
         _ => {
             return Err(fault(format!(
                 "Updating {} fields is not implemented",
@@ -982,7 +1000,7 @@ fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, ReadError> 
 }
 
 /// Normalize a web URL to the object returned by Shotgun, rejecting unsupported uploads.
-fn web_url_value(value: &Value) -> Result<SqlValue, ReadError> {
+fn web_url_value(value: &Value, existing: Option<&Value>) -> Result<SqlValue, ReadError> {
     let object = value
         .as_object()
         .ok_or_else(|| fault("URL mutations require a URL object or null"))?;
@@ -993,21 +1011,6 @@ fn web_url_value(value: &Value) -> Result<SqlValue, ReadError> {
                 super::read::ruby_value(value)
             )));
         }
-    }
-    if object
-        .get("link_type")
-        .is_some_and(|kind| !kind.is_null() && !kind.is_string())
-    {
-        return Err(fault("URL link_type must be a string or null"));
-    }
-    if object
-        .get("link_type")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| matches!(kind, "local" | "upload"))
-    {
-        return Err(fault(
-            "Local and uploaded URL mutations are not implemented",
-        ));
     }
     let url = object
         .get("url")
@@ -1035,10 +1038,25 @@ fn web_url_value(value: &Value) -> Result<SqlValue, ReadError> {
             ))),
         }
     };
-    let name = optional_string("name")?
-        .filter(|name| !name.is_empty())
-        .unwrap_or(url);
-    let content_type = optional_string("content_type")?;
+    let existing = existing.filter(|existing| {
+        existing.get("link_type").and_then(Value::as_str) == Some("web")
+            && existing.get("url").and_then(Value::as_str) == Some(url)
+    });
+    let name = match optional_string("name")? {
+        Some("") => url,
+        Some(name) => name,
+        None => existing
+            .and_then(|value| value.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or(url),
+    };
+    let content_type = match optional_string("content_type")? {
+        Some("") => None,
+        Some(value) => Some(value),
+        None => existing
+            .and_then(|value| value.get("content_type"))
+            .and_then(Value::as_str),
+    };
     Ok(SqlValue::Text(
         json!({
             "url": url, "name": name, "content_type": content_type, "link_type": "web"
@@ -1092,8 +1110,19 @@ fn retire(
         "CREATE TABLE IF NOT EXISTS _fake_sg_retired_entities (
             entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
             PRIMARY KEY (entity_type, entity_id)
+        );
+        CREATE TABLE IF NOT EXISTS _fake_sg_retirement_times (
+            entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL, retired_at INTEGER NOT NULL,
+            PRIMARY KEY (entity_type, entity_id)
         )",
     )?;
+    let retired_at: Option<i64> = transaction
+        .query_row(
+            "SELECT retired_at FROM _fake_sg_retirement_times WHERE entity_type = ?1 AND entity_id = ?2",
+            (name, id),
+            |row| row.get(0),
+        )
+        .optional()?;
     let changed = if method == "delete" {
         transaction.execute(
             "INSERT OR IGNORE INTO _fake_sg_retired_entities (entity_type, entity_id) VALUES (?1, ?2)",
@@ -1106,6 +1135,9 @@ fn retire(
         )?
     };
     if changed != 0 {
+        if method == "delete" {
+            record_retirement_time(transaction, name, id)?;
+        }
         touch_updated_at(entity, transaction, name, id)?;
         transaction.execute_batch(
             "CREATE TABLE IF NOT EXISTS _fake_sg_automatic_retirements (
@@ -1123,10 +1155,31 @@ fn retire(
         if matches!(name, "Asset" | "Shot") {
             retire_dependents(schema, transaction, name, id, method == "delete")?;
         } else if name == "Project" {
-            retire_project_entities(schema, transaction, id, method == "delete")?;
+            retire_project_entities(schema, transaction, id, method == "delete", retired_at)?;
+        }
+        if method == "revive" {
+            transaction.execute(
+                "DELETE FROM _fake_sg_retirement_times WHERE entity_type = ?1 AND entity_id = ?2",
+                (name, id),
+            )?;
         }
     }
     Ok(json!(changed != 0))
+}
+
+/// Record the whole-second retirement time used to match project revival behavior.
+fn record_retirement_time(
+    transaction: &Transaction<'_>,
+    kind: &str,
+    id: i64,
+) -> Result<(), ReadError> {
+    transaction.execute(
+        "INSERT INTO _fake_sg_retirement_times (entity_type, entity_id, retired_at)
+         VALUES (?1, ?2, CAST(strftime('%s', 'now') AS INTEGER))
+         ON CONFLICT(entity_type, entity_id) DO UPDATE SET retired_at = excluded.retired_at",
+        (kind, id),
+    )?;
+    Ok(())
 }
 
 /// Retire observed project-owned entities and restore them when the project is revived.
@@ -1135,6 +1188,7 @@ fn retire_project_entities(
     transaction: &Transaction<'_>,
     project_id: i64,
     deleting: bool,
+    project_retired_at: Option<i64>,
 ) -> Result<(), ReadError> {
     for kind in [
         "Asset",
@@ -1184,33 +1238,33 @@ fn retire_project_entities(
             .collect::<Result<Vec<_>, _>>()?;
         drop(statement);
         for id in ids {
+            let in_retirement_window = if let Some(time) = project_retired_at {
+                transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _fake_sg_retirement_times WHERE entity_type = ?1 AND entity_id = ?2 AND retired_at = ?3)",
+                    (kind, id, time),
+                    |row| row.get::<_, bool>(0),
+                )?
+            } else {
+                false
+            };
             let changed = if deleting {
                 mark_automatic_retirement(transaction, kind, id, "Project", project_id)?
-            } else if matches!(
-                kind,
-                "Asset"
-                    | "Shot"
-                    | "Task"
-                    | "Version"
-                    | "Note"
-                    | "MocapTakeRange"
-                    | "Performer"
-                    | "Routine"
-                    | "TimeLog"
-                    | "WorkDayRule"
-                    | "Booking"
-                    | "Attachment"
-                    | "FilesystemLocation"
-                    | "PipelineConfiguration"
-            ) {
+            } else if in_retirement_window {
                 transaction.execute(
                     "DELETE FROM _fake_sg_automatic_retirements WHERE entity_type = ?1 AND entity_id = ?2",
                     (kind, id),
                 )?;
-                transaction.execute(
+                let restored = transaction.execute(
                     "DELETE FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2",
                     (kind, id),
-                )? != 0
+                )? != 0;
+                if restored {
+                    transaction.execute(
+                        "DELETE FROM _fake_sg_retirement_times WHERE entity_type = ?1 AND entity_id = ?2",
+                        (kind, id),
+                    )?;
+                }
+                restored
             } else {
                 restore_automatic_retirement(transaction, kind, id, Some(("Project", project_id)))?
             };
@@ -1328,6 +1382,14 @@ fn mark_automatic_retirement(
         (kind, id),
     )?;
     if inserted != 0 {
+        record_retirement_time(transaction, kind, id)?;
+        transaction.execute(
+            "UPDATE _fake_sg_retirement_times SET retired_at = (
+                SELECT retired_at FROM _fake_sg_retirement_times WHERE entity_type = ?3 AND entity_id = ?4
+             ) WHERE entity_type = ?1 AND entity_id = ?2
+             AND EXISTS (SELECT 1 FROM _fake_sg_retirement_times WHERE entity_type = ?3 AND entity_id = ?4)",
+            (kind, id, parent, parent_id),
+        )?;
         transaction.execute(
             "INSERT INTO _fake_sg_automatic_retirements VALUES (?1, ?2, ?3, ?4)",
             (kind, id, parent, parent_id),
@@ -1352,6 +1414,10 @@ fn restore_automatic_retirement(
     if marker != 0 {
         transaction.execute(
             "DELETE FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2",
+            (kind, id),
+        )?;
+        transaction.execute(
+            "DELETE FROM _fake_sg_retirement_times WHERE entity_type = ?1 AND entity_id = ?2",
             (kind, id),
         )?;
     }

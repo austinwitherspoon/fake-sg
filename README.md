@@ -57,9 +57,8 @@ retirement side effects are only partially implemented. Retiring an Asset or
 Shot also retires linked Tasks and Versions and Notes with no remaining active
 links; revival restores records retired automatically by this server, not
 records retired independently. Deleting a Project retires several observed
-project-owned entity types. On Project revival, some types (including Asset,
-Shot, Task, Version, and Note) are revived even if they were previously retired;
-others preserve independently retired records.
+project-owned entity types. Project revival also restores records retired in the
+same second as the Project, including independently retired records.
 Automatic-retirement history is not available for records already retired in a
 clone. Single-entity references to retired
 records read and filter as null until those records are revived.

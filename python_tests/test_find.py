@@ -1262,9 +1262,20 @@ def test_web_url_mutations_and_readback(client, snapshot):
             })
         assert client.find_one("Asset", filters, ["sg_creative_brief"])["sg_creative_brief"] == expected
         assert client.find_one("Asset", filters, ["sg_fake_sg_text"])["sg_fake_sg_text"] is None
-        with pytest.raises(Fault, match="Local and uploaded URL mutations are not implemented"):
+        assert client.update("Asset", record["id"], {
+            "sg_creative_brief": {"link_type": "local", "url": expected["url"]},
+        })["sg_creative_brief"] == expected
+        assert client.update("Asset", record["id"], {
+            "sg_creative_brief": {"url": expected["url"], "name": None, "content_type": None},
+        })["sg_creative_brief"] == expected
+        assert client.update("Asset", record["id"], {
+            "sg_creative_brief": {"url": expected["url"], "name": "", "content_type": ""},
+        })["sg_creative_brief"] == {
+            "url": expected["url"], "name": expected["url"], "content_type": None, "link_type": "web",
+        }
+        with pytest.raises(Fault, match="unrecognized"):
             client.update("Asset", record["id"], {
-                "sg_creative_brief": {"link_type": "local", "url": "file://host/test"},
+                "sg_creative_brief": {"local_path": "/synthetic"},
             })
         assert client.update("Asset", record["id"], {"sg_creative_brief": None})["sg_creative_brief"] is None
     finally:
@@ -1404,31 +1415,54 @@ def test_reverse_and_cascade_timestamps(client, snapshot):
         client.delete("Asset", parent["id"])
 
 
-@pytest.mark.parametrize("kind,revive_previous", [
-    ("Sequence", False), ("Episode", False), ("Playlist", False), ("PublishedFile", False),
-    ("Composition", False), ("Cut", False), ("CutItem", False), ("Level", False),
-    ("MocapPass", False), ("MocapSetup", False), ("MocapTake", False),
-    ("MocapTakeRange", True), ("Performer", True), ("Routine", True),
-    ("TimeLog", True), ("WorkDayRule", True), ("Booking", True), ("Attachment", True),
-    ("FilesystemLocation", True), ("PipelineConfiguration", True),
+@pytest.mark.parametrize("kind", [
+    "Sequence", "Episode", "Playlist", "PublishedFile", "Composition", "Cut", "CutItem",
+    "Level", "MocapPass", "MocapSetup", "MocapTake", "MocapTakeRange", "Performer",
+    "Routine", "TimeLog", "WorkDayRule", "Booking", "Attachment",
+    "FilesystemLocation", "PipelineConfiguration",
 ])
-def test_project_retirement_children(client, kind, revive_previous):
-    """Match the type-specific treatment of previously retired project records."""
+def test_project_retirement_children(client, kind):
+    """Distinguish earlier retirements from the Project's same-second retirement window."""
     project = client.create("Project", {"name": "project retirement test"})
     child = client.create(kind, {"project": project, "code": "project retirement child"})
+    same_second = client.create(kind, {"project": project, "code": "same-second child"})
+    later = client.create(kind, {"project": project, "code": "later retired child"})
     active = client.create(kind, {"project": project, "code": "active project retirement child"})
     filters = [["id", "is", child["id"]]]
     try:
         client.delete(kind, child["id"])
+        client.delete(kind, same_second["id"])
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute(
+                "UPDATE _fake_sg_retirement_times SET retired_at = retired_at - 10 "
+                "WHERE entity_type = ? AND entity_id = ?", (kind, child["id"]),
+            )
         client.delete("Project", project["id"])
+        client.revive(kind, later["id"])
+        client.delete(kind, later["id"])
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute(
+                "UPDATE _fake_sg_retirement_times SET retired_at = "
+                "(SELECT retired_at FROM _fake_sg_retirement_times WHERE entity_type = 'Project' AND entity_id = ?) "
+                "WHERE entity_type = ? AND entity_id = ?", (project["id"], kind, same_second["id"]),
+            )
+            database.execute(
+                "UPDATE _fake_sg_retirement_times SET retired_at = "
+                "(SELECT retired_at + 10 FROM _fake_sg_retirement_times WHERE entity_type = 'Project' AND entity_id = ?) "
+                "WHERE entity_type = ? AND entity_id = ?", (project["id"], kind, later["id"]),
+            )
         assert client.find_one(kind, filters, [], retired_only=True, include_archived_projects=True)
         assert client.find_one(kind, [["id", "is", active["id"]]], [],
                                retired_only=True, include_archived_projects=True)
         client.revive("Project", project["id"])
-        assert bool(client.find_one(kind, filters, [], include_archived_projects=True)) is revive_previous
+        assert client.find_one(kind, filters, [], include_archived_projects=True) is None
+        assert client.find_one(kind, [["id", "is", same_second["id"]]], [], include_archived_projects=True)
+        assert client.find_one(kind, [["id", "is", later["id"]]], [], include_archived_projects=True) is None
         assert client.find_one(kind, [["id", "is", active["id"]]], [], include_archived_projects=True)
     finally:
         client.delete(kind, child["id"])
+        client.delete(kind, same_second["id"])
+        client.delete(kind, later["id"])
         client.delete(kind, active["id"])
         client.delete("Project", project["id"])
 

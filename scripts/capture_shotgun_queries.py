@@ -1111,6 +1111,12 @@ def capture_mutations(
             ("url_named", {"sg_creative_brief": {
                 "url": "https://example.invalid/test", "name": "Example", "content_type": "text/plain",
             }}),
+            ("url_ignored_link_type", {"sg_creative_brief": {
+                "url": "https://example.invalid/test", "link_type": "local",
+            }}),
+            ("url_empty_metadata", {"sg_creative_brief": {
+                "url": "https://example.invalid/test", "name": "", "content_type": "",
+            }}),
             ("url_clear", {"sg_creative_brief": None}),
         ):
             run(label, "update", {"entity_type": "Asset", "entity_id": entity_id, "data": data})
@@ -1267,6 +1273,7 @@ def capture_relationship_mutations(
         cascade_entities = (cascade_asset, retired_asset, cascade_shot, retired_task, cascade_version, cascade_note)
         client.delete("Asset", retired_asset["id"])
         client.delete("Task", retired_task["id"])
+        sleep(1.1)
         client.delete("Project", cascade_project["id"])
         project_retired = [read(entity, [], retired=True) is not None for entity in cascade_entities]
         client.revive("Project", cascade_project["id"])
