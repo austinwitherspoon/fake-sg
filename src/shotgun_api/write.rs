@@ -240,7 +240,9 @@ fn update(
         {
             return Err(fault(format!("Field {name}.{field_name} is not editable")));
         }
-        if let FieldType::Entity(metadata) = &field.data_type {
+        if matches!(field.data_type, FieldType::MultiEntity(_)) {
+            update_multi(schema, transaction, name, id, field_name, field, entry)?;
+        } else if let FieldType::Entity(metadata) = &field.data_type {
             let (kind_column, id_column) = field
                 .storage
                 .entity_columns()
@@ -360,6 +362,131 @@ fn update(
         (name, id), |row| row.get::<_, bool>(0),
     )?;
     project(schema, transaction, name, id, return_fields, retired)
+}
+
+/// Reconcile a routed multi-entity field without replacing unchanged Connection rows.
+fn update_multi(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    owner: &str,
+    owner_id: i64,
+    field_name: &str,
+    field: &schema::Field,
+    entry: &Value,
+) -> Result<(), ReadError> {
+    let FieldType::MultiEntity(metadata) = &field.data_type else {
+        return Err(fault("Not a multi-entity field"));
+    };
+    let mode = entry
+        .get("multi_entity_update_mode")
+        .map_or(Some("set"), Value::as_str)
+        .filter(|mode| matches!(*mode, "set" | "add" | "remove"))
+        .ok_or_else(|| fault("Invalid multi-entity update mode"))?;
+    let value = entry
+        .get("value")
+        .ok_or_else(|| fault("Mutation field value is missing"))?;
+    let links = value.as_array().ok_or_else(|| {
+        fault(format!(
+            "API update() {owner}.{field_name} expected [Array] data type(s) but got {}:\n{}",
+            if value.is_null() {
+                "NilClass"
+            } else {
+                "invalid value"
+            },
+            super::read::ruby_value(value)
+        ))
+    })?;
+    let allowed = metadata.allowed_types()?;
+    let mut desired = std::collections::BTreeSet::new();
+    for link in links {
+        let kind = link
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fault("Entity reference requires a type"))?;
+        let id = link.get("id").and_then(Value::as_i64).filter(|id| *id > 0)
+            .ok_or_else(|| fault(format!("API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: Value is not legal.")))?;
+        if allowed.as_ref().is_some_and(|types| !types.contains(&kind))
+            || !schema.entities.contains_key(kind)
+        {
+            return Err(fault(format!(
+                "Invalid entity type {kind:?} for {owner}.{field_name}"
+            )));
+        }
+        let exists: bool = transaction.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {} WHERE id = ?1)",
+                schema::quote(kind)
+            ),
+            [id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(fault(format!(
+                "API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: Value is not legal."
+            )));
+        }
+        desired.insert((kind.to_owned(), id));
+    }
+    let route = super::read::multi_route(schema, owner, field_name, field)?;
+    let table = schema::quote(route.join);
+    let source_type = schema::quote(route.source_type);
+    let source_id = schema::quote(route.source_id);
+    let target_type = schema::quote(route.target_type);
+    let target_id = schema::quote(route.target_id);
+    let mut statement = transaction.prepare(&format!(
+        "SELECT id, {target_type}, {target_id} FROM {table} WHERE {source_type} = ?1 AND {source_id} = ?2"
+    ))?;
+    let rows = statement
+        .query_map((owner, owner_id), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let mut existing = std::collections::BTreeMap::new();
+    for (id, kind, target) in rows {
+        if existing.insert((kind, target), id).is_some() {
+            return Err(fault(format!(
+                "Duplicate connection for {owner}.{field_name}"
+            )));
+        }
+    }
+    if mode != "add" {
+        for (link, id) in &existing {
+            let remove = if mode == "set" {
+                !desired.contains(link)
+            } else {
+                desired.contains(link)
+            };
+            if remove {
+                transaction.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?;
+            }
+        }
+    }
+    if mode != "remove" {
+        for (kind, id) in &desired {
+            if existing.contains_key(&(kind.clone(), *id)) {
+                continue;
+            }
+            let max_id: i64 = transaction.query_row(
+                &format!("SELECT COALESCE(MAX(id), 0) FROM {table}"),
+                [],
+                |row| row.get(0),
+            )?;
+            let connection_id = max_id
+                .max(0)
+                .checked_add(1)
+                .ok_or_else(|| fault("Connection ID space exhausted"))?;
+            transaction.execute(
+                &format!("INSERT INTO {table} (id, {source_type}, {source_id}, {target_type}, {target_id}) VALUES (?1, ?2, ?3, ?4, ?5)"),
+                rusqlite::params![connection_id, owner, owner_id, kind, id],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Read a mutation result on the same connection before publishing its transaction.

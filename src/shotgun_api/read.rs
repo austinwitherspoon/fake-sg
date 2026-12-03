@@ -107,12 +107,12 @@ impl SqlExpr {
 }
 
 /// Resolved connection table and physical endpoint column names for a multi-entity field.
-struct MultiRoute<'a> {
-    join: &'a str,
-    source_type: &'a str,
-    source_id: &'a str,
-    target_type: &'a str,
-    target_id: &'a str,
+pub(super) struct MultiRoute<'a> {
+    pub(super) join: &'a str,
+    pub(super) source_type: &'a str,
+    pub(super) source_id: &'a str,
+    pub(super) target_type: &'a str,
+    pub(super) target_id: &'a str,
 }
 
 /// Logical combinator for nested filter groups.
@@ -1313,7 +1313,7 @@ fn scalar_filter(
 }
 
 /// Resolve the inferred connection and the two physical endpoint pairs.
-fn multi_route<'a>(
+pub(super) fn multi_route<'a>(
     schema: &'a Schema,
     owner: &str,
     name: &str,

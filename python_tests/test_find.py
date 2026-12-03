@@ -628,6 +628,36 @@ def test_invalid_reference_queries(client, snapshot):
         assert str(error.value) == query["error"]["message"], query["query_id"]
 
 
+def test_multi_entity_update_modes(client, snapshot):
+    """Reconcile multi-entity links while retaining unchanged connection metadata."""
+    note_id = snapshot["seed"]["entities"]["note_0"]["id"]
+    asset = snapshot["seed"]["entities"]["asset_alpha"]
+    shot = snapshot["seed"]["entities"]["shot"]
+    filters = [["id", "is", note_id]]
+    with sqlite3.connect(client._fake_sg_test_database) as database:
+        database.execute("ALTER TABLE NoteLink ADD COLUMN test_metadata TEXT")
+        database.execute(
+            "UPDATE NoteLink SET test_metadata = 'preserved' WHERE source__id = ? AND target__id = ?",
+            (note_id, asset["id"]),
+        )
+    try:
+        result = client.update("Note", note_id, {"note_links": [asset, shot]})
+        assert {link["id"] for link in result["note_links"]} == {asset["id"], shot["id"]}
+        client.update("Note", note_id, {"note_links": [shot]}, multi_entity_update_modes={"note_links": "add"})
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            assert database.execute(
+                "SELECT test_metadata FROM NoteLink WHERE source__id = ? AND target__id = ?",
+                (note_id, asset["id"]),
+            ).fetchone() == ("preserved",)
+            assert database.execute("SELECT COUNT(*) FROM NoteLink WHERE source__id = ?", (note_id,)).fetchone()[0] == 2
+        client.update("Note", note_id, {"note_links": [shot]}, multi_entity_update_modes={"note_links": "remove"})
+        assert [link["id"] for link in client.find_one("Note", filters, ["note_links"])["note_links"]] == [asset["id"]]
+        with pytest.raises(Fault):
+            client.update("Note", note_id, {"note_links": [{"type": "Shot", "id": -1}]})
+    finally:
+        client.update("Note", note_id, {"note_links": [asset]})
+
+
 def test_batch_atomicity(client, snapshot):
     """Apply ordered writes together and roll back all writes after a fault."""
     entity_id = snapshot["seed"]["entities"]["asset_beta"]["id"]
