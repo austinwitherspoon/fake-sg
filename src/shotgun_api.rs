@@ -120,10 +120,14 @@ async fn json_rpc(
             .await;
             match result {
                 Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
-                Ok(Err(error)) => Json(json!({
-                    "exception": true, "error_code": 104, "message": error.to_string()
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 104, "message": message
                 }))
                 .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun read internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
                 Err(error) => {
                     eprintln!("Shotgun read task failed: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -260,5 +264,58 @@ mod tests {
             "params": [{"script_name": "s", "script_key": "k"}]
         });
         assert!(read_params(&payload).is_none());
+    }
+
+    /// Return HTTP 500 for internal database failures instead of a Shotgun API client fault.
+    #[tokio::test]
+    async fn json_rpc_returns_500_for_internal_database_errors() {
+        use crate::schema::{Entity, Field, FieldStorage, FieldType, Metadata};
+        use std::collections::BTreeMap;
+
+        let mut schema = Schema::default();
+        schema.entities.insert(
+            "Asset".into(),
+            Entity {
+                official_schema: Some(json!({})),
+                fields: BTreeMap::from([(
+                    "id".into(),
+                    Field {
+                        display_column_id: None,
+                        data_type: FieldType::new(
+                            "number",
+                            Metadata::new(Some(json!({})), None, None),
+                        )
+                        .unwrap(),
+                        display_name: None,
+                        description: None,
+                        storage: FieldStorage::Scalar("id".into()),
+                    },
+                )]),
+                ..Entity::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let missing_db = dir.path().join("does-not-exist.sqlite");
+        let body = serde_json::to_vec(&json!({
+            "method_name": "read",
+            "params": [
+                {"script_name": "s", "script_key": "k"},
+                {
+                    "type": "Asset",
+                    "return_fields": ["id"],
+                    "filters": {"logical_operator": "and", "conditions": []},
+                    "return_only": "active",
+                    "paging": {"entities_per_page": 10, "current_page": 1}
+                }
+            ]
+        }))
+        .unwrap();
+        let response = json_rpc(
+            Extension(Arc::new(schema)),
+            Extension(missing_db),
+            Bytes::from(body),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

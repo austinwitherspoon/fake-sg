@@ -1,15 +1,118 @@
 //! Read supported Shotgun fields from a cloned SQLite database.
 
-use std::{collections::BTreeSet, io, path::Path};
+use std::{collections::BTreeSet, fmt, path::Path};
 
-use rusqlite::{Connection, OpenFlags, params_from_iter, types::Value as SqlValue};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, params_from_iter, types::Value as SqlValue,
+};
 use serde_json::{Map, Value, json};
 
 use crate::schema::{self, Entity, Field, FieldType, Schema};
 
-/// Return an explicit fault for an unsupported or malformed read request.
-fn fault(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
-    io::Error::other(message.into()).into()
+/// Distinct error categories for Shotgun `read` execution.
+#[derive(Debug)]
+pub(super) enum ReadError {
+    /// Client-facing Shotgun API fault (returned as HTTP 200 JSON exception code 104).
+    Fault(String),
+    /// Internal server or SQLite failure (returned as HTTP 500).
+    Internal(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl fmt::Display for ReadError {
+    /// Render the underlying fault message or internal error description.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fault(message) => formatter.write_str(message),
+            Self::Internal(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+impl From<rusqlite::Error> for ReadError {
+    /// Treat SQLite driver and database errors as internal server errors.
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+impl From<Box<dyn std::error::Error + Send + Sync>> for ReadError {
+    /// Treat unexpected schema metadata errors as internal server errors.
+    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Self::Internal(error)
+    }
+}
+
+/// Result type for Shotgun `read` operations.
+type ReadResult<T> = std::result::Result<T, ReadError>;
+
+/// Return an explicit client-facing fault for an unsupported or malformed read request.
+fn fault(message: impl Into<String>) -> ReadError {
+    ReadError::Fault(message.into())
+}
+
+/// A SQL fragment paired with its bound parameters in exact placeholder order.
+#[derive(Clone, Default)]
+struct SqlExpr {
+    sql: String,
+    params: Vec<SqlValue>,
+}
+
+impl SqlExpr {
+    /// Create a SQL fragment with no bound parameters.
+    fn raw(sql: impl Into<String>) -> Self {
+        Self {
+            sql: sql.into(),
+            params: Vec::new(),
+        }
+    }
+
+    /// Append raw SQL text without parameters.
+    fn push_sql(&mut self, fragment: &str) {
+        self.sql.push_str(fragment);
+    }
+
+    /// Append a `?` placeholder and its corresponding parameter atomically.
+    fn push_param(&mut self, value: SqlValue) {
+        self.sql.push('?');
+        self.params.push(value);
+    }
+
+    /// Append another SQL fragment together with all of its bound parameters.
+    fn push_expr(&mut self, other: Self) {
+        self.sql.push_str(&other.sql);
+        self.params.extend(other.params);
+    }
+
+    /// Wrap an expression with prefix and suffix SQL text.
+    fn wrap(prefix: &str, inner: Self, suffix: &str) -> Self {
+        let mut out = Self::raw(prefix);
+        out.push_expr(inner);
+        out.push_sql(suffix);
+        out
+    }
+
+    /// Join multiple expressions with a SQL separator, preserving parameter order.
+    fn join(parts: Vec<Self>, separator: &str) -> Self {
+        let mut out = Self::default();
+        for (index, part) in parts.into_iter().enumerate() {
+            if index > 0 {
+                out.push_sql(separator);
+            }
+            out.push_expr(part);
+        }
+        out
+    }
+}
+
+/// Resolved connection table and physical endpoint column names for a multi-entity field.
+struct MultiRoute<'a> {
+    join: &'a str,
+    source_type: &'a str,
+    source_id: &'a str,
+    target_type: &'a str,
+    target_id: &'a str,
 }
 
 /// Logical combinator for nested filter groups.
@@ -21,7 +124,7 @@ enum LogicalOperator {
 
 impl LogicalOperator {
     /// Parse a Shotgun filter group operator string.
-    fn parse(raw: Option<&str>) -> schema::Result<Self> {
+    fn parse(raw: Option<&str>) -> ReadResult<Self> {
         match raw {
             Some("and") => Ok(Self::And),
             Some("or") => Ok(Self::Or),
@@ -335,7 +438,7 @@ enum RelativeDateUnit {
 
 impl RelativeDateUnit {
     /// Parse a Shotgun relative date unit string.
-    fn parse(raw: &str) -> schema::Result<Self> {
+    fn parse(raw: &str) -> ReadResult<Self> {
         match raw {
             "HOUR" => Ok(Self::Hour),
             "DAY" => Ok(Self::Day),
@@ -347,7 +450,7 @@ impl RelativeDateUnit {
     }
 
     /// Convert a nonnegative count into the bounded SQLite modifier count and unit name.
-    fn to_sqlite_modifier(self, count: i64) -> schema::Result<(i64, &'static str)> {
+    fn to_sqlite_modifier(self, count: i64) -> ReadResult<(i64, &'static str)> {
         let (scaled, unit, maximum) = match self {
             Self::Hour => (count, "hours", 8_760_000),
             Self::Day => (count, "days", 365_000),
@@ -440,7 +543,7 @@ enum SortDirection {
 
 impl SortDirection {
     /// Parse a Shotgun sort direction string.
-    fn parse(raw: Option<&str>) -> schema::Result<Self> {
+    fn parse(raw: Option<&str>) -> ReadResult<Self> {
         match raw {
             Some("asc") => Ok(Self::Asc),
             Some("desc") => Ok(Self::Desc),
@@ -466,7 +569,7 @@ enum ReturnOnly {
 
 impl ReturnOnly {
     /// Parse a Shotgun `return_only` parameter value.
-    fn parse(raw: Option<&str>) -> schema::Result<Self> {
+    fn parse(raw: Option<&str>) -> ReadResult<Self> {
         match raw {
             Some("active") => Ok(Self::Active),
             Some("retired") => Ok(Self::Retired),
@@ -490,7 +593,7 @@ enum FilterNode<'a> {
 
 impl<'a> FilterNode<'a> {
     /// Recursively parse a Shotgun filter JSON object into a typed filter tree.
-    fn parse(value: &'a Value) -> schema::Result<Self> {
+    fn parse(value: &'a Value) -> ReadResult<Self> {
         if let Some(conditions) = value.get("conditions") {
             let conditions = conditions
                 .as_array()
@@ -500,7 +603,7 @@ impl<'a> FilterNode<'a> {
             let conditions = conditions
                 .iter()
                 .map(Self::parse)
-                .collect::<schema::Result<Vec<_>>>()?;
+                .collect::<ReadResult<Vec<_>>>()?;
             return Ok(Self::Group {
                 operator,
                 conditions,
@@ -566,7 +669,7 @@ struct ReadRequest<'a> {
 
 impl<'a> ReadRequest<'a> {
     /// Parse and validate all request parameters up front before building SQL.
-    fn parse(params: Option<&'a Value>) -> schema::Result<Self> {
+    fn parse(params: Option<&'a Value>) -> ReadResult<Self> {
         let params = params.ok_or_else(|| fault("Missing read parameters"))?;
         let entity_type = params
             .get("type")
@@ -581,7 +684,7 @@ impl<'a> ReadRequest<'a> {
             .ok_or_else(|| fault("return_fields must be a list"))?
             .iter()
             .map(|value| value.as_str().ok_or_else(|| fault("Invalid return field")))
-            .collect::<schema::Result<Vec<_>>>()?;
+            .collect::<ReadResult<Vec<_>>>()?;
         let filters = FilterNode::parse(
             params
                 .get("filters")
@@ -641,7 +744,7 @@ impl<'a> ReadRequest<'a> {
 }
 
 /// Resolve a requested field against the loaded schema instead of trusting SQL identifiers.
-fn field<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a Field> {
+fn field<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a Field> {
     entity
         .fields
         .get(name)
@@ -649,7 +752,7 @@ fn field<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a Field> {
 }
 
 /// Resolve a stored scalar column, rejecting fields whose values cannot yet be returned.
-fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> {
+fn scalar_column<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a str> {
     if name == "id" {
         return Ok("id");
     }
@@ -697,21 +800,25 @@ fn filter(
     entity_name: &str,
     entity: &Entity,
     node: &FilterNode<'_>,
-    parameters: &mut Vec<SqlValue>,
-) -> schema::Result<String> {
+    clock: &str,
+) -> ReadResult<SqlExpr> {
     match node {
         FilterNode::Group {
             operator,
             conditions,
         } => {
             if conditions.is_empty() {
-                return Ok(operator.empty_identity().into());
+                return Ok(SqlExpr::raw(operator.empty_identity()));
             }
             let expressions = conditions
                 .iter()
-                .map(|child| filter(schema, entity_name, entity, child, parameters))
-                .collect::<schema::Result<Vec<_>>>()?;
-            Ok(format!("({})", expressions.join(operator.sql_separator())))
+                .map(|child| filter(schema, entity_name, entity, child, clock))
+                .collect::<ReadResult<Vec<_>>>()?;
+            Ok(SqlExpr::wrap(
+                "(",
+                SqlExpr::join(expressions, operator.sql_separator()),
+                ")",
+            ))
         }
         FilterNode::Condition {
             path: name,
@@ -742,7 +849,7 @@ fn filter(
                         name,
                         relation,
                         values,
-                        parameters,
+                        clock,
                     );
                 }
                 let (target, leaf, column) = dotted_scalar(schema, entity, name, "t")?;
@@ -752,8 +859,8 @@ fn filter(
                     leaf,
                     relation,
                     values,
-                    parameters,
-                    Some(&column),
+                    clock,
+                    Some(column),
                 );
             }
             if name == "id" {
@@ -765,7 +872,6 @@ fn filter(
                     NumericKind::Integer,
                     relation,
                     values,
-                    parameters,
                     None,
                 );
             }
@@ -780,7 +886,6 @@ fn filter(
                         NumericKind::Integer,
                         relation,
                         values,
-                        parameters,
                         None,
                     )
                 }
@@ -792,7 +897,6 @@ fn filter(
                     NumericKind::Real,
                     relation,
                     values,
-                    parameters,
                     None,
                 ),
                 FieldType::Timecode(_) => number_filter(
@@ -803,7 +907,6 @@ fn filter(
                     NumericKind::Timecode,
                     relation,
                     values,
-                    parameters,
                     None,
                 ),
                 FieldType::Text(_) => text_filter(
@@ -814,7 +917,6 @@ fn filter(
                     false,
                     relation,
                     values,
-                    parameters,
                     None,
                 ),
                 FieldType::List(_) | FieldType::StatusList(_) => text_filter(
@@ -825,7 +927,6 @@ fn filter(
                     true,
                     relation,
                     values,
-                    parameters,
                     None,
                 ),
                 FieldType::Image(_) => {
@@ -839,7 +940,7 @@ fn filter(
                         .storage
                         .scalar_column()
                         .ok_or_else(|| fault("Image field has no stored value"))?;
-                    Ok(format!(
+                    Ok(SqlExpr::raw(format!(
                         "{} IS {}NULL",
                         schema::quote(column),
                         if eq == EqualityRelation::IsNot {
@@ -847,29 +948,19 @@ fn filter(
                         } else {
                             ""
                         }
-                    ))
+                    )))
                 }
                 FieldType::Date(_) => {
-                    date_filter(entity, name, false, relation, values, parameters, None)
+                    date_filter(entity, name, false, relation, values, clock, None)
                 }
                 FieldType::DateTime(_) => {
-                    date_filter(entity, name, true, relation, values, parameters, None)
+                    date_filter(entity, name, true, relation, values, clock, None)
                 }
-                FieldType::Entity(_) => {
-                    entity_filter(schema, target_field, relation, values, parameters)
+                FieldType::Entity(_) => entity_filter(schema, target_field, relation, values),
+                FieldType::MultiEntity(_) => {
+                    multi_filter(schema, entity_name, name, target_field, relation, values)
                 }
-                FieldType::MultiEntity(_) => multi_filter(
-                    schema,
-                    entity_name,
-                    name,
-                    target_field,
-                    relation,
-                    values,
-                    parameters,
-                ),
-                FieldType::Checkbox(_) => {
-                    checkbox_filter(entity, name, relation, values, parameters, None)
-                }
+                FieldType::Checkbox(_) => checkbox_filter(entity, name, relation, values, None),
                 FieldType::Url(_)
                 | FieldType::Serializable(_)
                 | FieldType::EntityType(_)
@@ -898,9 +989,8 @@ fn checkbox_filter(
     name: &str,
     relation: ParsedRelation<'_>,
     values: &[Value],
-    parameters: &mut Vec<SqlValue>,
-    column: Option<&str>,
-) -> schema::Result<String> {
+    column: Option<SqlExpr>,
+) -> ReadResult<SqlExpr> {
     let Some(eq) = EqualityRelation::from_parsed(relation) else {
         return Err(fault(format!(
             "Filter {:?} is not implemented",
@@ -911,23 +1001,24 @@ fn checkbox_filter(
         return Err(fault("Filter requires one value"));
     };
     let column = match column {
-        Some(column) => column.to_owned(),
-        None => schema::quote(scalar_column(entity, name)?),
+        Some(column) => column,
+        None => SqlExpr::raw(schema::quote(scalar_column(entity, name)?)),
     };
     let value = match raw_value {
         Value::Null => SqlValue::Null,
         Value::Bool(flag) => SqlValue::Integer(i64::from(*flag)),
         _ => return Err(fault(format!("Unsupported filter value for {name:?}"))),
     };
-    parameters.push(value);
-    Ok(format!(
-        "{}({column} IS ?)",
-        if eq == EqualityRelation::IsNot {
-            "NOT "
-        } else {
-            ""
-        }
-    ))
+    let mut expr = SqlExpr::raw(if eq == EqualityRelation::IsNot {
+        "NOT ("
+    } else {
+        "("
+    });
+    expr.push_expr(column);
+    expr.push_sql(" IS ");
+    expr.push_param(value);
+    expr.push_sql(")");
+    Ok(expr)
 }
 
 /// Resolve one or more single-entity hops into a correlated scalar expression.
@@ -936,7 +1027,7 @@ fn dotted_scalar<'a>(
     entity: &'a Entity,
     path: &'a str,
     alias: &str,
-) -> schema::Result<(&'a Entity, &'a str, String)> {
+) -> ReadResult<(&'a Entity, &'a str, SqlExpr)> {
     /// Resolve the remaining hops while using a distinct SQL alias for each target.
     fn resolve<'a>(
         schema: &'a Schema,
@@ -944,13 +1035,13 @@ fn dotted_scalar<'a>(
         parts: &[&'a str],
         alias: &str,
         depth: usize,
-    ) -> schema::Result<(&'a Entity, &'a str, String)> {
+    ) -> ReadResult<(&'a Entity, &'a str, SqlExpr)> {
         if parts.len() == 1 {
             let column = scalar_column(entity, parts[0])?;
             return Ok((
                 entity,
                 parts[0],
-                format!("{alias}.{}", schema::quote(column)),
+                SqlExpr::raw(format!("{alias}.{}", schema::quote(column))),
             ));
         }
         if parts.len() < 3 || parts.len().is_multiple_of(2) {
@@ -979,17 +1070,19 @@ fn dotted_scalar<'a>(
         let child_alias = format!("d{depth}");
         let (leaf_entity, leaf_name, inner) =
             resolve(schema, target, &parts[2..], &child_alias, depth + 1)?;
-        let kind_literal = target_name.replace('\'', "''");
-        Ok((
-            leaf_entity,
-            leaf_name,
-            format!(
-                "(SELECT {inner} FROM {} {child_alias} WHERE {alias}.{} IS '{kind_literal}' AND {child_alias}.id = {alias}.{})",
-                schema::quote(target_name),
-                schema::quote(kind_column),
-                schema::quote(id_column)
-            ),
-        ))
+        let mut expr = SqlExpr::raw("(SELECT ");
+        expr.push_expr(inner);
+        expr.push_sql(&format!(
+            " FROM {} {child_alias} WHERE {alias}.{} IS ",
+            schema::quote(target_name),
+            schema::quote(kind_column),
+        ));
+        expr.push_param(SqlValue::Text(target_name.to_owned()));
+        expr.push_sql(&format!(
+            " AND {child_alias}.id = {alias}.{})",
+            schema::quote(id_column)
+        ));
+        Ok((leaf_entity, leaf_name, expr))
     }
     let parts: Vec<_> = path.split('.').collect();
     resolve(schema, entity, &parts, alias, 0)
@@ -998,7 +1091,7 @@ fn dotted_scalar<'a>(
 /// Match a dotted path through a routed multi-entity field using any-match semantics.
 #[allow(
     clippy::too_many_arguments,
-    reason = "The filter needs schema, route, path, operation and SQL parameters"
+    reason = "The filter needs schema, route, path, operation, and reference clock"
 )]
 fn multi_dotted_filter(
     schema: &Schema,
@@ -1008,8 +1101,8 @@ fn multi_dotted_filter(
     path: &str,
     relation: ParsedRelation<'_>,
     values: &[Value],
-    parameters: &mut Vec<SqlValue>,
-) -> schema::Result<String> {
+    clock: &str,
+) -> ReadResult<SqlExpr> {
     let parts: Vec<_> = path.split('.').collect();
     if parts.len() < 3 || parts.len().is_multiple_of(2) {
         return Err(fault("Invalid dotted field path"));
@@ -1032,8 +1125,7 @@ fn multi_dotted_filter(
         .ok_or_else(|| fault(format!("Unknown dotted entity type {target_name:?}")))?;
     let rest = parts[2..].join(".");
     let (leaf_entity, leaf_name, column) = dotted_scalar(schema, target, &rest, "m")?;
-    let (join, source_type, source_id, target_type, target_id) =
-        multi_route(schema, owner, field_name, link)?;
+    let route = multi_route(schema, owner, field_name, link)?;
     let (positive, negate) = match relation {
         ParsedRelation::Known(Relation::IsNot) if values == [Value::Null] => {
             (ParsedRelation::Known(Relation::IsNot), false)
@@ -1083,29 +1175,40 @@ fn multi_dotted_filter(
             )));
         }
     };
-    parameters.extend([
-        SqlValue::Text(target_name.to_owned()),
-        SqlValue::Text(owner.to_owned()),
-    ]);
     let predicate = scalar_filter(
         owner,
         leaf_entity,
         leaf_name,
         positive,
         values,
-        parameters,
-        Some(&column),
+        clock,
+        Some(column),
     )?;
-    Ok(format!(
-        "{}EXISTS (SELECT 1 FROM {} c JOIN {} m ON c.{} IS ? AND m.id = c.{} WHERE c.{} IS ? AND c.{} = t.id AND ({predicate}))",
-        if negate { "NOT " } else { "" },
-        schema::quote(join),
+    let mut expr = SqlExpr::raw(if negate {
+        "NOT EXISTS (SELECT 1 FROM "
+    } else {
+        "EXISTS (SELECT 1 FROM "
+    });
+    expr.push_sql(&format!(
+        "{} c JOIN {} m ON c.{} IS ",
+        schema::quote(route.join),
         schema::quote(target_name),
-        schema::quote(target_type),
-        schema::quote(target_id),
-        schema::quote(source_type),
-        schema::quote(source_id)
-    ))
+        schema::quote(route.target_type),
+    ));
+    expr.push_param(SqlValue::Text(target_name.to_owned()));
+    expr.push_sql(&format!(
+        " AND m.id = c.{} WHERE c.{} IS ",
+        schema::quote(route.target_id),
+        schema::quote(route.source_type),
+    ));
+    expr.push_param(SqlValue::Text(owner.to_owned()));
+    expr.push_sql(&format!(
+        " AND c.{} = t.id AND (",
+        schema::quote(route.source_id)
+    ));
+    expr.push_expr(predicate);
+    expr.push_sql("))");
+    Ok(expr)
 }
 
 /// Apply supported scalar filters to a resolved dotted field expression.
@@ -1115,9 +1218,9 @@ fn scalar_filter(
     name: &str,
     relation: ParsedRelation<'_>,
     values: &[Value],
-    parameters: &mut Vec<SqlValue>,
-    column: Option<&str>,
-) -> schema::Result<String> {
+    clock: &str,
+    column: Option<SqlExpr>,
+) -> ReadResult<SqlExpr> {
     if name == "id" {
         return number_filter(
             entity_name,
@@ -1127,7 +1230,6 @@ fn scalar_filter(
             NumericKind::Integer,
             relation,
             values,
-            parameters,
             column,
         );
     }
@@ -1141,7 +1243,6 @@ fn scalar_filter(
             NumericKind::Integer,
             relation,
             values,
-            parameters,
             column,
         ),
         FieldType::Float(_) | FieldType::Currency(_) => number_filter(
@@ -1152,7 +1253,6 @@ fn scalar_filter(
             NumericKind::Real,
             relation,
             values,
-            parameters,
             column,
         ),
         FieldType::Timecode(_) => number_filter(
@@ -1163,7 +1263,6 @@ fn scalar_filter(
             NumericKind::Timecode,
             relation,
             values,
-            parameters,
             column,
         ),
         FieldType::Text(_) => text_filter(
@@ -1174,7 +1273,6 @@ fn scalar_filter(
             false,
             relation,
             values,
-            parameters,
             column,
         ),
         FieldType::List(_) | FieldType::StatusList(_) => text_filter(
@@ -1185,18 +1283,13 @@ fn scalar_filter(
             true,
             relation,
             values,
-            parameters,
             column,
         ),
-        FieldType::Date(_) => {
-            date_filter(entity, name, false, relation, values, parameters, column)
-        }
-        FieldType::DateTime(_) => {
-            date_filter(entity, name, true, relation, values, parameters, column)
-        }
+        FieldType::Date(_) => date_filter(entity, name, false, relation, values, clock, column),
+        FieldType::DateTime(_) => date_filter(entity, name, true, relation, values, clock, column),
         FieldType::Checkbox(_) => {
             let column = column.ok_or_else(|| fault("Missing dotted column"))?;
-            checkbox_filter(entity, name, relation, values, parameters, Some(column))
+            checkbox_filter(entity, name, relation, values, Some(column))
         }
         FieldType::Image(_)
         | FieldType::Url(_)
@@ -1225,7 +1318,7 @@ fn multi_route<'a>(
     owner: &str,
     name: &str,
     link: &'a Field,
-) -> schema::Result<(&'a str, &'a str, &'a str, &'a str, &'a str)> {
+) -> ReadResult<MultiRoute<'a>> {
     let FieldType::MultiEntity(metadata) = &link.data_type else {
         return Err(fault("Not a multi-entity field"));
     };
@@ -1252,7 +1345,25 @@ fn multi_route<'a>(
         .ok_or_else(|| fault(format!("Missing connection entity {join:?}")))?;
     let (source_type, source_id) = entity_columns(field(connection, source)?)?;
     let (target_type, target_id) = entity_columns(field(connection, target)?)?;
-    Ok((join, source_type, source_id, target_type, target_id))
+    Ok(MultiRoute {
+        join,
+        source_type,
+        source_id,
+        target_type,
+        target_id,
+    })
+}
+
+/// Build the base connection-table subquery for one owning entity type.
+fn multi_base_query(route: &MultiRoute<'_>, owner: &str) -> SqlExpr {
+    let mut expr = SqlExpr::raw(format!(
+        "SELECT 1 FROM {} c WHERE c.{} IS ",
+        schema::quote(route.join),
+        schema::quote(route.source_type),
+    ));
+    expr.push_param(SqlValue::Text(owner.to_owned()));
+    expr.push_sql(&format!(" AND c.{} = t.id", schema::quote(route.source_id)));
+    expr
 }
 
 /// Filter a connection-backed multi-entity field with any-match semantics.
@@ -1263,10 +1374,8 @@ fn multi_filter(
     link: &Field,
     relation: ParsedRelation<'_>,
     values: &[Value],
-    parameters: &mut Vec<SqlValue>,
-) -> schema::Result<String> {
-    let (join, source_type, source_id, target_type, target_id) =
-        multi_route(schema, owner, name, link)?;
+) -> ReadResult<SqlExpr> {
+    let route = multi_route(schema, owner, name, link)?;
     let Some(entity_relation) = EntityRelation::from_parsed(relation) else {
         return Err(unsupported_relation(
             owner,
@@ -1287,25 +1396,19 @@ fn multi_filter(
             values,
         ));
     }
-    let kind = format!("c.{}", schema::quote(target_type));
-    let id = format!("c.{}", schema::quote(target_id));
-    let base = format!(
-        "SELECT 1 FROM {} c WHERE c.{} IS ? AND c.{} = t.id",
-        schema::quote(join),
-        schema::quote(source_type),
-        schema::quote(source_id)
-    );
-    parameters.push(SqlValue::Text(owner.to_owned()));
+    let kind = format!("c.{}", schema::quote(route.target_type));
+    let id = format!("c.{}", schema::quote(route.target_id));
     if matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot)
         && values == [Value::Null]
     {
-        return Ok(format!(
-            "{}EXISTS ({base})",
+        return Ok(SqlExpr::wrap(
             if entity_relation == EntityRelation::Is {
-                "NOT "
+                "NOT EXISTS ("
             } else {
-                ""
-            }
+                "EXISTS ("
+            },
+            multi_base_query(&route, owner),
+            ")",
         ));
     }
     let negate = matches!(
@@ -1320,8 +1423,9 @@ fn multi_filter(
             let [Value::String(value)] = values else {
                 return Err(fault("Multi-entity type filter requires one type"));
             };
-            parameters.push(SqlValue::Text(value.clone()));
-            format!("{kind} IS ?")
+            let mut expr = SqlExpr::raw(format!("{kind} IS "));
+            expr.push_param(SqlValue::Text(value.clone()));
+            expr
         }
         EntityRelation::NameIs | EntityRelation::NameContains | EntityRelation::NameNotContains => {
             let [Value::String(value)] = values else {
@@ -1336,35 +1440,36 @@ fn multi_filter(
             let mut choices = Vec::new();
             for target in types {
                 let display = schema::quote(display_column(schema, target)?);
-                let comparison = if entity_relation == EntityRelation::NameIs {
-                    format!("COALESCE(j.{display}, '') = ? COLLATE NOCASE")
-                } else {
-                    format!("instr(lower(COALESCE(j.{display}, '')), lower(?)) > 0")
-                };
-                choices.push(format!(
-                    "({kind} IS ? AND EXISTS (SELECT 1 FROM {} j WHERE j.id = {id} AND {comparison}))",
+                let mut choice = SqlExpr::raw(format!("({kind} IS "));
+                choice.push_param(SqlValue::Text(target.to_owned()));
+                choice.push_sql(&format!(
+                    " AND EXISTS (SELECT 1 FROM {} j WHERE j.id = {id} AND ",
                     schema::quote(target)
                 ));
-                parameters.extend([
-                    SqlValue::Text(target.to_owned()),
-                    SqlValue::Text(value.clone()),
-                ]);
+                if entity_relation == EntityRelation::NameIs {
+                    choice.push_sql(&format!("COALESCE(j.{display}, '') = "));
+                    choice.push_param(SqlValue::Text(value.clone()));
+                    choice.push_sql(" COLLATE NOCASE))");
+                } else {
+                    choice.push_sql(&format!("instr(lower(COALESCE(j.{display}, '')), lower("));
+                    choice.push_param(SqlValue::Text(value.clone()));
+                    choice.push_sql(")) > 0))");
+                }
+                choices.push(choice);
             }
             if choices.is_empty() {
-                "0".into()
+                SqlExpr::raw("0")
             } else {
-                format!("({})", choices.join(" OR "))
+                SqlExpr::wrap("(", SqlExpr::join(choices, " OR "), ")")
             }
         }
         EntityRelation::Is | EntityRelation::IsNot | EntityRelation::In | EntityRelation::NotIn => {
             if values.is_empty() {
-                parameters.pop();
-                return Ok(if entity_relation == EntityRelation::In {
+                return Ok(SqlExpr::raw(if entity_relation == EntityRelation::In {
                     "0"
                 } else {
                     "1"
-                }
-                .into());
+                }));
             }
             let mut choices = Vec::new();
             for value in values {
@@ -1376,18 +1481,23 @@ fn multi_filter(
                     .get("id")
                     .and_then(Value::as_i64)
                     .ok_or_else(|| fault("Multi-entity filter requires an ID"))?;
-                choices.push(format!("({kind} IS ? AND {id} IS ?)"));
-                parameters.extend([
-                    SqlValue::Text(target.to_owned()),
-                    SqlValue::Integer(target_id),
-                ]);
+                let mut choice = SqlExpr::raw(format!("({kind} IS "));
+                choice.push_param(SqlValue::Text(target.to_owned()));
+                choice.push_sql(&format!(" AND {id} IS "));
+                choice.push_param(SqlValue::Integer(target_id));
+                choice.push_sql(")");
+                choices.push(choice);
             }
-            format!("({})", choices.join(" OR "))
+            SqlExpr::wrap("(", SqlExpr::join(choices, " OR "), ")")
         }
     };
-    let matched = format!("EXISTS ({base} AND {predicate})");
+    let mut matched = SqlExpr::raw("EXISTS (");
+    matched.push_expr(multi_base_query(&route, owner));
+    matched.push_sql(" AND ");
+    matched.push_expr(predicate);
+    matched.push_sql(")");
     if name == "tags"
-        && join == "Tagging"
+        && route.join == "Tagging"
         && matches!(entity_relation, EntityRelation::In | EntityRelation::NotIn)
     {
         if !schema.entities.contains_key("Tag") {
@@ -1405,16 +1515,28 @@ fn multi_filter(
                     .ok_or_else(|| fault("Tag reference requires an ID"))?,
             );
         }
-        let placeholders = vec!["?"; ids.len()].join(", ");
-        parameters.extend(ids.into_iter().map(SqlValue::Integer));
-        parameters.push(SqlValue::Text(owner.to_owned()));
-        return Ok(format!(
-            "{}({matched} OR (NOT EXISTS (SELECT 1 FROM {} tags WHERE tags.id IN ({placeholders})) AND NOT EXISTS ({base})))",
-            if negate { "NOT " } else { "" },
+        let mut expr = SqlExpr::raw(if negate { "NOT (" } else { "(" });
+        expr.push_expr(matched);
+        expr.push_sql(&format!(
+            " OR (NOT EXISTS (SELECT 1 FROM {} tags WHERE tags.id IN (",
             schema::quote("Tag")
         ));
+        for (index, tag_id) in ids.into_iter().enumerate() {
+            if index > 0 {
+                expr.push_sql(", ");
+            }
+            expr.push_param(SqlValue::Integer(tag_id));
+        }
+        expr.push_sql(")) AND NOT EXISTS (");
+        expr.push_expr(multi_base_query(&route, owner));
+        expr.push_sql(")))");
+        return Ok(expr);
     }
-    Ok(format!("{}({matched})", if negate { "NOT " } else { "" }))
+    Ok(SqlExpr::wrap(
+        if negate { "NOT (" } else { "(" },
+        matched,
+        ")",
+    ))
 }
 
 /// Format JSON values like the source's Ruby-style relation fault messages.
@@ -1477,7 +1599,7 @@ fn unsupported_relation(
     valid: &[Relation],
     relation: ParsedRelation<'_>,
     values: &[Value],
-) -> Box<dyn std::error::Error + Send + Sync> {
+) -> ReadError {
     let rendered = valid
         .iter()
         .map(|value| format!("{:?}", value.as_str()))
@@ -1496,12 +1618,7 @@ fn unsupported_relation(
 }
 
 /// Describe an invalid filter value using the source's Ruby type names.
-fn invalid_value(
-    entity: &str,
-    name: &str,
-    expected: &str,
-    value: &Value,
-) -> Box<dyn std::error::Error + Send + Sync> {
+fn invalid_value(entity: &str, name: &str, expected: &str, value: &Value) -> ReadError {
     let kind = match value {
         Value::Null => "NilClass",
         Value::Bool(true) => "TrueClass",
@@ -1519,7 +1636,7 @@ fn invalid_value(
 }
 
 /// Return the physical type and ID columns of a single-entity reference.
-fn entity_columns(field: &Field) -> schema::Result<(&str, &str)> {
+fn entity_columns(field: &Field) -> ReadResult<(&str, &str)> {
     field
         .storage
         .entity_columns()
@@ -1527,7 +1644,7 @@ fn entity_columns(field: &Field) -> schema::Result<(&str, &str)> {
 }
 
 /// Return a target entity's cached display-name column or report missing metadata.
-fn display_column<'a>(schema: &'a Schema, kind: &str) -> schema::Result<&'a str> {
+fn display_column<'a>(schema: &'a Schema, kind: &str) -> ReadResult<&'a str> {
     let target = schema
         .entities
         .get(kind)
@@ -1545,8 +1662,7 @@ fn entity_filter(
     link: &Field,
     relation: ParsedRelation<'_>,
     values: &[Value],
-    parameters: &mut Vec<SqlValue>,
-) -> schema::Result<String> {
+) -> ReadResult<SqlExpr> {
     let (kind, id) = entity_columns(link)?;
     let kind = format!("t.{}", schema::quote(kind));
     let id = format!("t.{}", schema::quote(id));
@@ -1570,47 +1686,50 @@ fn entity_filter(
             let mut choices = Vec::new();
             for target in types {
                 let display = schema::quote(display_column(schema, target)?);
-                let comparison = if entity_relation == EntityRelation::NameIs {
-                    format!("COALESCE(j.{display}, '') = ? COLLATE NOCASE")
-                } else {
-                    format!("instr(lower(COALESCE(j.{display}, '')), lower(?)) > 0")
-                };
-                choices.push(format!(
-                    "({kind} IS ? AND EXISTS (SELECT 1 FROM {} j WHERE j.id = {id} AND {comparison}))",
+                let mut choice = SqlExpr::raw(format!("({kind} IS "));
+                choice.push_param(SqlValue::Text(target.to_owned()));
+                choice.push_sql(&format!(
+                    " AND EXISTS (SELECT 1 FROM {} j WHERE j.id = {id} AND ",
                     schema::quote(target)
                 ));
-                parameters.extend([
-                    SqlValue::Text(target.to_owned()),
-                    SqlValue::Text(value.clone()),
-                ]);
+                if entity_relation == EntityRelation::NameIs {
+                    choice.push_sql(&format!("COALESCE(j.{display}, '') = "));
+                    choice.push_param(SqlValue::Text(value.clone()));
+                    choice.push_sql(" COLLATE NOCASE))");
+                } else {
+                    choice.push_sql(&format!("instr(lower(COALESCE(j.{display}, '')), lower("));
+                    choice.push_param(SqlValue::Text(value.clone()));
+                    choice.push_sql(")) > 0))");
+                }
+                choices.push(choice);
             }
             let matched = if choices.is_empty() {
-                "0".into()
+                SqlExpr::raw("0")
             } else {
-                choices.join(" OR ")
+                SqlExpr::join(choices, " OR ")
             };
-            Ok(format!(
-                "{}({matched})",
+            Ok(SqlExpr::wrap(
                 if entity_relation == EntityRelation::NameNotContains {
-                    "NOT "
+                    "NOT ("
                 } else {
-                    ""
-                }
+                    "("
+                },
+                matched,
+                ")",
             ))
         }
         EntityRelation::TypeIs | EntityRelation::TypeIsNot => {
             let [Value::String(value)] = values else {
                 return Err(fault("Entity type filter requires one type"));
             };
-            parameters.push(SqlValue::Text(value.clone()));
-            Ok(format!(
-                "{}({kind} IS ?)",
-                if entity_relation == EntityRelation::TypeIsNot {
-                    "NOT "
-                } else {
-                    ""
-                }
-            ))
+            let mut expr = SqlExpr::raw(if entity_relation == EntityRelation::TypeIsNot {
+                format!("NOT ({kind} IS ")
+            } else {
+                format!("({kind} IS ")
+            });
+            expr.push_param(SqlValue::Text(value.clone()));
+            expr.push_sql(")");
+            Ok(expr)
         }
         EntityRelation::Is | EntityRelation::IsNot | EntityRelation::In | EntityRelation::NotIn => {
             if matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot)
@@ -1622,12 +1741,11 @@ fn entity_filter(
                 )));
             }
             if values.is_empty() {
-                return Ok(if entity_relation == EntityRelation::In {
+                return Ok(SqlExpr::raw(if entity_relation == EntityRelation::In {
                     "0"
                 } else {
                     "1"
-                }
-                .into());
+                }));
             }
             let mut choices = Vec::new();
             for value in values {
@@ -1650,20 +1768,24 @@ fn entity_filter(
                         ),
                     )
                 };
-                parameters.extend([target, target_id]);
-                choices.push(format!("({kind} IS ? AND {id} IS ?)"));
+                let mut choice = SqlExpr::raw(format!("({kind} IS "));
+                choice.push_param(target);
+                choice.push_sql(&format!(" AND {id} IS "));
+                choice.push_param(target_id);
+                choice.push_sql(")");
+                choices.push(choice);
             }
-            Ok(format!(
-                "{}({})",
+            Ok(SqlExpr::wrap(
                 if matches!(
                     entity_relation,
                     EntityRelation::IsNot | EntityRelation::NotIn
                 ) {
-                    "NOT "
+                    "NOT ("
                 } else {
-                    ""
+                    "("
                 },
-                choices.join(" OR ")
+                SqlExpr::join(choices, " OR "),
+                ")",
             ))
         }
     }
@@ -1728,12 +1850,12 @@ fn date_filter(
     is_datetime: bool,
     relation: ParsedRelation<'_>,
     values: &[Value],
-    parameters: &mut Vec<SqlValue>,
-    column: Option<&str>,
-) -> schema::Result<String> {
+    clock: &str,
+    column: Option<SqlExpr>,
+) -> ReadResult<SqlExpr> {
     let column = match column {
-        Some(column) => column.to_owned(),
-        None => schema::quote(scalar_column(entity, name)?),
+        Some(column) => column,
+        None => SqlExpr::raw(schema::quote(scalar_column(entity, name)?)),
     };
     let Some(date_relation) = DateRelation::from_parsed(relation) else {
         return Err(fault(format!(
@@ -1742,73 +1864,11 @@ fn date_filter(
         )));
     };
     if let DateRelation::Relative(relative) = date_relation {
-        return relative_date_filter(&column, relative, values, parameters, "'now'", is_datetime);
+        return relative_date_filter(&column, relative, values, clock, is_datetime);
     }
-    let expression = match date_relation {
-        DateRelation::Is | DateRelation::IsNot => {
-            if values.len() != 1 {
-                return Err(fault(format!(
-                    "Date filter {:?} is not implemented",
-                    relation.as_str()
-                )));
-            }
-            format!(
-                "{}({column} IS ?)",
-                if date_relation == DateRelation::IsNot {
-                    "NOT "
-                } else {
-                    ""
-                }
-            )
-        }
-        DateRelation::GreaterThan | DateRelation::LessThan => {
-            if values.len() != 1 {
-                return Err(fault(format!(
-                    "Date filter {:?} is not implemented",
-                    relation.as_str()
-                )));
-            }
-            format!(
-                "{column} {} ?",
-                if date_relation == DateRelation::GreaterThan {
-                    ">"
-                } else {
-                    "<"
-                }
-            )
-        }
-        DateRelation::Between => {
-            if values.len() != 2 {
-                return Err(fault(format!(
-                    "Date filter {:?} is not implemented",
-                    relation.as_str()
-                )));
-            }
-            format!("{column} BETWEEN ? AND ?")
-        }
-        DateRelation::In | DateRelation::NotIn => {
-            if values.is_empty() {
-                return Ok(if date_relation == DateRelation::In {
-                    "0"
-                } else {
-                    "1"
-                }
-                .into());
-            }
-            let parts = vec![format!("{column} IS ?"); values.len()].join(" OR ");
-            format!(
-                "{}({parts})",
-                if date_relation == DateRelation::NotIn {
-                    "NOT "
-                } else {
-                    ""
-                }
-            )
-        }
-        DateRelation::Relative(_) => unreachable!("handled above"),
-    };
+    let mut sql_values = Vec::with_capacity(values.len());
     for value in values {
-        parameters.push(match value {
+        sql_values.push(match value {
             Value::Null => SqlValue::Null,
             Value::String(value)
                 if (!is_datetime && valid_date(value))
@@ -1830,18 +1890,94 @@ fn date_filter(
             }
         });
     }
-    Ok(expression)
+    match date_relation {
+        DateRelation::Is | DateRelation::IsNot => {
+            let [value] = sql_values.as_slice() else {
+                return Err(fault(format!(
+                    "Date filter {:?} is not implemented",
+                    relation.as_str()
+                )));
+            };
+            let mut expr = SqlExpr::raw(if date_relation == DateRelation::IsNot {
+                "NOT ("
+            } else {
+                "("
+            });
+            expr.push_expr(column);
+            expr.push_sql(" IS ");
+            expr.push_param(value.clone());
+            expr.push_sql(")");
+            Ok(expr)
+        }
+        DateRelation::GreaterThan | DateRelation::LessThan => {
+            let [value] = sql_values.as_slice() else {
+                return Err(fault(format!(
+                    "Date filter {:?} is not implemented",
+                    relation.as_str()
+                )));
+            };
+            let mut expr = column;
+            expr.push_sql(if date_relation == DateRelation::GreaterThan {
+                " > "
+            } else {
+                " < "
+            });
+            expr.push_param(value.clone());
+            Ok(expr)
+        }
+        DateRelation::Between => {
+            let [low, high] = sql_values.as_slice() else {
+                return Err(fault(format!(
+                    "Date filter {:?} is not implemented",
+                    relation.as_str()
+                )));
+            };
+            let mut expr = column;
+            expr.push_sql(" BETWEEN ");
+            expr.push_param(low.clone());
+            expr.push_sql(" AND ");
+            expr.push_param(high.clone());
+            Ok(expr)
+        }
+        DateRelation::In | DateRelation::NotIn => {
+            if sql_values.is_empty() {
+                return Ok(SqlExpr::raw(if date_relation == DateRelation::In {
+                    "0"
+                } else {
+                    "1"
+                }));
+            }
+            let parts = sql_values
+                .into_iter()
+                .map(|value| {
+                    let mut part = column.clone();
+                    part.push_sql(" IS ");
+                    part.push_param(value);
+                    part
+                })
+                .collect();
+            Ok(SqlExpr::wrap(
+                if date_relation == DateRelation::NotIn {
+                    "NOT ("
+                } else {
+                    "("
+                },
+                SqlExpr::join(parts, " OR "),
+                ")",
+            ))
+        }
+        DateRelation::Relative(_) => unreachable!("handled above"),
+    }
 }
 
 /// Match UTC date or datetime ranges, including nulls in negative filters.
 fn relative_date_filter(
-    column: &str,
+    column: &SqlExpr,
     relation: RelativeDateRelation,
     values: &[Value],
-    parameters: &mut Vec<SqlValue>,
     clock: &str,
     is_datetime: bool,
-) -> schema::Result<String> {
+) -> ReadResult<SqlExpr> {
     match relation {
         RelativeDateRelation::InLast
         | RelativeDateRelation::NotInLast
@@ -1864,22 +2000,25 @@ fn relative_date_filter(
                 RelativeDateRelation::NotInLast | RelativeDateRelation::NotInNext
             );
             let modifier = format!("{}{count} {unit}", if past { "-" } else { "+" });
-            parameters.push(SqlValue::Text(modifier));
             let function = if is_datetime { "julianday" } else { "date" };
-            let column = if is_datetime {
-                format!("julianday({column})")
+            let col = if is_datetime {
+                SqlExpr::wrap("julianday(", column.clone(), ")")
             } else {
-                column.to_owned()
+                column.clone()
             };
-            let boundary = format!("{function}({clock}, ?, 'floor')");
-            let today = format!("{function}({clock})");
-            let range = if past {
-                format!("({column} >= {boundary} AND {column} <= {today})")
-            } else {
-                format!("({column} <= {boundary} AND {column} >= {today})")
-            };
+            let mut range = SqlExpr::raw("(");
+            range.push_expr(col.clone());
+            range.push_sql(&format!(" {} {function}(", if past { ">=" } else { "<=" }));
+            range.push_param(SqlValue::Text(clock.to_owned()));
+            range.push_sql(", ");
+            range.push_param(SqlValue::Text(modifier));
+            range.push_sql(", 'floor') AND ");
+            range.push_expr(col);
+            range.push_sql(&format!(" {} {function}(", if past { "<=" } else { ">=" }));
+            range.push_param(SqlValue::Text(clock.to_owned()));
+            range.push_sql("))");
             Ok(if negative {
-                format!("NOT COALESCE({range}, 0)")
+                SqlExpr::wrap("NOT COALESCE(", range, ", 0)")
             } else {
                 range
             })
@@ -1891,15 +2030,20 @@ fn relative_date_filter(
             let offset = offset
                 .as_i64()
                 .ok_or_else(|| fault("Calendar offset must be an integer"))?;
-            let column = if is_datetime {
-                format!("date({column})")
+            let col = if is_datetime {
+                SqlExpr::wrap("date(", column.clone(), ")")
             } else {
-                column.to_owned()
+                column.clone()
             };
             match period {
                 CalendarPeriod::Day => {
-                    parameters.push(SqlValue::Text(format!("{:+} days", offset.signum())));
-                    Ok(format!("{column} = date({clock}, ?)"))
+                    let mut expr = col;
+                    expr.push_sql(" = date(");
+                    expr.push_param(SqlValue::Text(clock.to_owned()));
+                    expr.push_sql(", ");
+                    expr.push_param(SqlValue::Text(format!("{:+} days", offset.signum())));
+                    expr.push_sql(")");
+                    Ok(expr)
                 }
                 CalendarPeriod::Week | CalendarPeriod::Month | CalendarPeriod::Year => {
                     let (start, first, next) = match period {
@@ -1930,10 +2074,20 @@ fn relative_date_filter(
                         ),
                         CalendarPeriod::Day => unreachable!("handled above"),
                     };
-                    parameters.extend([SqlValue::Text(first), SqlValue::Text(next)]);
-                    Ok(format!(
-                        "({column} >= date({clock}, {start}, ?) AND {column} < date({clock}, {start}, ?))"
-                    ))
+                    let mut expr = SqlExpr::raw("(");
+                    expr.push_expr(col.clone());
+                    expr.push_sql(" >= date(");
+                    expr.push_param(SqlValue::Text(clock.to_owned()));
+                    expr.push_sql(&format!(", {start}, "));
+                    expr.push_param(SqlValue::Text(first));
+                    expr.push_sql(") AND ");
+                    expr.push_expr(col);
+                    expr.push_sql(" < date(");
+                    expr.push_param(SqlValue::Text(clock.to_owned()));
+                    expr.push_sql(&format!(", {start}, "));
+                    expr.push_param(SqlValue::Text(next));
+                    expr.push_sql("))");
+                    Ok(expr)
                 }
             }
         }
@@ -1943,7 +2097,7 @@ fn relative_date_filter(
 /// Match text case-insensitively while treating null and empty text alike.
 #[allow(
     clippy::too_many_arguments,
-    reason = "The filter needs entity/type metadata for source-compatible faults and SQL parameters"
+    reason = "The filter needs entity/type metadata for source-compatible faults"
 )]
 fn text_filter(
     entity_name: &str,
@@ -1953,9 +2107,8 @@ fn text_filter(
     list_only: bool,
     relation: ParsedRelation<'_>,
     values: &[Value],
-    parameters: &mut Vec<SqlValue>,
-    column: Option<&str>,
-) -> schema::Result<String> {
+    column: Option<SqlExpr>,
+) -> ReadResult<SqlExpr> {
     let Some(text_relation) = TextRelation::from_parsed(relation, list_only) else {
         let valid = if list_only {
             TextRelation::LIST_VALID
@@ -1972,10 +2125,10 @@ fn text_filter(
         ));
     };
     let column = match column {
-        Some(column) => column.to_owned(),
-        None => schema::quote(scalar_column(entity, name)?),
+        Some(column) => column,
+        None => SqlExpr::raw(schema::quote(scalar_column(entity, name)?)),
     };
-    let column = format!("COALESCE({}, '')", column);
+    let column = SqlExpr::wrap("COALESCE(", column, ", '')");
     let mut operands = Vec::new();
     for value in values {
         operands.push(match value {
@@ -1984,90 +2137,102 @@ fn text_filter(
             _ => return Err(invalid_value(entity_name, name, "String", value)),
         });
     }
-    let expression = match text_relation {
+    match text_relation {
         TextRelation::Is | TextRelation::IsNot => {
-            if values.len() != 1 {
+            let [operand] = operands.as_slice() else {
                 return Err(fault(format!(
                     "Text filter {:?} is not implemented",
                     relation.as_str()
                 )));
-            }
-            parameters.push(SqlValue::Text(operands[0].clone()));
-            format!(
-                "{}({column} = ? COLLATE NOCASE)",
-                if text_relation == TextRelation::IsNot {
-                    "NOT "
-                } else {
-                    ""
-                }
-            )
+            };
+            let mut expr = SqlExpr::raw(if text_relation == TextRelation::IsNot {
+                "NOT ("
+            } else {
+                "("
+            });
+            expr.push_expr(column);
+            expr.push_sql(" = ");
+            expr.push_param(SqlValue::Text(operand.clone()));
+            expr.push_sql(" COLLATE NOCASE)");
+            Ok(expr)
         }
         TextRelation::In | TextRelation::NotIn => {
-            if values.is_empty() {
-                return Ok(if text_relation == TextRelation::In {
+            if operands.is_empty() {
+                return Ok(SqlExpr::raw(if text_relation == TextRelation::In {
                     "0"
                 } else {
                     "1"
-                }
-                .into());
+                }));
             }
-            parameters.extend(operands.into_iter().map(SqlValue::Text));
-            let parts = vec![format!("{column} = ? COLLATE NOCASE"); values.len()].join(" OR ");
-            format!(
-                "{}({parts})",
+            let parts = operands
+                .into_iter()
+                .map(|operand| {
+                    let mut part = column.clone();
+                    part.push_sql(" = ");
+                    part.push_param(SqlValue::Text(operand));
+                    part.push_sql(" COLLATE NOCASE");
+                    part
+                })
+                .collect();
+            Ok(SqlExpr::wrap(
                 if text_relation == TextRelation::NotIn {
-                    "NOT "
+                    "NOT ("
                 } else {
-                    ""
-                }
-            )
+                    "("
+                },
+                SqlExpr::join(parts, " OR "),
+                ")",
+            ))
         }
         TextRelation::Contains | TextRelation::NotContains | TextRelation::StartsWith => {
-            if values.len() != 1 {
+            let [operand] = operands.as_slice() else {
                 return Err(fault(format!(
                     "Text filter {:?} is not implemented",
                     relation.as_str()
                 )));
-            }
-            parameters.push(SqlValue::Text(operands[0].clone()));
+            };
             let comparison = if text_relation == TextRelation::StartsWith {
                 "= 1"
             } else {
                 "> 0"
             };
-            format!(
-                "{}(instr(lower({column}), lower(?)) {comparison})",
-                if text_relation == TextRelation::NotContains {
-                    "NOT "
-                } else {
-                    ""
-                }
-            )
+            let mut expr = SqlExpr::raw(if text_relation == TextRelation::NotContains {
+                "NOT (instr(lower("
+            } else {
+                "(instr(lower("
+            });
+            expr.push_expr(column);
+            expr.push_sql("), lower(");
+            expr.push_param(SqlValue::Text(operand.clone()));
+            expr.push_sql(&format!(")) {comparison})"));
+            Ok(expr)
         }
         TextRelation::EndsWith => {
-            if values.len() != 1 {
+            let [operand] = operands.as_slice() else {
                 return Err(fault(format!(
                     "Text filter {:?} is not implemented",
                     relation.as_str()
                 )));
+            };
+            if operand.is_empty() {
+                return Ok(SqlExpr::raw("1"));
             }
-            if operands[0].is_empty() {
-                return Ok("1".into());
-            }
-            parameters.extend([
-                SqlValue::Text(operands[0].clone()),
-                SqlValue::Text(operands[0].clone()),
-            ]);
-            format!("substr(lower({column}), -length(?)) = lower(?)")
+            let mut expr = SqlExpr::raw("substr(lower(");
+            expr.push_expr(column);
+            expr.push_sql("), -length(");
+            expr.push_param(SqlValue::Text(operand.clone()));
+            expr.push_sql(")) = lower(");
+            expr.push_param(SqlValue::Text(operand.clone()));
+            expr.push_sql(")");
+            Ok(expr)
         }
-    };
-    Ok(expression)
+    }
 }
 
 /// Match numeric filters with inclusive ranges and null-aware negative membership.
 #[allow(
     clippy::too_many_arguments,
-    reason = "The filter needs numeric kind, metadata for faults, and SQL parameters"
+    reason = "The filter needs numeric kind and metadata for faults"
 )]
 fn number_filter(
     entity_name: &str,
@@ -2077,9 +2242,8 @@ fn number_filter(
     kind: NumericKind,
     relation: ParsedRelation<'_>,
     values: &[Value],
-    parameters: &mut Vec<SqlValue>,
-    column: Option<&str>,
-) -> schema::Result<String> {
+    column: Option<SqlExpr>,
+) -> ReadResult<SqlExpr> {
     let Some(numeric_relation) = NumericRelation::from_parsed(relation) else {
         return Err(unsupported_relation(
             entity_name,
@@ -2091,77 +2255,16 @@ fn number_filter(
         ));
     };
     let raw_column = match column {
-        Some(column) => column.to_owned(),
-        None => schema::quote(scalar_column(entity, name)?),
+        Some(column) => column,
+        None => SqlExpr::raw(schema::quote(scalar_column(entity, name)?)),
     };
     let column = match kind {
-        NumericKind::Timecode => format!("CAST({raw_column} AS INTEGER)"),
+        NumericKind::Timecode => SqlExpr::wrap("CAST(", raw_column, " AS INTEGER)"),
         NumericKind::Integer | NumericKind::Real => raw_column,
     };
-    let expression = match numeric_relation {
-        NumericRelation::Is | NumericRelation::IsNot => {
-            if values.len() != 1 {
-                return Err(fault(format!(
-                    "Number filter {:?} is not implemented",
-                    relation.as_str()
-                )));
-            }
-            format!(
-                "{}({column} IS ?)",
-                if numeric_relation == NumericRelation::IsNot {
-                    "NOT "
-                } else {
-                    ""
-                }
-            )
-        }
-        NumericRelation::GreaterThan | NumericRelation::LessThan => {
-            if values.len() != 1 {
-                return Err(fault(format!(
-                    "Number filter {:?} is not implemented",
-                    relation.as_str()
-                )));
-            }
-            format!(
-                "{column} {} ?",
-                if numeric_relation == NumericRelation::GreaterThan {
-                    ">"
-                } else {
-                    "<"
-                }
-            )
-        }
-        NumericRelation::Between => {
-            if values.len() != 2 {
-                return Err(fault(format!(
-                    "Number filter {:?} is not implemented",
-                    relation.as_str()
-                )));
-            }
-            format!("{column} BETWEEN ? AND ?")
-        }
-        NumericRelation::In | NumericRelation::NotIn => {
-            if values.is_empty() {
-                return Ok(if numeric_relation == NumericRelation::In {
-                    "0"
-                } else {
-                    "1"
-                }
-                .into());
-            }
-            let parts = vec![format!("{column} IS ?"); values.len()].join(" OR ");
-            format!(
-                "{}({parts})",
-                if numeric_relation == NumericRelation::NotIn {
-                    "NOT "
-                } else {
-                    ""
-                }
-            )
-        }
-    };
+    let mut sql_values = Vec::with_capacity(values.len());
     for value in values {
-        parameters.push(match (kind, value) {
+        sql_values.push(match (kind, value) {
             (_, Value::Null) => SqlValue::Null,
             (NumericKind::Real, Value::Number(value)) if value.is_f64() => SqlValue::Real(
                 value
@@ -2182,7 +2285,83 @@ fn number_filter(
             }
         });
     }
-    Ok(expression)
+    match numeric_relation {
+        NumericRelation::Is | NumericRelation::IsNot => {
+            let [value] = sql_values.as_slice() else {
+                return Err(fault(format!(
+                    "Number filter {:?} is not implemented",
+                    relation.as_str()
+                )));
+            };
+            let mut expr = SqlExpr::raw(if numeric_relation == NumericRelation::IsNot {
+                "NOT ("
+            } else {
+                "("
+            });
+            expr.push_expr(column);
+            expr.push_sql(" IS ");
+            expr.push_param(value.clone());
+            expr.push_sql(")");
+            Ok(expr)
+        }
+        NumericRelation::GreaterThan | NumericRelation::LessThan => {
+            let [value] = sql_values.as_slice() else {
+                return Err(fault(format!(
+                    "Number filter {:?} is not implemented",
+                    relation.as_str()
+                )));
+            };
+            let mut expr = column;
+            expr.push_sql(if numeric_relation == NumericRelation::GreaterThan {
+                " > "
+            } else {
+                " < "
+            });
+            expr.push_param(value.clone());
+            Ok(expr)
+        }
+        NumericRelation::Between => {
+            let [low, high] = sql_values.as_slice() else {
+                return Err(fault(format!(
+                    "Number filter {:?} is not implemented",
+                    relation.as_str()
+                )));
+            };
+            let mut expr = column;
+            expr.push_sql(" BETWEEN ");
+            expr.push_param(low.clone());
+            expr.push_sql(" AND ");
+            expr.push_param(high.clone());
+            Ok(expr)
+        }
+        NumericRelation::In | NumericRelation::NotIn => {
+            if sql_values.is_empty() {
+                return Ok(SqlExpr::raw(if numeric_relation == NumericRelation::In {
+                    "0"
+                } else {
+                    "1"
+                }));
+            }
+            let parts = sql_values
+                .into_iter()
+                .map(|value| {
+                    let mut part = column.clone();
+                    part.push_sql(" IS ");
+                    part.push_param(value);
+                    part
+                })
+                .collect();
+            Ok(SqlExpr::wrap(
+                if numeric_relation == NumericRelation::NotIn {
+                    "NOT ("
+                } else {
+                    "("
+                },
+                SqlExpr::join(parts, " OR "),
+                ")",
+            ))
+        }
+    }
 }
 
 /// Reject non-integer stored timecodes instead of silently casting them to zero.
@@ -2191,7 +2370,7 @@ fn validate_timecodes(
     entity: &Entity,
     table: &str,
     request: &ReadRequest<'_>,
-) -> schema::Result<()> {
+) -> ReadResult<()> {
     let mut names = BTreeSet::new();
     names.extend(request.return_fields.iter().copied());
     names.extend(request.sorts.iter().map(|sort| sort.field_name));
@@ -2219,12 +2398,45 @@ fn validate_timecodes(
     Ok(())
 }
 
-/// A requested scalar column or the two columns of an entity link.
+/// A requested output field bound to its exact column index(es) in the `SELECT` row.
 enum Projection<'a> {
-    Scalar(&'a str, &'a str),
-    Dotted(&'a str, String, &'a Entity, &'a str),
-    Entity(&'a str, &'a str, &'a str),
-    Multi(&'a str, &'a Field),
+    Scalar {
+        name: &'a str,
+        column_index: usize,
+    },
+    Dotted {
+        name: &'a str,
+        target: &'a Entity,
+        leaf: &'a str,
+        column_index: usize,
+    },
+    Entity {
+        name: &'a str,
+        type_index: usize,
+        id_index: usize,
+    },
+    Multi {
+        name: &'a str,
+        field: &'a Field,
+    },
+}
+
+/// Look up an entity's cached display name, returning `None` if the referenced row is missing.
+fn lookup_display_name(
+    schema: &Schema,
+    database: &Connection,
+    kind: &str,
+    id: i64,
+) -> ReadResult<Option<String>> {
+    let column = schema::quote(display_column(schema, kind)?);
+    let display: Option<Option<String>> = database
+        .query_row(
+            &format!("SELECT {column} FROM {} WHERE id = ?1", schema::quote(kind)),
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(display.flatten())
 }
 
 /// Read connection endpoints and their display names for one multi-entity value.
@@ -2235,18 +2447,17 @@ fn multi_values(
     owner_id: i64,
     name: &str,
     link: &Field,
-) -> schema::Result<Value> {
-    let (join, source_type, source_id, target_type, target_id) =
-        multi_route(schema, owner, name, link)?;
+) -> ReadResult<Value> {
+    let route = multi_route(schema, owner, name, link)?;
     let mut statement = database.prepare(&format!(
         "SELECT {}, {} FROM {} WHERE {} = ?1 AND {} = ?2 ORDER BY {}, {}",
-        schema::quote(target_type),
-        schema::quote(target_id),
-        schema::quote(join),
-        schema::quote(source_type),
-        schema::quote(source_id),
-        schema::quote(target_type),
-        schema::quote(target_id)
+        schema::quote(route.target_type),
+        schema::quote(route.target_id),
+        schema::quote(route.join),
+        schema::quote(route.source_type),
+        schema::quote(route.source_id),
+        schema::quote(route.target_type),
+        schema::quote(route.target_id)
     ))?;
     let links = statement
         .query_map((owner, owner_id), |row| {
@@ -2255,15 +2466,7 @@ fn multi_values(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut values = Vec::new();
     for (kind, id) in links {
-        let column = schema::quote(display_column(schema, &kind)?);
-        let display: Option<String> = database.query_row(
-            &format!(
-                "SELECT {column} FROM {} WHERE id = ?1",
-                schema::quote(&kind)
-            ),
-            [id],
-            |row| row.get(0),
-        )?;
+        let display = lookup_display_name(schema, database, &kind, id)?;
         values.push(json!({"type": kind, "id": id, "name": display}));
     }
     Ok(Value::Array(values))
@@ -2274,7 +2477,7 @@ fn decode_scalar_value(
     field_name: &str,
     data_type: Option<&FieldType>,
     value: SqlValue,
-) -> schema::Result<Value> {
+) -> ReadResult<Value> {
     if matches!(value, SqlValue::Null) {
         return Ok(Value::Null);
     }
@@ -2297,7 +2500,11 @@ fn decode_scalar_value(
         }
         (Some(FieldType::Checkbox(_)), SqlValue::Integer(0)) => Ok(json!(false)),
         (Some(FieldType::Checkbox(_)), SqlValue::Integer(1)) => Ok(json!(true)),
-        (Some(FieldType::Timecode(_)), SqlValue::Text(value)) => Ok(json!(value.parse::<i64>()?)),
+        (Some(FieldType::Timecode(_)), SqlValue::Text(value)) => {
+            Ok(json!(value.parse::<i64>().map_err(|_| fault(format!(
+                "Invalid stored value for {field_name:?}"
+            )))?))
+        }
         (
             Some(
                 FieldType::Text(_)
@@ -2313,7 +2520,7 @@ fn decode_scalar_value(
 }
 
 /// Read a page of records, returning paging information expected by shotgun_api3.
-pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> schema::Result<Value> {
+pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> ReadResult<Value> {
     let request = ReadRequest::parse(params)?;
     let name = request.entity_type;
     let entity = schema
@@ -2321,59 +2528,90 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
         .get(name)
         .filter(|entity| entity.official_schema.is_some())
         .ok_or_else(|| fault(format!("Unknown entity type {name:?}")))?;
-    let fields = request
-        .return_fields
-        .iter()
-        .map(|&field_name| {
-            if field_name.contains('.') {
-                let (target, leaf, expression) = dotted_scalar(schema, entity, field_name, "t")?;
-                if leaf != "id" && matches!(field(target, leaf)?.data_type, FieldType::Timecode(_))
-                {
-                    return Err(fault("Dotted timecode values are not implemented"));
+
+    let mut select_columns = vec![SqlExpr::raw("t.id")];
+    let mut fields = Vec::with_capacity(request.return_fields.len());
+    for &field_name in &request.return_fields {
+        if field_name.contains('.') {
+            let (target, leaf, expression) = dotted_scalar(schema, entity, field_name, "t")?;
+            if leaf != "id" && matches!(field(target, leaf)?.data_type, FieldType::Timecode(_)) {
+                return Err(fault("Dotted timecode values are not implemented"));
+            }
+            let column_index = select_columns.len();
+            select_columns.push(expression);
+            fields.push(Projection::Dotted {
+                name: field_name,
+                target,
+                leaf,
+                column_index,
+            });
+        } else if field_name == "id" {
+            let column_index = select_columns.len();
+            select_columns.push(SqlExpr::raw(format!("t.{}", schema::quote("id"))));
+            fields.push(Projection::Scalar {
+                name: field_name,
+                column_index,
+            });
+        } else {
+            let target_field = field(entity, field_name)?;
+            match &target_field.data_type {
+                FieldType::Entity(_) => {
+                    let (kind, id) = entity_columns(target_field)?;
+                    let type_index = select_columns.len();
+                    select_columns.push(SqlExpr::raw(format!("t.{}", schema::quote(kind))));
+                    let id_index = select_columns.len();
+                    select_columns.push(SqlExpr::raw(format!("t.{}", schema::quote(id))));
+                    fields.push(Projection::Entity {
+                        name: field_name,
+                        type_index,
+                        id_index,
+                    });
                 }
-                Ok(Projection::Dotted(field_name, expression, target, leaf))
-            } else if field_name == "id" {
-                Ok(Projection::Scalar(field_name, "id"))
-            } else {
-                let target_field = field(entity, field_name)?;
-                match &target_field.data_type {
-                    FieldType::Entity(_) => {
-                        let (kind, id) = entity_columns(target_field)?;
-                        Ok(Projection::Entity(field_name, kind, id))
-                    }
-                    FieldType::MultiEntity(_) => {
-                        multi_route(schema, name, field_name, target_field)?;
-                        Ok(Projection::Multi(field_name, target_field))
-                    }
-                    _ => Ok(Projection::Scalar(
-                        field_name,
-                        scalar_column(entity, field_name)?,
-                    )),
+                FieldType::MultiEntity(_) => {
+                    multi_route(schema, name, field_name, target_field)?;
+                    fields.push(Projection::Multi {
+                        name: field_name,
+                        field: target_field,
+                    });
+                }
+                _ => {
+                    let column = scalar_column(entity, field_name)?;
+                    let column_index = select_columns.len();
+                    select_columns.push(SqlExpr::raw(format!("t.{}", schema::quote(column))));
+                    fields.push(Projection::Scalar {
+                        name: field_name,
+                        column_index,
+                    });
                 }
             }
-        })
-        .collect::<schema::Result<Vec<_>>>()?;
-    let mut parameters = Vec::new();
-    let expression = filter(schema, name, entity, &request.filters, &mut parameters)?;
-    let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        }
+    }
+
+    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let transaction = database.transaction()?;
+    let clock: String = transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+    let expression = filter(schema, name, entity, &request.filters, &clock)?;
     let table = schema::quote(name);
-    validate_timecodes(&database, entity, &table, &request)?;
-    let has_retired_table: bool = database.query_row(
+    validate_timecodes(&transaction, entity, &table, &request)?;
+    let has_retired_table: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
         [],
         |row| row.get(0),
     )?;
     let retired = request.return_only == ReturnOnly::Retired;
     let retirement = if has_retired_table {
-        parameters.push(SqlValue::Text(name.to_owned()));
-        format!(
-            "{}EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ? AND r.entity_id = t.id)",
-            if retired { "" } else { "NOT " }
-        )
+        let mut expr = SqlExpr::raw(if retired {
+            "EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = "
+        } else {
+            "NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = "
+        });
+        expr.push_param(SqlValue::Text(name.to_owned()));
+        expr.push_sql(" AND r.entity_id = t.id)");
+        expr
     } else if retired {
-        "0".into()
+        SqlExpr::raw("0")
     } else {
-        "1".into()
+        SqlExpr::raw("1")
     };
     let archived = if !request.include_archived_projects {
         let project = schema
@@ -2382,31 +2620,41 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
             .ok_or_else(|| fault("Project schema is missing"))?;
         let archived_column = schema::quote(scalar_column(project, "archived")?);
         if name == "Project" {
-            format!("t.{archived_column} IS NOT 1")
+            SqlExpr::raw(format!("t.{archived_column} IS NOT 1"))
         } else if let Some(link) = entity.fields.get("project") {
             if !matches!(link.data_type, FieldType::Entity(_)) {
                 return Err(fault("Project field is not an entity reference"));
             }
             let (kind, id) = entity_columns(link)?;
-            format!(
+            SqlExpr::raw(format!(
                 "(t.{} IS NULL OR (t.{} IS 'Project' AND EXISTS (SELECT 1 FROM {} p WHERE p.id = t.{} AND p.{archived_column} IS NOT 1)))",
                 schema::quote(kind),
                 schema::quote(kind),
                 schema::quote("Project"),
                 schema::quote(id)
-            )
+            ))
         } else {
-            "1".into()
+            SqlExpr::raw("1")
         }
     } else {
-        "1".into()
+        SqlExpr::raw("1")
     };
-    let predicate = format!("({expression}) AND ({retirement}) AND ({archived})");
-    let count: i64 = database.query_row(
-        &format!("SELECT count(*) FROM {table} t WHERE {predicate}"),
-        params_from_iter(&parameters),
+    let mut predicate = SqlExpr::raw("(");
+    predicate.push_expr(expression);
+    predicate.push_sql(") AND (");
+    predicate.push_expr(retirement);
+    predicate.push_sql(") AND (");
+    predicate.push_expr(archived);
+    predicate.push_sql(")");
+
+    let mut count_query = SqlExpr::raw(format!("SELECT count(*) FROM {table} t WHERE "));
+    count_query.push_expr(predicate.clone());
+    let count: i64 = transaction.query_row(
+        &count_query.sql,
+        params_from_iter(&count_query.params),
         |row| row.get(0),
     )?;
+
     let mut order = Vec::new();
     for sort in &request.sorts {
         let column = schema::quote(scalar_column(entity, sort.field_name)?);
@@ -2427,85 +2675,96 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
     let size = request.paging.entities_per_page;
     let page = request.paging.current_page;
     let offset = request.paging.offset;
-    let columns = fields
-        .iter()
-        .flat_map(|projection| match projection {
-            Projection::Scalar(_, column) => vec![format!("t.{}", schema::quote(column))],
-            Projection::Dotted(_, expression, _, _) => vec![expression.clone()],
-            Projection::Entity(_, kind, id) => vec![
-                format!("t.{}", schema::quote(kind)),
-                format!("t.{}", schema::quote(id)),
-            ],
-            Projection::Multi(_, _) => Vec::new(),
-        })
-        .collect::<Vec<_>>();
-    let select = if columns.is_empty() {
-        "t.id".into()
-    } else {
-        format!("t.id, {}", columns.join(", "))
-    };
-    let sql = format!(
-        "SELECT {select} FROM {table} t WHERE {predicate} ORDER BY {} LIMIT ? OFFSET ?",
-        order.join(", ")
-    );
-    parameters.extend([SqlValue::Integer(size), SqlValue::Integer(offset)]);
-    let mut statement = database.prepare(&sql)?;
-    let mut rows = statement.query(params_from_iter(&parameters))?;
+
+    let mut select_query = SqlExpr::raw("SELECT ");
+    select_query.push_expr(SqlExpr::join(select_columns, ", "));
+    select_query.push_sql(&format!(" FROM {table} t WHERE "));
+    select_query.push_expr(predicate);
+    select_query.push_sql(&format!(" ORDER BY {} LIMIT ", order.join(", ")));
+    select_query.push_param(SqlValue::Integer(size));
+    select_query.push_sql(" OFFSET ");
+    select_query.push_param(SqlValue::Integer(offset));
+
     let mut entities = Vec::new();
-    while let Some(row) = rows.next()? {
-        let record_id: i64 = row.get(0)?;
-        let mut record = Map::from_iter([
-            ("type".into(), Value::String(name.to_owned())),
-            ("id".into(), json!(record_id)),
-        ]);
-        let mut index = 1;
-        for projection in &fields {
-            let (field_name, value_entity, value_name) = match projection {
-                Projection::Scalar(name, _) => (*name, entity, *name),
-                Projection::Dotted(name, _, target, leaf) => (*name, *target, *leaf),
-                Projection::Entity(name, _, _) => {
-                    let kind: Option<String> = row.get(index)?;
-                    let id: Option<i64> = row.get(index + 1)?;
-                    index += 2;
-                    let value = match (kind, id) {
-                        (None, None) => Value::Null,
-                        (Some(kind), Some(id)) => {
-                            let column = schema::quote(display_column(schema, &kind)?);
-                            let display: Option<String> = database.query_row(
-                                &format!(
-                                    "SELECT {column} FROM {} WHERE id = ?1",
-                                    schema::quote(&kind)
-                                ),
-                                [id],
-                                |row| row.get(0),
-                            )?;
-                            json!({"type": kind, "id": id, "name": display})
-                        }
-                        _ => return Err(fault(format!("Invalid stored reference for {name:?}"))),
-                    };
-                    record.insert((*name).into(), value);
-                    continue;
+    {
+        let mut statement = transaction.prepare(&select_query.sql)?;
+        let mut rows = statement.query(params_from_iter(&select_query.params))?;
+        while let Some(row) = rows.next()? {
+            let record_id: i64 = row.get(0)?;
+            let mut record = Map::from_iter([
+                ("type".into(), Value::String(name.to_owned())),
+                ("id".into(), json!(record_id)),
+            ]);
+            for projection in &fields {
+                match projection {
+                    Projection::Scalar {
+                        name: field_name,
+                        column_index,
+                    } => {
+                        let value: SqlValue = row.get(*column_index)?;
+                        let data_type = if *field_name == "id" {
+                            None
+                        } else {
+                            Some(&field(entity, field_name)?.data_type)
+                        };
+                        record.insert(
+                            (*field_name).into(),
+                            decode_scalar_value(field_name, data_type, value)?,
+                        );
+                    }
+                    Projection::Dotted {
+                        name: field_name,
+                        target,
+                        leaf,
+                        column_index,
+                    } => {
+                        let value: SqlValue = row.get(*column_index)?;
+                        let data_type = if *leaf == "id" {
+                            None
+                        } else {
+                            Some(&field(target, leaf)?.data_type)
+                        };
+                        record.insert(
+                            (*field_name).into(),
+                            decode_scalar_value(field_name, data_type, value)?,
+                        );
+                    }
+                    Projection::Entity {
+                        name: field_name,
+                        type_index,
+                        id_index,
+                    } => {
+                        let kind: Option<String> = row.get(*type_index)?;
+                        let id: Option<i64> = row.get(*id_index)?;
+                        let value = match (kind, id) {
+                            (None, None) => Value::Null,
+                            (Some(kind), Some(id)) => {
+                                let display = lookup_display_name(schema, &transaction, &kind, id)?;
+                                json!({"type": kind, "id": id, "name": display})
+                            }
+                            _ => {
+                                return Err(fault(format!(
+                                    "Invalid stored reference for {field_name:?}"
+                                )));
+                            }
+                        };
+                        record.insert((*field_name).into(), value);
+                    }
+                    Projection::Multi {
+                        name: field_name,
+                        field: link,
+                    } => {
+                        record.insert(
+                            (*field_name).into(),
+                            multi_values(schema, &transaction, name, record_id, field_name, link)?,
+                        );
+                    }
                 }
-                Projection::Multi(field_name, link) => {
-                    record.insert(
-                        (*field_name).into(),
-                        multi_values(schema, &database, name, record_id, field_name, link)?,
-                    );
-                    continue;
-                }
-            };
-            let value: SqlValue = row.get(index)?;
-            index += 1;
-            let data_type = if value_name == "id" {
-                None
-            } else {
-                Some(&field(value_entity, value_name)?.data_type)
-            };
-            let value = decode_scalar_value(field_name, data_type, value)?;
-            record.insert(field_name.into(), value);
+            }
+            entities.push(Value::Object(record));
         }
-        entities.push(Value::Object(record));
     }
+    transaction.commit()?;
     Ok(json!({
         "entities": entities,
         "paging_info": {
@@ -2538,16 +2797,16 @@ mod tests {
                    ('2024-03-31'), ('2024-04-01'), (NULL);",
             )
             .unwrap();
-        let mut parameters = Vec::new();
         let expression =
-            relative_date_filter("value", relation, values, &mut parameters, clock, false).unwrap();
+            relative_date_filter(&SqlExpr::raw("value"), relation, values, clock, false).unwrap();
         let mut statement = database
             .prepare(&format!(
-                "SELECT value FROM dates WHERE {expression} ORDER BY value"
+                "SELECT value FROM dates WHERE {} ORDER BY value",
+                expression.sql
             ))
             .unwrap();
         statement
-            .query_map(params_from_iter(&parameters), |row| row.get(0))
+            .query_map(params_from_iter(&expression.params), |row| row.get(0))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
@@ -2556,7 +2815,7 @@ mod tests {
     /// Relative windows include their endpoints and negative filters include nulls.
     #[test]
     fn relative_date_windows() {
-        let clock = "'2024-03-31 12:00:00'";
+        let clock = "2024-03-31 12:00:00";
         let values = [json!(1), json!("MONTH")];
         assert_eq!(
             matching_dates(RelativeDateRelation::InLast, &values, clock),
@@ -2583,7 +2842,7 @@ mod tests {
     /// Calendar offsets choose the previous, current, or next period by sign.
     #[test]
     fn calendar_date_offsets() {
-        let clock = "'2024-03-31 12:00:00'";
+        let clock = "2024-03-31 12:00:00";
         assert_eq!(
             matching_dates(
                 RelativeDateRelation::Calendar(CalendarPeriod::Day),
@@ -2632,7 +2891,7 @@ mod tests {
                    (NULL, NULL);",
             )
             .unwrap();
-        for clock in ["'2024-12-29 00:00:00'", "'2025-01-04 23:59:59'"] {
+        for clock in ["2024-12-29 00:00:00", "2025-01-04 23:59:59"] {
             for (offset, expected) in [
                 (
                     -2,
@@ -2647,23 +2906,24 @@ mod tests {
                 ),
             ] {
                 for (column, is_datetime) in [("date_value", false), ("datetime_value", true)] {
-                    let mut parameters = Vec::new();
                     let expression = relative_date_filter(
-                        column,
+                        &SqlExpr::raw(column),
                         RelativeDateRelation::Calendar(CalendarPeriod::Week),
                         &[json!(offset)],
-                        &mut parameters,
                         clock,
                         is_datetime,
                     )
                     .unwrap();
                     let mut statement = database
                         .prepare(&format!(
-                            "SELECT date_value FROM weeks WHERE {expression} ORDER BY date_value"
+                            "SELECT date_value FROM weeks WHERE {} ORDER BY date_value",
+                            expression.sql
                         ))
                         .unwrap();
                     let actual = statement
-                        .query_map(params_from_iter(&parameters), |row| row.get::<_, String>(0))
+                        .query_map(params_from_iter(&expression.params), |row| {
+                            row.get::<_, String>(0)
+                        })
                         .unwrap()
                         .collect::<Result<Vec<_>, _>>()
                         .unwrap();
@@ -2685,42 +2945,41 @@ mod tests {
                ('2024-03-31T12:00:01Z'), ('2024-04-01T00:00:00Z'), (NULL);",
             )
             .unwrap();
-        let mut parameters = Vec::new();
         let expression = relative_date_filter(
-            "value",
+            &SqlExpr::raw("value"),
             RelativeDateRelation::InLast,
             &[json!(1), json!("DAY")],
-            &mut parameters,
-            "'2024-03-31 12:00:00'",
+            "2024-03-31 12:00:00",
             true,
         )
         .unwrap();
         let mut statement = database
             .prepare(&format!(
-                "SELECT value FROM moments WHERE {expression} ORDER BY value"
+                "SELECT value FROM moments WHERE {} ORDER BY value",
+                expression.sql
             ))
             .unwrap();
         let results = statement
-            .query_map(params_from_iter(&parameters), |row| row.get::<_, String>(0))
+            .query_map(params_from_iter(&expression.params), |row| {
+                row.get::<_, String>(0)
+            })
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(results, ["2024-03-30T12:00:00Z", "2024-03-31T11:59:59Z"]);
 
-        let mut parameters = Vec::new();
         let expression = relative_date_filter(
-            "value",
+            &SqlExpr::raw("value"),
             RelativeDateRelation::Calendar(CalendarPeriod::Day),
             &[json!(0)],
-            &mut parameters,
-            "'2024-03-31 12:00:00'",
+            "2024-03-31 12:00:00",
             true,
         )
         .unwrap();
         let count: i64 = database
             .query_row(
-                &format!("SELECT count(*) FROM moments WHERE {expression}"),
-                params_from_iter(&parameters),
+                &format!("SELECT count(*) FROM moments WHERE {}", expression.sql),
+                params_from_iter(&expression.params),
                 |row| row.get(0),
             )
             .unwrap();
@@ -2991,5 +3250,37 @@ mod tests {
         });
         let result = read(&schema, &path, Some(&params)).unwrap();
         assert_eq!(result["entities"].as_array().unwrap().len(), 1);
+    }
+
+    /// Return null display names instead of failing when entity references point to missing rows.
+    #[test]
+    fn dangling_entity_and_multi_references_do_not_fail_read() {
+        let (_dir, path, schema) = sample_read_db();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "INSERT INTO Child (id, count, parent__type, parent__id) VALUES (3, 7, 'Parent', 999);
+             INSERT INTO Link (id, src__type, src__id, dst__type, dst__id) VALUES (2, 'Child', 3, 'Parent', 999);",
+        )
+        .unwrap();
+        let params = json!({
+            "type": "Child",
+            "return_fields": ["parent", "parents"],
+            "filters": {
+                "logical_operator": "and",
+                "conditions": [{"path": "id", "relation": "is", "values": [3]}]
+            },
+            "return_only": "active",
+            "paging": {"entities_per_page": 10, "current_page": 1}
+        });
+        let result = read(&schema, &path, Some(&params)).unwrap();
+        let row = &result["entities"][0];
+        assert_eq!(
+            row["parent"],
+            json!({"type": "Parent", "id": 999, "name": null})
+        );
+        assert_eq!(
+            row["parents"],
+            json!([{"type": "Parent", "id": 999, "name": null}])
+        );
     }
 }
