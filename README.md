@@ -205,13 +205,14 @@ file contains:
   including polymorphic and self-referencing links. Reverse lookups of a
   single-entity field do not need a Connection table.
 - When requested, active and retired records for entity types visible in the official API,
-  including records in archived projects. `_fake_sg_retired_entities` records
-  the identities of retired records. JavaScript-only entity types cannot be
+  including records in archived projects. The `_fake_sg_retired_entities` catalog
+  records retired identities, including in initially empty schema-only clones.
+  JavaScript-only entity types cannot be
   read through the official API.
 - When copying data, Connection records read directly when available, merged with links from
   multi-entity fields using their endpoint roles. Direct IDs and custom fields
-  are retained; synthesized connections use negative IDs. A unique index
-  prevents duplicate endpoint pairs for each resolved relationship.
+  are retained; synthesized connections use negative IDs. In all clone modes,
+  a unique index prevents duplicate endpoint pairs for each resolved relationship.
 
 The in-memory Rust schema uses a `FieldType` variant for each known field type.
 Type-specific accessors expose metadata such as list choices, allowed link
@@ -244,8 +245,8 @@ abort the clone instead of discarding links. Other API faults also abort the
 clone. Duplicate directly queried connection pairs cause an error instead of
 silently discarding a record. The copy is not a transactional snapshot: changes
 on the source while it is being read may affect its consistency. This inferred
-structure is not an exact copy of Shotgun's internal database, and no
-relationship maintenance or querying behavior is implemented yet.
+structure is not an exact copy of Shotgun's internal database. Relationship
+maintenance and querying are implemented only for the supported cases above.
 
 The database contains site records and can include sensitive information,
 including account fields and configuration values. Store it securely and never

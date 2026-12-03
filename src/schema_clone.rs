@@ -91,7 +91,9 @@ pub fn clone_schema_with_data(
     let source = Source::new(server, credentials)?;
     let (schema, mut warnings) = source.fetch_schema()?;
     match selection {
-        DataSelection::SchemaOnly => schema.write(output)?,
+        DataSelection::SchemaOnly => schema.write_with(output, |database| {
+            records::initialize_empty(&schema, database)
+        })?,
         DataSelection::All => schema.write_with(output, |database| {
             records::copy(&source, &schema, database, &mut warnings, None)
         })?,

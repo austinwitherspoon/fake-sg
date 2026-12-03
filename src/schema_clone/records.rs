@@ -97,6 +97,40 @@ fn routes(schema: &Schema) -> schema::Result<BTreeMap<(String, String), Route>> 
     Ok(routes)
 }
 
+/// Group connection routes by their physical endpoint fields.
+fn layouts(
+    routes: &BTreeMap<(String, String), Route>,
+) -> BTreeMap<String, BTreeSet<(String, String)>> {
+    let mut layouts: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+    for route in routes.values() {
+        let pair = if route.source < route.target {
+            (route.source.clone(), route.target.clone())
+        } else {
+            (route.target.clone(), route.source.clone())
+        };
+        layouts.entry(route.join.clone()).or_default().insert(pair);
+    }
+    layouts
+}
+
+/// Initialize retirement tracking and connection constraints for an empty clone.
+pub(super) fn initialize_empty(schema: &Schema, database: &Transaction<'_>) -> schema::Result<()> {
+    let routes = routes(schema)?;
+    create_retirement_catalog(database)?;
+    create_connection_indexes(schema, database, &routes, &layouts(&routes))
+}
+
+/// Create the retirement catalog used by cloned and newly created records.
+fn create_retirement_catalog(database: &Transaction<'_>) -> schema::Result<()> {
+    database.execute_batch(
+        "CREATE TABLE _fake_sg_retired_entities (
+            entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
+            PRIMARY KEY (entity_type, entity_id)
+        );",
+    )?;
+    Ok(())
+}
+
 /// Put endpoint names in a stable order without losing their direction or roles.
 fn edge(source: &str, mut a: Link, target: &str, mut b: Link, symmetric: bool) -> Edge {
     let (source, target) = if source < target {
@@ -316,15 +350,7 @@ pub(super) fn copy(
     selected: Option<&BTreeSet<String>>,
 ) -> schema::Result<()> {
     let routes = routes(schema)?;
-    let mut layouts: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
-    for route in routes.values() {
-        let pair = if route.source < route.target {
-            (route.source.clone(), route.target.clone())
-        } else {
-            (route.target.clone(), route.source.clone())
-        };
-        layouts.entry(route.join.clone()).or_default().insert(pair);
-    }
+    let layouts = layouts(&routes);
     let single_reverses = connections::single_reverse_fields(schema);
     let mut edges = Edges {
         routes: &routes,
@@ -339,12 +365,7 @@ pub(super) fn copy(
         .transpose()?;
     let mut copied: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
     let mut pending = Vec::new();
-    database.execute_batch(
-        "CREATE TABLE _fake_sg_retired_entities (
-            entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
-            PRIMARY KEY (entity_type, entity_id)
-        );",
-    )?;
+    create_retirement_catalog(database)?;
     for (name, entity) in &schema.entities {
         if entity.official_schema.is_none()
             || included
@@ -475,6 +496,32 @@ pub(super) fn copy(
     if selected.is_some() {
         prune_references(database, schema, &copied)?;
     }
+    create_connection_indexes(schema, database, &routes, &layouts)?;
+    let unresolved: Vec<_> = edges
+        .unresolved
+        .into_iter()
+        .filter(|(_, links)| {
+            selected.is_none() || links.iter().any(|link| is_copied(&copied, link))
+        })
+        .map(|((entity, field), _)| format!("{entity}.{field}"))
+        .collect();
+    if !unresolved.is_empty() {
+        let fields = unresolved.join(", ");
+        return Err(io::Error::other(format!(
+            "relationship data has no unambiguous connection routing: {fields}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+/// Enforce one connection per endpoint pair, including symmetric relationships.
+fn create_connection_indexes(
+    schema: &Schema,
+    database: &Transaction<'_>,
+    routes: &BTreeMap<(String, String), Route>,
+    layouts: &BTreeMap<String, BTreeSet<(String, String)>>,
+) -> schema::Result<()> {
     let mut index_names: BTreeSet<String> = schema
         .entities
         .keys()
@@ -523,21 +570,6 @@ pub(super) fn copy(
             schema::quote(join),
             expressions
         ))?;
-    }
-    let unresolved: Vec<_> = edges
-        .unresolved
-        .into_iter()
-        .filter(|(_, links)| {
-            selected.is_none() || links.iter().any(|link| is_copied(&copied, link))
-        })
-        .map(|((entity, field), _)| format!("{entity}.{field}"))
-        .collect();
-    if !unresolved.is_empty() {
-        let fields = unresolved.join(", ");
-        return Err(io::Error::other(format!(
-            "relationship data has no unambiguous connection routing: {fields}"
-        ))
-        .into());
     }
     Ok(())
 }
@@ -899,6 +931,81 @@ mod tests {
         );
         let parsed = routes(&schema).unwrap();
         assert!(parsed[&("Asset".into(), "related".into())].symmetric);
+    }
+
+    /// Schema-only clones enforce connection uniqueness and provide retirement tracking.
+    #[test]
+    fn empty_clone_initializes_connection_constraints() {
+        let endpoint = |name: &str| Field {
+            display_column_id: None,
+            data_type: FieldType::new("entity", Metadata::default()).unwrap(),
+            display_name: None,
+            description: None,
+            storage: FieldStorage::EntityRef {
+                type_column: format!("{name}_type"),
+                id_column: format!("{name}_id"),
+            },
+        };
+        let mut schema = Schema::default();
+        schema.entities.insert(
+            "AssetLink".into(),
+            Entity {
+                fields: BTreeMap::from([
+                    ("src".into(), endpoint("src")),
+                    ("dst".into(), endpoint("dst")),
+                ]),
+                ..Entity::default()
+            },
+        );
+        schema.entities.insert(
+            "Asset".into(),
+            Entity {
+                fields: BTreeMap::from([(
+                    "related".into(),
+                    Field {
+                        display_column_id: None,
+                        data_type: FieldType::new(
+                            "multi_entity",
+                            Metadata::new(
+                                Some(json!({})),
+                                Some(json!({"inverse_association": ["Asset.related"]})),
+                                Some(json!({
+                                    "through_join_entity_type": "AssetLink",
+                                    "fake_sg_source_field": "src",
+                                    "fake_sg_target_field": "dst"
+                                })),
+                            ),
+                        )
+                        .unwrap(),
+                        display_name: None,
+                        description: None,
+                        storage: FieldStorage::None,
+                    },
+                )]),
+                ..Entity::default()
+            },
+        );
+        let mut database = rusqlite::Connection::open_in_memory().unwrap();
+        let transaction = database.transaction().unwrap();
+        transaction.execute_batch("CREATE TABLE AssetLink (src_type TEXT, src_id INTEGER, dst_type TEXT, dst_id INTEGER)").unwrap();
+        initialize_empty(&schema, &transaction).unwrap();
+        transaction
+            .execute(
+                "INSERT INTO _fake_sg_retired_entities VALUES ('Asset', 1)",
+                [],
+            )
+            .unwrap();
+        transaction
+            .execute("INSERT INTO AssetLink VALUES ('Asset', 1, 'Asset', 2)", [])
+            .unwrap();
+        assert!(
+            transaction
+                .execute("INSERT INTO AssetLink VALUES ('Asset', 2, 'Asset', 1)", [])
+                .is_err()
+        );
+        transaction
+            .execute("INSERT INTO AssetLink VALUES ('Asset', 1, 'Asset', 3)", [])
+            .unwrap();
     }
 
     /// Reject non-finite floating-point values that SQLite cannot round-trip cleanly.
