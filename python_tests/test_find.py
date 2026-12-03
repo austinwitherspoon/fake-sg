@@ -56,7 +56,11 @@ def client(snapshot, tmp_path_factory):
                 sg_fake_sg_date_time TEXT,
                 project__type TEXT, project__id INTEGER
             );
-            CREATE TABLE Shot (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT);
+            CREATE TABLE Shot (
+                id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT,
+                project__type TEXT, project__id INTEGER
+            );
+            CREATE TABLE Project (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT);
             CREATE TABLE Task (
                 id INTEGER PRIMARY KEY, content TEXT, entity__type TEXT, entity__id INTEGER,
                 project__type TEXT, project__id INTEGER
@@ -83,6 +87,7 @@ def client(snapshot, tmp_path_factory):
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Asset', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Shot', '{}'), ('Task', '{}');
+            INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Project', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Note', '{}'), ('NoteLink', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema)
@@ -112,6 +117,9 @@ def client(snapshot, tmp_path_factory):
                 VALUES ('Shot', 'id', 'number', 'id', NULL, NULL),
                        ('Shot', 'code', 'text', 'code', NULL, NULL),
                        ('Shot', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
+                       ('Shot', 'project', 'entity', NULL, 'project__type', 'project__id'),
+                       ('Project', 'code', 'text', 'code', NULL, NULL),
+                       ('Project', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
                        ('Task', 'id', 'number', 'id', NULL, NULL),
                        ('Task', 'content', 'text', 'content', NULL, NULL),
                        ('Task', 'entity', 'entity', NULL, 'entity__type', 'entity__id'),
@@ -198,8 +206,14 @@ def client(snapshot, tmp_path_factory):
             data = operation["data"]
             if operation.get("entity_type") == "Shot" and operation.get("key") == "shot":
                 database.execute(
-                    "INSERT INTO Shot VALUES (?, ?, ?)",
-                    (operation["id"], data["code"], data["code"]),
+                    "INSERT INTO Shot VALUES (?, ?, ?, ?, ?)",
+                    (operation["id"], data["code"], data["code"],
+                     data["project"]["type"], data["project"]["id"]),
+                )
+            elif operation.get("entity_type") == "Project":
+                database.execute(
+                    "INSERT INTO Project VALUES (?, ?, ?)",
+                    (operation["id"], data["code"], data["name"]),
                 )
             elif operation.get("entity_type") == "Task" and operation.get("key") in {"task_0", "task_1", "task_2"}:
                 target = data["entity"]
@@ -445,6 +459,15 @@ def test_tag_reference_queries(client, snapshot):
         snapshot["seed"]["entities"]["asset_alpha"]["id"],
         snapshot["seed"]["entities"]["asset_gamma"]["id"],
     ]
+
+
+def test_deep_single_entity_reference_queries(client, snapshot):
+    """Match captured multi-hop single-entity paths, including missing links."""
+    for query in snapshot["queries"]:
+        if query["query_id"].startswith("deep/"):
+            assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
+    with pytest.raises(Fault, match="not allowed"):
+        client.find("Task", [["entity.Project.code", "is", "test"]])
 
 
 def test_read_options_and_faults(client, snapshot):

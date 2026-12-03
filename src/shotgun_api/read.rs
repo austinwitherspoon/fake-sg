@@ -87,6 +87,18 @@ fn filter(
         .get("values")
         .and_then(Value::as_array)
         .ok_or_else(|| fault("Filter values must be a list"))?;
+    if name.contains('.') {
+        let (target, leaf, column) = dotted_scalar(schema, entity, name)?;
+        return scalar_filter(
+            entity_name,
+            target,
+            leaf,
+            relation,
+            values,
+            parameters,
+            Some(&column),
+        );
+    }
     if name == "id"
         || matches!(
             field(entity, name)?.data_type,
@@ -98,7 +110,15 @@ fn filter(
                 | FieldType::Timecode(_)
         )
     {
-        return number_filter(entity_name, entity, name, relation, values, parameters);
+        return number_filter(
+            entity_name,
+            entity,
+            name,
+            relation,
+            values,
+            parameters,
+            None,
+        );
     }
     if matches!(
         field(entity, name)?.data_type,
@@ -113,7 +133,7 @@ fn filter(
                 "List filter {relation:?} is not implemented"
             )));
         }
-        return text_filter(entity, name, relation, values, parameters);
+        return text_filter(entity, name, relation, values, parameters, None);
     }
     if matches!(field(entity, name)?.data_type, FieldType::Image(_)) {
         if values.as_slice() != [Value::Null] || !matches!(relation, "is" | "is_not") {
@@ -133,7 +153,7 @@ fn filter(
         field(entity, name)?.data_type,
         FieldType::Date(_) | FieldType::DateTime(_)
     ) {
-        return date_filter(entity, name, relation, values, parameters);
+        return date_filter(entity, name, relation, values, parameters, None);
     }
     if matches!(field(entity, name)?.data_type, FieldType::Entity(_)) {
         return entity_filter(schema, field(entity, name)?, relation, values, parameters);
@@ -168,6 +188,134 @@ fn filter(
     };
     parameters.push(value);
     Ok(format!("{negate}({} IS ?)", schema::quote(column)))
+}
+
+/// Resolve one or more single-entity hops into a correlated scalar expression.
+fn dotted_scalar<'a>(
+    schema: &'a Schema,
+    entity: &'a Entity,
+    path: &'a str,
+) -> schema::Result<(&'a Entity, &'a str, String)> {
+    /// Resolve the remaining hops while using a distinct SQL alias for each target.
+    fn resolve<'a>(
+        schema: &'a Schema,
+        entity: &'a Entity,
+        parts: &[&'a str],
+        alias: &str,
+        depth: usize,
+    ) -> schema::Result<(&'a Entity, &'a str, String)> {
+        if parts.len() == 1 {
+            let column = scalar_column(entity, parts[0])?;
+            return Ok((
+                entity,
+                parts[0],
+                format!("{alias}.{}", schema::quote(column)),
+            ));
+        }
+        if parts.len() < 3 || parts.len().is_multiple_of(2) {
+            return Err(fault("Invalid dotted field path"));
+        }
+        let link = field(entity, parts[0])?;
+        let FieldType::Entity(metadata) = &link.data_type else {
+            return Err(fault(
+                "Dotted traversal currently requires single-entity links",
+            ));
+        };
+        let (kind_column, id_column) = entity_columns(link)?;
+        let target_name = parts[1];
+        if metadata
+            .allowed_types()?
+            .is_some_and(|types| !types.contains(&target_name))
+        {
+            return Err(fault(format!(
+                "Entity type {target_name:?} is not allowed in dotted path"
+            )));
+        }
+        let target = schema
+            .entities
+            .get(target_name)
+            .ok_or_else(|| fault(format!("Unknown dotted entity type {target_name:?}")))?;
+        let child_alias = format!("d{depth}");
+        let (leaf_entity, leaf_name, inner) =
+            resolve(schema, target, &parts[2..], &child_alias, depth + 1)?;
+        let kind_literal = target_name.replace('\'', "''");
+        Ok((
+            leaf_entity,
+            leaf_name,
+            format!(
+                "(SELECT {inner} FROM {} {child_alias} WHERE {alias}.{} IS '{kind_literal}' AND {child_alias}.id = {alias}.{})",
+                schema::quote(target_name),
+                schema::quote(kind_column),
+                schema::quote(id_column)
+            ),
+        ))
+    }
+    let parts: Vec<_> = path.split('.').collect();
+    resolve(schema, entity, &parts, "t", 0)
+}
+
+/// Apply supported scalar filters to a resolved dotted field expression.
+fn scalar_filter(
+    entity_name: &str,
+    entity: &Entity,
+    name: &str,
+    relation: &str,
+    values: &[Value],
+    parameters: &mut Vec<SqlValue>,
+    column: Option<&str>,
+) -> schema::Result<String> {
+    let data_type = if name == "id" {
+        None
+    } else {
+        Some(&field(entity, name)?.data_type)
+    };
+    match data_type {
+        None
+        | Some(
+            FieldType::Number(_)
+            | FieldType::Float(_)
+            | FieldType::Currency(_)
+            | FieldType::Duration(_)
+            | FieldType::Percent(_),
+        ) => number_filter(
+            entity_name,
+            entity,
+            name,
+            relation,
+            values,
+            parameters,
+            column,
+        ),
+        Some(FieldType::List(_) | FieldType::StatusList(_))
+            if !matches!(relation, "is" | "is_not" | "in" | "not_in") =>
+        {
+            Err(fault(format!(
+                "List filter {relation:?} is not implemented"
+            )))
+        }
+        Some(FieldType::Text(_) | FieldType::List(_) | FieldType::StatusList(_)) => {
+            text_filter(entity, name, relation, values, parameters, column)
+        }
+        Some(FieldType::Date(_) | FieldType::DateTime(_)) => {
+            date_filter(entity, name, relation, values, parameters, column)
+        }
+        Some(FieldType::Checkbox(_))
+            if values.len() == 1 && matches!(relation, "is" | "is_not") =>
+        {
+            let value = match values[0] {
+                Value::Null => SqlValue::Null,
+                Value::Bool(value) => SqlValue::Integer(i64::from(value)),
+                _ => return Err(fault("Checkbox filter requires a boolean")),
+            };
+            parameters.push(value);
+            Ok(format!(
+                "{}({} IS ?)",
+                if relation == "is_not" { "NOT " } else { "" },
+                column.ok_or_else(|| fault("Missing dotted column"))?
+            ))
+        }
+        _ => Err(fault("Dotted field type is not implemented")),
+    }
 }
 
 /// Resolve the inferred connection and the two physical endpoint pairs.
@@ -558,8 +706,12 @@ fn date_filter(
     relation: &str,
     values: &[Value],
     parameters: &mut Vec<SqlValue>,
+    column: Option<&str>,
 ) -> schema::Result<String> {
-    let column = schema::quote(scalar_column(entity, name)?);
+    let column = match column {
+        Some(column) => column.to_owned(),
+        None => schema::quote(scalar_column(entity, name)?),
+    };
     let is_datetime = matches!(field(entity, name)?.data_type, FieldType::DateTime(_));
     let expression = match relation {
         "is" | "is_not" if values.len() == 1 => {
@@ -619,11 +771,13 @@ fn text_filter(
     relation: &str,
     values: &[Value],
     parameters: &mut Vec<SqlValue>,
+    column: Option<&str>,
 ) -> schema::Result<String> {
-    let column = format!(
-        "COALESCE({}, '')",
-        schema::quote(scalar_column(entity, name)?)
-    );
+    let column = match column {
+        Some(column) => column.to_owned(),
+        None => schema::quote(scalar_column(entity, name)?),
+    };
+    let column = format!("COALESCE({}, '')", column);
     let mut operands = Vec::new();
     for value in values {
         operands.push(match value {
@@ -694,6 +848,7 @@ fn number_filter(
     relation: &str,
     values: &[Value],
     parameters: &mut Vec<SqlValue>,
+    column: Option<&str>,
 ) -> schema::Result<String> {
     let data_type = if name == "id" {
         "number"
@@ -710,7 +865,10 @@ fn number_filter(
             "API read() {entity_name}.{name}'s '{data_type}' data type doesn't support 'not_between' 'relation':\n{{\"path\" => {name:?},\n \"relation\" => \"not_between\",\n \"values\" => [{values}]}}\nValid relations:\n[\"is\", \"is_not\", \"greater_than\", \"less_than\", \"between\", \"in\", \"not_in\"]"
         )));
     }
-    let raw_column = schema::quote(scalar_column(entity, name)?);
+    let raw_column = match column {
+        Some(column) => column.to_owned(),
+        None => schema::quote(scalar_column(entity, name)?),
+    };
     let column = if data_type == "timecode" {
         format!("CAST({raw_column} AS INTEGER)")
     } else {
@@ -807,6 +965,9 @@ fn validate_timecodes(
         if name == "id" {
             continue;
         }
+        if name.contains('.') {
+            continue;
+        }
         let field = field(entity, name)?;
         if !matches!(field.data_type, FieldType::Timecode(_)) {
             continue;
@@ -829,6 +990,7 @@ fn validate_timecodes(
 /// A requested scalar column or the two columns of an entity link.
 enum Projection<'a> {
     Scalar(&'a str, &'a str),
+    Dotted(&'a str, String, &'a Entity, &'a str),
     Entity(&'a str, &'a str, &'a str),
     Multi(&'a str, &'a Field),
 }
@@ -902,7 +1064,14 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
             let field_name = value
                 .as_str()
                 .ok_or_else(|| fault("Invalid return field"))?;
-            if field_name != "id"
+            if field_name.contains('.') {
+                let (target, leaf, expression) = dotted_scalar(schema, entity, field_name)?;
+                if leaf != "id" && matches!(field(target, leaf)?.data_type, FieldType::Timecode(_))
+                {
+                    return Err(fault("Dotted timecode values are not implemented"));
+                }
+                Ok(Projection::Dotted(field_name, expression, target, leaf))
+            } else if field_name != "id"
                 && matches!(field(entity, field_name)?.data_type, FieldType::Entity(_))
             {
                 let (kind, id) = entity_columns(field(entity, field_name)?)?;
@@ -1009,6 +1178,7 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
         .iter()
         .flat_map(|projection| match projection {
             Projection::Scalar(_, column) => vec![format!("t.{}", schema::quote(column))],
+            Projection::Dotted(_, expression, _, _) => vec![expression.clone()],
             Projection::Entity(_, kind, id) => vec![
                 format!("t.{}", schema::quote(kind)),
                 format!("t.{}", schema::quote(id)),
@@ -1037,8 +1207,9 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
         ]);
         let mut index = 1;
         for projection in &fields {
-            let field_name = match projection {
-                Projection::Scalar(name, _) => *name,
+            let (field_name, value_entity, value_name) = match projection {
+                Projection::Scalar(name, _) => (*name, entity, *name),
+                Projection::Dotted(name, _, target, leaf) => (*name, *target, *leaf),
                 Projection::Entity(name, _, _) => {
                     let kind: Option<String> = row.get(index)?;
                     let id: Option<i64> = row.get(index + 1)?;
@@ -1074,10 +1245,10 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
             index += 1;
             let value = match value {
                 SqlValue::Null => Value::Null,
-                SqlValue::Integer(value) if field_name == "id" => json!(value),
+                SqlValue::Integer(value) if value_name == "id" => json!(value),
                 SqlValue::Integer(value)
                     if matches!(
-                        field(entity, field_name)?.data_type,
+                        field(value_entity, value_name)?.data_type,
                         FieldType::Number(_) | FieldType::Duration(_)
                     ) =>
                 {
@@ -1085,15 +1256,17 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
                 }
                 SqlValue::Real(value)
                     if matches!(
-                        field(entity, field_name)?.data_type,
+                        field(value_entity, value_name)?.data_type,
                         FieldType::Float(_) | FieldType::Currency(_)
                     ) && value.is_finite() =>
                 {
                     json!(value)
                 }
                 SqlValue::Real(value)
-                    if matches!(field(entity, field_name)?.data_type, FieldType::Percent(_))
-                        && value.is_finite() =>
+                    if matches!(
+                        field(value_entity, value_name)?.data_type,
+                        FieldType::Percent(_)
+                    ) && value.is_finite() =>
                 {
                     if value.fract() == 0.0
                         && value >= i64::MIN as f64
@@ -1105,17 +1278,26 @@ pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> sche
                     }
                 }
                 SqlValue::Integer(0)
-                    if matches!(field(entity, field_name)?.data_type, FieldType::Checkbox(_)) =>
+                    if matches!(
+                        field(value_entity, value_name)?.data_type,
+                        FieldType::Checkbox(_)
+                    ) =>
                 {
                     json!(false)
                 }
                 SqlValue::Integer(1)
-                    if matches!(field(entity, field_name)?.data_type, FieldType::Checkbox(_)) =>
+                    if matches!(
+                        field(value_entity, value_name)?.data_type,
+                        FieldType::Checkbox(_)
+                    ) =>
                 {
                     json!(true)
                 }
                 SqlValue::Text(value)
-                    if matches!(field(entity, field_name)?.data_type, FieldType::Timecode(_)) =>
+                    if matches!(
+                        field(value_entity, value_name)?.data_type,
+                        FieldType::Timecode(_)
+                    ) =>
                 {
                     json!(value.parse::<i64>()?)
                 }
