@@ -36,38 +36,65 @@ struct Edges<'a> {
     unresolved: BTreeMap<(String, String), BTreeSet<Link>>,
 }
 
+/// Active or retired record visibility requested from Shotgun during cloning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordState {
+    Active,
+    Retired,
+}
+
+impl RecordState {
+    /// Return the Shotgun wire `return_only` string for this state.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Retired => "retired",
+        }
+    }
+
+    /// Return whether records in this state are retired.
+    fn is_retired(self) -> bool {
+        self == Self::Retired
+    }
+}
+
+/// A validated source record carrying its positive ID and JSON object map.
+struct ValidatedRecord<'a> {
+    id: i64,
+    fields: &'a serde_json::Map<String, Value>,
+}
+
 /// Collect connection routes that schema inference could identify unambiguously.
-fn routes(schema: &Schema) -> BTreeMap<(String, String), Route> {
+fn routes(schema: &Schema) -> schema::Result<BTreeMap<(String, String), Route>> {
     let mut routes = BTreeMap::new();
     for (entity_name, entity) in &schema.entities {
         for (name, field) in &entity.fields {
-            let Some(metadata) = field.inferred_schema() else {
+            let FieldType::MultiEntity(metadata) = &field.data_type else {
                 continue;
             };
             let (Some(join), Some(source), Some(target)) = (
-                metadata
-                    .get("through_join_entity_type")
-                    .and_then(Value::as_str),
-                metadata.get("fake_sg_source_field").and_then(Value::as_str),
-                metadata.get("fake_sg_target_field").and_then(Value::as_str),
+                metadata.inferred_connection()?,
+                metadata.inferred_source_field()?,
+                metadata.inferred_target_field()?,
             ) else {
                 continue;
             };
+            let self_key = format!("{entity_name}.{name}");
+            let symmetric = metadata
+                .javascript_inverse_associations()?
+                .is_some_and(|peers| peers.contains(&self_key.as_str()));
             routes.insert(
                 (entity_name.clone(), name.clone()),
                 Route {
                     join: join.to_owned(),
                     source: source.to_owned(),
                     target: target.to_owned(),
-                    symmetric: field.javascript_schema().is_some_and(|metadata| {
-                        metadata.get("inverse_association").and_then(Value::as_str)
-                            == Some(format!("{entity_name}.{name}").as_str())
-                    }),
+                    symmetric,
                 },
             );
         }
     }
-    routes
+    Ok(routes)
 }
 
 /// Put endpoint names in a stable order without losing their direction or roles.
@@ -288,7 +315,7 @@ pub(super) fn copy(
     warnings: &mut Vec<String>,
     selected: Option<&BTreeSet<String>>,
 ) -> schema::Result<()> {
-    let routes = routes(schema);
+    let routes = routes(schema)?;
     let mut layouts: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     for route in routes.values() {
         let pair = if route.source < route.target {
@@ -335,7 +362,7 @@ pub(super) fn copy(
             })
             .map(|(name, _)| name.as_str())
             .collect();
-        let mut states = vec!["active"];
+        let mut states = vec![RecordState::Active];
         if entity
             .javascript_schema
             .as_ref()
@@ -343,7 +370,7 @@ pub(super) fn copy(
             .and_then(Value::as_bool)
             != Some(false)
         {
-            states.push("retired");
+            states.push(RecordState::Retired);
         }
         for state in states {
             let mut page = 1u64;
@@ -354,24 +381,21 @@ pub(super) fn copy(
                     .and_then(Value::as_array)
                     .ok_or_else(|| io::Error::other(format!("read {name}: missing entities")))?;
                 for row in rows {
+                    let record = validate_record(name, row, &fields)?;
                     if selected.is_some() && layouts.contains_key(name) {
-                        validate_record(name, row, &fields)?;
                         pending.push((
                             name,
                             entity,
                             row.clone(),
-                            state == "retired",
+                            state.is_retired(),
                             fields.clone(),
                         ));
                         continue;
                     }
-                    insert_record(database, name, entity, row, state == "retired", &fields)?;
-                    edges.collect(name, entity, row)?;
+                    insert_record(database, name, entity, &record, state.is_retired(), &fields)?;
+                    edges.collect(name, entity, &record)?;
                     if selected.is_some() {
-                        copied
-                            .entry(name.clone())
-                            .or_default()
-                            .insert(row["id"].as_i64().expect("record ID was validated"));
+                        copied.entry(name.clone()).or_default().insert(record.id);
                     }
                 }
                 let paging = result.get("paging_info").ok_or_else(|| {
@@ -382,13 +406,13 @@ pub(super) fn copy(
                 if page == 1 && count == Some(0) && current == Some(0) && rows.is_empty() {
                     break;
                 }
-                if current != Some(page) || count.is_none() {
+                let Some(count) = count.filter(|_| current == Some(page)) else {
                     return Err(io::Error::other(format!(
                         "read {name}: invalid paging information"
                     ))
                     .into());
-                }
-                if page >= count.expect("checked page count") {
+                };
+                if page >= count {
                     break;
                 }
                 if rows.is_empty() {
@@ -407,12 +431,10 @@ pub(super) fn copy(
             let mut inserted = false;
             for (name, entity, row, retired, fields) in pending {
                 if connection_endpoints_copied(&row, &layouts[name], &copied)? {
-                    insert_record(database, name, entity, &row, retired, &fields)?;
-                    edges.collect(name, entity, &row)?;
-                    copied
-                        .entry(name.clone())
-                        .or_default()
-                        .insert(row["id"].as_i64().expect("record ID was validated"));
+                    let record = validate_record(name, &row, &fields)?;
+                    insert_record(database, name, entity, &record, retired, &fields)?;
+                    edges.collect(name, entity, &record)?;
+                    copied.entry(name.clone()).or_default().insert(record.id);
                     inserted = true;
                 } else {
                     remaining.push((name, entity, row, retired, fields));
@@ -524,7 +546,7 @@ pub(super) fn copy(
 fn read_page(
     source: &Source,
     entity: &str,
-    state: &str,
+    state: RecordState,
     page: u64,
     fields: &mut Vec<&str>,
     warnings: &mut Vec<String>,
@@ -536,7 +558,7 @@ fn read_page(
                 "type": entity,
                 "return_fields": fields,
                 "filters": {"logical_operator": "and", "conditions": []},
-                "return_only": state,
+                "return_only": state.as_str(),
                 "paging": {"entities_per_page": 500, "current_page": page},
                 "return_paging_info": true,
             })),
@@ -583,14 +605,17 @@ fn read_page(
 
 impl Edges<'_> {
     /// Collect both directly queried connection records and multi-entity payloads.
-    fn collect(&mut self, entity: &str, entity_schema: &Entity, row: &Value) -> schema::Result<()> {
-        let id = row
-            .get("id")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| io::Error::other(format!("read {entity}: invalid record ID")))?;
+    fn collect(
+        &mut self,
+        entity: &str,
+        entity_schema: &Entity,
+        record: &ValidatedRecord<'_>,
+    ) -> schema::Result<()> {
+        let id = record.id;
         if let Some(layouts) = self.layouts.get(entity) {
             for (source, target) in layouts {
-                let (Some(a), Some(b)) = (row.get(source), row.get(target)) else {
+                let (Some(a), Some(b)) = (record.fields.get(source), record.fields.get(target))
+                else {
                     continue;
                 };
                 if a.is_null() || b.is_null() {
@@ -617,7 +642,7 @@ impl Edges<'_> {
                 }
             }
         }
-        for (name, value) in row.as_object().expect("record was validated") {
+        for (name, value) in record.fields {
             let key = (entity.to_owned(), name.clone());
             if !entity_schema
                 .fields
@@ -710,7 +735,7 @@ fn scalar(value: &Value) -> schema::Result<SqlValue> {
                 SqlValue::Integer(value)
             } else if value.as_u64().is_some() {
                 return Err(io::Error::other("integer exceeds SQLite's range").into());
-            } else if let Some(value) = value.as_f64() {
+            } else if let Some(value) = value.as_f64().filter(|value| value.is_finite()) {
                 SqlValue::Real(value)
             } else {
                 return Err(io::Error::other("number cannot be stored in SQLite").into());
@@ -744,27 +769,27 @@ fn validate_record<'a>(
     entity_name: &str,
     row: &'a Value,
     requested_fields: &[&str],
-) -> schema::Result<(&'a serde_json::Map<String, Value>, i64)> {
-    let object = row
+) -> schema::Result<ValidatedRecord<'a>> {
+    let fields = row
         .as_object()
         .ok_or_else(|| io::Error::other(format!("read {entity_name}: record is not an object")))?;
-    let id = object
+    let id = fields
         .get("id")
         .and_then(Value::as_i64)
         .filter(|id| *id > 0)
         .ok_or_else(|| io::Error::other(format!("read {entity_name}: invalid record ID")))?;
-    if object.get("type").and_then(Value::as_str) != Some(entity_name) {
+    if fields.get("type").and_then(Value::as_str) != Some(entity_name) {
         return Err(io::Error::other(format!("read {entity_name}: invalid record type")).into());
     }
     for name in requested_fields {
-        if !object.contains_key(*name) {
+        if !fields.contains_key(*name) {
             return Err(io::Error::other(format!(
                 "read {entity_name}: record is missing field {name}"
             ))
             .into());
         }
     }
-    Ok((object, id))
+    Ok(ValidatedRecord { id, fields })
 }
 
 /// Insert one source record using only the schema's physical column mappings.
@@ -772,11 +797,12 @@ fn insert_record(
     database: &Transaction<'_>,
     entity_name: &str,
     entity: &Entity,
-    row: &Value,
+    record: &ValidatedRecord<'_>,
     retired: bool,
     requested_fields: &[&str],
 ) -> schema::Result<()> {
-    let (object, id) = validate_record(entity_name, row, requested_fields)?;
+    let id = record.id;
+    let object = record.fields;
     let mut columns = BTreeMap::from([("id".to_owned(), SqlValue::Integer(id))]);
     for (name, field) in &entity.fields {
         if name == "id"
@@ -829,4 +855,56 @@ fn insert_record(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Verify record cloning invariants for symmetric relationships and numeric bounds.
+
+    use super::*;
+    use crate::schema::{Field, Metadata};
+
+    /// Detect symmetric multi-entity relationships even when `inverse_association` is an array.
+    #[test]
+    fn routes_detects_symmetric_array_inverse_association() {
+        let mut schema = Schema::default();
+        schema.entities.insert(
+            "Asset".into(),
+            Entity {
+                official_schema: Some(json!({})),
+                fields: BTreeMap::from([(
+                    "related".into(),
+                    Field {
+                        display_column_id: None,
+                        data_type: FieldType::new(
+                            "multi_entity",
+                            Metadata::new(
+                                Some(json!({})),
+                                Some(json!({"inverse_association": ["Asset.related"]})),
+                                Some(json!({
+                                    "through_join_entity_type": "AssetLink",
+                                    "fake_sg_source_field": "src",
+                                    "fake_sg_target_field": "dst"
+                                })),
+                            ),
+                        )
+                        .unwrap(),
+                        display_name: None,
+                        description: None,
+                        storage: FieldStorage::None,
+                    },
+                )]),
+                ..Entity::default()
+            },
+        );
+        let parsed = routes(&schema).unwrap();
+        assert!(parsed[&("Asset".into(), "related".into())].symmetric);
+    }
+
+    /// Reject non-finite floating-point values that SQLite cannot round-trip cleanly.
+    #[test]
+    fn scalar_rejects_non_finite_float() {
+        let huge: Value = serde_json::from_str("1e500").unwrap();
+        assert!(scalar(&huge).is_err());
+    }
 }

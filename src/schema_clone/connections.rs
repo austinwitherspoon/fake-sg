@@ -380,6 +380,32 @@ fn add_backlink(schema: &mut Schema, field: &Field, join: &str, endpoint: &str) 
     Ok(name)
 }
 
+/// Structured inferred routing metadata for a connection-backed multi-entity field.
+struct InferredRoute<'a> {
+    join: &'a str,
+    through_field: Option<&'a str>,
+    source: &'a str,
+    target: &'a str,
+    inverse: Option<Vec<String>>,
+}
+
+impl InferredRoute<'_> {
+    /// Serialize this inferred route into the schema's `inferred_schema` JSON shape.
+    fn to_json(&self) -> Value {
+        let mut metadata = json!({
+            "through_join_entity_type": self.join,
+            "through_join_field": self.through_field,
+            "fake_sg_source_field": self.source,
+            "fake_sg_target_field": self.target,
+            "fake_sg_inferred": true,
+        });
+        if let Some(inverse) = &self.inverse {
+            metadata["inverse_association"] = json!(inverse);
+        }
+        metadata
+    }
+}
+
 /// Record inferred routing while preserving any server-provided routing unchanged.
 fn set_routing(
     schema: &mut Schema,
@@ -398,26 +424,29 @@ fn set_routing(
         Some(name) => name.to_owned(),
         None => add_backlink(schema, field, join, source)?,
     };
-    let mut metadata = json!({
-        "through_join_entity_type": join,
-        "through_join_field": through_field,
-        "fake_sg_source_field": source,
-        "fake_sg_target_field": target,
-        "fake_sg_inferred": true,
-    });
-    if field
+    let inverse = if field
         .javascript()
         .and_then(|js| js.get("inverse_association"))
         .is_none()
         && !peers.is_empty()
     {
-        metadata["inverse_association"] = json!(
+        Some(
             peers
                 .iter()
                 .map(|peer| format!("{}.{}", peer.entity, peer.name))
-                .collect::<Vec<_>>()
-        );
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let metadata = InferredRoute {
+        join,
+        through_field: Some(&through_field),
+        source,
+        target,
+        inverse,
     }
+    .to_json();
     schema
         .entities
         .get_mut(&field.entity)
@@ -572,12 +601,13 @@ pub(super) fn create_hidden_connections(
 /// Attach endpoint routing for exposed joins when the web schema identifies both sides.
 pub(super) fn route_exposed_connections(schema: &mut Schema) -> Result<()> {
     let fields = read_fields(schema);
-    for field in fields.values().filter(|field| {
-        field.is_multi_entity()
-            && field.join().is_some()
-            && !is_computed(&field.data_type, field.javascript())
+    for (field, join) in fields.values().filter_map(|field| {
+        if field.is_multi_entity() && !is_computed(&field.data_type, field.javascript()) {
+            field.join().map(|join| (field, join))
+        } else {
+            None
+        }
     }) {
-        let join = field.join().expect("filtered for a join");
         let Some(entity) = schema.entities.get(join) else {
             continue;
         };
@@ -628,12 +658,13 @@ pub(super) fn route_exposed_connections(schema: &mut Schema) -> Result<()> {
             .collect();
         let target = match targets.as_slice() {
             [target] => target.0.clone(),
-            [] if endpoints.len() == 2 => endpoints
-                .iter()
-                .find(|(name, _)| **name != source)
-                .expect("two distinct endpoints")
-                .0
-                .clone(),
+            [] if endpoints.len() == 2 => {
+                let Some((other_name, _)) = endpoints.iter().find(|(name, _)| **name != source)
+                else {
+                    continue;
+                };
+                (*other_name).clone()
+            }
             _ => continue,
         };
         if let Some(original) = schema
@@ -642,41 +673,54 @@ pub(super) fn route_exposed_connections(schema: &mut Schema) -> Result<()> {
             .and_then(|entity| entity.fields.get_mut(&field.name))
             && original.inferred_schema().is_none()
         {
-            original.set_inferred_schema(json!({
-                "through_join_entity_type": join,
-                "through_join_field": field.javascript().and_then(|js| js.get("through_join_field")),
-                "fake_sg_source_field": source,
-                "fake_sg_target_field": target,
-                "fake_sg_inferred": true,
-            }));
+            let through_field = field
+                .javascript()
+                .and_then(|js| js.get("through_join_field"))
+                .and_then(Value::as_str);
+            original.set_inferred_schema(
+                InferredRoute {
+                    join,
+                    through_field,
+                    source: &source,
+                    target: &target,
+                    inverse: None,
+                }
+                .to_json(),
+            );
         }
     }
 
     let mut groups: BTreeMap<String, Vec<&Field>> = BTreeMap::new();
-    for field in fields.values().filter(|field| {
-        field.is_multi_entity()
-            && field.join().is_some()
-            && !is_computed(&field.data_type, field.javascript())
+    for (field, join) in fields.values().filter_map(|field| {
+        if field.is_multi_entity() && !is_computed(&field.data_type, field.javascript()) {
+            field.join().map(|join| (field, join))
+        } else {
+            None
+        }
     }) {
-        groups
-            .entry(field.join().expect("filtered for a join").to_owned())
-            .or_default()
-            .push(field);
+        groups.entry(join.to_owned()).or_default().push(field);
     }
     for (join, group) in groups {
-        let existing = group.iter().find_map(|field| {
-            let routing = schema
+        let mut existing = None;
+        for field in &group {
+            let Some(schema_field) = schema
                 .entities
-                .get(&field.entity)?
-                .fields
-                .get(&field.name)?
-                .inferred_schema()?;
-            Some((
-                *field,
-                routing.get("fake_sg_source_field")?.as_str()?.to_owned(),
-                routing.get("fake_sg_target_field")?.as_str()?.to_owned(),
-            ))
-        });
+                .get(&field.entity)
+                .and_then(|entity| entity.fields.get(&field.name))
+            else {
+                continue;
+            };
+            let FieldType::MultiEntity(metadata) = &schema_field.data_type else {
+                continue;
+            };
+            if let (Some(source), Some(target)) = (
+                metadata.inferred_source_field()?,
+                metadata.inferred_target_field()?,
+            ) {
+                existing = Some((*field, source.to_owned(), target.to_owned()));
+                break;
+            }
+        }
         let (source, target, owners, destinations) = if let Some((seed, source, target)) = existing
         {
             let owners = BTreeSet::from([seed.entity.clone()]);
@@ -738,21 +782,32 @@ pub(super) fn route_exposed_connections(schema: &mut Schema) -> Result<()> {
                 (false, true) => (&target, &source),
                 _ => continue,
             };
-            let original = &mut schema
+            let Some(original) = schema
                 .entities
                 .get_mut(&field.entity)
-                .expect("source entity exists")
-                .fields
-                .get_mut(&field.name)
-                .expect("source field exists");
+                .and_then(|entity| entity.fields.get_mut(&field.name))
+            else {
+                return Err(io::Error::other(format!(
+                    "missing source field {}.{}",
+                    field.entity, field.name
+                ))
+                .into());
+            };
             if original.inferred_schema().is_none() {
-                original.set_inferred_schema(json!({
-                    "through_join_entity_type": join,
-                    "through_join_field": field.javascript().and_then(|js| js.get("through_join_field")),
-                    "fake_sg_source_field": field_source,
-                    "fake_sg_target_field": field_target,
-                    "fake_sg_inferred": true,
-                }));
+                let through_field = field
+                    .javascript()
+                    .and_then(|js| js.get("through_join_field"))
+                    .and_then(Value::as_str);
+                original.set_inferred_schema(
+                    InferredRoute {
+                        join: &join,
+                        through_field,
+                        source: field_source,
+                        target: field_target,
+                        inverse: None,
+                    }
+                    .to_json(),
+                );
             }
         }
     }
