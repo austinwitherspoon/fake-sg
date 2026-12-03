@@ -494,6 +494,11 @@ fn update(
             }
             let sql_value = if matches!(field.data_type, FieldType::EntityType(_)) {
                 entity_type_value(schema, name, field_name, value)?
+            } else if matches!(field.data_type, FieldType::Serializable(_))
+                && name == "Project"
+                && field_name == "tracking_settings"
+            {
+                tracking_settings_value(value)?
             } else if matches!(field.data_type, FieldType::Color(_))
                 && matches!(
                     (name, field_name),
@@ -545,6 +550,22 @@ fn update(
         (name, id), |row| row.get::<_, bool>(0),
     )?;
     project(schema, transaction, name, id, return_fields, retired)
+}
+
+/// Store Project tracking settings as a JSON object using the observed API rules.
+fn tracking_settings_value(value: &Value) -> Result<SqlValue, ReadError> {
+    match value {
+        Value::Null => Ok(SqlValue::Null),
+        Value::Object(_) => Ok(SqlValue::Text(value.to_string())),
+        Value::Array(_) => Err(fault(
+            "API update() CRUD ERROR #5: Update failed for [Project.tracking_settings]: no implicit conversion of String into Integer",
+        )),
+        _ => Err(fault(format!(
+            "API update() Project.tracking_settings expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n Array,\n NilClass] data type(s) but got {}:\n{}",
+            ruby_class(value),
+            super::read::ruby_value(value)
+        ))),
+    }
 }
 
 /// Validate entity-type values against actual source schema entities, not generated joins.

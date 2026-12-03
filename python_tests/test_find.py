@@ -252,13 +252,17 @@ def client(snapshot, tmp_path_factory):
         database.execute("ALTER TABLE Asset ADD COLUMN sg_creative_brief TEXT")
         database.execute("ALTER TABLE Task ADD COLUMN color TEXT")
         database.execute("ALTER TABLE Project ADD COLUMN color TEXT")
+        database.execute("ALTER TABLE Project ADD COLUMN name TEXT")
+        database.execute("ALTER TABLE Project ADD COLUMN tracking_settings TEXT")
         database.execute(
             "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column) "
             "VALUES ('Asset', 'sg_creative_brief', 'url', 'sg_creative_brief'), "
             "('Task', 'color', 'color', 'color'), ('Project', 'color', 'color', 'color'), "
             "('Department', 'color', 'color', 'color'), ('Step', 'color', 'color', 'color'), "
             "('ActionMenuItem', 'title', 'text', 'title'), "
-            "('ActionMenuItem', 'entity_type', 'entity_type', 'entity_type')"
+            "('ActionMenuItem', 'entity_type', 'entity_type', 'entity_type'), "
+            "('Project', 'name', 'text', 'name'), "
+            "('Project', 'tracking_settings', 'serializable', 'tracking_settings')"
         )
         database.execute("ALTER TABLE Asset ADD COLUMN cached_display_name TEXT")
         database.execute("UPDATE Asset SET cached_display_name = code")
@@ -1263,6 +1267,20 @@ def test_entity_type_mutations(client):
         assert client.update("ActionMenuItem", action["id"], {"entity_type": None})["entity_type"] is None
     finally:
         client.delete("ActionMenuItem", action["id"])
+
+
+def test_project_tracking_settings_mutations(client, snapshot):
+    """Round-trip nested tracking settings and preserve them when a write fails."""
+    project_id = snapshot["seed"]["entities"]["secondary_project"]["id"]
+    settings = {"nested": {"enabled": True}, "values": [1, None]}
+    try:
+        assert client.update("Project", project_id, {"tracking_settings": settings})["tracking_settings"] == settings
+        with pytest.raises(Fault, match="no implicit conversion"):
+            client.update("Project", project_id, {"tracking_settings": []})
+        assert client.find_one("Project", [["id", "is", project_id]], ["tracking_settings"])["tracking_settings"] == settings
+        assert client.update("Project", project_id, {"tracking_settings": None})["tracking_settings"] is None
+    finally:
+        client.update("Project", project_id, {"tracking_settings": None})
 
 
 def test_delete_and_revive(client, snapshot):

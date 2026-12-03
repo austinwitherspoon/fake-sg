@@ -1224,6 +1224,15 @@ def capture_relationship_mutations(
             "update", entity_type="ActionMenuItem", entity_id=action["id"],
             data={"entity_type": "NotAnEntity"},
         ).startswith("API update() CRUD ERROR #5: Update failed for [ActionMenuItem.entity_type]: 'NotAnEntity' is not a valid entity type.")
+        tracking_project = create("Project", {"name": "synthetic mutation tracking"})
+        settings = {"nested": {"enabled": True}, "values": [1, None]}
+        tracking_settings = client.update(
+            "Project", tracking_project["id"], {"tracking_settings": settings},
+        )["tracking_settings"]
+        tracking_error = fault_message(
+            "update", entity_type="Project", entity_id=tracking_project["id"],
+            data={"tracking_settings": []},
+        )
         version = create("Version", {"project": project, "code": "relationship mutation version", "entity": entity_link(parent)})
         note = create("Note", {"project": project, "subject": "relationship mutation note", "note_links": [entity_link(parent)]})
         client.delete("Asset", parent["id"])
@@ -1246,6 +1255,8 @@ def capture_relationship_mutations(
             "task_color_errors": task_color_errors,
             "action_type": action_type,
             "invalid_action_type": invalid_action_type,
+            "tracking_settings": tracking_settings,
+            "tracking_error": tracking_error,
         }
         check_public_data(observations, private_values)
         return observations
