@@ -744,6 +744,18 @@ def test_mutation_reference_cases(client, snapshot):
         client.delete("Asset", entity_id)
 
 
+def test_relationship_mutation_reference_cases(client, snapshot):
+    """Compare reverse links, connection uniqueness, and cascades with source observations."""
+    from scripts.capture_shotgun_queries import capture_relationship_mutations
+
+    actual = capture_relationship_mutations(client, snapshot["seed"], [])
+    expected = snapshot["relationship_mutations"]
+    actual_revive_error = actual.pop("duplicate_revive_error")
+    expected_revive_error = expected["duplicate_revive_error"]
+    assert expected_revive_error.startswith(actual_revive_error)
+    assert actual == {key: value for key, value in expected.items() if key != "duplicate_revive_error"}
+
+
 def test_multi_entity_update_modes(client, snapshot):
     """Reconcile multi-entity links while retaining unchanged connection metadata."""
     note_id = snapshot["seed"]["entities"]["note_0"]["id"]

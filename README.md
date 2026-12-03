@@ -352,7 +352,8 @@ reported as `multi_entity` by newer schemas; that distinction is recorded.
 
 Each run creates a new synthetic project and captures its queries immediately.
 Mutation cases use separate synthetic records in the secondary project, which
-are retired after capture.
+are retired after capture. They include reverse updates, direct Connection
+uniqueness and revival, and dependent-retirement observations.
 There is no intermediate seed file; replay inputs are included in the pickle.
 Capture replaces the tracked `python_tests/test_data/shotgun_queries.pkl` only
 after a successful run. Use `--output` to choose another destination and

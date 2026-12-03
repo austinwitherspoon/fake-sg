@@ -109,7 +109,7 @@ fn start_server(py: Python<'_>, database: String, port: Option<u16>) -> PyResult
 /// Computed or unreadable fields emit warnings. Nonempty relationships without
 /// unambiguous routing fail the clone rather than discarding links.
 /// The file can contain sensitive site data; protect it accordingly. The server
-/// loads the schema; find/find_one support is partial and updates are not implemented.
+/// loads the schema; find/find_one and mutation support are partial.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
 #[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None, all_data=false, entity_types=None))]

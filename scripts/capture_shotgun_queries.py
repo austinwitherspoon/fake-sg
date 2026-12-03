@@ -1146,6 +1146,81 @@ def capture_mutations(
     return steps
 
 
+def capture_relationship_mutations(
+    client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
+) -> dict[str, Any]:
+    """Capture disposable reverse, connection, and dependent-retirement observations."""
+    project = seed["entities"]["secondary_project"]
+    created: list[dict[str, Any]] = []
+
+    def create(kind: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create a synthetic entity and remember it for cleanup."""
+        entity = client.create(kind, data)
+        created.append(entity)
+        return entity
+
+    def read(entity: dict[str, Any], fields: list[str], retired: bool = False) -> dict[str, Any] | None:
+        """Read a disposable entity in the requested retirement state."""
+        return client.find_one(entity["type"], [["id", "is", entity["id"]]], fields, retired_only=retired)
+
+    def fault_message(method: str, **kwargs: Any) -> str:
+        """Capture a required source fault without masking authentication errors."""
+        try:
+            getattr(client, method)(**kwargs)
+        except AuthenticationFault:
+            raise
+        except Fault as error:
+            return str(error)
+        raise RuntimeError(f"Synthetic {method} unexpectedly succeeded")
+
+    try:
+        parent = create("Asset", {"project": project, "code": "relationship mutation parent"})
+        child = create("Asset", {"project": project, "code": "relationship mutation child"})
+        shot = create("Shot", {"project": project, "code": "relationship mutation shot"})
+        client.update("Asset", parent["id"], {"sg_assets": [entity_link(child)]})
+        child_link = read(child, ["sg_fake_sg_entity"])["sg_fake_sg_entity"]
+        reverse_assigned = child_link is not None and child_link["id"] == parent["id"]
+        client.delete("Asset", parent["id"])
+        child_hidden = read(child, ["sg_fake_sg_entity"])["sg_fake_sg_entity"] is None
+        reverse_retired = read(parent, ["sg_assets"], retired=True)["sg_assets"]
+        reverse_visible_on_retired_owner = any(link["id"] == child["id"] for link in reverse_retired)
+        client.revive("Asset", parent["id"])
+        client.update("Asset", parent["id"], {"sg_assets": []})
+        reverse_cleared = read(child, ["sg_fake_sg_entity"])["sg_fake_sg_entity"] is None
+        connection_data = {"asset": entity_link(parent), "shot": entity_link(shot)}
+        first = create("AssetShotConnection", connection_data)
+        duplicate_error = fault_message("create", entity_type="AssetShotConnection", data=connection_data)
+        client.delete("AssetShotConnection", first["id"])
+        second = create("AssetShotConnection", connection_data)
+        revive_error = fault_message("revive", entity_type="AssetShotConnection", entity_id=first["id"])
+        client.delete("AssetShotConnection", second["id"])
+        original_revived = client.revive("AssetShotConnection", first["id"])
+        task = create("Task", {"project": project, "content": "relationship mutation task", "entity": entity_link(parent)})
+        version = create("Version", {"project": project, "code": "relationship mutation version", "entity": entity_link(parent)})
+        note = create("Note", {"project": project, "subject": "relationship mutation note", "note_links": [entity_link(parent)]})
+        client.delete("Asset", parent["id"])
+        dependent_retired = [read(entity, [], retired=True) is not None for entity in (task, version, note)]
+        client.revive("Asset", parent["id"])
+        dependent_revived = [read(entity, []) is not None for entity in (task, version, note)]
+        observations = {
+            "reverse_assigned": reverse_assigned,
+            "retired_target_is_null": child_hidden,
+            "retired_owner_reverse_visible": reverse_visible_on_retired_owner,
+            "reverse_cleared": reverse_cleared,
+            "duplicate_connection_error": duplicate_error,
+            "replacement_has_new_id": first["id"] != second["id"],
+            "duplicate_revive_error": revive_error.replace(f"id={first['id']}", "id=<connection>"),
+            "original_connection_revived": original_revived,
+            "dependent_retired": dependent_retired,
+            "dependent_revived": dependent_revived,
+        }
+        check_public_data(observations, private_values)
+        return observations
+    finally:
+        for entity in reversed(created):
+            client.delete(entity["type"], entity["id"])
+
+
 def save_query_results(path: Path, query_results: dict[str, Any]) -> None:
     """Save completed query results atomically so interrupted captures keep the old file."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1198,6 +1273,9 @@ def main() -> None:
         print(f"Created {len(shotgun_data_snapshot['entities'])} synthetic entities")
         query_results = capture_queries(client, shotgun_data_snapshot, private_values)
         query_results["mutations"] = capture_mutations(client, query_results["seed"], private_values)
+        query_results["relationship_mutations"] = capture_relationship_mutations(
+            client, query_results["seed"], private_values,
+        )
         check_public_data(query_results, private_values)
     finally:
         client.close()
