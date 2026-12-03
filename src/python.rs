@@ -23,7 +23,7 @@ const PYTHON_MODULE_DOC: &str = r#"Run shared fake-sg test servers from Python.
 This module starts Rust web servers so Python tests and other containers can
 use the same test session. You can clone a Shotgun site's schema into a new
 SQLite file, optionally including all records or selected entity types. Servers
-load the schema into memory at startup; Shotgun API routes remain stubs.
+load the schema into memory at startup; find/find_one support is partial.
 
 Usage:
     from fake_sg import start_server
@@ -66,6 +66,7 @@ fn start_server(py: Python<'_>, database: String, port: Option<u16>) -> PyResult
             Schema::load(std::path::Path::new(&database))
                 .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
         );
+        let database = std::path::Path::new(&database).canonicalize()?;
         let mut servers = SERVERS
             .lock()
             .map_err(|error| io::Error::other(error.to_string()))?;
@@ -83,7 +84,7 @@ fn start_server(py: Python<'_>, database: String, port: Option<u16>) -> PyResult
             .name(format!("fake-sg-{port}"))
             .spawn(move || {
                 runtime.block_on(async {
-                    axum::serve(listener, app(schema))
+                    axum::serve(listener, app(schema, database))
                         .with_graceful_shutdown(async {
                             // Dropping the sender also requests shutdown.
                             let _ = receiver.await;
@@ -108,7 +109,7 @@ fn start_server(py: Python<'_>, database: String, port: Option<u16>) -> PyResult
 /// Computed or unreadable fields emit warnings. Nonempty relationships without
 /// unambiguous routing fail the clone rather than discarding links.
 /// The file can contain sensitive site data; protect it accordingly. The server
-/// loads the schema but its API routes do not yet query or update the database.
+/// loads the schema; find/find_one support is partial and updates are not implemented.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
 #[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None, all_data=false, entity_types=None))]

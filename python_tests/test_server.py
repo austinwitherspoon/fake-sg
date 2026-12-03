@@ -110,11 +110,11 @@ def test_shotgun_routes_reject_wrong_methods_and_unknown_paths(
 
 
 def test_shotgun_client_receives_rpc_error(server_url: str) -> None:
-    """Verify shotgun_api3 observes the stub's HTTP error rather than a successful response."""
+    """Keep unimplemented RPC methods distinct from the supported info request."""
     client = Shotgun(server_url, login="test", password="test", connect=False)
     try:
         with pytest.raises(ProtocolError) as error:
-            client.info()
+            client.schema_read()
         assert error.value.errcode == 501
     finally:
         client.close()

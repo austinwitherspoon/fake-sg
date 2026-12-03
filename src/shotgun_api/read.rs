@@ -1,0 +1,290 @@
+//! Read supported Shotgun fields from a cloned SQLite database.
+
+use std::{io, path::Path};
+
+use rusqlite::{Connection, OpenFlags, params_from_iter, types::Value as SqlValue};
+use serde_json::{Map, Value, json};
+
+use crate::schema::{self, Entity, Field, FieldType, Schema};
+
+/// Return an explicit fault for an unsupported or malformed read request.
+fn fault(message: impl Into<String>) -> Box<dyn std::error::Error + Send + Sync> {
+    io::Error::other(message.into()).into()
+}
+
+/// Resolve a requested field against the loaded schema instead of trusting SQL identifiers.
+fn field<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a Field> {
+    entity
+        .fields
+        .get(name)
+        .ok_or_else(|| fault(format!("Unknown field {name:?}")))
+}
+
+/// Resolve a stored scalar column, rejecting fields whose values cannot yet be returned.
+fn scalar_column<'a>(entity: &'a Entity, name: &str) -> schema::Result<&'a str> {
+    if name == "id" {
+        return Ok("id");
+    }
+    let field = field(entity, name)?;
+    if !matches!(field.data_type, FieldType::Text(_) | FieldType::Checkbox(_)) {
+        return Err(fault(format!("Reading field {name:?} is not implemented")));
+    }
+    field
+        .value_column
+        .as_deref()
+        .ok_or_else(|| fault(format!("Field {name:?} has no stored value")))
+}
+
+/// Build a parameterized filter expression for supported fields and nested groups.
+fn filter(
+    entity: &Entity,
+    condition: &Value,
+    parameters: &mut Vec<SqlValue>,
+) -> schema::Result<String> {
+    if let Some(conditions) = condition.get("conditions") {
+        let conditions = conditions
+            .as_array()
+            .ok_or_else(|| fault("Filter conditions must be a list"))?;
+        let operator = match condition.get("logical_operator").and_then(Value::as_str) {
+            Some("and") => " AND ",
+            Some("or") => " OR ",
+            _ => return Err(fault("Invalid filter operator")),
+        };
+        if conditions.is_empty() {
+            return Ok(if operator == " AND " { "1" } else { "0" }.into());
+        }
+        let expressions = conditions
+            .iter()
+            .map(|child| filter(entity, child, parameters))
+            .collect::<schema::Result<Vec<_>>>()?;
+        return Ok(format!("({})", expressions.join(operator)));
+    }
+    let name = condition
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| fault("Filter path must be a string"))?;
+    let relation = condition
+        .get("relation")
+        .and_then(Value::as_str)
+        .ok_or_else(|| fault("Filter relation must be a string"))?;
+    if !matches!(relation, "is" | "is_not") {
+        return Err(fault(format!("Filter {relation:?} is not implemented")));
+    }
+    let values = condition
+        .get("values")
+        .and_then(Value::as_array)
+        .filter(|values| values.len() == 1)
+        .ok_or_else(|| fault("Filter requires one value"))?;
+    let negate = if relation == "is_not" { "NOT " } else { "" };
+    if name != "id" && matches!(field(entity, name)?.data_type, FieldType::Entity(_)) {
+        let field = field(entity, name)?;
+        let (kind, id) = match &values[0] {
+            Value::Null => (SqlValue::Null, SqlValue::Null),
+            value => (
+                SqlValue::Text(
+                    value
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| fault("Entity filter requires a type"))?
+                        .to_owned(),
+                ),
+                SqlValue::Integer(
+                    value
+                        .get("id")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| fault("Entity filter requires an ID"))?,
+                ),
+            ),
+        };
+        let kind_column = field
+            .entity_type_column
+            .as_ref()
+            .ok_or_else(|| fault("Entity field has no type column"))?;
+        let id_column = field
+            .entity_id_column
+            .as_ref()
+            .ok_or_else(|| fault("Entity field has no ID column"))?;
+        parameters.extend([kind, id]);
+        return Ok(format!(
+            "{negate}({} IS ? AND {} IS ?)",
+            schema::quote(kind_column),
+            schema::quote(id_column)
+        ));
+    }
+    let column = scalar_column(entity, name)?;
+    let value = match &values[0] {
+        Value::Null => SqlValue::Null,
+        Value::Bool(value)
+            if name != "id" && matches!(field(entity, name)?.data_type, FieldType::Checkbox(_)) =>
+        {
+            SqlValue::Integer(i64::from(*value))
+        }
+        Value::Number(value) if name == "id" => SqlValue::Integer(
+            value
+                .as_i64()
+                .ok_or_else(|| fault("ID must be an integer"))?,
+        ),
+        _ => return Err(fault(format!("Unsupported filter value for {name:?}"))),
+    };
+    parameters.push(value);
+    Ok(format!("{negate}({} IS ?)", schema::quote(column)))
+}
+
+/// Read a page of records, returning paging information expected by shotgun_api3.
+pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> schema::Result<Value> {
+    let params = params.ok_or_else(|| fault("Missing read parameters"))?;
+    let name = params
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| fault("Missing entity type"))?;
+    let entity = schema
+        .entities
+        .get(name)
+        .filter(|entity| entity.official_schema.is_some())
+        .ok_or_else(|| fault(format!("Unknown entity type {name:?}")))?;
+    if params.get("additional_filter_presets").is_some()
+        || params.get("include_archived_projects") == Some(&Value::Bool(false))
+    {
+        return Err(fault("Requested read options are not implemented"));
+    }
+    let fields = params
+        .get("return_fields")
+        .and_then(Value::as_array)
+        .ok_or_else(|| fault("return_fields must be a list"))?;
+    let fields = fields
+        .iter()
+        .map(|value| {
+            let name = value
+                .as_str()
+                .ok_or_else(|| fault("Invalid return field"))?;
+            Ok((name, scalar_column(entity, name)?))
+        })
+        .collect::<schema::Result<Vec<_>>>()?;
+    let mut parameters = Vec::new();
+    let expression = filter(
+        entity,
+        params
+            .get("filters")
+            .ok_or_else(|| fault("Missing filters"))?,
+        &mut parameters,
+    )?;
+    let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let has_retired_table: bool = database.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
+        [],
+        |row| row.get(0),
+    )?;
+    let retired = match params.get("return_only").and_then(Value::as_str) {
+        Some("active") => false,
+        Some("retired") => true,
+        _ => return Err(fault("Invalid return_only")),
+    };
+    let retirement = if has_retired_table {
+        parameters.push(SqlValue::Text(name.to_owned()));
+        format!(
+            "{}EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ? AND r.entity_id = t.id)",
+            if retired { "" } else { "NOT " }
+        )
+    } else if retired {
+        "0".into()
+    } else {
+        "1".into()
+    };
+    let table = schema::quote(name);
+    let predicate = format!("({expression}) AND ({retirement})");
+    let count: i64 = database.query_row(
+        &format!("SELECT count(*) FROM {table} t WHERE {predicate}"),
+        params_from_iter(&parameters),
+        |row| row.get(0),
+    )?;
+    let mut order = Vec::new();
+    if let Some(sorts) = params.get("sorts") {
+        for sort in sorts.as_array().ok_or_else(|| fault("Invalid sorts"))? {
+            let name = sort
+                .get("field_name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| fault("Invalid sort field"))?;
+            let direction = match sort.get("direction").and_then(Value::as_str) {
+                Some("asc") => "ASC",
+                Some("desc") => "DESC",
+                _ => return Err(fault("Invalid sort direction")),
+            };
+            order.push(format!(
+                "{} {direction}",
+                schema::quote(scalar_column(entity, name)?)
+            ));
+        }
+    }
+    if order.is_empty() {
+        order.push("id ASC".into());
+    }
+    let paging = params
+        .get("paging")
+        .ok_or_else(|| fault("Missing paging"))?;
+    let size = paging
+        .get("entities_per_page")
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| fault("Invalid page size"))?;
+    let page = paging
+        .get("current_page")
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .ok_or_else(|| fault("Invalid page"))?;
+    let offset = (page - 1)
+        .checked_mul(size)
+        .ok_or_else(|| fault("Page offset is too large"))?;
+    let columns = fields
+        .iter()
+        .map(|(_, column)| schema::quote(column))
+        .collect::<Vec<_>>();
+    let select = if columns.is_empty() {
+        "t.id".into()
+    } else {
+        format!("t.id, {}", columns.join(", "))
+    };
+    let sql = format!(
+        "SELECT {select} FROM {table} t WHERE {predicate} ORDER BY {} LIMIT ? OFFSET ?",
+        order.join(", ")
+    );
+    parameters.extend([SqlValue::Integer(size), SqlValue::Integer(offset)]);
+    let mut statement = database.prepare(&sql)?;
+    let mut rows = statement.query(params_from_iter(&parameters))?;
+    let mut entities = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut record = Map::from_iter([
+            ("type".into(), Value::String(name.to_owned())),
+            ("id".into(), json!(row.get::<_, i64>(0)?)),
+        ]);
+        for (index, (field_name, _)) in fields.iter().enumerate() {
+            let value: SqlValue = row.get(index + 1)?;
+            let value = match value {
+                SqlValue::Null => Value::Null,
+                SqlValue::Integer(value) if *field_name == "id" => json!(value),
+                SqlValue::Integer(0)
+                    if matches!(field(entity, field_name)?.data_type, FieldType::Checkbox(_)) =>
+                {
+                    json!(false)
+                }
+                SqlValue::Integer(1)
+                    if matches!(field(entity, field_name)?.data_type, FieldType::Checkbox(_)) =>
+                {
+                    json!(true)
+                }
+                SqlValue::Text(value) => json!(value),
+                _ => return Err(fault(format!("Invalid stored value for {field_name:?}"))),
+            };
+            record.insert((*field_name).into(), value);
+        }
+        entities.push(Value::Object(record));
+    }
+    Ok(json!({
+        "entities": entities,
+        "paging_info": {
+            "entity_count": count,
+            "current_page": page,
+            "page_count": (count + size - 1) / size,
+            "has_next_page": count > offset + size
+        }
+    }))
+}

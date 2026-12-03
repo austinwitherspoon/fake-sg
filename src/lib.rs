@@ -2,7 +2,7 @@
 //!
 //! Keeping the router here gives both entry points the same server behavior.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use axum::{Extension, Router, routing::get};
 
@@ -16,12 +16,13 @@ pub mod schema_clone;
 #[cfg(feature = "python")]
 mod python;
 
-/// Build shared web routes and retain the loaded schema for future request handlers.
-pub fn app(schema: Arc<Schema>) -> Router {
+/// Build shared web routes using the loaded schema and its SQLite database.
+pub fn app(schema: Arc<Schema>, database: PathBuf) -> Router {
     Router::new()
         .route("/", get(|| async { "Server running" }))
         .merge(shotgun_api::routes())
         .layer(Extension(schema))
+        .layer(Extension(database))
 }
 
 /// Gather the Python API metadata so the generator can write types and docs from Rust.
@@ -43,7 +44,7 @@ mod tests {
     fn router_retains_schema() {
         let schema = Arc::new(Schema::default());
         let weak = Arc::downgrade(&schema);
-        let router = app(schema);
+        let router = app(schema, PathBuf::from("unused.sqlite"));
         assert!(weak.upgrade().is_some());
         drop(router);
         assert!(weak.upgrade().is_none());

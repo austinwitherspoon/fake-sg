@@ -1,17 +1,25 @@
 //! HTTP entry points used by the Python `shotgun_api3` client.
 //!
-//! These routes only report that their behavior is not implemented. Direct
+//! Most routes report that their behavior is not implemented. Direct
 //! cloud uploads and arbitrary attachment URLs are supplied at runtime by the
 //! server or caller, so they do not have a fixed Shotgun route to register.
 //! The Python client sends all fixed `/upload` POST requests through
 //! `Shotgun._send_form`.
 
+use std::{path::PathBuf, sync::Arc};
+
 use axum::{
-    Router,
+    Extension, Json, Router,
+    body::Bytes,
     http::{Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use serde_json::{Value, json};
+
+use crate::schema::Schema;
+
+mod read;
 
 /// Register the client's fixed server routes so both server entry points share them.
 pub fn routes() -> Router {
@@ -60,19 +68,60 @@ fn not_implemented() -> (StatusCode, &'static str) {
 /// `Shotgun.__init__`, `server_info`, and `server_caps` can trigger `info`.
 /// Attachment authentication and thumbnail uploads can also trigger
 /// `get_session_token`, `find_one`, or other calls indirectly.
-async fn json_rpc() -> (StatusCode, &'static str) {
-    // TODO: Decode, authenticate, dispatch, and encode Shotgun JSON-RPC calls.
-    not_implemented()
+async fn json_rpc(
+    Extension(schema): Extension<Arc<Schema>>,
+    Extension(database): Extension<PathBuf>,
+    body: Bytes,
+) -> Response {
+    if body.is_empty() {
+        return not_implemented().into_response();
+    }
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid JSON").into_response(),
+    };
+    match payload.get("method_name").and_then(Value::as_str) {
+        Some("info") => Json(json!({"results": {"version": [7, 3, 0]}})).into_response(),
+        Some("read") => {
+            let params = payload
+                .get("params")
+                .and_then(Value::as_array)
+                .and_then(|params| params.last())
+                .cloned();
+            let result = tokio::task::spawn_blocking(move || {
+                read::read(&schema, &database, params.as_ref())
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
+                Ok(Err(error)) => Json(json!({
+                    "exception": true, "error_code": 104, "message": error.to_string()
+                }))
+                .into_response(),
+                Err(error) => {
+                    eprintln!("Shotgun read task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        _ => not_implemented().into_response(),
+    }
 }
 
 /// Support the client's optional base URL path while preserving ordinary 404s.
 ///
 /// `Config.set_server_params` appends `api3/json` to a base URL ending in a
 /// path. All JSON-RPC callers documented on `json_rpc` can use that path.
-async fn prefixed_json_rpc(method: Method, uri: Uri) -> Response {
+async fn prefixed_json_rpc(
+    method: Method,
+    uri: Uri,
+    schema: Extension<Arc<Schema>>,
+    database: Extension<PathBuf>,
+    body: Bytes,
+) -> Response {
     if uri.path().ends_with("/api3/json") {
         if method == Method::POST {
-            json_rpc().await.into_response()
+            json_rpc(schema, database, body).await
         } else {
             (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
         }

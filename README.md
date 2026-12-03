@@ -13,11 +13,15 @@ not replacing the Python client.
 This project currently provides an Axum web server, available as a standalone
 binary or a PyO3 Python extension. `GET /` returns
 `200 OK` with the plain-text body `Server running`. The fixed HTTP routes used
-by `shotgun_api3` 3.10.5 are scaffolded and return `501 Not Implemented`.
+by `shotgun_api3` 3.10.5 are mostly scaffolded and return `501 Not Implemented`.
+The JSON-RPC `info` and `read` methods support an initial subset of
+`find`/`find_one`: checkbox filters and values, single-entity equality filters,
+text and ID values, ordering, pagination, and retired records. Unsupported
+read fields and filters return errors; authentication is not implemented.
 Cloning can create an SQLite database containing schema and optionally
 API-visible records from an existing Shotgun site, and both servers load its
-schema into memory on startup. Shotgun API behavior, server-side data updates,
-and the compatibility features below are not implemented yet.
+schema into memory on startup. Other Shotgun API behavior, server-side data
+updates, and the compatibility features below are not implemented yet.
 
 The client uses `POST /api3/json` for its JSON-RPC methods (also under a
 configured base URL path), plus upload, thumbnail, and attachment routes.
@@ -91,8 +95,8 @@ port = start_server("schema.sqlite")  # Choose a free port and return it.
 ```
 
 Both entry points require an existing cloned SQLite database. They load and
-validate its complete schema once, retaining it in memory for future request
-handling; current Shotgun routes do not yet use it. Missing, invalid, or
+validate its complete schema once and use it to answer supported read requests.
+Missing, invalid, or
 inconsistent databases fail startup without creating a new file.
 
 The Python call returns only after the listener is bound. Each call starts a

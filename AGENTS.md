@@ -10,10 +10,12 @@ entities. Tests should eventually cover all filtering variations and data types.
 The web server lets backend containers and frontend tests share test data.
 
 Currently, the Axum server, Python startup API, and site cloning are implemented.
-`GET /` returns `Server running`; Shotgun HTTP routes are stubs returning 501.
-Servers load the cloned SQLite schema into memory at startup, but the Shotgun
-routes do not use it yet. Shotgun behavior and server-side data updates are still
-planned. Do not describe planned features as already implemented.
+`GET /` returns `Server running`; most Shotgun HTTP routes are stubs returning 501.
+The JSON-RPC info and read methods provide an initial subset of find/find_one:
+checkbox filters and values, single-entity equality filters, text and ID values,
+ordering, pagination, and retired records. Unsupported reads return faults.
+Authentication and server-side data updates are not implemented. Do not describe
+planned features as already implemented.
 
 ## Shotgun relationship behavior
 
@@ -35,7 +37,7 @@ planned. Do not describe planned features as already implemented.
 ## Layout and entry points
 
 - `src/lib.rs`: shared Axum routes.
-- `src/shotgun_api.rs`: documented Shotgun HTTP endpoint stubs.
+- `src/shotgun_api.rs` and `src/shotgun_api/`: Shotgun HTTP endpoints and read implementation.
 - `src/schema.rs` and `src/schema/field_type.rs`: typed in-memory schema and lossless SQLite serialization and loading.
 - `src/schema_clone.rs` and `src/schema_clone/`: isolated site schema and record cloning to SQLite.
 - `src/main.rs`: standalone `fake-sg` server and `clone-schema` command.
@@ -75,8 +77,8 @@ are merged by endpoint roles, with negative IDs for synthetic records. Warnings
 identify unreadable fields; nonempty relationships with unresolved routing
 abort cloning instead of losing links.
 Clones can contain sensitive site data and must not be committed. Single-entity
-reverse lookups do not use connection tables. Do not imply that the server
-currently queries or maintains these relationships.
+reverse lookups do not use connection tables. The server does not yet query or
+maintain these relationships.
 `FieldType` has a distinct metadata variant for every known field type; typed
 accessors read from the original JSON without modifying it. Preserve all three
 metadata sources and unfamiliar properties or types across SQLite round trips.

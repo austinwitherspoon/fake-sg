@@ -86,10 +86,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         None => {
             let path = arguments.database.ok_or("a schema database is required")?;
             let schema = Arc::new(Schema::load(&path)?);
+            let path = path.canonicalize()?;
             tokio::runtime::Runtime::new()?.block_on(async {
                 let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
                 println!("fake-sg listening on {}", listener.local_addr()?);
-                axum::serve(listener, app(schema)).await
+                axum::serve(listener, app(schema, path)).await
             })?;
         }
     }
