@@ -772,6 +772,7 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a str> {
         | FieldType::StatusList(_)
         | FieldType::Date(_)
         | FieldType::DateTime(_)
+        | FieldType::Color(_)
         | FieldType::Url(_) => field
             .storage
             .scalar_column()
@@ -779,7 +780,6 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a str> {
         FieldType::Image(_)
         | FieldType::Serializable(_)
         | FieldType::EntityType(_)
-        | FieldType::Color(_)
         | FieldType::Uuid(_)
         | FieldType::Password(_)
         | FieldType::Jsonb(_)
@@ -2680,7 +2680,8 @@ fn decode_scalar_value(
                 | FieldType::List(_)
                 | FieldType::StatusList(_)
                 | FieldType::Date(_)
-                | FieldType::DateTime(_),
+                | FieldType::DateTime(_)
+                | FieldType::Color(_),
             ),
             SqlValue::Text(value),
         ) => Ok(json!(value)),

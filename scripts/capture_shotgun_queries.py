@@ -1210,6 +1210,14 @@ def capture_relationship_mutations(
         client.delete("AssetShotConnection", second["id"])
         original_revived = client.revive("AssetShotConnection", first["id"])
         task = create("Task", {"project": project, "content": "relationship mutation task", "entity": entity_link(parent)})
+        task_colors = [
+            client.update("Task", task["id"], {"color": value})["color"]
+            for value in ("red", "001,002,003", "pipeline_step")
+        ]
+        task_color_errors = [
+            fault_message("update", entity_type="Task", entity_id=task["id"], data={"color": value})
+            for value in (None, "256,2,3", "1, 2, 3")
+        ]
         version = create("Version", {"project": project, "code": "relationship mutation version", "entity": entity_link(parent)})
         note = create("Note", {"project": project, "subject": "relationship mutation note", "note_links": [entity_link(parent)]})
         client.delete("Asset", parent["id"])
@@ -1228,6 +1236,8 @@ def capture_relationship_mutations(
             "original_connection_revived": original_revived,
             "dependent_retired": dependent_retired,
             "dependent_revived": dependent_revived,
+            "task_colors": task_colors,
+            "task_color_errors": task_color_errors,
         }
         check_public_data(observations, private_values)
         return observations

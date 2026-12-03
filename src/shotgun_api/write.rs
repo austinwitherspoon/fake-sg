@@ -492,7 +492,14 @@ fn update(
                     )));
                 }
             }
-            let sql_value = scalar_value(&field.data_type, value)?;
+            let sql_value = if matches!(field.data_type, FieldType::Color(_))
+                && ((name == "Task" && field_name == "color")
+                    || (name == "Project" && field_name == "color"))
+            {
+                color_value(name, value)?
+            } else {
+                scalar_value(&field.data_type, value)?
+            };
             assignments.push(format!("{} = ?", schema::quote(column)));
             values.push(sql_value);
             let display_source = match name {
@@ -534,6 +541,93 @@ fn update(
         (name, id), |row| row.get::<_, bool>(0),
     )?;
     project(schema, transaction, name, id, return_fields, retired)
+}
+
+/// Validate the observed Task and Project color formats and preserve source normalization.
+fn color_value(entity: &str, value: &Value) -> Result<SqlValue, ReadError> {
+    if entity == "Project" && value.is_null() {
+        return Ok(SqlValue::Null);
+    }
+    let task_help = "Unsupported format for Task color field. The Task color can not be nil, the expected format is r,g,b where the values of r,g and b are in the range 0-255. The value of the color can also be set using the legacy color strings which are; Blue, Orange, Pink, Red, Green, Purple, Grey and Black. The value can also be set to the value pipeline_step to indicate that the Gantt bar should render using the color of the Task's Pipeline Step.";
+    if value.is_null() {
+        return Err(fault(format!(
+            "API update() CRUD ERROR #5: Update failed for [Task.color]:  (task.rb) Value cannot be nil for Task.color.{task_help}"
+        )));
+    }
+    let text = value.as_str().ok_or_else(|| {
+        let class = match value {
+            Value::Bool(true) => "TrueClass",
+            Value::Bool(false) => "FalseClass",
+            Value::Number(number) if number.is_i64() || number.is_u64() => "Integer",
+            Value::Number(_) => "Float",
+            Value::Array(_) => "Array",
+            Value::Object(_) => "Hash",
+            _ => unreachable!("null and strings are handled separately"),
+        };
+        fault(format!("API update() {entity}.color expected [String, NilClass] data type(s) but got {class}:\n{}", super::read::ruby_value(value)))
+    })?;
+    let input = if entity == "Task" { text.trim() } else { text };
+    if entity == "Task" {
+        let named = match input.to_ascii_lowercase().as_str() {
+            "blue" => Some("2,149,216"),
+            "orange" => Some("253,141,3"),
+            "pink" => Some("254,125,179"),
+            "red" => Some("253,1,0"),
+            "green" => Some("29,215,46"),
+            "purple" => Some("183,0,188"),
+            "grey" => Some("129,129,129"),
+            "black" => Some("45,45,45"),
+            _ => None,
+        };
+        if let Some(named) = named {
+            return Ok(SqlValue::Text(named.to_owned()));
+        }
+        if input == "pipeline_step" {
+            return Ok(SqlValue::Text(input.to_owned()));
+        }
+    }
+    let parts: Vec<_> = input.split(',').collect();
+    let is_format = parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    let numbers: Option<Vec<u8>> = if is_format {
+        parts.iter().map(|part| part.parse::<u8>().ok()).collect()
+    } else {
+        None
+    };
+    if let Some(numbers) = numbers {
+        return Ok(SqlValue::Text(if entity == "Task" {
+            numbers
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        } else {
+            text.to_owned()
+        }));
+    }
+    if entity == "Project" {
+        let category = if is_format { "range in" } else { "format for" };
+        return Err(fault(format!(
+            "API update() invalid {category} color value:\n{}\nCorrect format is '127,127,127' with values from 0 to 255 inclusive.",
+            super::read::ruby_value(value)
+        )));
+    }
+    let problem = if parts.len() == 3 {
+        if is_format {
+            "At least one component value is out of range (must be between 0 and 255, inclusive)"
+        } else {
+            "At least one component value is not valid (must be between 0 and 255 inclusive)"
+        }
+    } else if parts.len() == 1 && !input.is_empty() {
+        "Value is not a valid color token"
+    } else {
+        "The value is not a valid color expression"
+    };
+    Err(fault(format!(
+        "API update() CRUD ERROR #5: Update failed for [Task.color]:  (task.rb) {problem}: [{input}]{task_help}"
+    )))
 }
 
 /// Reconcile a routed multi-entity field without replacing unchanged Connection rows.
