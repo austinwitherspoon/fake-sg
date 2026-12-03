@@ -9,10 +9,11 @@ deep dotted field filtering, and reverse fields maintained through Connection
 entities. Tests should eventually cover all filtering variations and data types.
 The web server lets backend containers and frontend tests share test data.
 
-Currently, the Axum server and Python startup API are implemented.
+Currently, the Axum server, Python startup API, and schema cloning are implemented.
 `GET /` returns `Server running`; Shotgun HTTP routes are stubs returning 501.
-Shotgun behavior and SQLite are still planned. Do not describe planned features
-as already implemented.
+Servers load the cloned SQLite schema into memory at startup, but the Shotgun
+routes do not use it yet. Shotgun behavior and entity-data persistence are still
+planned. Do not describe planned features as already implemented.
 
 ## Shotgun relationship behavior
 
@@ -35,7 +36,9 @@ as already implemented.
 
 - `src/lib.rs`: shared Axum routes.
 - `src/shotgun_api.rs`: documented Shotgun HTTP endpoint stubs.
-- `src/main.rs`: standalone `fake-sg` executable, listening on `0.0.0.0:3000`.
+- `src/schema.rs`: in-memory schema and SQLite serialization and loading.
+- `src/schema_clone.rs`: isolated official API and JavaScript schema cloning to SQLite.
+- `src/main.rs`: standalone `fake-sg` server and `clone-schema` command.
 - `src/python.rs`: PyO3 module, background server threads, exit cleanup, and
   shared Python usage documentation in `PYTHON_MODULE_DOC`.
 - `src/bin/generate_stubs.rs`: generates Python types and documentation from Rust.
@@ -53,9 +56,18 @@ as already implemented.
 - `pyproject.toml`: Maturin extension build and uv test dependencies. Python
   imports the extension as `fake_sg`; there is no separate Python implementation.
 
-`fake_sg.start_server(port=None)` returns the bound port. Omitted ports and
-port 0 choose a free port. Servers bind on all interfaces and shut down through
-`atexit` on normal Python exit. Forced termination bypasses these hooks.
+`fake_sg.start_server(database, port=None)` loads an existing schema database
+and returns the bound port. Omitted ports and port 0 choose a free port. Servers
+bind on all interfaces and shut down through `atexit` on normal Python exit.
+Forced termination bypasses these hooks.
+`fake_sg.clone_schema` creates a new SQLite schema database, not entity data.
+Its `_fake_sg_display_columns` catalog retains official and JavaScript field
+metadata, including reverse and Connection relationship properties. Computed
+fields are metadata-only. Hidden multi-entity relationships receive individual
+synthetic Connection tables or reuse identifiable joins, with generated routing
+and fields recorded separately in `inferred_schema`. Single-entity reverse
+lookups do not use connection tables. Do not imply that the server currently
+queries or maintains these relationships.
 
 ## Code standards
 
@@ -98,7 +110,7 @@ port 0 choose a free port. Servers bind on all interfaces and shut down through
 ## Development commands
 
 ```sh
-cargo run
+cargo run -- schema.sqlite
 cargo fmt --check
 cargo test
 cargo clippy --all-targets -- -D warnings

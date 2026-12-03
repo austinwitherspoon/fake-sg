@@ -7,3 +7,5 @@ __pycache__/
 /.env.*
 /.shotgun-seed*.json
 /.shotgun-data.json
+*.sqlite
+*.db

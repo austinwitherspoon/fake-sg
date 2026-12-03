@@ -2,18 +2,26 @@
 //!
 //! Keeping the router here gives both entry points the same server behavior.
 
-use axum::{Router, routing::get};
+use std::sync::Arc;
+
+use axum::{Extension, Router, routing::get};
+
+use crate::schema::Schema;
 
 mod shotgun_api;
+
+pub mod schema;
+pub mod schema_clone;
 
 #[cfg(feature = "python")]
 mod python;
 
-/// Build the web routes so standalone and Python servers use the same behavior.
-pub fn app() -> Router {
+/// Build shared web routes and retain the loaded schema for future request handlers.
+pub fn app(schema: Arc<Schema>) -> Router {
     Router::new()
         .route("/", get(|| async { "Server running" }))
         .merge(shotgun_api::routes())
+        .layer(Extension(schema))
 }
 
 /// Gather the Python API metadata so the generator can write types and docs from Rust.
@@ -22,4 +30,22 @@ pub fn python_stub_info() -> pyo3_stub_gen::Result<pyo3_stub_gen::StubInfo> {
     pyo3_stub_gen::StubInfo::from_pyproject_toml(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("pyproject.toml"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    //! Verify that the application keeps the schema available to its routes.
+
+    use super::*;
+
+    /// Retain the schema until the router is dropped so handlers can use it later.
+    #[test]
+    fn router_retains_schema() {
+        let schema = Arc::new(Schema::default());
+        let weak = Arc::downgrade(&schema);
+        let router = app(schema);
+        assert!(weak.upgrade().is_some());
+        drop(router);
+        assert!(weak.upgrade().is_none());
+    }
 }

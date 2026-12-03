@@ -7,7 +7,9 @@ and editors receive, rather than only inspecting the Rust source.
 import ast
 import inspect
 import runpy
+import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 from importlib.resources import files
@@ -21,11 +23,42 @@ from shotgun_api3 import Shotgun
 
 
 @pytest.fixture(scope="module")
-def server_url() -> str:
+def schema_database(tmp_path_factory):
+    """Create a small valid schema database for server startup tests."""
+    path = tmp_path_factory.mktemp("server-schema") / "schema.sqlite"
+    database = sqlite3.connect(path)
+    try:
+        database.executescript("""
+            CREATE TABLE _fake_sg_entities (
+                name TEXT PRIMARY KEY, official_schema TEXT,
+                javascript_schema TEXT, inferred_schema TEXT
+            );
+            CREATE TABLE _fake_sg_display_columns (
+                entity_type TEXT NOT NULL, name TEXT NOT NULL, display_column_id INTEGER,
+                data_type TEXT NOT NULL, display_name TEXT, description TEXT,
+                value_column TEXT, entity_type_column TEXT, entity_id_column TEXT,
+                official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT,
+                PRIMARY KEY (entity_type, name)
+            );
+            CREATE TABLE Project (id INTEGER PRIMARY KEY, name TEXT);
+            INSERT INTO _fake_sg_entities (name, official_schema)
+                VALUES ('Project', '{"name":{"value":"Project"}}');
+            INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column)
+                VALUES ('Project', 'id', 'number', 'id'),
+                       ('Project', 'name', 'text', 'name');
+        """)
+        database.commit()
+    finally:
+        database.close()
+    return path
+
+
+@pytest.fixture(scope="module")
+def server_url(schema_database) -> str:
     """Start a server for the HTTP route tests so they exercise the Python entry point."""
     from fake_sg import start_server
 
-    return f"http://127.0.0.1:{start_server()}"
+    return f"http://127.0.0.1:{start_server(str(schema_database))}"
 
 
 @pytest.mark.parametrize(
@@ -87,7 +120,7 @@ def test_shotgun_client_receives_rpc_error(server_url: str) -> None:
         client.close()
 
 
-def test_server_starts():
+def test_server_starts(schema_database):
     """Check startup and exit cleanup so Python sessions do not leave servers running."""
     result = subprocess.run(
         [
@@ -96,12 +129,14 @@ def test_server_starts():
             """
 from urllib.request import urlopen
 from fake_sg import start_server
+import sys
 
-port = start_server()
+port = start_server(sys.argv[1])
 with urlopen(f"http://127.0.0.1:{port}/", timeout=5) as response:
     assert response.status == 200
 print(port)
 """,
+            str(schema_database),
         ],
         capture_output=True,
         text=True,
@@ -114,6 +149,67 @@ print(port)
     # Normal interpreter exit must release the server's listening port.
     with socket.socket() as listener:
         listener.bind(("0.0.0.0", port))
+
+
+def test_server_rejects_missing_and_invalid_databases(tmp_path, schema_database):
+    """Fail before serving if the requested file or its schema is invalid."""
+    from fake_sg import start_server
+
+    with pytest.raises(TypeError):
+        start_server()
+    missing = tmp_path / "missing.sqlite"
+    with pytest.raises(RuntimeError):
+        start_server(str(missing))
+    assert not missing.exists()
+    invalid = tmp_path / "invalid.sqlite"
+    invalid.write_bytes(b"not a database")
+    with pytest.raises(RuntimeError):
+        start_server(str(invalid))
+    corrupt = tmp_path / "corrupt.sqlite"
+    shutil.copyfile(schema_database, corrupt)
+    with sqlite3.connect(corrupt) as database:
+        database.execute("ALTER TABLE Project RENAME COLUMN name TO changed_name")
+    with pytest.raises(RuntimeError, match="does not match schema metadata"):
+        start_server(str(corrupt))
+
+
+def test_standalone_requires_a_schema_database(tmp_path):
+    """Keep the CLI from serving without a valid file while retaining clone-schema help."""
+    command = ["cargo", "run", "--quiet", "--bin", "fake-sg", "--"]
+    missing_argument = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    assert missing_argument.returncode != 0
+    assert "DATABASE" in missing_argument.stderr
+    path = tmp_path / "missing.sqlite"
+    missing_file = subprocess.run(command + [str(path)], capture_output=True, text=True, timeout=120)
+    assert missing_file.returncode != 0
+    assert not path.exists()
+    clone_help = subprocess.run(
+        command + ["clone-schema", "--help"], capture_output=True, text=True, timeout=120,
+    )
+    assert clone_help.returncode == 0, clone_help.stderr
+
+
+def test_server_keeps_schema_after_database_is_removed(tmp_path, schema_database):
+    """Ensure startup closes the file and keeps the loaded schema in memory."""
+    from fake_sg import start_server
+
+    database = tmp_path / "temporary.sqlite"
+    shutil.copyfile(schema_database, database)
+    port = start_server(str(database))
+    database.unlink()
+    with urlopen(f"http://127.0.0.1:{port}/", timeout=5) as response:
+        assert response.read() == b"Server running"
+
+
+def test_server_reports_port_binding_errors(schema_database):
+    """Keep listener failures as OS errors after adding schema loading."""
+    from fake_sg import start_server
+
+    with socket.socket() as listener:
+        listener.bind(("0.0.0.0", 0))
+        listener.listen()
+        with pytest.raises(OSError):
+            start_server(str(schema_database), port=listener.getsockname()[1])
 
 
 def test_python_api_has_editor_metadata() -> None:
@@ -137,6 +233,7 @@ def test_python_api_has_editor_metadata() -> None:
     )
     stub_namespace = runpy.run_path(str(package.joinpath("__init__.pyi")))
     assert get_type_hints(stub_namespace["start_server"]) == {
+        "database": str,
         "port": int | None,
         "return": int,
     }

@@ -13,9 +13,11 @@ not replacing the Python client.
 This project currently provides an Axum web server, available as a standalone
 binary or a PyO3 Python extension. `GET /` returns
 `200 OK` with the plain-text body `Server running`. The fixed HTTP routes used
-by `shotgun_api3` 3.10.5 are scaffolded and return `501 Not Implemented`;
-Shotgun API behavior, SQLite persistence, and the compatibility features below
-are not implemented yet.
+by `shotgun_api3` 3.10.5 are scaffolded and return `501 Not Implemented`.
+Schema cloning can create an SQLite database from an existing Shotgun site,
+and both servers load its schema into memory on startup. Shotgun API behavior,
+entity-data persistence, and the compatibility features below are not
+implemented yet.
 
 The client uses `POST /api3/json` for its JSON-RPC methods (also under a
 configured base URL path), plus upload, thumbnail, and attachment routes.
@@ -54,10 +56,10 @@ each process having its own isolated in-memory mock.
 
 ## Running locally
 
-Install Rust with Cargo, then run:
+Install Rust with Cargo and [clone a schema](#cloning-a-shotgun-schema), then run:
 
 ```sh
-cargo run
+cargo run -- schema.sqlite
 ```
 
 Open <http://localhost:3000/> to see `Server running`. The server listens on
@@ -84,13 +86,18 @@ builds the PyO3 extension directly from Rust.
 ```python
 from fake_sg import start_server
 
-port = start_server()  # Choose a free port and return it.
-# Or: port = start_server(port=3000)
+port = start_server("schema.sqlite")  # Choose a free port and return it.
+# Or: port = start_server("schema.sqlite", port=3000)
 ```
 
-The call returns only after the listener is bound. Each call starts a server
-in a background Rust thread, listening on `0.0.0.0`. Startup failures raise
-Python exceptions. Servers are shut down and their threads joined through
+Both entry points require an existing cloned SQLite database. They load and
+validate its complete schema once, retaining it in memory for future request
+handling; current Shotgun routes do not yet use it. Missing, invalid, or
+inconsistent databases fail startup without creating a new file.
+
+The Python call returns only after the listener is bound. Each call starts a
+server in a background Rust thread, listening on `0.0.0.0`. Startup failures
+raise Python exceptions. Servers are shut down and their threads joined through
 Python's `atexit` hooks on normal interpreter exit. Forced termination
 (including `os._exit`) bypasses these hooks.
 
@@ -102,11 +109,89 @@ source-aware cache keys. To force a rebuild:
 uv sync --reinstall-package fake-sg
 ```
 
-### Editor support
+## Cloning a Shotgun schema
+
+The standalone executable can create a **new** SQLite database containing a
+site's schema, without copying its entity records:
+
+```sh
+# Set SHOTGUN_SERVER, SHOTGUN_LOGIN, and SHOTGUN_PASSWORD in your environment.
+cargo run -- clone-schema --output schema.sqlite
+```
+
+Alternatively, set `SHOTGUN_SCRIPT_NAME` and `SHOTGUN_API_KEY` instead of the
+login and password. Options `--server`, `--login`, `--password`, `--script-name`,
+and `--api-key` are also available, but environment variables avoid putting
+secrets in shell history. Use one complete credential pair, not both.
+
+The Python API provides the same operation:
+
+```python
+from fake_sg import clone_schema
+
+clone_schema(server, "schema.sqlite", login=login, password=password)
+# Or use: clone_schema(server, "schema.sqlite", script_name=name, api_key=key)
+```
+
+The output must not already exist. Authentication, HTTP, schema, and SQLite
+errors are reported and do not leave a partial output. The account must have
+access to both the official API and the undocumented JavaScript
+`page/reload_schema` endpoint. A site's authentication policy, including SSO
+or two-factor requirements, may prevent password or script sessions from
+accessing that endpoint. HTTPS certificate verification remains enabled.
+Use the site's final URL; redirects are rejected rather than forwarding
+credentials or session cookies to another location.
+
+Official `schema_read` and `schema_entity_read` are the primary definitions;
+JavaScript metadata adds field IDs, hidden fields, reverse relationships,
+connection entity names, and other schema properties where available. The
+file contains:
+
+- A table per reported entity type, including exposed Connection types.
+  Scalar fields are columns; single-entity links use separate type and ID
+  columns. Multi-entity fields are relationships rather than scalar columns.
+- `_fake_sg_entities` with official and JavaScript entity metadata.
+- `_fake_sg_display_columns`, a synthetic DisplayColumn-like catalog holding
+  field names, IDs, descriptions, physical column mappings, and each source's
+  full field metadata as JSON. Relationship properties such as
+  `inverse_association`, `reverse_of`, `reverse_fields`, and
+  `through_join_entity_type` remain in the JavaScript JSON.
+- Individual synthetic Connection tables for multi-entity relationships without
+  an identifiable server Connection entity. Known reverse fields share a table,
+  including polymorphic and self-referencing links. Reverse lookups of a
+  single-entity field do not need a Connection table.
+
+Generated entities and fields are marked in the catalogs' `inferred_schema`
+JSON, separate from the unchanged official and JavaScript metadata. Inferred
+routing uses `through_join_entity_type` and `through_join_field`, along with
+`fake_sg_source_field` and `fake_sg_target_field` naming the two connection
+entity fields. The latter map to type and ID columns in the catalog. Where no
+`through_join_field` was reported, a synthetic reverse collection field points
+to the appropriate endpoint. Where a hidden relationship can be matched to an
+existing Connection type, that table is reused and synthetic endpoint fields
+are added. Ambiguous or unresolved reverse relationships produce warnings
+rather than an invented routing. If reverse metadata names a type missing from
+the allowed list, the inferred endpoint includes that type and emits a warning.
+These are inferred structures, not claims about the site's actual internal
+tables.
+
+Computed, aggregate, and pivot fields are preserved in metadata but not
+represented as stored columns; each emits a warning. Unknown scalar types
+are stored as text with a warning. This inferred structure is not an exact
+copy of Shotgun's internal database, and no relationship maintenance or
+querying behavior is implemented yet.
+
+The schema can include site-specific names and configuration values. Protect
+the database accordingly and do not commit it or credentials. The cloner does
+not explicitly store the supplied credentials, session token, or the JavaScript
+response's `permitted_projects` data.
+
+## Editor support
 
 The built Python library includes type hints and docstrings for code completion
-and hover help in editors such as VS Code with Pylance. The public signature is
-`start_server(port: int | None = None) -> int`.
+and hover help in editors such as VS Code with Pylance. The public functions
+include `start_server(database: str, port: int | None = None) -> int` and
+`clone_schema`.
 
 PyO3 exposes the Rust doc comments at runtime, including through
 `help(fake_sg.start_server)`. `help(fake_sg)` provides separate Python-facing
