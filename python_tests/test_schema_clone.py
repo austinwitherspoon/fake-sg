@@ -201,6 +201,17 @@ def test_clone_captures_task_workday_preference(shotgun_site, tmp_path, all_data
         "due_date": api_field("date"),
         "duration": api_field("duration"),
     })
+    state["official"]["WorkDayRule"] = {
+        "day_of_week": api_field("number"), "working": api_field("checkbox"),
+        "start_date": api_field("date"), "end_date": api_field("date"),
+        "precedence": api_field("number"),
+        "project": api_field("entity"), "user": api_field("entity"),
+    }
+    state["records"][("WorkDayRule", "active")] = [{
+        "type": "WorkDayRule", "id": 1, "day_of_week": 1, "working": True,
+        "start_date": None, "end_date": None, "precedence": 10,
+        "project": None, "user": None,
+    }]
     state["hours_per_day"] = 7.5
     output = tmp_path / "workday.sqlite"
     fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=all_data)
@@ -208,12 +219,29 @@ def test_clone_captures_task_workday_preference(shotgun_site, tmp_path, all_data
         assert database.execute(
             "SELECT value FROM _fake_sg_site_preferences WHERE name = 'hours_per_day'"
         ).fetchone() == (7.5,)
+        assert database.execute(
+            "SELECT day_of_week, working, start_date, end_date, precedence "
+            "FROM _fake_sg_global_workday_rules"
+        ).fetchall() == [(1, 1, None, None, 10)]
+        if not all_data:
+            assert database.execute('SELECT COUNT(*) FROM "WorkDayRule"').fetchone() == (0,)
     preference_calls = [
         body for _, body in requests
         if isinstance(body, dict) and body.get("method_name") == "preferences_read"
     ]
     assert len(preference_calls) == 1
     assert preference_calls[0]["params"][1] == {"prefs": ["hours_per_day"]}
+    calendar_calls = [
+        body["params"][1] for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "read"
+        and body["params"][1]["type"] == "WorkDayRule"
+        and body["params"][1]["filters"]["conditions"]
+    ]
+    assert len(calendar_calls) == 1
+    assert calendar_calls[0]["filters"]["conditions"] == [
+        {"path": "project", "relation": "is", "values": [None]},
+        {"path": "user", "relation": "is", "values": [None]},
+    ]
 
 
 def test_clone_rejects_invalid_task_workday_preference(shotgun_site, tmp_path):
@@ -229,6 +257,27 @@ def test_clone_rejects_invalid_task_workday_preference(shotgun_site, tmp_path):
     state["hours_per_day"] = 0
     output = tmp_path / "invalid-workday.sqlite"
     with pytest.raises(RuntimeError, match="invalid hours_per_day"):
+        fake_sg.clone_schema(server, str(output), login="tester", password="secret")
+    assert not output.exists()
+
+
+def test_clone_rejects_invalid_global_workday_rule(shotgun_site, tmp_path):
+    """Do not publish calendar settings with missing or malformed rule values."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["official"]["Task"].update({
+        "start_date": api_field("date"),
+        "due_date": api_field("date"),
+        "duration": api_field("duration"),
+    })
+    state["official"]["WorkDayRule"] = {"working": api_field("checkbox")}
+    state["records"][("WorkDayRule", "active")] = [{
+        "type": "WorkDayRule", "id": 1, "day_of_week": 9, "working": True,
+        "start_date": None, "end_date": None, "precedence": 10,
+    }]
+    output = tmp_path / "invalid-rule.sqlite"
+    with pytest.raises(RuntimeError, match="invalid day_of_week"):
         fake_sg.clone_schema(server, str(output), login="tester", password="secret")
     assert not output.exists()
 

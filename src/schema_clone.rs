@@ -111,6 +111,16 @@ pub fn clone_schema_with_data(
     } else {
         None
     };
+    let global_workday_rules = if hours_per_day.is_some()
+        && schema
+            .entities
+            .get("WorkDayRule")
+            .is_some_and(|entity| entity.official_schema.is_some())
+    {
+        Some(source.global_workday_rules()?)
+    } else {
+        None
+    };
     let store_preferences = |database: &rusqlite::Transaction<'_>| -> schema::Result<()> {
         if let Some(hours) = hours_per_day {
             database.execute_batch(
@@ -120,6 +130,20 @@ pub fn clone_schema_with_data(
                 "INSERT INTO _fake_sg_site_preferences (name, value) VALUES ('hours_per_day', ?1)",
                 [hours],
             )?;
+        }
+        if let Some(rules) = &global_workday_rules {
+            database.execute_batch(
+                "CREATE TABLE _fake_sg_global_workday_rules (
+                    day_of_week INTEGER NOT NULL, working INTEGER NOT NULL,
+                    start_date TEXT, end_date TEXT, precedence INTEGER NOT NULL
+                )",
+            )?;
+            for rule in rules {
+                database.execute(
+                    "INSERT INTO _fake_sg_global_workday_rules VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![rule.0, rule.1, rule.2, rule.3, rule.4,],
+                )?;
+            }
         }
         Ok(())
     };
@@ -176,6 +200,9 @@ struct Source {
     auth: Value,
 }
 
+/// Calendar information needed to evaluate a single global workday rule.
+type GlobalWorkdayRule = (i64, bool, Option<String>, Option<String>, i64);
+
 /// An API fault with redacted text and its machine-readable error code.
 #[derive(Debug)]
 struct ApiFault {
@@ -202,6 +229,76 @@ impl fmt::Display for ApiFault {
 impl Error for ApiFault {}
 
 impl Source {
+    /// Fetch only site-wide calendar settings, including them even in schema-only clones.
+    fn global_workday_rules(&self) -> schema::Result<Vec<GlobalWorkdayRule>> {
+        let mut rules = Vec::new();
+        let mut page = 1u64;
+        loop {
+            let result = self.rpc("read", Some(&json!({
+                "type": "WorkDayRule",
+                "return_fields": ["day_of_week", "working", "start_date", "end_date", "precedence"],
+                "filters": {"logical_operator": "and", "conditions": [
+                    {"path": "project", "relation": "is", "values": [null]},
+                    {"path": "user", "relation": "is", "values": [null]}
+                ]},
+                "return_only": "active",
+                "paging": {"entities_per_page": 500, "current_page": page},
+                "return_paging_info": true
+            })))?;
+            let entities = result
+                .get("entities")
+                .and_then(Value::as_array)
+                .ok_or_else(|| io::Error::other("WorkDayRule read is missing entities"))?;
+            for rule in entities {
+                let day = rule
+                    .get("day_of_week")
+                    .and_then(Value::as_i64)
+                    .filter(|day| (0..=6).contains(day))
+                    .ok_or_else(|| io::Error::other("WorkDayRule has invalid day_of_week"))?;
+                let working = rule
+                    .get("working")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(|| io::Error::other("WorkDayRule has invalid working value"))?;
+                let parse_date = |name| -> schema::Result<Option<String>> {
+                    match rule.get(name) {
+                        Some(Value::Null) => Ok(None),
+                        Some(Value::String(value)) => Ok(Some(value.clone())),
+                        _ => {
+                            Err(io::Error::other(format!("WorkDayRule has invalid {name}")).into())
+                        }
+                    }
+                };
+                let precedence = rule
+                    .get("precedence")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| io::Error::other("WorkDayRule has invalid precedence"))?;
+                rules.push((
+                    day,
+                    working,
+                    parse_date("start_date")?,
+                    parse_date("end_date")?,
+                    precedence,
+                ));
+            }
+            let paging = result.get("paging_info").ok_or_else(|| {
+                io::Error::other("WorkDayRule read is missing paging information")
+            })?;
+            let current = paging.get("current_page").and_then(Value::as_u64);
+            let count = paging.get("page_count").and_then(Value::as_u64);
+            if page == 1 && count == Some(0) && current == Some(0) && entities.is_empty() {
+                break;
+            }
+            let count = count.filter(|_| current == Some(page)).ok_or_else(|| {
+                io::Error::other("WorkDayRule read has invalid paging information")
+            })?;
+            if page >= count {
+                break;
+            }
+            page += 1;
+        }
+        Ok(rules)
+    }
+
     /// Validate the URL and prepare a client without exposing credentials in errors.
     fn new(server: &str, credentials: &Credentials) -> schema::Result<Self> {
         let mut base = Url::parse(server)?;
