@@ -529,6 +529,7 @@ fn update(
                     super::read::ruby_value(value)
                 )));
             }
+            validate_scalar_input(name, field_name, &field.data_type, value)?;
             if let (FieldType::List(metadata), Some(text)) = (&field.data_type, value.as_str())
                 && let Some(choices) = metadata.valid_values()?
                 && !choices.contains(&text)
@@ -548,8 +549,13 @@ fn update(
             {
                 let hidden = metadata.hidden_values()?.unwrap_or_default();
                 if !choices.contains(&text) && !hidden.contains(&text) {
+                    let choices = choices
+                        .iter()
+                        .map(|choice| format!("'{choice}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     return Err(fault(format!(
-                        "Invalid status value {text:?} for {name}.{field_name}"
+                        "API update() CRUD ERROR #5: Update failed for [{name}.{field_name}]: '{text}' is not a valid status. Valid statuses: {choices}."
                     )));
                 }
             }
@@ -643,6 +649,54 @@ fn update(
         (name, id), |row| row.get::<_, bool>(0),
     )?;
     project(schema, transaction, name, id, return_fields, retired)
+}
+
+/// Match source scalar input classes and date-format errors before writing any values.
+fn validate_scalar_input(
+    entity: &str,
+    field: &str,
+    kind: &FieldType,
+    value: &Value,
+) -> Result<(), ReadError> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let expected = match kind {
+        FieldType::Number(_) | FieldType::Percent(_) | FieldType::Timecode(_) => {
+            (!value.is_i64()).then_some("Integer, NilClass")
+        }
+        FieldType::Duration(_) => (!value.is_number()).then_some("Integer, NilClass, Float"),
+        FieldType::Float(_) | FieldType::Currency(_) => {
+            (!value.is_f64()).then_some("BigDecimal, Float, NilClass")
+        }
+        FieldType::Text(_) | FieldType::List(_) | FieldType::StatusList(_) | FieldType::Date(_) => {
+            (!value.is_string()).then_some("String, NilClass")
+        }
+        FieldType::DateTime(_) => {
+            (!value.is_string()).then_some("XMLRPC::DateTime, String, NilClass")
+        }
+        _ => None,
+    };
+    if let Some(expected) = expected {
+        return Err(fault(format!(
+            "API update() {entity}.{field} expected [{expected}] data type(s) but got {}:\n{}",
+            ruby_class(value),
+            super::read::ruby_value(value)
+        )));
+    }
+    if let Some(text) = value.as_str() {
+        if matches!(kind, FieldType::Date(_)) && !super::read::valid_date(text) {
+            return Err(fault(format!(
+                "Invalid date format: {text}. Correct format is: 2011-01-21"
+            )));
+        }
+        if matches!(kind, FieldType::DateTime(_)) && !super::read::valid_datetime(text) {
+            return Err(fault(format!(
+                "Invalid date time format: {text}. Correct format is 2011-01-21T13:26:09Z (UTC) or 2011-01-21T13:26:09-07:00 (UTC Offset)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Update an entity's stored modification time when its schema exposes one.
@@ -1012,7 +1066,20 @@ fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, ReadError> 
         FieldType::Checkbox(_) => value
             .as_bool()
             .map(|value| SqlValue::Integer(i64::from(value))),
-        FieldType::Number(_) | FieldType::Duration(_) => value.as_i64().map(SqlValue::Integer),
+        FieldType::Number(_) => value.as_i64().map(SqlValue::Integer),
+        FieldType::Duration(_) => value
+            .as_i64()
+            .or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|number| {
+                        number.is_finite()
+                            && *number >= i64::MIN as f64
+                            && *number < -(i64::MIN as f64)
+                    })
+                    .map(|number| number as i64)
+            })
+            .map(SqlValue::Integer),
         FieldType::Float(_) | FieldType::Currency(_) | FieldType::Percent(_) => value
             .as_f64()
             .filter(|value| value.is_finite())

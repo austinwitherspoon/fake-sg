@@ -22,6 +22,8 @@ ID values, ordering, pagination, retired records, and archived-project exclusion
 case-insensitivity currently covers ASCII only. Image presence can be
 filtered, but image values cannot yet be returned. Date and UTC datetime fields
 support relative and calendar day, week, month, and year filters using UTC.
+Datetime mutations currently accept only valid UTC timestamps at whole-second
+precision; source-supported offset timestamps are not yet normalized.
 Calendar weeks run Sunday through Saturday; nonzero offsets include that many
 consecutive previous or next weeks. Relative ranges beyond 1,000 years (or the
 equivalent in other units) and calendar week offsets beyond 52,000 return a fault.

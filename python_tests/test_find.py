@@ -346,6 +346,8 @@ def client(snapshot, tmp_path_factory):
                 "editable": {"value": True},
                 "properties": {"default_value": {"value": create_result[field]}},
             }
+            if field == "sg_status_list":
+                metadata["properties"]["valid_values"] = {"value": ["wtg", "ip", "fin"]}
             database.execute(
                 "UPDATE _fake_sg_display_columns SET official_schema = ? WHERE entity_type = 'Asset' AND name = ?",
                 (json.dumps(metadata), field),
@@ -1265,6 +1267,29 @@ def test_checkbox_update_rejects_non_booleans_atomically(client, snapshot):
             f"data type(s) but got {type_name}:\n{rendered}"
         )
         assert client.find_one("Asset", filters, ["sg_fake_sg_text", "sg_fake_sg_checkbox"]) == before
+
+
+def test_scalar_mutation_type_validation(client, snapshot):
+    """Match source integer, float, and duration classes and roll back invalid writes."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "scalar type test"})
+    filters = [["id", "is", asset["id"]]]
+    try:
+        with pytest.raises(Fault, match=r"expected \[BigDecimal, Float, NilClass\]"):
+            client.update("Asset", asset["id"], {"sg_fake_sg_text": "rolled back", "sg_fake_sg_float": 1})
+        assert client.find_one("Asset", filters, ["sg_fake_sg_text"])["sg_fake_sg_text"] is None
+        with pytest.raises(Fault, match=r"expected \[Integer, NilClass\]"):
+            client.update("Asset", asset["id"], {"sg_fake_sg_percent": 1.5})
+        with pytest.raises(Fault) as error:
+            client.update("Asset", asset["id"], {"sg_status_list": "not-valid"})
+        assert str(error.value) == (
+            "API update() CRUD ERROR #5: Update failed for [Asset.sg_status_list]: "
+            "'not-valid' is not a valid status. Valid statuses: 'wtg', 'ip', 'fin'."
+        )
+        assert client.update("Asset", asset["id"], {"sg_fake_sg_percent": 1})["sg_fake_sg_percent"] == 1
+        assert client.update("Asset", asset["id"], {"sg_fake_sg_duration": -1.9})["sg_fake_sg_duration"] == -1
+    finally:
+        client.delete("Asset", asset["id"])
 
 
 def test_web_url_mutations_and_readback(client, snapshot):
