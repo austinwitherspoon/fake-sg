@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::schema::{self, Entity, Field, FieldStorage, FieldType, Metadata, Schema};
 
 mod connections;
-mod records;
+pub(crate) mod records;
 
 /// Credentials for either of the authentication methods supported by Shotgun.
 pub enum Credentials {

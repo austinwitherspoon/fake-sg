@@ -44,9 +44,9 @@ the server removes a Connection row. `delete` and `revive` retire and restore re
 retired Connection endpoints hide their relationships until revival, but other
 retirement side effects have not yet been implemented.
 `batch` executes supported create, update, and delete operations atomically.
-Direct Connection creation and retirement are not fully compatible: in
-particular, the current uniqueness constraint also includes retired rows,
-whereas Shotgun allows a new Connection after the previous one is retired.
+Direct Connection records can be retired and replaced, and reviving a retired
+duplicate returns a fault. Exact fault wording is not yet implemented for all
+Connection types.
 
 The client uses `POST /api3/json` for its JSON-RPC methods (also under a
 configured base URL path), plus upload, thumbnail, and attachment routes.
@@ -217,7 +217,8 @@ file contains:
 - When copying data, Connection records read directly when available, merged with links from
   multi-entity fields using their endpoint roles. Direct IDs and custom fields
   are retained; synthesized connections use negative IDs. In all clone modes,
-  a unique index prevents duplicate endpoint pairs for each resolved relationship.
+  database constraints prevent duplicate active endpoint pairs for each resolved
+  relationship, including symmetric pairs.
 
 The in-memory Rust schema uses a `FieldType` variant for each known field type.
 Type-specific accessors expose metadata such as list choices, allowed link
@@ -247,7 +248,7 @@ not yet implemented. Structured scalar values are stored as JSON.
 If a specific field causes a source read fault, the cloner warns and skips
 its remaining values. Nonempty relationship payloads without unambiguous routing
 abort the clone instead of discarding links. Other API faults also abort the
-clone. Duplicate directly queried connection pairs cause an error instead of
+clone. Duplicate active directly queried connection pairs cause an error instead of
 silently discarding a record. The copy is not a transactional snapshot: changes
 on the source while it is being read may affect its consistency. This inferred
 structure is not an exact copy of Shotgun's internal database. Relationship

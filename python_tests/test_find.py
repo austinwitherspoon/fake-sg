@@ -141,6 +141,10 @@ def client(snapshot, tmp_path_factory):
                     '{"through_join_entity_type":"AssetShotConnection","fake_sg_source_field":"asset","fake_sg_target_field":"shot"}'),
                        ('Shot', 'assets', 'multi_entity', '{"properties":{"valid_types":{"value":["Asset"]}}}',
                     '{"through_join_entity_type":"AssetShotConnection","fake_sg_source_field":"shot","fake_sg_target_field":"asset"}');
+            UPDATE _fake_sg_display_columns
+                SET official_schema = '{"editable":{"value":false}}',
+                    javascript_schema = '{"create_only":true}'
+                WHERE entity_type = 'AssetShotConnection' AND name IN ('asset', 'shot');
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
                 VALUES ('Note', 'id', 'number', 'id', NULL, NULL),
@@ -787,6 +791,36 @@ def test_retired_connection_endpoints_hide_links_until_revived(client, snapshot,
         assert client.find_one("Asset", [["id", "is", asset["id"]]], ["shots"])["shots"][0]["id"] == shot["id"]
     finally:
         client.revive(retired_type, retired["id"])
+        client.delete("Asset", asset["id"])
+        client.delete("Shot", shot["id"])
+
+
+def test_direct_connection_uniqueness_and_revival(client, snapshot):
+    """Direct connections can be replaced while retired but not revived over an active duplicate."""
+    project = snapshot["seed"]["project"]
+    shot = client.create("Shot", {"project": project, "code": "direct connection"})
+    asset = client.create("Asset", {"project": project, "code": "direct connection"})
+    first = second = None
+    try:
+        first = client.create("AssetShotConnection", {"asset": asset, "shot": shot})
+        with pytest.raises(Fault, match="There is already a connection between the entities"):
+            client.create("AssetShotConnection", {"asset": asset, "shot": shot})
+        with pytest.raises(Fault, match="editable on create only"):
+            client.update("AssetShotConnection", first["id"], {"shot": shot})
+        assert client.delete("AssetShotConnection", first["id"])
+        second = client.create("AssetShotConnection", {"asset": asset, "shot": shot})
+        assert second["id"] != first["id"]
+        with pytest.raises(Fault, match="non-unique value"):
+            client.revive("AssetShotConnection", first["id"])
+        assert client.delete("AssetShotConnection", second["id"])
+        assert client.revive("AssetShotConnection", first["id"])
+        links = client.find_one("Asset", [["id", "is", asset["id"]]], ["shots"])["shots"]
+        assert [link["id"] for link in links] == [shot["id"]]
+    finally:
+        if first:
+            client.delete("AssetShotConnection", first["id"])
+        if second:
+            client.delete("AssetShotConnection", second["id"])
         client.delete("Asset", asset["id"])
         client.delete("Shot", shot["id"])
 

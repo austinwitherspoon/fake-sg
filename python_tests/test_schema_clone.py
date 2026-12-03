@@ -509,6 +509,30 @@ def test_duplicate_direct_connections_abort_without_data_loss(shotgun_site, tmp_
     assert not output.exists()
 
 
+def test_clone_preserves_retired_and_active_duplicate_connections(shotgun_site, tmp_path):
+    """Clone a retired connection alongside its active replacement without merging them."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    pair = {
+        "type": "ProjectUserConnection",
+        "project": {"type": "Project", "id": 11},
+        "user": {"type": "HumanUser", "id": 22},
+        "sg_role": "Lead",
+    }
+    state["records"] = {
+        ("ProjectUserConnection", "active"): [{**pair, "id": 1}],
+        ("ProjectUserConnection", "retired"): [{**pair, "id": 2}],
+    }
+    output = tmp_path / "retired-duplicate.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    with sqlite3.connect(output) as db:
+        assert db.execute('SELECT id FROM "ProjectUserConnection" ORDER BY id').fetchall() == [(1,), (2,)]
+        assert db.execute(
+            "SELECT entity_id FROM _fake_sg_retired_entities WHERE entity_type = 'ProjectUserConnection'"
+        ).fetchall() == [(2,)]
+
+
 def test_unresolved_relationship_aborts_without_losing_links(shotgun_site, tmp_path):
     """Reject a nonempty relationship when its connection endpoints are unknown."""
     import fake_sg

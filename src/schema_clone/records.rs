@@ -115,15 +115,13 @@ fn layouts(
 
 /// Initialize retirement tracking and connection constraints for an empty clone.
 pub(super) fn initialize_empty(schema: &Schema, database: &Transaction<'_>) -> schema::Result<()> {
-    let routes = routes(schema)?;
-    create_retirement_catalog(database)?;
-    create_connection_indexes(schema, database, &routes, &layouts(&routes))
+    ensure_connection_constraints(schema, database)
 }
 
 /// Create the retirement catalog used by cloned and newly created records.
 fn create_retirement_catalog(database: &Transaction<'_>) -> schema::Result<()> {
     database.execute_batch(
-        "CREATE TABLE _fake_sg_retired_entities (
+        "CREATE TABLE IF NOT EXISTS _fake_sg_retired_entities (
             entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
             PRIMARY KEY (entity_type, entity_id)
         );",
@@ -414,7 +412,9 @@ pub(super) fn copy(
                         continue;
                     }
                     insert_record(database, name, entity, &record, state.is_retired(), &fields)?;
-                    edges.collect(name, entity, &record)?;
+                    if !state.is_retired() {
+                        edges.collect(name, entity, &record)?;
+                    }
                     if selected.is_some() {
                         copied.entry(name.clone()).or_default().insert(record.id);
                     }
@@ -454,7 +454,9 @@ pub(super) fn copy(
                 if connection_endpoints_copied(&row, &layouts[name], &copied)? {
                     let record = validate_record(name, &row, &fields)?;
                     insert_record(database, name, entity, &record, retired, &fields)?;
-                    edges.collect(name, entity, &record)?;
+                    if !retired {
+                        edges.collect(name, entity, &record)?;
+                    }
                     copied.entry(name.clone()).or_default().insert(record.id);
                     inserted = true;
                 } else {
@@ -496,7 +498,7 @@ pub(super) fn copy(
     if selected.is_some() {
         prune_references(database, schema, &copied)?;
     }
-    create_connection_indexes(schema, database, &routes, &layouts)?;
+    ensure_connection_constraints(schema, database)?;
     let unresolved: Vec<_> = edges
         .unresolved
         .into_iter()
@@ -515,18 +517,32 @@ pub(super) fn copy(
     Ok(())
 }
 
-/// Enforce one connection per endpoint pair, including symmetric relationships.
-fn create_connection_indexes(
+/// Install active-connection uniqueness guards, upgrading earlier clone databases atomically.
+pub(crate) fn ensure_connection_constraints(
     schema: &Schema,
     database: &Transaction<'_>,
-    routes: &BTreeMap<(String, String), Route>,
-    layouts: &BTreeMap<String, BTreeSet<(String, String)>>,
 ) -> schema::Result<()> {
-    let mut index_names: BTreeSet<String> = schema
-        .entities
-        .keys()
-        .map(|name| name.to_ascii_lowercase())
-        .collect();
+    let installed: bool = database.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_connection_constraints_v2')",
+        [],
+        |row| row.get(0),
+    )?;
+    if installed {
+        return Ok(());
+    }
+    create_retirement_catalog(database)?;
+    let routes = routes(schema)?;
+    let layouts = layouts(&routes);
+    let mut statement = database.prepare(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name GLOB '_fake_sg_connection_unique_*'",
+    )?;
+    let old_indexes = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    for name in old_indexes {
+        database.execute_batch(&format!("DROP INDEX {}", schema::quote(&name)))?;
+    }
     for (number, (join, pair)) in layouts
         .iter()
         .flat_map(|(join, pairs)| pairs.iter().map(move |pair| (join, pair)))
@@ -535,42 +551,84 @@ fn create_connection_indexes(
         let entity = &schema.entities[join];
         let (source_type, source_id) = endpoint_columns(join, entity, &pair.0)?;
         let (target_type, target_id) = endpoint_columns(join, entity, &pair.1)?;
-        let mut name = format!("_fake_sg_connection_unique_{number}");
-        while !index_names.insert(name.to_ascii_lowercase()) {
-            name.push('_');
-        }
         let columns = [source_type, source_id, target_type, target_id].map(schema::quote);
-        let condition = columns
-            .iter()
-            .map(|name| format!("{name} IS NOT NULL"))
-            .collect::<Vec<_>>()
-            .join(" AND ");
         let symmetric = routes.values().any(|route| {
             route.join == *join
                 && route.symmetric
                 && ((route.source == pair.0 && route.target == pair.1)
                     || (route.source == pair.1 && route.target == pair.0))
         });
-        let expressions = if symmetric {
-            let [a_type, a_id, b_type, b_id] = &columns;
-            let swap = format!("{a_type} > {b_type} OR ({a_type} = {b_type} AND {a_id} > {b_id})");
-            [
-                format!("CASE WHEN {swap} THEN {b_type} ELSE {a_type} END"),
-                format!("CASE WHEN {swap} THEN {b_id} ELSE {a_id} END"),
-                format!("CASE WHEN {swap} THEN {a_type} ELSE {b_type} END"),
-                format!("CASE WHEN {swap} THEN {a_id} ELSE {b_id} END"),
-            ]
-            .join(", ")
-        } else {
-            columns.join(", ")
+        let matches = |a: &str, b: &str| {
+            let forward = columns
+                .iter()
+                .map(|column| format!("{a}.{column} = {b}.{column}"))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            if symmetric {
+                let reverse = (0..4)
+                    .map(|i| format!("{a}.{} = {b}.{}", columns[i], columns[(i + 2) % 4]))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                format!("(({forward}) OR ({reverse}))")
+            } else {
+                format!("({forward})")
+            }
         };
+        let join_literal = format!("'{}'", join.replace('\'', "''"));
+        let active = |alias: &str| {
+            format!(
+                "NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = {join_literal} AND r.entity_id = {alias}.id)"
+            )
+        };
+        let table = schema::quote(join);
+        let duplicate: bool = database.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {table} a JOIN {table} b ON a.id < b.id AND {} WHERE {} AND {})",
+                matches("a", "b"), active("a"), active("b")
+            ),
+            [],
+            |row| row.get(0),
+        )?;
+        if duplicate {
+            return Err(io::Error::other(format!(
+                "connection {join} has duplicate active endpoint pairs"
+            ))
+            .into());
+        }
+        let duplicate_insert = format!(
+            "EXISTS (SELECT 1 FROM {table} c WHERE {} AND {})",
+            matches("c", "NEW"),
+            active("c")
+        );
+        let duplicate_update = format!(
+            "{} AND EXISTS (SELECT 1 FROM {table} c WHERE c.id != NEW.id AND {} AND {})",
+            active("NEW"),
+            matches("c", "NEW"),
+            active("c")
+        );
+        let duplicate_revive = format!(
+            "OLD.entity_type = {join_literal} AND EXISTS (SELECT 1 FROM {table} restored JOIN {table} c ON c.id != restored.id AND {} WHERE restored.id = OLD.entity_id AND {})",
+            matches("c", "restored"),
+            active("c")
+        );
         database.execute_batch(&format!(
-            "CREATE UNIQUE INDEX {} ON {} ({}) WHERE {condition}",
-            schema::quote(&name),
-            schema::quote(join),
-            expressions
+            "CREATE INDEX {} ON {table} ({});
+             CREATE TRIGGER {} BEFORE INSERT ON {table}
+             BEGIN SELECT RAISE(ABORT, '_fake_sg_duplicate_connection') WHERE {duplicate_insert}; END;
+             CREATE TRIGGER {} BEFORE UPDATE ON {table}
+             BEGIN SELECT RAISE(ABORT, '_fake_sg_duplicate_connection') WHERE {duplicate_update}; END;
+             CREATE TRIGGER {} BEFORE DELETE ON _fake_sg_retired_entities
+             BEGIN SELECT RAISE(ABORT, '_fake_sg_duplicate_connection') WHERE {duplicate_revive}; END;",
+            schema::quote(&format!("_fake_sg_connection_lookup_{number}")),
+            columns.join(", "),
+            schema::quote(&format!("_fake_sg_connection_insert_{number}")),
+            schema::quote(&format!("_fake_sg_connection_update_{number}")),
+            schema::quote(&format!("_fake_sg_connection_revive_{number}")),
         ))?;
     }
+    database.execute_batch(
+        "CREATE TABLE _fake_sg_connection_constraints_v2 (version INTEGER NOT NULL)",
+    )?;
     Ok(())
 }
 
@@ -987,7 +1045,7 @@ mod tests {
         );
         let mut database = rusqlite::Connection::open_in_memory().unwrap();
         let transaction = database.transaction().unwrap();
-        transaction.execute_batch("CREATE TABLE AssetLink (src_type TEXT, src_id INTEGER, dst_type TEXT, dst_id INTEGER)").unwrap();
+        transaction.execute_batch("CREATE TABLE AssetLink (id INTEGER PRIMARY KEY, src_type TEXT, src_id INTEGER, dst_type TEXT, dst_id INTEGER)").unwrap();
         initialize_empty(&schema, &transaction).unwrap();
         transaction
             .execute(
@@ -996,16 +1054,41 @@ mod tests {
             )
             .unwrap();
         transaction
-            .execute("INSERT INTO AssetLink VALUES ('Asset', 1, 'Asset', 2)", [])
+            .execute(
+                "INSERT INTO AssetLink VALUES (1, 'Asset', 1, 'Asset', 2)",
+                [],
+            )
             .unwrap();
         assert!(
             transaction
-                .execute("INSERT INTO AssetLink VALUES ('Asset', 2, 'Asset', 1)", [])
+                .execute(
+                    "INSERT INTO AssetLink VALUES (2, 'Asset', 2, 'Asset', 1)",
+                    []
+                )
                 .is_err()
         );
         transaction
-            .execute("INSERT INTO AssetLink VALUES ('Asset', 1, 'Asset', 3)", [])
+            .execute(
+                "INSERT INTO AssetLink VALUES (3, 'Asset', 1, 'Asset', 3)",
+                [],
+            )
             .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO _fake_sg_retired_entities VALUES ('AssetLink', 1)",
+                [],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO AssetLink VALUES (2, 'Asset', 2, 'Asset', 1)",
+                [],
+            )
+            .unwrap();
+        assert!(transaction.execute(
+            "DELETE FROM _fake_sg_retired_entities WHERE entity_type = 'AssetLink' AND entity_id = 1",
+            [],
+        ).is_err());
     }
 
     /// Reject non-finite floating-point values that SQLite cannot round-trip cleanly.

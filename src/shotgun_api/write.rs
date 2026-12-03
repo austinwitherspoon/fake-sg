@@ -65,6 +65,7 @@ pub(super) fn write(
     database.busy_timeout(Duration::from_secs(5))?;
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let params = params.ok_or_else(|| fault("Missing mutation parameters"))?;
+    crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)?;
     let result = mutate(schema, &transaction, method, params)?;
     transaction.commit()?;
     Ok(result)
@@ -77,12 +78,26 @@ fn mutate(
     method: &str,
     params: &Value,
 ) -> Result<Value, ReadError> {
-    match method {
+    let result = match method {
         "delete" | "revive" => retire(schema, transaction, method, params),
-        "update" => update(schema, transaction, params),
+        "update" => update(schema, transaction, params, false),
         "create" => create(schema, transaction, params),
         "batch" => batch(schema, transaction, params),
         _ => Err(fault(format!("Mutation {method:?} is not implemented"))),
+    };
+    match result {
+        Err(ReadError::Internal(error)) if error.downcast_ref::<rusqlite::Error>().is_some_and(|error| {
+            matches!(error, rusqlite::Error::SqliteFailure(_, Some(message)) if message == "_fake_sg_duplicate_connection")
+        }) => {
+            let name = params.get("type").and_then(Value::as_str).unwrap_or("");
+            let message = match method {
+                "create" => format!("API create() CRUD ERROR #6: Create failed for [{name}]: Validation failed: There is already a connection between the entities."),
+                "revive" => format!("API revive() CRUD ERROR #10: Revive failed for [{name} with id={}]: Can't unretire the entity because a field has a non-unique value for a unique index", params.get("id").and_then(Value::as_i64).unwrap_or_default()),
+                _ => format!("API {method}() failed for [{name}]: There is already a connection between the entities."),
+            };
+            Err(fault(message))
+        }
+        other => other,
     }
 }
 
@@ -212,6 +227,7 @@ fn create(
         schema,
         transaction,
         &json!({"type":name, "id":id, "fields":fields}),
+        true,
     )?;
     project(schema, transaction, name, id, return_fields, false)
 }
@@ -221,6 +237,7 @@ fn update(
     schema: &Schema,
     transaction: &Transaction<'_>,
     params: &Value,
+    creating: bool,
 ) -> Result<Value, ReadError> {
     let name = params
         .get("type")
@@ -269,12 +286,24 @@ fn update(
                 super::read::ruby_value(entry)
             ))
         })?;
-        if field
-            .official_schema()
-            .and_then(|schema| schema.get("editable"))
-            .and_then(|editable| editable.get("value"))
+        let create_only = field
+            .javascript_schema()
+            .and_then(|schema| schema.get("create_only"))
             .and_then(Value::as_bool)
-            == Some(false)
+            == Some(true);
+        if create_only && !creating {
+            return Err(fault(format!(
+                "API update() {name}.{field_name} is editable on create only:\n{}",
+                super::read::ruby_value(entry)
+            )));
+        }
+        if !(creating && create_only)
+            && field
+                .official_schema()
+                .and_then(|schema| schema.get("editable"))
+                .and_then(|editable| editable.get("value"))
+                .and_then(Value::as_bool)
+                == Some(false)
         {
             return Err(fault(format!("Field {name}.{field_name} is not editable")));
         }
@@ -487,11 +516,16 @@ fn update_multi(
     } else {
         String::new()
     };
+    let active_connection = if has_retirement {
+        " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?3 AND r.entity_id = c.id)"
+    } else {
+        " AND ?3 IS NOT NULL"
+    };
     let mut statement = transaction.prepare(&format!(
-        "SELECT c.id, c.{target_type}, c.{target_id}, (1 {visibility}) FROM {table} c WHERE c.{source_type} = ?1 AND c.{source_id} = ?2"
+        "SELECT c.id, c.{target_type}, c.{target_id}, (1 {visibility}) FROM {table} c WHERE c.{source_type} = ?1 AND c.{source_id} = ?2{active_connection}"
     ))?;
     let rows = statement
-        .query_map((owner, owner_id), |row| {
+        .query_map((owner, owner_id, route.join), |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
