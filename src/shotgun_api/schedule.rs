@@ -1,9 +1,13 @@
 //! Calculate Task schedules and explicit splits using cloned site calendar settings.
 
-use rusqlite::{OptionalExtension, Transaction, params, types::Value as SqlValue};
-use serde_json::{Value, json};
+use std::path::Path;
 
-use super::read::{ReadError, valid_date};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, params, types::Value as SqlValue,
+};
+use serde_json::{Map, Value, json};
+
+use super::read::{ReadError, ruby_value, valid_date};
 use crate::schema::{self, Entity, Schema};
 
 /// A task's scheduling values before an update applies its supplied fields.
@@ -77,6 +81,50 @@ struct Rule {
     precedence: i64,
     scope: i64,
     user_id: Option<i64>,
+    description: Option<String>,
+}
+
+/// Priority tuple implementing Shotgun's workday rule resolution order.
+type RulePriority = (i64, i64, bool, i64, bool, i64);
+
+impl Rule {
+    /// Priority key matching Shotgun's `ORDER BY precedence DESC, user_id DESC NULLS LAST,
+    /// project_id DESC NULLS LAST, start_date DESC NULLS LAST, end_date ASC NULLS LAST`.
+    fn priority(&self) -> RulePriority {
+        (
+            self.precedence,
+            self.scope,
+            self.start.is_some(),
+            self.start.unwrap_or(i64::MIN),
+            self.end.is_some(),
+            self.end.map_or(i64::MIN, |day| -day),
+        )
+    }
+
+    /// Map a winning rule to Shotgun's `work_schedule_read` reason value.
+    fn reason(&self) -> Value {
+        match (self.scope, self.precedence) {
+            (0, 0) => Value::String("STUDIO_WORK_WEEK".to_owned()),
+            (0, 1) => Value::String("STUDIO_EXCEPTION".to_owned()),
+            (1, 0) => Value::String("PROJECT_WORK_WEEK".to_owned()),
+            (1, 1) => Value::String("PROJECT_EXCEPTION".to_owned()),
+            (2, 0) => Value::String("USER_WORK_WEEK".to_owned()),
+            (2, 1) => Value::String("USER_EXCEPTION".to_owned()),
+            _ => json!(0),
+        }
+    }
+}
+
+/// Check whether `_fake_sg_global_workday_rules` stores a `description` column.
+fn global_rules_has_description(connection: &Connection) -> Result<bool, ReadError> {
+    let mut statement = connection.prepare("PRAGMA table_info(_fake_sg_global_workday_rules)")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == "description" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Calendar configuration required for a schedule calculation.
@@ -87,11 +135,11 @@ struct Calendar {
 }
 
 /// Convert an ISO date to a whole Julian day, rejecting invalid stored dates.
-fn day_number(transaction: &Transaction<'_>, date: &str) -> Result<i64, ReadError> {
+fn day_number(connection: &Connection, date: &str) -> Result<i64, ReadError> {
     if !valid_date(date) {
         return Err(fault("Invalid stored Task scheduling date"));
     }
-    Ok(transaction.query_row(
+    Ok(connection.query_row(
         "SELECT CAST(julianday(?1) + 0.5 AS INTEGER)",
         [date],
         |row| row.get(0),
@@ -99,9 +147,9 @@ fn day_number(transaction: &Transaction<'_>, date: &str) -> Result<i64, ReadErro
 }
 
 /// Convert a whole Julian day back to the supported ISO date range.
-fn day_text(transaction: &Transaction<'_>, day: i64) -> Result<String, ReadError> {
+fn day_text(connection: &Connection, day: i64) -> Result<String, ReadError> {
     let date: Option<String> =
-        transaction.query_row("SELECT date(?1 - 0.5)", [day], |row| row.get(0))?;
+        connection.query_row("SELECT date(?1 - 0.5)", [day], |row| row.get(0))?;
     date.filter(|date| valid_date(date))
         .ok_or_else(|| fault("Task schedule is outside the supported date range"))
 }
@@ -109,7 +157,7 @@ fn day_text(transaction: &Transaction<'_>, day: i64) -> Result<String, ReadError
 /// Load recurring and date-bounded rules for one project or user.
 fn scoped_rules(
     entity: &Entity,
-    transaction: &Transaction<'_>,
+    connection: &Connection,
     owner_column: &str,
     other_column: &str,
     owners: (i64, Option<i64>),
@@ -139,8 +187,14 @@ fn scoped_rules(
     else {
         return Err(fault("WorkDayRule calendar storage is unavailable"));
     };
-    let mut statement = transaction.prepare(&format!(
-        "SELECT w.{}, w.{}, w.{}, w.{}, w.{}, w.{} IS NOT NULL FROM \"WorkDayRule\" w \
+    let description_select = entity
+        .fields
+        .get("description")
+        .and_then(|field| field.storage.scalar_column())
+        .map(|column| format!("w.{}", schema::quote(column)))
+        .unwrap_or_else(|| "NULL".to_owned());
+    let mut statement = connection.prepare(&format!(
+        "SELECT w.{}, w.{}, w.{}, w.{}, w.{}, w.{} IS NOT NULL, {description_select} FROM \"WorkDayRule\" w \
          WHERE w.{} = ?1 AND (w.{} IS NULL OR w.{} = ?2) \
          AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'WorkDayRule' AND r.entity_id = w.id) ORDER BY w.id",
         schema::quote(weekday), schema::quote(working), schema::quote(start),
@@ -156,15 +210,49 @@ fn scoped_rules(
             working: row.get(1)?,
             start: start
                 .as_deref()
-                .map(|date| day_number(transaction, date))
+                .map(|date| day_number(connection, date))
                 .transpose()?,
             end: end
                 .as_deref()
-                .map(|date| day_number(transaction, date))
+                .map(|date| day_number(connection, date))
                 .transpose()?,
             precedence: row.get(4)?,
             scope: if row.get::<_, bool>(5)? { 3 } else { scope },
             user_id: (scope == 2).then_some(owners.0),
+            description: row.get(6)?,
+        });
+    }
+    Ok(())
+}
+
+/// Load site-wide rules from `_fake_sg_global_workday_rules` with optional descriptions.
+fn load_global_rules(connection: &Connection, rules: &mut Vec<Rule>) -> Result<(), ReadError> {
+    let has_description = global_rules_has_description(connection)?;
+    let query = if has_description {
+        "SELECT day_of_week, working, start_date, end_date, precedence, description FROM _fake_sg_global_workday_rules ORDER BY rowid"
+    } else {
+        "SELECT day_of_week, working, start_date, end_date, precedence, NULL FROM _fake_sg_global_workday_rules ORDER BY rowid"
+    };
+    let mut statement = connection.prepare(query)?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let start: Option<String> = row.get(2)?;
+        let end: Option<String> = row.get(3)?;
+        rules.push(Rule {
+            weekday: row.get(0)?,
+            working: row.get(1)?,
+            start: start
+                .as_deref()
+                .map(|date| day_number(connection, date))
+                .transpose()?,
+            end: end
+                .as_deref()
+                .map(|date| day_number(connection, date))
+                .transpose()?,
+            precedence: row.get(4)?,
+            scope: 0,
+            user_id: None,
+            description: row.get(5)?,
         });
     }
     Ok(())
@@ -233,30 +321,8 @@ impl Calendar {
             [],
             |row| row.get(0),
         )?;
-        let mut statement = transaction.prepare(
-            "SELECT day_of_week, working, start_date, end_date, precedence FROM _fake_sg_global_workday_rules",
-        )?;
-        let mut rows = statement.query([])?;
         let mut rules = Vec::new();
-        while let Some(row) = rows.next()? {
-            let start: Option<String> = row.get(2)?;
-            let end: Option<String> = row.get(3)?;
-            rules.push(Rule {
-                weekday: row.get(0)?,
-                working: row.get(1)?,
-                start: start
-                    .as_deref()
-                    .map(|date| day_number(transaction, date))
-                    .transpose()?,
-                end: end
-                    .as_deref()
-                    .map(|date| day_number(transaction, date))
-                    .transpose()?,
-                precedence: row.get(4)?,
-                scope: 0,
-                user_id: None,
-            });
-        }
+        load_global_rules(transaction, &mut rules)?;
         let task_entity = schema
             .entities
             .get("Task")
@@ -349,10 +415,10 @@ impl Calendar {
         Ok(false)
     }
 
-    /// Resolve the highest precedence, preferring user and project rules on ties.
-    fn working_for(&self, day: i64, user: Option<i64>) -> Result<bool, ReadError> {
+    /// Resolve the winning rule using Shotgun's exact precedence and date-bound tie-breakers.
+    fn resolve(&self, day: i64, user: Option<i64>) -> Result<&Rule, ReadError> {
         let weekday = (day + 1).rem_euclid(7);
-        let mut matched: Option<((i64, i64), bool)> = None;
+        let mut matched: Option<(RulePriority, &Rule)> = None;
         for rule in &self.rules {
             if rule.user_id.is_some() && rule.user_id != user
                 || rule.weekday != weekday
@@ -361,16 +427,21 @@ impl Calendar {
             {
                 continue;
             }
-            let priority = (rule.precedence, rule.scope);
+            let priority = rule.priority();
             match matched {
-                Some((precedence, _)) if precedence >= priority => {}
-                _ => matched = Some((priority, rule.working)),
+                Some((best, _)) if best >= priority => {}
+                _ => matched = Some((priority, rule)),
             }
         }
         match matched {
-            Some((_, working)) => Ok(working),
+            Some((_, rule)) => Ok(rule),
             None => Err(fault("No workday rule for Task schedule date")),
         }
+    }
+
+    /// Resolve whether a given date is a working day for the optional user.
+    fn working_for(&self, day: i64, user: Option<i64>) -> Result<bool, ReadError> {
+        Ok(self.resolve(day, user)?.working)
     }
 
     /// Count working days inclusively between two dates.
@@ -421,12 +492,129 @@ fn calendar<'a>(
         .ok_or_else(|| fault("Task calendar could not be loaded"))
 }
 
-/// Recalculate active tasks affected by a scoped rule after its visibility changes.
-pub(super) fn recalculate_rule(
+/// Which Task schedule field to recalculate when workday rules change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecalculateMode {
+    DueDate,
+    Duration,
+}
+
+/// Row data for a site-wide workday rule stored in `_fake_sg_global_workday_rules`.
+struct GlobalRuleRow<'a> {
+    weekday: i64,
+    working: bool,
+    start: Option<&'a str>,
+    end: Option<&'a str>,
+    precedence: i64,
+    description: Option<&'a str>,
+}
+
+/// Insert or remove one site-wide rule in `_fake_sg_global_workday_rules`.
+fn sync_global_rule(
+    transaction: &Transaction<'_>,
+    rule: &GlobalRuleRow<'_>,
+    active: bool,
+) -> Result<(), ReadError> {
+    let has_settings: bool = transaction.query_row(
+        "SELECT COUNT(*) = 2 FROM sqlite_master WHERE type = 'table' AND name IN \
+         ('_fake_sg_site_preferences', '_fake_sg_global_workday_rules')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_settings {
+        return Err(fault("Task scheduling requires cloned workday settings"));
+    }
+    let complete: bool = transaction
+        .query_row(
+            "SELECT value = 1 FROM _fake_sg_site_preferences WHERE name = 'workday_rules_complete'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| fault("Task scheduling requires complete workday settings"))?;
+    if !complete {
+        return Err(fault(
+            "Task scheduling requires a full-data clone of workday rules",
+        ));
+    }
+    let has_description = global_rules_has_description(transaction)?;
+    if active {
+        if has_description {
+            transaction.execute(
+                "INSERT INTO _fake_sg_global_workday_rules \
+                 (day_of_week, working, start_date, end_date, precedence, description) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    rule.weekday,
+                    rule.working,
+                    rule.start,
+                    rule.end,
+                    rule.precedence,
+                    rule.description
+                ],
+            )?;
+        } else {
+            transaction.execute(
+                "INSERT INTO _fake_sg_global_workday_rules \
+                 (day_of_week, working, start_date, end_date, precedence) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    rule.weekday,
+                    rule.working,
+                    rule.start,
+                    rule.end,
+                    rule.precedence
+                ],
+            )?;
+        }
+    } else {
+        let removed = if has_description {
+            transaction.execute(
+                "DELETE FROM _fake_sg_global_workday_rules WHERE rowid = \
+                 (SELECT rowid FROM _fake_sg_global_workday_rules WHERE day_of_week = ?1 \
+                  AND working = ?2 AND start_date IS ?3 AND end_date IS ?4 \
+                  AND precedence = ?5 AND description IS ?6 \
+                  ORDER BY rowid LIMIT 1)",
+                params![
+                    rule.weekday,
+                    rule.working,
+                    rule.start,
+                    rule.end,
+                    rule.precedence,
+                    rule.description
+                ],
+            )?
+        } else {
+            transaction.execute(
+                "DELETE FROM _fake_sg_global_workday_rules WHERE rowid = \
+                 (SELECT rowid FROM _fake_sg_global_workday_rules WHERE day_of_week = ?1 \
+                  AND working = ?2 AND start_date IS ?3 AND end_date IS ?4 AND precedence = ?5 \
+                  ORDER BY rowid LIMIT 1)",
+                params![
+                    rule.weekday,
+                    rule.working,
+                    rule.start,
+                    rule.end,
+                    rule.precedence
+                ],
+            )?
+        };
+        if removed != 1 {
+            return Err(fault(
+                "Site-wide workday rule is missing from the cloned calendar",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Recalculate active tasks affected by a workday rule using the requested schedule mode.
+pub(super) fn recalculate_rule_with_mode(
     schema: &Schema,
     transaction: &Transaction<'_>,
     rule_id: i64,
     active: bool,
+    mode: RecalculateMode,
 ) -> Result<Vec<i64>, ReadError> {
     let rule = schema
         .entities
@@ -448,10 +636,16 @@ pub(super) fn recalculate_rule(
             .and_then(|field| field.storage.scalar_column())
             .ok_or_else(|| fault(&format!("WorkDayRule {name} storage is unavailable")))
     };
-    let (project_id, user_id, weekday, working, precedence, rule_start, rule_end) = transaction
-        .query_row(
+    let description_select = rule
+        .fields
+        .get("description")
+        .and_then(|field| field.storage.scalar_column())
+        .map(schema::quote)
+        .unwrap_or_else(|| "NULL".to_owned());
+    let (project_id, user_id, weekday, working, precedence, rule_start, rule_end, description) =
+        transaction.query_row(
             &format!(
-                "SELECT {}, {}, {}, {}, {}, {}, {} FROM \"WorkDayRule\" WHERE id = ?1",
+                "SELECT {}, {}, {}, {}, {}, {}, {}, {description_select} FROM \"WorkDayRule\" WHERE id = ?1",
                 schema::quote(project),
                 schema::quote(user),
                 schema::quote(rule_column("day_of_week")?),
@@ -470,57 +664,29 @@ pub(super) fn recalculate_rule(
                     row.get::<_, i64>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             },
         )?;
     if project_id.is_none() && user_id.is_none() {
-        let has_settings: bool = transaction.query_row(
-            "SELECT COUNT(*) = 2 FROM sqlite_master WHERE type = 'table' AND name IN \
-             ('_fake_sg_site_preferences', '_fake_sg_global_workday_rules')",
-            [],
-            |row| row.get(0),
+        sync_global_rule(
+            transaction,
+            &GlobalRuleRow {
+                weekday,
+                working,
+                start: rule_start.as_deref(),
+                end: rule_end.as_deref(),
+                precedence,
+                description: description.as_deref(),
+            },
+            active,
         )?;
-        if !has_settings {
-            return Err(fault("Task scheduling requires cloned workday settings"));
-        }
-        let complete: bool = transaction
-            .query_row(
-                "SELECT value = 1 FROM _fake_sg_site_preferences WHERE name = 'workday_rules_complete'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| fault("Task scheduling requires complete workday settings"))?;
-        if !complete {
-            return Err(fault(
-                "Task scheduling requires a full-data clone of workday rules",
-            ));
-        }
-        if active {
-            transaction.execute(
-                "INSERT INTO _fake_sg_global_workday_rules (day_of_week, working, start_date, end_date, precedence) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![weekday, working, rule_start, rule_end, precedence],
-            )?;
-        } else {
-            let removed = transaction.execute(
-                "DELETE FROM _fake_sg_global_workday_rules WHERE rowid = \
-                 (SELECT rowid FROM _fake_sg_global_workday_rules WHERE day_of_week = ?1 \
-                  AND working = ?2 AND start_date IS ?3 AND end_date IS ?4 AND precedence = ?5 \
-                  ORDER BY rowid LIMIT 1)",
-                params![weekday, working, rule_start, rule_end, precedence],
-            )?;
-            if removed != 1 {
-                return Err(fault(
-                    "Site-wide workday rule is missing from the cloned calendar",
-                ));
-            }
-        }
     }
     let task = schema
         .entities
         .get("Task")
         .ok_or_else(|| fault("Task schema is unavailable"))?;
-    let [start, _, duration, milestone] =
+    let [start, due, duration, milestone] =
         columns(task).ok_or_else(|| fault("Task schedule storage is unavailable"))?;
     let (_, task_project) = task
         .fields
@@ -555,12 +721,16 @@ pub(super) fn recalculate_rule(
         .as_deref()
         .map(|date| day_number(transaction, date))
         .transpose()?;
+    let required_column = match mode {
+        RecalculateMode::DueDate => duration,
+        RecalculateMode::Duration => due,
+    };
     let mut statement = transaction.prepare(&format!(
         "SELECT t.id FROM \"Task\" t WHERE (?1 IS NULL OR t.{} = ?1) AND {assignee_filter} \
          AND t.{} IS NOT NULL AND t.{} IS NOT NULL AND t.{} IS NOT 1 \
          AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'Task' AND r.entity_id = t.id) \
          ORDER BY t.id",
-        schema::quote(task_project), schema::quote(start), schema::quote(duration), schema::quote(milestone)
+        schema::quote(task_project), schema::quote(start), schema::quote(required_column), schema::quote(milestone)
     ))?;
     let tasks = statement
         .query_map(params![project_id, user_id], |row| row.get::<_, i64>(0))?
@@ -583,11 +753,201 @@ pub(super) fn recalculate_rule(
         if !relevant {
             continue;
         }
-        if recalculate_assigned_task(schema, task, transaction, id, before)? {
+        let updated = match mode {
+            RecalculateMode::DueDate => {
+                recalculate_assigned_task(schema, task, transaction, id, before)?
+            }
+            RecalculateMode::Duration => {
+                recalculate_duration_task(schema, task, transaction, id, &before)?
+            }
+        };
+        if updated {
             changed.push(id);
         }
     }
     Ok(changed)
+}
+
+/// Recalculate a scheduled Task's duration (and splits, if any) while preserving its date span.
+fn recalculate_duration_task(
+    schema: &Schema,
+    task: &Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+    before: &Snapshot,
+) -> Result<bool, ReadError> {
+    let [start_col, due_col, duration_col, _] =
+        columns(task).ok_or_else(|| fault("Task schedule storage is unavailable"))?;
+    let split_col = task
+        .fields
+        .get("splits")
+        .and_then(|field| field.storage.scalar_column())
+        .ok_or_else(|| fault("Task split storage is unavailable"))?;
+    let counts_col = task
+        .fields
+        .get("split_durations")
+        .and_then(|field| field.storage.scalar_column())
+        .ok_or_else(|| fault("Task split storage is unavailable"))?;
+    let stored_splits: Option<String> = transaction.query_row(
+        &format!(
+            "SELECT {} FROM \"Task\" WHERE id = ?1",
+            schema::quote(split_col)
+        ),
+        [id],
+        |row| row.get(0),
+    )?;
+    let calendar = Calendar::load(schema, transaction, id)?;
+    if let Some(stored) = stored_splits {
+        let raw_segments: Vec<Value> =
+            serde_json::from_str(&stored).map_err(|error| ReadError::Internal(Box::new(error)))?;
+        let mut live: Vec<(i64, i64)> = Vec::new();
+        for segment in &raw_segments {
+            let start = segment
+                .get("start")
+                .and_then(Value::as_str)
+                .ok_or_else(|| fault("Invalid stored Task splits"))?;
+            let end = segment
+                .get("end")
+                .and_then(Value::as_str)
+                .ok_or_else(|| fault("Invalid stored Task splits"))?;
+            let start_day = day_number(transaction, start)?;
+            let end_day = day_number(transaction, end)?;
+            if calendar.duration(start_day, end_day)? > 0 {
+                live.push((start_day, end_day));
+            }
+        }
+        if live.is_empty() {
+            return Ok(transaction.execute(
+                &format!(
+                    "UPDATE \"Task\" SET {} = NULL, {} = NULL, {} = 0 WHERE id = ?1",
+                    schema::quote(split_col),
+                    schema::quote(counts_col),
+                    schema::quote(duration_col),
+                ),
+                [id],
+            )? != 0);
+        }
+        let mut merged_segments: Vec<(i64, i64)> = Vec::new();
+        let mut merged_any = false;
+        for (seg_start, seg_end) in live {
+            if let Some(prev) = merged_segments.last_mut()
+                && calendar.duration(prev.1 + 1, seg_start - 1)? == 0
+            {
+                prev.1 = seg_end;
+                merged_any = true;
+                continue;
+            }
+            merged_segments.push((seg_start, seg_end));
+        }
+        if merged_segments.len() == 1 {
+            let (s, e) = merged_segments[0];
+            let start_text = day_text(transaction, s)?;
+            let due_text = day_text(transaction, e)?;
+            let duration = calendar.duration(s, e)?;
+            return Ok(transaction.execute(
+                &format!(
+                    "UPDATE \"Task\" SET {} = NULL, {} = NULL, {} = ?1, {} = ?2, {} = ?3 WHERE id = ?4",
+                    schema::quote(split_col),
+                    schema::quote(counts_col),
+                    schema::quote(start_col),
+                    schema::quote(due_col),
+                    schema::quote(duration_col),
+                ),
+                params![start_text, due_text, duration, id],
+            )? != 0);
+        }
+        let mut counts = Vec::with_capacity(merged_segments.len() * 2 - 1);
+        let mut total_minutes = 0i64;
+        for (index, &(seg_start, seg_end)) in merged_segments.iter().enumerate() {
+            if index > 0 {
+                let prev_end = merged_segments[index - 1].1;
+                let gap_days =
+                    calendar.duration(prev_end + 1, seg_start - 1)? / calendar.minutes_per_day;
+                counts.push(gap_days);
+            }
+            let seg_minutes = calendar.duration(seg_start, seg_end)?;
+            total_minutes = total_minutes
+                .checked_add(seg_minutes)
+                .ok_or_else(|| fault("Task duration is too large"))?;
+            counts.push(seg_minutes / calendar.minutes_per_day);
+        }
+        let final_segments = if merged_any {
+            let mut rebuilt = Vec::with_capacity(merged_segments.len());
+            let mut seg_start = merged_segments[0].0;
+            for (index, days) in counts.iter().step_by(2).enumerate() {
+                let minutes = days
+                    .checked_mul(calendar.minutes_per_day)
+                    .ok_or_else(|| fault("Task duration is too large"))?;
+                let end = calendar.shift(seg_start, minutes, 1)?;
+                rebuilt.push(json!({
+                    "start": day_text(transaction, seg_start)?,
+                    "end": day_text(transaction, end)?,
+                }));
+                if let Some(gap) = counts.get(index * 2 + 1) {
+                    let gap_minutes = gap
+                        .checked_mul(calendar.minutes_per_day)
+                        .ok_or_else(|| fault("Task duration is too large"))?;
+                    seg_start = if gap_minutes == 0 {
+                        end + 1
+                    } else {
+                        calendar.shift(end + 1, gap_minutes, 1)? + 1
+                    };
+                }
+            }
+            rebuilt
+        } else {
+            let mut kept = Vec::with_capacity(merged_segments.len());
+            for &(seg_start, seg_end) in &merged_segments {
+                kept.push(json!({
+                    "start": day_text(transaction, seg_start)?,
+                    "end": day_text(transaction, seg_end)?,
+                }));
+            }
+            kept
+        };
+        let first_date = final_segments
+            .first()
+            .and_then(|segment| segment.get("start"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| fault("Task split start date is unavailable"))?;
+        let last_date = final_segments
+            .last()
+            .and_then(|segment| segment.get("end"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| fault("Task split end date is unavailable"))?;
+        let serialized = serde_json::to_string(&final_segments)
+            .map_err(|error| ReadError::Internal(Box::new(error)))?;
+        let serialized_counts =
+            serde_json::to_string(&counts).map_err(|error| ReadError::Internal(Box::new(error)))?;
+        return Ok(transaction.execute(
+            &format!(
+                "UPDATE \"Task\" SET {splits} = ?1, {counts} = ?2, {start} = ?3, {due} = ?4, {duration} = ?5 \
+                 WHERE id = ?6 AND ({splits} IS NOT ?1 OR {counts} IS NOT ?2 OR {start} IS NOT ?3 OR {due} IS NOT ?4 OR {duration} IS NOT ?5)",
+                splits = schema::quote(split_col),
+                counts = schema::quote(counts_col),
+                start = schema::quote(start_col),
+                due = schema::quote(due_col),
+                duration = schema::quote(duration_col),
+            ),
+            params![serialized, serialized_counts, first_date, last_date, total_minutes, id],
+        )? != 0);
+    }
+    let (Some(start), Some(due)) = (&before.start, &before.due) else {
+        return Ok(false);
+    };
+    let start_day = day_number(transaction, start)?;
+    let due_day = day_number(transaction, due)?;
+    if due_day < start_day {
+        return Ok(false);
+    }
+    let duration = calendar.duration(start_day, due_day)?;
+    Ok(transaction.execute(
+        &format!(
+            "UPDATE \"Task\" SET {duration} = ?1 WHERE id = ?2 AND {duration} IS NOT ?1",
+            duration = schema::quote(duration_col),
+        ),
+        params![duration, id],
+    )? != 0)
 }
 
 /// Recalculate active Tasks linked to an assignee after their retirement state changes.
@@ -1564,4 +1924,360 @@ pub(super) fn apply(
         params![schedule.start, schedule.due, schedule.duration, id],
     )? != 0)
         || split_changed)
+}
+
+/// Check whether a string matches the `YYYY-MM-DD` syntactic shape.
+fn date_format_valid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+}
+
+/// Parse and validate a required `YYYY-MM-DD` schedule parameter with Shotgun-style faults.
+fn parse_schedule_date<'a>(
+    params: &'a Value,
+    method: &str,
+    field: &str,
+) -> Result<&'a str, ReadError> {
+    let Some(value) = params.get(field).filter(|value| !value.is_null()) else {
+        return Err(ReadError::Fault(format!(
+            "API {method}() '{field}' missing:\n{}",
+            ruby_value(params)
+        )));
+    };
+    let Some(text) = value.as_str().filter(|text| date_format_valid(text)) else {
+        return Err(ReadError::Fault(format!(
+            "API {method}() invalid format for '{field}'. Valid format 'YYYY-MM-DD':\n{}",
+            ruby_value(params)
+        )));
+    };
+    if !valid_date(text) {
+        return Err(fault("Uncaught exception! invalid date"));
+    }
+    Ok(text)
+}
+
+/// Parse an optional `project` or `user` entity link in a work schedule RPC call.
+fn parse_schedule_entity(
+    params: &Value,
+    method: &str,
+    field: &str,
+    expected_type: &str,
+) -> Result<Option<i64>, ReadError> {
+    let Some(value) = params.get(field).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some(object) = value.as_object() else {
+        return Err(ReadError::Fault(format!(
+            "API {method}() invalid type for '{field}':\n{}",
+            ruby_value(params)
+        )));
+    };
+    if object.get("type").and_then(Value::as_str) != Some(expected_type) {
+        return Err(ReadError::Fault(format!(
+            "API {method}() '{field}' entity type must be '{expected_type}':\n{}",
+            ruby_value(params)
+        )));
+    }
+    let Some(id_value) = object.get("id").filter(|value| !value.is_null()) else {
+        return Err(ReadError::Fault(format!(
+            "API {method}() 'id' missing for '{field}':\n{}",
+            ruby_value(params)
+        )));
+    };
+    let Some(id) = id_value.as_i64() else {
+        return Err(ReadError::Fault(format!(
+            "Uncaught exception! invalid input syntax for type integer: {}",
+            ruby_value(id_value)
+        )));
+    };
+    Ok(Some(id))
+}
+
+/// Evaluate the effective workday schedule over an inclusive date range.
+pub(super) fn work_schedule_read(
+    schema: &Schema,
+    path: &Path,
+    params: Option<&Value>,
+) -> Result<Value, ReadError> {
+    let params = params.ok_or_else(|| fault("Missing work_schedule_read parameters"))?;
+    let start_text = parse_schedule_date(params, "work_schedule_read", "start_date")?;
+    let end_text = parse_schedule_date(params, "work_schedule_read", "end_date")?;
+    let project_id = parse_schedule_entity(params, "work_schedule_read", "project", "Project")?;
+    let user_id = parse_schedule_entity(params, "work_schedule_read", "user", "HumanUser")?;
+
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let start_day = day_number(&connection, start_text)?;
+    let end_day = day_number(&connection, end_text)?;
+    if end_day < start_day {
+        return Err(ReadError::Fault(format!(
+            "API work_schedule_read() 'end_date' must be greater than or equal to 'start_date':\n{}",
+            ruby_value(params)
+        )));
+    }
+    let has_global: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_fake_sg_global_workday_rules')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_global {
+        return Err(fault("work_schedule_read requires cloned workday settings"));
+    }
+    let mut rules = Vec::new();
+    load_global_rules(&connection, &mut rules)?;
+    if project_id.is_some() || user_id.is_some() {
+        let complete: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_fake_sg_site_preferences') \
+                 AND COALESCE((SELECT value = 1 FROM _fake_sg_site_preferences WHERE name = 'workday_rules_complete'), 0)",
+                [],
+                |row| row.get(0),
+            )?;
+        if !complete {
+            return Err(fault(
+                "work_schedule_read for a project or user requires a full-data clone of workday rules",
+            ));
+        }
+        let rule_entity = schema
+            .entities
+            .get("WorkDayRule")
+            .ok_or_else(|| fault("work_schedule_read requires a WorkDayRule schema"))?;
+        let (_, project_col) = rule_entity
+            .fields
+            .get("project")
+            .and_then(|field| field.storage.entity_columns())
+            .ok_or_else(|| fault("WorkDayRule project storage is unavailable"))?;
+        let (_, user_col) = rule_entity
+            .fields
+            .get("user")
+            .and_then(|field| field.storage.entity_columns())
+            .ok_or_else(|| fault("WorkDayRule user storage is unavailable"))?;
+        if let Some(pid) = project_id {
+            scoped_rules(
+                rule_entity,
+                &connection,
+                project_col,
+                user_col,
+                (pid, None),
+                1,
+                &mut rules,
+            )?;
+        }
+        if let Some(uid) = user_id {
+            scoped_rules(
+                rule_entity,
+                &connection,
+                user_col,
+                project_col,
+                (uid, project_id),
+                2,
+                &mut rules,
+            )?;
+        }
+    }
+    let calendar = Calendar {
+        minutes_per_day: 480,
+        rules,
+        assignees: Vec::new(),
+    };
+    let mut output = Map::new();
+    for day in start_day..=end_day {
+        let rule = calendar.resolve(day, user_id)?;
+        let date = day_text(&connection, day)?;
+        output.insert(
+            date,
+            json!({
+                "working": rule.working,
+                "description": rule.description,
+                "reason": rule.reason(),
+            }),
+        );
+    }
+    Ok(Value::Object(output))
+}
+
+/// Validated parameters for a `work_schedule_update` RPC call.
+pub(super) struct WorkScheduleUpdateRequest<'a> {
+    pub(super) date: &'a str,
+    pub(super) working: bool,
+    pub(super) description: Option<&'a str>,
+    pub(super) project_id: Option<i64>,
+    pub(super) user_id: Option<i64>,
+    pub(super) mode: RecalculateMode,
+}
+
+/// Parse and validate parameters for `work_schedule_update`.
+pub(super) fn parse_work_schedule_update(
+    params: &Value,
+) -> Result<WorkScheduleUpdateRequest<'_>, ReadError> {
+    let date = parse_schedule_date(params, "work_schedule_update", "date")?;
+    let Some(working_value) = params.get("working").filter(|value| !value.is_null()) else {
+        return Err(ReadError::Fault(format!(
+            "API work_schedule_update() 'working' missing:\n{}",
+            ruby_value(params)
+        )));
+    };
+    let Some(working) = working_value.as_bool() else {
+        return Err(ReadError::Fault(format!(
+            "API work_schedule_update() invalid type for 'working' expected Bool:\n{}",
+            ruby_value(params)
+        )));
+    };
+    let project_id = parse_schedule_entity(params, "work_schedule_update", "project", "Project")?;
+    let user_id = parse_schedule_entity(params, "work_schedule_update", "user", "HumanUser")?;
+    if project_id.is_some() && user_id.is_some() {
+        return Err(ReadError::Fault(format!(
+            "API work_schedule_update() 'user' and 'project' can not be passed at the same time:\n{}",
+            ruby_value(params)
+        )));
+    }
+    let mode = match params.get("recalculate_field") {
+        None | Some(Value::Null) => RecalculateMode::DueDate,
+        Some(Value::String(text)) if text == "due_date" => RecalculateMode::DueDate,
+        Some(Value::String(text)) if text == "duration" => RecalculateMode::Duration,
+        _ => {
+            return Err(ReadError::Fault(format!(
+                "API work_schedule_update() invalid value for 'recalculate_field'. The valid values are 'duration' or 'due_date':\n{}",
+                ruby_value(params)
+            )));
+        }
+    };
+    let description = match params.get("description") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(other) => {
+            return Err(ReadError::Fault(format!(
+                "Create failed for [WorkDayRule]: no implicit conversion of {} into String",
+                super::write::ruby_class(other)
+            )));
+        }
+    };
+    Ok(WorkScheduleUpdateRequest {
+        date,
+        working,
+        description,
+        project_id,
+        user_id,
+        mode,
+    })
+}
+
+/// Compute Shotgun's weekday index (`0` = Sunday through `6` = Saturday) for a valid ISO date.
+pub(super) fn weekday_of_date(transaction: &Transaction<'_>, date: &str) -> Result<i64, ReadError> {
+    Ok((day_number(transaction, date)? + 1).rem_euclid(7))
+}
+
+/// Retire existing active precedence-1 rules starting on `date` for the same owner.
+pub(super) fn retire_matching_schedule_rules(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    date: &str,
+    project_id: Option<i64>,
+    user_id: Option<i64>,
+) -> Result<(), ReadError> {
+    let rule = schema
+        .entities
+        .get("WorkDayRule")
+        .ok_or_else(|| fault("WorkDayRule schema is unavailable"))?;
+    let (_, project_col) = rule
+        .fields
+        .get("project")
+        .and_then(|field| field.storage.entity_columns())
+        .ok_or_else(|| fault("WorkDayRule project storage is unavailable"))?;
+    let (_, user_col) = rule
+        .fields
+        .get("user")
+        .and_then(|field| field.storage.entity_columns())
+        .ok_or_else(|| fault("WorkDayRule user storage is unavailable"))?;
+    let col = |name| {
+        rule.fields
+            .get(name)
+            .and_then(|field| field.storage.scalar_column())
+            .ok_or_else(|| fault(&format!("WorkDayRule {name} storage is unavailable")))
+    };
+    let start_col = col("start_date")?;
+    let end_col = col("end_date")?;
+    let prec_col = col("precedence")?;
+    let dow_col = col("day_of_week")?;
+    let work_col = col("working")?;
+    let desc_select = rule
+        .fields
+        .get("description")
+        .and_then(|field| field.storage.scalar_column())
+        .map(|column| format!("w.{}", schema::quote(column)))
+        .unwrap_or_else(|| "NULL".to_owned());
+    let (owner_clause, query_params): (String, Vec<SqlValue>) = match (project_id, user_id) {
+        (Some(pid), None) => (
+            format!("w.{} = ?2", schema::quote(project_col)),
+            vec![SqlValue::Text(date.to_owned()), SqlValue::Integer(pid)],
+        ),
+        (None, Some(uid)) => (
+            format!("w.{} = ?2", schema::quote(user_col)),
+            vec![SqlValue::Text(date.to_owned()), SqlValue::Integer(uid)],
+        ),
+        (None, None) => (
+            format!(
+                "w.{} IS NULL AND w.{} IS NULL",
+                schema::quote(project_col),
+                schema::quote(user_col)
+            ),
+            vec![SqlValue::Text(date.to_owned())],
+        ),
+        (Some(_), Some(_)) => {
+            return Err(fault("Cannot specify both project and user"));
+        }
+    };
+    let mut statement = transaction.prepare(&format!(
+        "SELECT w.id, w.{}, w.{}, w.{}, w.{}, w.{}, {desc_select} FROM \"WorkDayRule\" w \
+         WHERE w.{} = ?1 AND w.{} = 1 AND {owner_clause} \
+         AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'WorkDayRule' AND r.entity_id = w.id) \
+         ORDER BY w.id",
+        schema::quote(dow_col),
+        schema::quote(work_col),
+        schema::quote(start_col),
+        schema::quote(end_col),
+        schema::quote(prec_col),
+        schema::quote(start_col),
+        schema::quote(prec_col),
+    ))?;
+    let rows = statement
+        .query_map(rusqlite::params_from_iter(query_params), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    for (id, weekday, working, rule_start, rule_end, precedence, description) in rows {
+        transaction.execute(
+            "INSERT OR IGNORE INTO _fake_sg_retired_entities (entity_type, entity_id) VALUES ('WorkDayRule', ?1)",
+            [id],
+        )?;
+        if project_id.is_none() && user_id.is_none() {
+            sync_global_rule(
+                transaction,
+                &GlobalRuleRow {
+                    weekday,
+                    working,
+                    start: rule_start.as_deref(),
+                    end: rule_end.as_deref(),
+                    precedence,
+                    description: description.as_deref(),
+                },
+                false,
+            )?;
+        }
+    }
+    Ok(())
 }

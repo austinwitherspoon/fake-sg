@@ -1662,6 +1662,261 @@ def capture_workday_rule_mutations(
     return cases
 
 
+def capture_work_schedule_api(
+    client: Shotgun, private_values: list[str | None],
+) -> dict[str, Any]:
+    """Capture work_schedule_read, work_schedule_update, duration recalculation, and faults."""
+    project = client.create("Project", {"name": f"synthetic ws api {uuid4().hex}"})
+    user = None
+    created_tasks: list[int] = []
+    created_rules: list[int] = []
+    fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
+    try:
+        user = client.create("HumanUser", {
+            "login": f"fake_sg_ws_{uuid4().hex}", "firstname": "Schedule",
+            "lastname": "Api", "sg_status_list": "dis",
+        })
+        proj_ref = entity_link(project)
+        user_ref = entity_link(user)
+
+        def normalize_error(error: Fault) -> str:
+            """Replace disposable IDs in captured fault strings for deterministic replay."""
+            text = str(error)
+            text = text.replace(f"\"id\" => {project['id']}", "\"id\" => <project_id>")
+            text = text.replace(f"\"id\" => {user['id']}", "\"id\" => <user_id>")
+            return text
+
+        def read_case(
+            label: str, start: str, end: str, *, use_project: bool = False, use_user: bool = False,
+        ) -> dict[str, Any]:
+            """Capture one work_schedule_read call."""
+            result = client.work_schedule_read(
+                start, end,
+                project=proj_ref if use_project else None,
+                user=user_ref if use_user else None,
+            )
+            return {
+                "label": label, "start_date": start, "end_date": end,
+                "use_project": use_project, "use_user": use_user, "result": result,
+            }
+
+        read_cases: list[dict[str, Any]] = [
+            read_case("studio_week", "2026-12-05", "2026-12-13"),
+        ]
+        # Set up precedence 0/1/2 rules on project and user, combined rule, and date-bound ties.
+        rule_specs = [
+            {"owner": "project", "day_of_week": 1, "working": False, "precedence": 0, "description": "proj p0"},
+            {"owner": "project", "day_of_week": 2, "working": False, "precedence": 1, "description": "proj p1"},
+            {"owner": "project", "day_of_week": 3, "working": False, "precedence": 2, "description": "proj p2"},
+            {"owner": "project", "day_of_week": 4, "working": False, "precedence": 1, "description": "open off"},
+            {
+                "owner": "project", "day_of_week": 4, "working": True, "precedence": 1,
+                "start_date": "2026-12-10", "end_date": "2026-12-10", "description": "day on",
+            },
+            {
+                "owner": "project", "day_of_week": 5, "working": False, "precedence": 1,
+                "start_date": "2026-12-04", "end_date": "2026-12-25", "description": "wide off",
+            },
+            {
+                "owner": "project", "day_of_week": 5, "working": True, "precedence": 1,
+                "start_date": "2026-12-04", "end_date": "2026-12-18", "description": "narrow on",
+            },
+            {"owner": "user", "day_of_week": 1, "working": True, "precedence": 0, "description": "user p0"},
+            {"owner": "user", "day_of_week": 2, "working": True, "precedence": 1, "description": "user p1"},
+            {"owner": "user", "day_of_week": 3, "working": True, "precedence": 2, "description": "user p2"},
+            {"owner": "both", "day_of_week": 4, "working": False, "precedence": 1, "description": "combined p1"},
+        ]
+        for spec in rule_specs:
+            data = {k: v for k, v in spec.items() if k != "owner"}
+            if spec["owner"] in ("project", "both"):
+                data["project"] = proj_ref
+            if spec["owner"] in ("user", "both"):
+                data["user"] = user_ref
+            created_rules.append(client.create("WorkDayRule", data)["id"])
+
+        read_cases.extend([
+            read_case("project_reasons_and_ties", "2026-12-07", "2026-12-12", use_project=True),
+            read_case("user_reasons", "2026-12-07", "2026-12-12", use_user=True),
+            read_case("combined_reasons", "2026-12-07", "2026-12-12", use_project=True, use_user=True),
+        ])
+
+        # Clean rules before testing work_schedule_update & duration recalculation.
+        for rule_id in created_rules:
+            client.delete("WorkDayRule", rule_id)
+        created_rules.clear()
+
+        # Test work_schedule_update replacement & return payload.
+        upd_1 = client.work_schedule_update(
+            "2026-12-08", False, description="  synthetic holiday  ", project=proj_ref,
+        )
+        upd_2 = client.work_schedule_update(
+            "2026-12-08", True, description="", project=proj_ref,
+        )
+        upd_user = client.work_schedule_update(
+            "2026-12-12", True, description="synthetic sat", user=user_ref,
+        )
+        update_payloads = [
+            {
+                "date": res["date"], "working": res["working"], "description": res["description"],
+                "has_project": res["project"] is not None, "has_user": res["user"] is not None,
+            }
+            for res in (upd_1, upd_2, upd_user)
+        ]
+        after_updates_read = {
+            "project": client.work_schedule_read("2026-12-08", "2026-12-08", project=proj_ref),
+            "user": client.work_schedule_read("2026-12-12", "2026-12-12", user=user_ref),
+        }
+
+        # Clean rules before duration recalculation scenarios.
+        retire_calendar_rules(client, "project", proj_ref)
+        retire_calendar_rules(client, "user", user_ref)
+
+        task_specs = [
+            ("unsplit", {"start_date": "2026-12-07", "duration": 1440}, None),
+            ("split_gap", {}, [
+                {"start": "2026-12-07", "end": "2026-12-08"},
+                {"start": "2026-12-10", "end": "2026-12-11"},
+            ]),
+            ("split_seg", {}, [
+                {"start": "2026-12-08", "end": "2026-12-09"},
+                {"start": "2026-12-11", "end": "2026-12-11"},
+            ]),
+            ("one_day_seg", {}, [
+                {"start": "2026-12-07", "end": "2026-12-07"},
+                {"start": "2026-12-09", "end": "2026-12-09"},
+            ]),
+            ("three_seg_gap", {}, [
+                {"start": "2026-12-07", "end": "2026-12-08"},
+                {"start": "2026-12-10", "end": "2026-12-10"},
+                {"start": "2026-12-14", "end": "2026-12-15"},
+            ]),
+            ("three_seg_mid", {}, [
+                {"start": "2026-12-07", "end": "2026-12-07"},
+                {"start": "2026-12-09", "end": "2026-12-09"},
+                {"start": "2026-12-11", "end": "2026-12-11"},
+            ]),
+            ("milestone", {"start_date": "2026-12-09", "milestone": True}, None),
+        ]
+        tasks: list[tuple[str, int]] = []
+        for label, initial, splits in task_specs:
+            task = client.create("Task", {"project": proj_ref, "content": f"ws {label}", **initial})
+            created_tasks.append(task["id"])
+            if splits:
+                client.update("Task", task["id"], {"splits": splits})
+            tasks.append((label, task["id"]))
+
+        def snapshot_tasks() -> dict[str, dict[str, Any]]:
+            """Read scheduling fields for all synthetic tasks."""
+            out = {}
+            for label, tid in tasks:
+                row = client.find_one("Task", [["id", "is", tid]], fields)
+                if row is None:
+                    raise RuntimeError("Synthetic work schedule Task disappeared")
+                out[label] = {field: row[field] for field in fields}
+            return out
+
+        client.work_schedule_update(
+            "2026-12-09", False, description="synthetic dur off",
+            project=proj_ref, recalculate_field="duration",
+        )
+        after_dur_off = snapshot_tasks()
+        client.work_schedule_update(
+            "2026-12-09", True, description="synthetic dur on",
+            project=proj_ref, recalculate_field="duration",
+        )
+        after_dur_on = snapshot_tasks()
+        client.work_schedule_update(
+            "2026-12-09", False, description="synthetic due off",
+            project=proj_ref, recalculate_field="due_date",
+        )
+        after_due_off = snapshot_tasks()
+
+        # Validation faults
+        error_cases: list[dict[str, Any]] = []
+        for label, method, call_params in (
+            ("read_reversed", "work_schedule_read", {
+                "start_date": "2026-12-10", "end_date": "2026-12-08", "project": None, "user": None,
+            }),
+            ("read_bad_format", "work_schedule_read", {
+                "start_date": "bad", "end_date": "2026-12-08", "project": None, "user": None,
+            }),
+            ("read_invalid_date", "work_schedule_read", {
+                "start_date": "2026-12-08", "end_date": "2026-02-30", "project": None, "user": None,
+            }),
+            ("read_wrong_project_type", "work_schedule_read", {
+                "start_date": "2026-12-08", "end_date": "2026-12-08",
+                "project": {"type": "Shot", "id": 1}, "user": None,
+            }),
+            ("read_missing_project_id", "work_schedule_read", {
+                "start_date": "2026-12-08", "end_date": "2026-12-08",
+                "project": {"type": "Project"}, "user": None,
+            }),
+            ("update_both_owners", "work_schedule_update", {
+                "date": "2026-12-09", "working": False, "description": None,
+                "project": proj_ref, "user": user_ref, "recalculate_field": None,
+            }),
+            ("update_bad_recalc", "work_schedule_update", {
+                "date": "2026-12-09", "working": False, "description": None,
+                "project": proj_ref, "user": None, "recalculate_field": "start_date",
+            }),
+            ("update_bad_working", "work_schedule_update", {
+                "date": "2026-12-09", "working": "yes", "description": None,
+                "project": proj_ref, "user": None, "recalculate_field": None,
+            }),
+            ("update_missing_project", "work_schedule_update", {
+                "date": "2026-12-09", "working": False, "description": None,
+                "project": {"type": "Project", "id": 99999999}, "user": None, "recalculate_field": None,
+            }),
+            ("update_missing_user", "work_schedule_update", {
+                "date": "2026-12-09", "working": False, "description": None,
+                "project": None, "user": {"type": "HumanUser", "id": 99999999}, "recalculate_field": None,
+            }),
+        ):
+            try:
+                client._call_rpc(method, call_params)
+            except AuthenticationFault:
+                raise
+            except Fault as error:
+                error_cases.append({"label": label, "method": method, "error": normalize_error(error)})
+            else:
+                raise RuntimeError(f"Expected fault for work schedule case {label}")
+
+        payload = {
+            "rule_specs": rule_specs,
+            "read_cases": read_cases,
+            "update_payloads": update_payloads,
+            "after_updates_read": after_updates_read,
+            "task_specs": [
+                {"label": label, "initial": initial, "splits": splits}
+                for label, initial, splits in task_specs
+            ],
+            "after_dur_off": after_dur_off,
+            "after_dur_on": after_dur_on,
+            "after_due_off": after_due_off,
+            "error_cases": error_cases,
+        }
+        check_public_data(payload, private_values)
+        return payload
+    finally:
+        for tid in created_tasks:
+            try:
+                client.update("Task", tid, {"splits": None})
+            except Fault:
+                pass
+            client.delete("Task", tid)
+        retire_calendar_rules(client, "project", entity_link(project))
+        if user is not None:
+            retire_calendar_rules(client, "user", entity_link(user))
+        for rule_id in created_rules:
+            try:
+                client.delete("WorkDayRule", rule_id)
+            except Fault:
+                pass
+        if user is not None:
+            client.delete("HumanUser", user["id"])
+        client.delete("Project", project["id"])
+
+
 def capture_web_url_attachments(
     client: Shotgun, private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -2426,6 +2681,9 @@ def main() -> None:
             client, private_values,
         )
         query_results["workday_rule_mutations"] = capture_workday_rule_mutations(
+            client, private_values,
+        )
+        query_results["work_schedule_api"] = capture_work_schedule_api(
             client, private_values,
         )
         query_results["web_url_attachments"] = capture_web_url_attachments(

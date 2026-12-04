@@ -215,6 +215,152 @@ pub(super) fn write(
     }
 }
 
+/// Update a studio, project, or user work schedule for one date in an immediate transaction.
+pub(super) fn work_schedule_update(
+    schema: &Schema,
+    path: &Path,
+    params: Option<&Value>,
+    claim: Option<&Claim>,
+) -> Result<Value, ReadError> {
+    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    database.busy_timeout(Duration::from_secs(5))?;
+    let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let params = params.ok_or_else(|| fault("Missing work_schedule_update parameters"))?;
+    transaction.execute_batch("SAVEPOINT fake_sg_mutation")?;
+    let result = crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)
+        .map_err(ReadError::from)
+        .and_then(|()| initialize_actor(schema, &transaction, claim))
+        .and_then(|()| apply_work_schedule_update(schema, &transaction, params));
+    match result {
+        Ok(result) => {
+            transaction.execute_batch("RELEASE fake_sg_mutation")?;
+            transaction.commit()?;
+            Ok(result)
+        }
+        Err(error) => {
+            let sequences = sequence_values(&transaction)?;
+            transaction.execute_batch("ROLLBACK TO fake_sg_mutation; RELEASE fake_sg_mutation")?;
+            if !sequences.is_empty() {
+                transaction.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS _fake_sg_id_sequences (
+                        entity_type TEXT PRIMARY KEY, last_id INTEGER NOT NULL
+                    )",
+                )?;
+                for (name, last_id) in sequences {
+                    transaction.execute(
+                        "INSERT INTO _fake_sg_id_sequences (entity_type, last_id) VALUES (?1, ?2)
+                         ON CONFLICT(entity_type) DO UPDATE SET last_id = MAX(last_id, excluded.last_id)",
+                        (name, last_id),
+                    )?;
+                }
+                transaction.commit()?;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Apply one `work_schedule_update` inside an active write transaction.
+fn apply_work_schedule_update(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    params: &Value,
+) -> Result<Value, ReadError> {
+    let request = super::schedule::parse_work_schedule_update(params)?;
+    let has_settings: bool = transaction.query_row(
+        "SELECT COUNT(*) = 2 FROM sqlite_master WHERE type = 'table' AND name IN \
+         ('_fake_sg_site_preferences', '_fake_sg_global_workday_rules')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_settings {
+        return Err(fault(
+            "work_schedule_update requires cloned workday settings",
+        ));
+    }
+    let complete: bool = transaction
+        .query_row(
+            "SELECT value = 1 FROM _fake_sg_site_preferences WHERE name = 'workday_rules_complete'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| fault("work_schedule_update requires complete workday settings"))?;
+    if !complete {
+        return Err(fault(
+            "work_schedule_update requires a full-data clone of workday rules",
+        ));
+    }
+    if let Some(project_id) = request.project_id {
+        let exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM \"Project\" WHERE id = ?1)",
+            [project_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(fault(format!(
+                "Invalid project: project [{project_id}] does not exist."
+            )));
+        }
+    }
+    if let Some(user_id) = request.user_id {
+        let active: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM \"HumanUser\" u WHERE u.id = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r \
+                 WHERE r.entity_type = 'HumanUser' AND r.entity_id = u.id))",
+            [user_id],
+            |row| row.get(0),
+        )?;
+        if !active {
+            return Err(fault(
+                "Invalid field value, update failed [5 - Update failed for [WorkDayRule.user]: Value is not legal.]",
+            ));
+        }
+    }
+    let weekday = super::schedule::weekday_of_date(transaction, request.date)?;
+    super::schedule::retire_matching_schedule_rules(
+        schema,
+        transaction,
+        request.date,
+        request.project_id,
+        request.user_id,
+    )?;
+    let mut fields = vec![
+        json!({"field_name": "day_of_week", "value": weekday}),
+        json!({"field_name": "working", "value": request.working}),
+        json!({"field_name": "start_date", "value": request.date}),
+        json!({"field_name": "end_date", "value": request.date}),
+        json!({"field_name": "precedence", "value": 1}),
+    ];
+    if let Some(description) = request.description {
+        fields.push(json!({"field_name": "description", "value": description}));
+    }
+    if let Some(project_id) = request.project_id {
+        fields
+            .push(json!({"field_name": "project", "value": {"type": "Project", "id": project_id}}));
+    }
+    if let Some(user_id) = request.user_id {
+        fields.push(json!({"field_name": "user", "value": {"type": "HumanUser", "id": user_id}}));
+    }
+    let created = create_with_schedule_mode(
+        schema,
+        transaction,
+        &json!({
+            "type": "WorkDayRule",
+            "fields": fields,
+            "return_fields": ["description", "project", "user"],
+        }),
+        request.mode,
+    )?;
+    Ok(json!({
+        "date": request.date,
+        "working": request.working,
+        "description": created.get("description").cloned().unwrap_or(Value::Null),
+        "project": created.get("project").cloned().unwrap_or(Value::Null),
+        "user": created.get("user").cloned().unwrap_or(Value::Null),
+    }))
+}
+
 /// Create an uploaded Attachment and its optional owner field atomically.
 pub(super) fn upload(
     schema: &Schema,
@@ -842,6 +988,21 @@ fn create(
     transaction: &Transaction<'_>,
     params: &Value,
 ) -> Result<Value, ReadError> {
+    create_with_schedule_mode(
+        schema,
+        transaction,
+        params,
+        super::schedule::RecalculateMode::DueDate,
+    )
+}
+
+/// Create a record using the specified Task recalculation mode for new workday rules.
+fn create_with_schedule_mode(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    params: &Value,
+    schedule_mode: super::schedule::RecalculateMode,
+) -> Result<Value, ReadError> {
     let name = params
         .get("type")
         .and_then(Value::as_str)
@@ -1015,6 +1176,14 @@ fn create(
         defaults.push((column, SqlValue::Text(today)));
     }
     if name == "WorkDayRule" {
+        if let Some(column) = entity
+            .fields
+            .get("cached_display_name")
+            .and_then(|field| field.storage.scalar_column())
+            && !defaults.iter().any(|(existing, _)| *existing == column)
+        {
+            defaults.push((column, SqlValue::Text("Work Day Rule".to_owned())));
+        }
         for field_name in ["day_of_week", "working", "precedence"] {
             if !supplied.contains(field_name)
                 && let Some(column) = entity
@@ -1106,7 +1275,7 @@ fn create(
         validate_booking_create(entity, transaction, id)?;
     }
     if name == "WorkDayRule" {
-        recalculate_rule_tasks(schema, transaction, id, true)?;
+        recalculate_rule_tasks_with_mode(schema, transaction, id, true, schedule_mode)?;
     }
     project(schema, transaction, name, id, return_fields, false)
 }
@@ -1118,11 +1287,30 @@ fn recalculate_rule_tasks(
     rule_id: i64,
     active: bool,
 ) -> Result<(), ReadError> {
+    recalculate_rule_tasks_with_mode(
+        schema,
+        transaction,
+        rule_id,
+        active,
+        super::schedule::RecalculateMode::DueDate,
+    )
+}
+
+/// Update affected task schedules and timestamps using the requested recalculation mode.
+fn recalculate_rule_tasks_with_mode(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    rule_id: i64,
+    active: bool,
+    mode: super::schedule::RecalculateMode,
+) -> Result<(), ReadError> {
     let task = schema
         .entities
         .get("Task")
         .ok_or_else(|| fault("Task schema is unavailable"))?;
-    for task_id in super::schedule::recalculate_rule(schema, transaction, rule_id, active)? {
+    for task_id in
+        super::schedule::recalculate_rule_with_mode(schema, transaction, rule_id, active, mode)?
+    {
         touch_updated_at(task, transaction, "Task", task_id)?;
     }
     Ok(())
@@ -1747,6 +1935,7 @@ fn update(
                 "Tag" | "Department" => Some("name"),
                 "Note" => Some("subject"),
                 "LocalStorage" => Some("code"),
+                "WorkDayRule" => Some("description"),
                 _ => generated_identifier(name).map(|(field, _)| field),
             };
             if display_source == Some(field_name)
@@ -1761,6 +1950,7 @@ fn update(
                 values.push(match (name, display_value) {
                     ("Task", SqlValue::Null) => SqlValue::Text("-".to_owned()),
                     ("Note", SqlValue::Null) => SqlValue::Text(String::new()),
+                    ("WorkDayRule", SqlValue::Null) => SqlValue::Text("Work Day Rule".to_owned()),
                     (_, value) => value,
                 });
             }

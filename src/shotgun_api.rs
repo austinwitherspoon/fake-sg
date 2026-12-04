@@ -84,6 +84,8 @@ enum RpcMethod {
     Revive,
     Batch,
     GetSessionToken,
+    WorkScheduleRead,
+    WorkScheduleUpdate,
 }
 
 impl RpcMethod {
@@ -98,6 +100,8 @@ impl RpcMethod {
             "revive" => Some(Self::Revive),
             "batch" => Some(Self::Batch),
             "get_session_token" => Some(Self::GetSessionToken),
+            "work_schedule_read" => Some(Self::WorkScheduleRead),
+            "work_schedule_update" => Some(Self::WorkScheduleUpdate),
             _ => None,
         }
     }
@@ -249,6 +253,56 @@ async fn json_rpc(
                 }
                 Err(error) => {
                     eprintln!("Shotgun {method} task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(RpcMethod::WorkScheduleRead) => {
+            let params = read_params(&payload).cloned();
+            let result = tokio::task::spawn_blocking(move || {
+                schedule::work_schedule_read(&schema, &database, params.as_ref())
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 104, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun work_schedule_read internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun work_schedule_read task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(RpcMethod::WorkScheduleUpdate) => {
+            let claim = match request_claim(&sessions, &payload) {
+                Ok(claim) => claim,
+                Err(message) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+                }
+            };
+            let params = read_params(&payload).cloned();
+            let result = tokio::task::spawn_blocking(move || {
+                write::work_schedule_update(&schema, &database, params.as_ref(), claim.as_ref())
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 104, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun work_schedule_update internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun work_schedule_update task failed: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
             }

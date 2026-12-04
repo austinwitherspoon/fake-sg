@@ -375,6 +375,44 @@ def test_clone_checks_recurring_exceptions_against_source_calendar(shotgun_site,
     assert {call["start_date"] for call in calls} == set(state["work_schedule"])
 
 
+def test_clone_preserves_global_workday_rule_descriptions(shotgun_site, tmp_path):
+    """Store global rule descriptions and use them to disambiguate single-day exceptions."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["official"]["Task"].update({
+        "start_date": api_field("date"), "due_date": api_field("date"),
+        "duration": api_field("duration"),
+    })
+    state["official"]["WorkDayRule"] = {
+        "day_of_week": api_field("number"), "working": api_field("checkbox"),
+        "start_date": api_field("date"), "end_date": api_field("date"),
+        "precedence": api_field("number"), "description": api_field("text"),
+        "project": api_field("entity"), "user": api_field("entity"),
+    }
+    state["records"][("WorkDayRule", "active")] = [
+        {"type": "WorkDayRule", "id": 1, "day_of_week": 3, "working": False,
+         "start_date": "2026-12-09", "end_date": "2026-12-09", "precedence": 1,
+         "description": "Studio Holiday"},
+        {"type": "WorkDayRule", "id": 2, "day_of_week": 3, "working": False,
+         "start_date": "2026-12-09", "end_date": "2026-12-09", "precedence": 1,
+         "description": "Retired User Holiday"},
+    ]
+    state["work_schedule"] = {
+        "2026-12-09": {
+            "reason": "STUDIO_EXCEPTION", "working": False, "description": "Studio Holiday",
+        },
+    }
+    output = tmp_path / "described-calendar.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret")
+    with sqlite3.connect(output) as database:
+        rows = database.execute(
+            "SELECT day_of_week, working, start_date, end_date, precedence, description "
+            "FROM _fake_sg_global_workday_rules"
+        ).fetchall()
+    assert rows == [(3, 0, "2026-12-09", "2026-12-09", 1, "Studio Holiday")]
+
+
 def test_clone_rejects_invalid_task_workday_preference(shotgun_site, tmp_path):
     """Do not publish a clone whose scheduling preference is missing or invalid."""
     import fake_sg

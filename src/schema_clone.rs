@@ -147,13 +147,14 @@ pub fn clone_schema_with_data(
             database.execute_batch(
                 "CREATE TABLE _fake_sg_global_workday_rules (
                     day_of_week INTEGER NOT NULL, working INTEGER NOT NULL,
-                    start_date TEXT, end_date TEXT, precedence INTEGER NOT NULL
+                    start_date TEXT, end_date TEXT, precedence INTEGER NOT NULL,
+                    description TEXT
                 )",
             )?;
             for rule in rules {
                 database.execute(
-                    "INSERT INTO _fake_sg_global_workday_rules VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![rule.0, rule.1, rule.2, rule.3, rule.4,],
+                    "INSERT INTO _fake_sg_global_workday_rules VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![rule.0, rule.1, rule.2, rule.3, rule.4, rule.5],
                 )?;
             }
         }
@@ -213,7 +214,14 @@ struct Source {
 }
 
 /// Calendar information needed to evaluate a single global workday rule.
-type GlobalWorkdayRule = (i64, bool, Option<String>, Option<String>, i64);
+type GlobalWorkdayRule = (
+    i64,
+    bool,
+    Option<String>,
+    Option<String>,
+    i64,
+    Option<String>,
+);
 
 /// Choose an applicable date for a recurring exception, if its range contains one.
 fn recurring_exception_date(rule: &GlobalWorkdayRule) -> schema::Result<Option<String>> {
@@ -283,7 +291,7 @@ impl Source {
         loop {
             let result = self.rpc("read", Some(&json!({
                 "type": "WorkDayRule",
-                "return_fields": ["day_of_week", "working", "start_date", "end_date", "precedence"],
+                "return_fields": ["day_of_week", "working", "start_date", "end_date", "precedence", "description"],
                 "filters": {"logical_operator": "and", "conditions": [
                     {"path": "project", "relation": "is", "values": [null]},
                     {"path": "user", "relation": "is", "values": [null]}
@@ -315,6 +323,11 @@ impl Source {
                         }
                     }
                 };
+                let description = match rule.get("description") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(value)) => Some(value.clone()),
+                    _ => return Err(io::Error::other("WorkDayRule has invalid description").into()),
+                };
                 let precedence = rule
                     .get("precedence")
                     .and_then(Value::as_i64)
@@ -325,6 +338,7 @@ impl Source {
                     parse_date("start_date")?,
                     parse_date("end_date")?,
                     precedence,
+                    description,
                 ));
             }
             let paging = result.get("paging_info").ok_or_else(|| {
@@ -369,9 +383,22 @@ impl Source {
                 .get("working")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| io::Error::other("work_schedule_read has invalid working value"))?;
+            let description = match entry.get("description") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(Value::String(text)) => Some(Some(text.clone())),
+                _ => {
+                    return Err(io::Error::other(
+                        "work_schedule_read has invalid description value",
+                    )
+                    .into());
+                }
+            };
             let effective = match entry.get("reason") {
                 Some(Value::String(reason)) if reason == "STUDIO_WORK_WEEK" => Some(None),
-                Some(Value::String(reason)) if reason == "STUDIO_EXCEPTION" => Some(Some(working)),
+                Some(Value::String(reason)) if reason == "STUDIO_EXCEPTION" => {
+                    Some(Some((working, description)))
+                }
                 Some(Value::Number(reason)) if reason.as_i64() == Some(0) => {
                     eprintln!(
                         "Warning: source calendar returned an unclassified rule reason; retaining ambiguous rules"
@@ -392,12 +419,21 @@ impl Source {
             .zip(recurring_dates)
             .filter_map(|(rule, recurring)| {
                 let keep = match (&rule.2, &rule.3) {
-                    (Some(start), Some(end)) if start == end => exceptions
-                        .get(start)
-                        .is_some_and(|value| value.is_none_or(|value| value == Some(rule.1))),
+                    (Some(start), Some(end)) if start == end => {
+                        exceptions.get(start).is_some_and(|value| {
+                            value.as_ref().is_none_or(|value| {
+                                value.as_ref().is_some_and(|(working, description)| {
+                                    *working == rule.1
+                                        && description
+                                            .as_ref()
+                                            .is_none_or(|description| *description == rule.5)
+                                })
+                            })
+                        })
+                    }
                     _ => recurring
                         .as_ref()
-                        .is_none_or(|date| exceptions.get(date) != Some(&Some(None))),
+                        .is_none_or(|date| !matches!(exceptions.get(date), Some(Some(None)))),
                 };
                 keep.then_some(rule)
             })

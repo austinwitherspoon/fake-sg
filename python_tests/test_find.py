@@ -50,13 +50,14 @@ def client(snapshot, tmp_path_factory):
             INSERT INTO _fake_sg_site_preferences VALUES ('hours_per_day', 8), ('workday_rules_complete', 1);
             CREATE TABLE _fake_sg_global_workday_rules (
                 day_of_week INTEGER NOT NULL, working INTEGER NOT NULL,
-                start_date TEXT, end_date TEXT, precedence INTEGER NOT NULL
+                start_date TEXT, end_date TEXT, precedence INTEGER NOT NULL,
+                description TEXT
             );
             INSERT INTO _fake_sg_global_workday_rules VALUES
-                (0, 0, NULL, NULL, 0), (1, 1, NULL, NULL, 0),
-                (2, 1, NULL, NULL, 0), (3, 1, NULL, NULL, 0),
-                (4, 1, NULL, NULL, 0), (5, 1, NULL, NULL, 0),
-                (6, 0, NULL, NULL, 0);
+                (0, 0, NULL, NULL, 0, NULL), (1, 1, NULL, NULL, 0, NULL),
+                (2, 1, NULL, NULL, 0, NULL), (3, 1, NULL, NULL, 0, NULL),
+                (4, 1, NULL, NULL, 0, NULL), (5, 1, NULL, NULL, 0, NULL),
+                (6, 0, NULL, NULL, 0, NULL);
             CREATE TABLE Asset (
                 id INTEGER PRIMARY KEY, code TEXT, sg_fake_sg_checkbox INTEGER,
                 sg_fake_sg_number INTEGER,
@@ -549,8 +550,9 @@ def client(snapshot, tmp_path_factory):
                 for name, data_type in (
                     ("day_of_week", "number"), ("working", "checkbox"),
                     ("start_date", "date"), ("end_date", "date"), ("precedence", "number"),
+                    ("description", "text"), ("cached_display_name", "text"),
                 ):
-                    sql_type = "TEXT" if data_type == "date" else "INTEGER"
+                    sql_type = "TEXT" if data_type in ("date", "text") else "INTEGER"
                     database.execute(f'ALTER TABLE "WorkDayRule" ADD COLUMN "{name}" {sql_type}')
                     database.execute(
                         "INSERT INTO _fake_sg_display_columns "
@@ -3023,10 +3025,10 @@ def test_task_schedule_respects_workday_settings(client, snapshot):
     with sqlite3.connect(path) as database:
         database.execute("UPDATE _fake_sg_site_preferences SET value = 7.5 WHERE name = 'hours_per_day'")
         database.execute(
-            "INSERT INTO _fake_sg_global_workday_rules VALUES (1, 0, '2026-12-07', '2026-12-07', 10)"
+            "INSERT INTO _fake_sg_global_workday_rules VALUES (1, 0, '2026-12-07', '2026-12-07', 10, NULL)"
         )
         database.execute(
-            "INSERT INTO _fake_sg_global_workday_rules VALUES (1, 0, NULL, NULL, 0)"
+            "INSERT INTO _fake_sg_global_workday_rules VALUES (1, 0, NULL, NULL, 0, NULL)"
         )
     task = None
     try:
@@ -3153,7 +3155,7 @@ def test_task_schedule_uses_project_workday_exceptions(client, snapshot):
             database.execute("UPDATE WorkDayRule SET working = 1, precedence = 10 WHERE id = -100")
             database.execute(
                 "INSERT INTO _fake_sg_global_workday_rules VALUES "
-                "(3, 0, '2026-12-09', '2026-12-09', 1)"
+                "(3, 0, '2026-12-09', '2026-12-09', 1, NULL)"
             )
         task = client.create("Task", {
             "project": project, "content": "project calendar precedence",
@@ -3415,7 +3417,7 @@ def test_site_workday_rule_missing_calendar_entry_rolls_back(client):
     finally:
         with sqlite3.connect(client._fake_sg_test_database) as database:
             database.execute(
-                "INSERT INTO _fake_sg_global_workday_rules VALUES (3, 0, '2031-02-05', '2031-02-05', 11)"
+                "INSERT INTO _fake_sg_global_workday_rules VALUES (3, 0, '2031-02-05', '2031-02-05', 11, NULL)"
             )
         client.delete("WorkDayRule", rule["id"])
 
@@ -3607,19 +3609,259 @@ def test_workday_rule_reflows_only_matching_split_dates(client, snapshot):
 
 
 def test_workday_rule_creation_defaults(client, snapshot):
-    """Apply observed default weekday, working flag, and precedence to new rules."""
+    """Apply observed default weekday, working flag, precedence, and display name to new rules."""
     project = snapshot["seed"]["project"]
-    fields = ["day_of_week", "working", "precedence"]
+    fields = ["day_of_week", "working", "precedence", "description", "cached_display_name"]
     rule = client.create("WorkDayRule", {"project": project}, return_fields=fields)
     try:
         assert {field: rule[field] for field in fields} == {
             "day_of_week": 0, "working": False, "precedence": 0,
+            "description": None, "cached_display_name": "Work Day Rule",
         }
     finally:
         client.delete("WorkDayRule", rule["id"])
+    described = client.create(
+        "WorkDayRule", {"project": project, "description": "  Studio Holiday  "},
+        return_fields=["description", "cached_display_name"],
+    )
+    try:
+        assert described["description"] == "Studio Holiday"
+        assert described["cached_display_name"] == "Studio Holiday"
+    finally:
+        client.delete("WorkDayRule", described["id"])
     for field in ("day_of_week", "precedence"):
         with pytest.raises(Fault, match="cannot be null"):
             client.create("WorkDayRule", {"project": project, field: None})
+
+
+def test_work_schedule_api_reference(client, snapshot):
+    """Replay real-server work_schedule_read, work_schedule_update, duration recalculation, and faults."""
+    ref = snapshot["work_schedule_api"]
+    project = client.create("Project", {"name": "work schedule api replay"})
+    user = client.create("HumanUser", {"firstname": "Schedule", "lastname": "Replay"})
+    proj_ref = {"type": "Project", "id": project["id"]}
+    user_ref = {"type": "HumanUser", "id": user["id"]}
+    created_rules = []
+    created_tasks = []
+    fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
+    try:
+        # 1. Studio read before scoped rules
+        studio_case = ref["read_cases"][0]
+        assert client.work_schedule_read(
+            studio_case["start_date"], studio_case["end_date"],
+        ) == studio_case["result"]
+
+        # 2. Scoped rules, reasons, and date-bound precedence tie-breaking
+        for spec in ref["rule_specs"]:
+            data = {k: v for k, v in spec.items() if k != "owner"}
+            if spec["owner"] in ("project", "both"):
+                data["project"] = proj_ref
+            if spec["owner"] in ("user", "both"):
+                data["user"] = user_ref
+            created_rules.append(client.create("WorkDayRule", data)["id"])
+        for case in ref["read_cases"][1:]:
+            actual = client.work_schedule_read(
+                case["start_date"], case["end_date"],
+                project=proj_ref if case["use_project"] else None,
+                user=user_ref if case["use_user"] else None,
+            )
+            assert actual == case["result"], f"Mismatch in read case {case['label']}"
+        for rule_id in created_rules:
+            client.delete("WorkDayRule", rule_id)
+        created_rules.clear()
+
+        # 3. work_schedule_update replacement and return payloads
+        upd_1 = client.work_schedule_update(
+            "2026-12-08", False, description="  synthetic holiday  ", project=proj_ref,
+        )
+        upd_2 = client.work_schedule_update(
+            "2026-12-08", True, description="", project=proj_ref,
+        )
+        upd_user = client.work_schedule_update(
+            "2026-12-12", True, description="synthetic sat", user=user_ref,
+        )
+        actual_payloads = [
+            {
+                "date": res["date"], "working": res["working"], "description": res["description"],
+                "has_project": res["project"] is not None, "has_user": res["user"] is not None,
+            }
+            for res in (upd_1, upd_2, upd_user)
+        ]
+        assert actual_payloads == ref["update_payloads"]
+        assert client.work_schedule_read("2026-12-08", "2026-12-08", project=proj_ref) == (
+            ref["after_updates_read"]["project"]
+        )
+        assert client.work_schedule_read("2026-12-12", "2026-12-12", user=user_ref) == (
+            ref["after_updates_read"]["user"]
+        )
+        for owner_field, owner in (("project", proj_ref), ("user", user_ref)):
+            for rule in client.find("WorkDayRule", [[owner_field, "is", owner]], ["id"]):
+                client.delete("WorkDayRule", rule["id"])
+
+        # 4. recalculate_field="duration" vs "due_date" on unsplit, split, and milestone tasks
+        tasks = []
+        for spec in ref["task_specs"]:
+            task = client.create(
+                "Task", {"project": proj_ref, "content": f"ws {spec['label']}", **spec["initial"]},
+            )
+            created_tasks.append(task["id"])
+            if spec["splits"]:
+                client.update("Task", task["id"], {"splits": spec["splits"]})
+            tasks.append((spec["label"], task["id"]))
+
+        def snapshot_tasks():
+            """Read scheduling fields for all replay tasks."""
+            return {
+                label: {
+                    field: client.find_one("Task", [["id", "is", tid]], fields)[field]
+                    for field in fields
+                }
+                for label, tid in tasks
+            }
+
+        client.work_schedule_update(
+            "2026-12-09", False, description="synthetic dur off",
+            project=proj_ref, recalculate_field="duration",
+        )
+        assert snapshot_tasks() == ref["after_dur_off"]
+        client.work_schedule_update(
+            "2026-12-09", True, description="synthetic dur on",
+            project=proj_ref, recalculate_field="duration",
+        )
+        assert snapshot_tasks() == ref["after_dur_on"]
+        client.work_schedule_update(
+            "2026-12-09", False, description="synthetic due off",
+            project=proj_ref, recalculate_field="due_date",
+        )
+        assert snapshot_tasks() == ref["after_due_off"]
+
+        # 5. Validation faults
+        fault_calls = {
+            "read_reversed": (
+                "work_schedule_read",
+                {"start_date": "2026-12-10", "end_date": "2026-12-08", "project": None, "user": None},
+            ),
+            "read_bad_format": (
+                "work_schedule_read",
+                {"start_date": "bad", "end_date": "2026-12-08", "project": None, "user": None},
+            ),
+            "read_invalid_date": (
+                "work_schedule_read",
+                {"start_date": "2026-12-08", "end_date": "2026-02-30", "project": None, "user": None},
+            ),
+            "read_wrong_project_type": (
+                "work_schedule_read",
+                {"start_date": "2026-12-08", "end_date": "2026-12-08",
+                 "project": {"type": "Shot", "id": 1}, "user": None},
+            ),
+            "read_missing_project_id": (
+                "work_schedule_read",
+                {"start_date": "2026-12-08", "end_date": "2026-12-08",
+                 "project": {"type": "Project"}, "user": None},
+            ),
+            "update_both_owners": (
+                "work_schedule_update",
+                {"date": "2026-12-09", "working": False, "description": None,
+                 "project": proj_ref, "user": user_ref, "recalculate_field": None},
+            ),
+            "update_bad_recalc": (
+                "work_schedule_update",
+                {"date": "2026-12-09", "working": False, "description": None,
+                 "project": proj_ref, "user": None, "recalculate_field": "start_date"},
+            ),
+            "update_bad_working": (
+                "work_schedule_update",
+                {"date": "2026-12-09", "working": "yes", "description": None,
+                 "project": proj_ref, "user": None, "recalculate_field": None},
+            ),
+            "update_missing_project": (
+                "work_schedule_update",
+                {"date": "2026-12-09", "working": False, "description": None,
+                 "project": {"type": "Project", "id": 99999999}, "user": None,
+                 "recalculate_field": None},
+            ),
+            "update_missing_user": (
+                "work_schedule_update",
+                {"date": "2026-12-09", "working": False, "description": None,
+                 "project": None, "user": {"type": "HumanUser", "id": 99999999},
+                 "recalculate_field": None},
+            ),
+        }
+        for case in ref["error_cases"]:
+            method, params = fault_calls[case["label"]]
+            with pytest.raises(Fault) as exc_info:
+                client._call_rpc(method, params)
+            expected_prefix = case["error"].splitlines()[0]
+            assert str(exc_info.value).splitlines()[0] == expected_prefix
+    finally:
+        for tid in created_tasks:
+            try:
+                client.update("Task", tid, {"splits": None})
+            except Fault:
+                pass
+            client.delete("Task", tid)
+        for owner_field, owner in (("project", proj_ref), ("user", user_ref)):
+            for rule in client.find("WorkDayRule", [[owner_field, "is", owner]], ["id"]):
+                client.delete("WorkDayRule", rule["id"])
+        for rule_id in created_rules:
+            try:
+                client.delete("WorkDayRule", rule_id)
+            except Fault:
+                pass
+        client.delete("HumanUser", user["id"])
+        client.delete("Project", project["id"])
+
+
+def test_work_schedule_studio_update_and_incomplete_clone(client, snapshot):
+    """Support studio-wide work_schedule_update and enforce full-data clone for scoped reads/updates."""
+    project = snapshot["seed"]["project"]
+    try:
+        res = client.work_schedule_update("2099-01-05", False, description="  Studio Break  ")
+        assert res == {
+            "date": "2099-01-05", "working": False, "description": "Studio Break",
+            "project": None, "user": None,
+        }
+        assert client.work_schedule_read("2099-01-05", "2099-01-05") == {
+            "2099-01-05": {
+                "working": False, "description": "Studio Break", "reason": "STUDIO_EXCEPTION",
+            },
+        }
+        # Replacing the same studio date updates the global rule cleanly.
+        res2 = client.work_schedule_update("2099-01-05", True, description="Back to work")
+        assert res2["working"] is True
+        assert client.work_schedule_read("2099-01-05", "2099-01-05") == {
+            "2099-01-05": {
+                "working": True, "description": "Back to work", "reason": "STUDIO_EXCEPTION",
+            },
+        }
+    finally:
+        for rule in client.find(
+            "WorkDayRule",
+            [["start_date", "is", "2099-01-05"], ["end_date", "is", "2099-01-05"]],
+            ["id"],
+        ):
+            client.delete("WorkDayRule", rule["id"])
+    assert client.work_schedule_read("2099-01-05", "2099-01-05") == {
+        "2099-01-05": {"working": True, "description": None, "reason": "STUDIO_WORK_WEEK"},
+    }
+    # Incomplete clone still permits studio work_schedule_read, but rejects scoped read and update.
+    with sqlite3.connect(client._fake_sg_test_database) as database:
+        database.execute(
+            "UPDATE _fake_sg_site_preferences SET value = 0 WHERE name = 'workday_rules_complete'"
+        )
+    try:
+        assert client.work_schedule_read("2026-12-07", "2026-12-07") == {
+            "2026-12-07": {"working": True, "description": None, "reason": "STUDIO_WORK_WEEK"},
+        }
+        with pytest.raises(Fault, match="full-data clone"):
+            client.work_schedule_read("2026-12-07", "2026-12-07", project=project)
+        with pytest.raises(Fault, match="full-data clone"):
+            client.work_schedule_update("2026-12-07", False, project=project)
+    finally:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute(
+                "UPDATE _fake_sg_site_preferences SET value = 1 WHERE name = 'workday_rules_complete'"
+            )
 
 
 def test_task_schedule_combined_project_user_rule(client, snapshot):
