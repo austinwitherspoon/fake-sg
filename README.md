@@ -19,8 +19,8 @@ The JSON-RPC `info` and `read` methods support an initial subset of
 integer timecode, list, status-list, text, single-entity, and routed
 multi-entity filters and values, including polymorphic addressing and tags, plus
 ID values, ordering, pagination, retired records, and archived-project exclusion. Text filter
-case-insensitivity currently covers ASCII only. Image presence can be
-filtered, but image values cannot yet be returned. Date and UTC datetime fields
+case-insensitivity currently covers ASCII only. Image values and presence
+filters are supported. Date and UTC datetime fields
 support relative and calendar day, week, month, and year filters using UTC.
 Datetime mutations normalize second-precision timestamps and UTC offsets.
 Calendar weeks run Sunday through Saturday; nonzero offsets include that many
