@@ -1823,6 +1823,66 @@ def capture_uploaded_attachment(
             client.delete("Project", project["id"])
 
 
+def capture_actor_mutations(
+    client: Shotgun, seed: dict[str, Any], settings: dict[str, Any],
+    private_values: list[str | None],
+) -> dict[str, bool]:
+    """Capture author and session behavior without saving account details or tokens."""
+    if settings.get("login"):
+        kind, field, name = "HumanUser", "login", settings["login"]
+    else:
+        kind, field, name = "ApiUser", "firstname", settings["script_name"]
+    actor = client.find_one(kind, [[field, "is", name]], [])
+    if actor is None:
+        raise RuntimeError("The authenticated caller is not visible in the source schema")
+
+    def is_actor(value: dict[str, Any] | None) -> bool:
+        """Check an author link without recording its private identity."""
+        return value is not None and value.get("type") == actor["type"] and value.get("id") == actor["id"]
+
+    project = seed["entities"]["secondary_project"]
+    created = []
+    session = None
+    try:
+        asset = client.create(
+            "Asset", {"project": project, "code": "actor capture"},
+            return_fields=["created_by", "updated_by"],
+        )
+        created.append(asset)
+        version = client.create(
+            "Version", {"project": project, "code": "actor capture"},
+            return_fields=["created_by", "updated_by", "user"],
+        )
+        created.append(version)
+        session_settings = {"session_token": client.get_session_token(), "convert_datetimes_to_utc": False}
+        if settings.get("ca_certs"):
+            session_settings["ca_certs"] = settings["ca_certs"]
+        session = Shotgun(client.base_url, **session_settings)
+        session_asset = session.create(
+            "Asset", {"project": project, "code": "session actor capture"},
+            return_fields=["created_by", "updated_by"],
+        )
+        created.append(session_asset)
+        observations = {
+            "created_by_actor": is_actor(asset["created_by"]),
+            "updated_by_actor": is_actor(asset["updated_by"]),
+            "version_created_by_actor": is_actor(version["created_by"]),
+            "version_updated_by_actor": is_actor(version["updated_by"]),
+            "version_user_actor": is_actor(version["user"]),
+            "session_created_by_actor": is_actor(session_asset["created_by"]),
+            "session_updated_by_actor": is_actor(session_asset["updated_by"]),
+        }
+        check_public_data(observations, private_values)
+        return observations
+    finally:
+        try:
+            for entity in reversed(created):
+                client.delete(entity["type"], entity["id"])
+        finally:
+            if session is not None:
+                session.close()
+
+
 def capture_mutation_defaults(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -2227,6 +2287,9 @@ def main() -> None:
         query_results["mutations"] = capture_mutations(client, query_results["seed"], private_values)
         query_results["mutation_defaults"] = capture_mutation_defaults(
             client, query_results["seed"], private_values,
+        )
+        query_results["actor_mutations"] = capture_actor_mutations(
+            client, query_results["seed"], settings, private_values,
         )
         query_results["relationship_mutations"] = capture_relationship_mutations(
             client, query_results["seed"], private_values,

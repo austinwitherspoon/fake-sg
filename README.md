@@ -48,8 +48,8 @@ to 64 MiB per multipart request. Direct thumbnail and filmstrip uploads are
 validated and stored, but are served as the original image without Shotgun's
 thumbnail processing. Stored thumbnails and filmstrips can be shared between
 entities; cloned filmstrips without stored bytes cannot be shared. Cloud upload
-endpoints remain unimplemented. Session
-tokens are placeholders and do not authenticate users; cloned Attachment files
+endpoints remain unimplemented. Session tokens are server-local placeholders
+that preserve a caller's claimed identity but do not authenticate users; cloned Attachment files
 are not downloaded during cloning. Clearing `image` also clears
 `filmstrip_image`; cloned image URLs may still refer to the source site.
 Task color writes use different source
@@ -92,7 +92,13 @@ Automatic-retirement history is not available for records already retired in a
 clone. Single-entity references to retired
 records read and filter as null until those records are revived.
 Created and updated timestamps are maintained for supported mutations when
-present in the schema; authentication-based author fields are not populated.
+present in the schema. For author fields, the server matches the claimed user
+login or script name to a unique active cloned HumanUser or ApiUser; session
+tokens preserve that claim, and Version `user` defaults to the matched caller.
+Login matching is ASCII case-insensitive; script-name matching is case-sensitive.
+Passwords, API keys, and tokens are **not authenticated**, so these fields are
+only test attribution, not proof of identity. An unknown caller leaves author
+fields unset or unchanged; ambiguous matching names return a fault.
 `batch` executes supported create, update, and delete operations atomically.
 Direct Connection records can be retired and replaced, and reviving a retired
 duplicate returns a fault. Exact fault wording is not yet implemented for all

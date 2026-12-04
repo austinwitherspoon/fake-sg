@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::schema::Schema;
 
+mod identity;
 mod read;
 mod schedule;
 mod upload;
@@ -60,6 +61,7 @@ pub fn routes() -> Router {
             get(upload::thumbnail_filmstrip),
         )
         .fallback(prefixed_json_rpc)
+        .layer(Extension(Arc::new(identity::Sessions::default())))
 }
 
 /// Return an explicit HTTP error until a Shotgun endpoint is implemented.
@@ -108,6 +110,23 @@ fn read_params(payload: &Value) -> Option<&Value> {
     Some(params)
 }
 
+/// Extract the unverified caller identity from the JSON-RPC authentication object.
+fn request_claim(
+    sessions: &identity::Sessions,
+    payload: &Value,
+) -> Result<Option<identity::Claim>, &'static str> {
+    let auth = payload
+        .get("params")
+        .and_then(Value::as_array)
+        .and_then(|params| params.first());
+    let value = |name| auth.and_then(|auth| auth.get(name)).and_then(Value::as_str);
+    sessions.resolve(
+        value("user_login"),
+        value("script_name"),
+        value("session_token"),
+    )
+}
+
 /// Handle JSON-RPC requests carrying a `method_name` and parameters.
 ///
 /// `Shotgun._call_rpc` uses this single endpoint for `info`, `find`/`find_one`
@@ -128,6 +147,7 @@ fn read_params(payload: &Value) -> Option<&Value> {
 async fn json_rpc(
     Extension(schema): Extension<Arc<Schema>>,
     Extension(database): Extension<PathBuf>,
+    Extension(sessions): Extension<Arc<identity::Sessions>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -150,7 +170,10 @@ async fn json_rpc(
     match method {
         Some(RpcMethod::Info) => Json(json!({"results": {"version": [7, 3, 0]}})).into_response(),
         Some(RpcMethod::GetSessionToken) => {
-            Json(json!({"results": {"session_id": "fake-sg-unauthenticated"}})).into_response()
+            match request_claim(&sessions, &payload).and_then(|claim| sessions.issue(claim)) {
+                Ok(token) => Json(json!({"results": {"session_id": token}})).into_response(),
+                Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
+            }
         }
         Some(RpcMethod::Read) => {
             let params = read_params(&payload).cloned();
@@ -184,6 +207,12 @@ async fn json_rpc(
             | RpcMethod::Revive
             | RpcMethod::Batch,
         ) => {
+            let claim = match request_claim(&sessions, &payload) {
+                Ok(claim) => claim,
+                Err(message) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+                }
+            };
             let params = read_params(&payload).cloned();
             let method = match method {
                 Some(RpcMethod::Create) => "create",
@@ -200,6 +229,7 @@ async fn json_rpc(
                     method,
                     params.as_ref(),
                     write_origin.as_deref(),
+                    claim.as_ref(),
                 )
             })
             .await;
@@ -235,12 +265,13 @@ async fn prefixed_json_rpc(
     uri: Uri,
     schema: Extension<Arc<Schema>>,
     database: Extension<PathBuf>,
+    sessions: Extension<Arc<identity::Sessions>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if uri.path().ends_with("/api3/json") {
         if method == Method::POST {
-            json_rpc(schema, database, headers, body).await
+            json_rpc(schema, database, sessions, headers, body).await
         } else {
             (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
         }
@@ -365,6 +396,7 @@ mod tests {
         let response = json_rpc(
             Extension(Arc::new(schema)),
             Extension(missing_db),
+            Extension(Arc::new(identity::Sessions::default())),
             HeaderMap::new(),
             Bytes::from(body),
         )

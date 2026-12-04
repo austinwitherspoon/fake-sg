@@ -8,7 +8,7 @@ use rusqlite::{
 };
 use serde_json::{Value, json};
 
-use super::read::ReadError;
+use super::{identity::Claim, read::ReadError};
 use crate::schema::{self, FieldType, Schema};
 
 /// Return a client-facing fault rather than an internal SQLite failure.
@@ -75,6 +75,65 @@ fn next_id(transaction: &Transaction<'_>, name: &str) -> Result<i64, ReadError> 
     Ok(id)
 }
 
+/// Resolve one unverified claim into connection-local context for all nested writes.
+fn initialize_actor(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    claim: Option<&Claim>,
+) -> Result<(), ReadError> {
+    transaction.execute_batch(
+        "CREATE TEMP TABLE _fake_sg_actor (entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL)",
+    )?;
+    let Some(claim) = claim else {
+        return Ok(());
+    };
+    let (kind, field, name) = match claim {
+        Claim::Human(name) => ("HumanUser", "login", name),
+        Claim::Script(name) => ("ApiUser", "firstname", name),
+    };
+    let Some(column) = schema
+        .entities
+        .get(kind)
+        .and_then(|entity| entity.fields.get(field))
+        .and_then(|field| field.storage.scalar_column())
+    else {
+        return Ok(());
+    };
+    let collation = if kind == "HumanUser" {
+        " COLLATE NOCASE"
+    } else {
+        ""
+    };
+    let mut statement = transaction.prepare(&format!(
+        "SELECT id FROM {} u WHERE {} = ?1{collation} AND NOT EXISTS \
+         (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?2 AND r.entity_id = u.id) \
+         ORDER BY id LIMIT 2",
+        schema::quote(kind),
+        schema::quote(column),
+    ))?;
+    let ids = statement
+        .query_map((name, kind), |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if ids.len() > 1 {
+        return Err(fault("Caller identity matches more than one active user"));
+    }
+    if let Some(id) = ids.first() {
+        transaction.execute("INSERT INTO _fake_sg_actor VALUES (?1, ?2)", (kind, id))?;
+    }
+    Ok(())
+}
+
+/// Read the optional caller identity shared by this transaction's nested writes.
+fn current_actor(transaction: &Transaction<'_>) -> Result<Option<(String, i64)>, ReadError> {
+    Ok(transaction
+        .query_row(
+            "SELECT entity_type, entity_id FROM _fake_sg_actor",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
 /// Execute a mutation in an immediate transaction so concurrent writes serialize.
 pub(super) fn write(
     schema: &Schema,
@@ -82,6 +141,7 @@ pub(super) fn write(
     method: &str,
     params: Option<&Value>,
     origin: Option<&str>,
+    claim: Option<&Claim>,
 ) -> Result<Value, ReadError> {
     let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     database.busy_timeout(Duration::from_secs(5))?;
@@ -90,6 +150,7 @@ pub(super) fn write(
     transaction.execute_batch("SAVEPOINT fake_sg_mutation")?;
     let result = crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)
         .map_err(ReadError::from)
+        .and_then(|()| initialize_actor(schema, &transaction, claim))
         .and_then(|()| mutate(schema, &transaction, method, params, origin));
     match result {
         Ok(result) => {
@@ -125,11 +186,13 @@ pub(super) fn upload(
     schema: &Schema,
     path: &Path,
     upload: super::upload::Upload,
+    claim: Option<&Claim>,
 ) -> Result<i64, ReadError> {
     let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     database.busy_timeout(Duration::from_secs(5))?;
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)?;
+    initialize_actor(schema, &transaction, claim)?;
     let owner = schema
         .entities
         .get(&upload.entity_type)
@@ -294,11 +357,13 @@ pub(super) fn upload_thumbnail(
     schema: &Schema,
     path: &Path,
     thumbnail: super::upload::Thumbnail,
+    claim: Option<&Claim>,
 ) -> Result<i64, ReadError> {
     let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     database.busy_timeout(Duration::from_secs(5))?;
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)?;
+    initialize_actor(schema, &transaction, claim)?;
     let entity = schema
         .entities
         .get(&thumbnail.entity_type)
@@ -409,11 +474,13 @@ pub(super) fn share_thumbnail(
     source: (String, i64),
     targets: Vec<(String, i64)>,
     filmstrip: bool,
+    claim: Option<&Claim>,
 ) -> Result<Option<i64>, ReadError> {
     let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     database.busy_timeout(Duration::from_secs(5))?;
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)?;
+    initialize_actor(schema, &transaction, claim)?;
     let (_, source_column) = thumbnail_owner(schema, &transaction, &source.0, source.1, filmstrip)?;
     let source_url: Option<String> = transaction.query_row(
         &format!(
@@ -886,6 +953,32 @@ fn create(
                 && !defaults.iter().any(|(existing, _)| *existing == column)
             {
                 defaults.push((column, SqlValue::Integer(0)));
+            }
+        }
+    }
+    if let Some((kind, actor_id)) = current_actor(transaction)? {
+        for field_name in ["created_by", "updated_by", "user"] {
+            if field_name == "user" && name != "Version" {
+                continue;
+            }
+            if supplied.contains(field_name) {
+                continue;
+            }
+            let Some(field) = entity.fields.get(field_name) else {
+                continue;
+            };
+            let FieldType::Entity(metadata) = &field.data_type else {
+                continue;
+            };
+            if metadata
+                .allowed_types()?
+                .is_some_and(|types| !types.contains(&kind.as_str()))
+            {
+                continue;
+            }
+            if let Some((type_column, id_column)) = field.storage.entity_columns() {
+                defaults.push((type_column, SqlValue::Text(kind.clone())));
+                defaults.push((id_column, SqlValue::Integer(actor_id)));
             }
         }
     }
@@ -1621,7 +1714,7 @@ fn datetime_value(
     Ok(SqlValue::Text(normalized))
 }
 
-/// Update an entity's stored modification time when its schema exposes one.
+/// Update an entity's modification time and attributed author when available.
 fn touch_updated_at(
     entity: &schema::Entity,
     transaction: &Transaction<'_>,
@@ -1639,6 +1732,24 @@ fn touch_updated_at(
                 schema::quote(column)
             ),
             [id],
+        )?;
+    }
+    if let Some(field) = entity.fields.get("updated_by")
+        && let FieldType::Entity(metadata) = &field.data_type
+        && let Some((type_column, id_column)) = field.storage.entity_columns()
+        && let Some((kind, actor_id)) = current_actor(transaction)?
+        && metadata
+            .allowed_types()?
+            .is_none_or(|types| types.contains(&kind.as_str()))
+    {
+        transaction.execute(
+            &format!(
+                "UPDATE {} SET {} = ?1, {} = ?2 WHERE id = ?3",
+                schema::quote(name),
+                schema::quote(type_column),
+                schema::quote(id_column),
+            ),
+            (&kind, actor_id, id),
         )?;
     }
     Ok(())

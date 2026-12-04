@@ -12,7 +12,7 @@ use axum::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 
-use super::{read::ReadError, write};
+use super::{identity, read::ReadError, write};
 use crate::schema::Schema;
 
 const STORED_URL_PREFIX: &str = "/_fake_sg/upload/";
@@ -45,6 +45,18 @@ struct UploadForm {
     filename: String,
     content_type: String,
     bytes: Vec<u8>,
+}
+
+/// Extract the same unverified identity claim used by JSON-RPC requests.
+fn form_claim(
+    sessions: &identity::Sessions,
+    fields: &BTreeMap<String, String>,
+) -> Result<Option<identity::Claim>, &'static str> {
+    sessions.resolve(
+        fields.get("user_login").map(String::as_str),
+        fields.get("script_name").map(String::as_str),
+        fields.get("session_token").map(String::as_str),
+    )
 }
 
 /// Return an internal URL that can be resolved against each server's current origin.
@@ -109,11 +121,16 @@ pub(super) fn expand_urls(value: &mut Value, origin: Option<&str>) -> Result<(),
 pub(super) async fn upload_file(
     Extension(schema): Extension<Arc<Schema>>,
     Extension(database): Extension<PathBuf>,
+    Extension(sessions): Extension<Arc<identity::Sessions>>,
     multipart: Multipart,
 ) -> Response {
     let form = match parse_form(multipart, "file").await {
         Ok(form) => form,
         Err(response) => return response,
+    };
+    let claim = match form_claim(&sessions, &form.fields) {
+        Ok(claim) => claim,
+        Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
     };
     let parsed = || -> Result<Upload, &'static str> {
         let entity_type = form
@@ -146,7 +163,11 @@ pub(super) async fn upload_file(
         Ok(upload) => upload,
         Err(message) => return format!("0:{message}").into_response(),
     };
-    match tokio::task::spawn_blocking(move || write::upload(&schema, &database, upload)).await {
+    match tokio::task::spawn_blocking(move || {
+        write::upload(&schema, &database, upload, claim.as_ref())
+    })
+    .await
+    {
         Ok(Ok(id)) => format!("1:{id}").into_response(),
         Ok(Err(ReadError::Fault(message))) => format!("0:{message}").into_response(),
         Ok(Err(ReadError::Internal(error))) => {
@@ -218,11 +239,16 @@ async fn parse_form(mut multipart: Multipart, file_field: &str) -> Result<Upload
 pub(super) async fn publish_thumbnail(
     Extension(schema): Extension<Arc<Schema>>,
     Extension(database): Extension<PathBuf>,
+    Extension(sessions): Extension<Arc<identity::Sessions>>,
     multipart: Multipart,
 ) -> Response {
     let form = match parse_form(multipart, "thumb_image").await {
         Ok(form) => form,
         Err(response) => return response,
+    };
+    let claim = match form_claim(&sessions, &form.fields) {
+        Ok(claim) => claim,
+        Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
     };
     let Some(entity_type) = form
         .fields
@@ -264,6 +290,7 @@ pub(super) async fn publish_thumbnail(
                 content_type: format.to_mime_type().to_owned(),
                 bytes: form.bytes,
             },
+            claim.as_ref(),
         )
     })
     .await;
@@ -285,8 +312,13 @@ pub(super) async fn publish_thumbnail(
 pub(super) async fn share_thumbnail(
     Extension(schema): Extension<Arc<Schema>>,
     Extension(database): Extension<PathBuf>,
+    Extension(sessions): Extension<Arc<identity::Sessions>>,
     Form(form): Form<BTreeMap<String, String>>,
 ) -> Response {
+    let claim = match form_claim(&sessions, &form) {
+        Ok(claim) => claim,
+        Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
+    };
     let parse_entity = |value: &str| {
         let (entity_type, id) = value.rsplit_once('_')?;
         let id = id.parse::<i64>().ok().filter(|id| *id > 0)?;
@@ -310,7 +342,14 @@ pub(super) async fn share_thumbnail(
         .get("filmstrip_thumbnail")
         .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1");
     match tokio::task::spawn_blocking(move || {
-        write::share_thumbnail(&schema, &database, source, targets, filmstrip)
+        write::share_thumbnail(
+            &schema,
+            &database,
+            source,
+            targets,
+            filmstrip,
+            claim.as_ref(),
+        )
     })
     .await
     {
