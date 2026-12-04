@@ -283,6 +283,43 @@ fn shift(
     calendar(cached, schema, transaction)?.shift(day, duration, direction)
 }
 
+/// Read and validate alternating segment and gap lengths from a split Task.
+fn split_counts(
+    entity: &Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<Vec<i64>, ReadError> {
+    let column = entity
+        .fields
+        .get("split_durations")
+        .and_then(|field| field.storage.scalar_column())
+        .ok_or_else(|| fault("Task split storage is unavailable"))?;
+    let stored: Option<String> = transaction.query_row(
+        &format!(
+            "SELECT {} FROM \"Task\" WHERE id = ?1",
+            schema::quote(column)
+        ),
+        [id],
+        |row| row.get(0),
+    )?;
+    let stored = stored.ok_or_else(|| fault("Task split durations are unavailable"))?;
+    let values: Vec<i64> =
+        serde_json::from_str(&stored).map_err(|error| ReadError::Internal(Box::new(error)))?;
+    if values.len() < 3
+        || values.len().is_multiple_of(2)
+        || values.iter().enumerate().any(|(index, count)| {
+            if index % 2 == 0 {
+                *count <= 0
+            } else {
+                *count < 0
+            }
+        })
+    {
+        return Err(fault("Invalid stored Task split durations"));
+    }
+    Ok(values)
+}
+
 /// Apply explicit split segments or remove an existing split without guessing other updates.
 fn set_splits(
     schema: &Schema,
@@ -476,9 +513,17 @@ fn edit_splits(
         if name == "duration" {
             return Ok(false);
         }
+        let duration_column = entity
+            .fields
+            .get("duration")
+            .and_then(|field| field.storage.scalar_column())
+            .ok_or_else(|| fault("Task duration storage is unavailable"))?;
         return Ok(transaction.execute(
-            &format!("UPDATE \"Task\" SET {splits} = NULL, {counts} = NULL WHERE id = ?1"),
-            [id],
+            &format!(
+                "UPDATE \"Task\" SET {splits} = NULL, {counts} = NULL, {} = ?1 WHERE id = ?2",
+                schema::quote(duration_column)
+            ),
+            params![original.duration, id],
         )? != 0);
     }
     if name == "due_date" {
@@ -560,26 +605,7 @@ fn edit_splits(
             other => other,
         });
     }
-    let stored: Option<String> = transaction.query_row(
-        &format!("SELECT {counts} FROM \"Task\" WHERE id = ?1"),
-        [id],
-        |row| row.get(0),
-    )?;
-    let stored = stored.ok_or_else(|| fault("Task split durations are unavailable"))?;
-    let values: Vec<i64> =
-        serde_json::from_str(&stored).map_err(|error| ReadError::Internal(Box::new(error)))?;
-    if values.len() < 3
-        || values.len().is_multiple_of(2)
-        || values.iter().enumerate().any(|(index, count)| {
-            if index % 2 == 0 {
-                *count <= 0
-            } else {
-                *count < 0
-            }
-        })
-    {
-        return Err(fault("Invalid stored Task split durations"));
-    }
+    let values = split_counts(entity, transaction, id)?;
     let calendar = Calendar::load(schema, transaction)?;
     let (start, duration, remaining) = if name == "start_date" {
         let start = value
@@ -692,14 +718,6 @@ fn edit_combined_splits(
     updates: &[&Value],
     original: &Snapshot,
 ) -> Result<bool, ReadError> {
-    if updates.iter().any(|entry| {
-        entry.get("field_name").and_then(Value::as_str) != Some("duration")
-            && entry.get("value").is_none_or(Value::is_null)
-    }) {
-        return Err(fault(
-            "Combined Task scheduling with null split dates is not implemented",
-        ));
-    }
     let [start, due, duration, _] =
         columns(entity).ok_or_else(|| fault("Task schedule storage is unavailable"))?;
     let (start, due, duration) = (
@@ -707,6 +725,67 @@ fn edit_combined_splits(
         schema::quote(due),
         schema::quote(duration),
     );
+    let supplied = |name| {
+        updates.iter().find_map(|entry| {
+            (entry.get("field_name").and_then(Value::as_str) == Some(name))
+                .then(|| entry.get("value"))
+                .flatten()
+        })
+    };
+    let start_value = supplied("start_date");
+    let due_value = supplied("due_date");
+    let duration_value = supplied("duration");
+    if start_value.is_some_and(Value::is_null) || due_value.is_some_and(Value::is_null) {
+        let mut start_date = start_value
+            .map(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| original.start.clone());
+        let due_date = due_value
+            .map(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| original.due.clone());
+        let duration_minutes = if start_value.is_some() && due_value.is_some() {
+            original.duration
+        } else if let Some(value) = duration_value {
+            if value.is_null() {
+                None
+            } else {
+                Some(
+                    value
+                        .as_i64()
+                        .or_else(|| value.as_f64().map(|number| number as i64))
+                        .ok_or_else(|| fault("Invalid Task duration"))?,
+                )
+            }
+        } else {
+            original.duration
+        };
+        if start_date.is_none()
+            && (due_value.is_some() || duration_value.is_some())
+            && let (Some(due_date), Some(duration)) = (&due_date, duration_minutes)
+        {
+            let day = day_number(transaction, due_date)?;
+            let target = shift(&mut None, schema, transaction, day, duration, -1)?;
+            start_date = Some(day_text(transaction, target)?);
+        }
+        let split_column = entity
+            .fields
+            .get("splits")
+            .and_then(|field| field.storage.scalar_column())
+            .ok_or_else(|| fault("Task split storage is unavailable"))?;
+        let counts_column = entity
+            .fields
+            .get("split_durations")
+            .and_then(|field| field.storage.scalar_column())
+            .ok_or_else(|| fault("Task split storage is unavailable"))?;
+        transaction.execute(
+            &format!(
+                "UPDATE \"Task\" SET {start} = ?1, {due} = ?2, {duration} = ?3, {} = NULL, {} = NULL WHERE id = ?4",
+                schema::quote(split_column),
+                schema::quote(counts_column)
+            ),
+            params![start_date, due_date, duration_minutes, id],
+        )?;
+        return Ok(true);
+    }
     transaction.execute(
         &format!("UPDATE \"Task\" SET {start} = ?1, {due} = ?2, {duration} = ?3 WHERE id = ?4"),
         params![original.start, original.due, original.duration, id],
@@ -786,6 +865,35 @@ pub(super) fn apply(
     else {
         return Ok(false);
     };
+    if schedule.duration.is_none()
+        && !fields
+            .iter()
+            .any(|field| field.get("field_name").and_then(Value::as_str) == Some("duration"))
+        && let Some(column) = entity
+            .fields
+            .get("splits")
+            .and_then(|field| field.storage.scalar_column())
+    {
+        let has_splits: bool = transaction.query_row(
+            &format!(
+                "SELECT {} IS NOT NULL FROM \"Task\" WHERE id = ?1",
+                schema::quote(column)
+            ),
+            [id],
+            |row| row.get(0),
+        )?;
+        if has_splits {
+            let days = split_counts(entity, transaction, id)?
+                .iter()
+                .step_by(2)
+                .try_fold(0i64, |total, days| total.checked_add(*days))
+                .ok_or_else(|| fault("Task duration is too large"))?;
+            schedule.duration = Some(
+                days.checked_mul(Calendar::load(schema, transaction)?.minutes_per_day)
+                    .ok_or_else(|| fault("Task duration is too large"))?,
+            );
+        }
+    }
     let split_value = fields.iter().find_map(|field| {
         (field.get("field_name").and_then(Value::as_str) == Some("splits"))
             .then(|| field.get("value"))

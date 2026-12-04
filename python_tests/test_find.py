@@ -1437,9 +1437,6 @@ def test_set_and_clear_split_task(client, snapshot):
         with pytest.raises(Fault, match="only one calendar day away"):
             client.update("Task", task["id"], {"splits": adjacent})
         assert client.find_one("Task", filters, fields) == row
-        with pytest.raises(Fault, match="Combined Task scheduling with null split dates"):
-            client.update("Task", task["id"], {"start_date": None, "duration": 480})
-        assert client.find_one("Task", filters, fields) == row
         assert client.update("Task", task["id"], {"splits": None})["splits"] is None
         row = client.find_one("Task", filters, fields)
         assert [row[field] for field in fields] == [
@@ -1538,8 +1535,10 @@ def test_task_split_reference_mutations(client, snapshot):
     for case in snapshot["task_split_mutations"]:
         task = client.create("Task", {"project": project, "content": "split reference replay"})
         try:
-            if case["setup"]:
-                client.update("Task", task["id"], case["setup"])
+            setup = case["setup"]
+            for step in (setup if isinstance(setup, list) else [setup]):
+                if step:
+                    client.update("Task", task["id"], step)
             if "error" in case:
                 with pytest.raises(Fault) as caught:
                     client.update("Task", task["id"], case["update"])

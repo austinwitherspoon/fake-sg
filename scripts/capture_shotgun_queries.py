@@ -1159,6 +1159,10 @@ def capture_task_split_mutations(
         ({"splits": splits}, {"due_date": "2026-12-12"}),
         ({"splits": splits}, {"due_date": "2026-12-18"}),
         ({"splits": splits}, {"duration": None}),
+        ([{"splits": splits}, {"duration": None}], {"start_date": "2026-12-14"}),
+        ([{"splits": splits}, {"duration": None}], {"due_date": "2026-12-18"}),
+        ([{"splits": splits}, {"duration": None}], {"splits": None}),
+        ([{"splits": splits}, {"duration": None}], {"start_date": None}),
         ({"splits": splits}, {"duration": -480}),
         ({"splits": splits}, {"duration": 481}),
         ({"splits": splits}, {"duration": 960}),
@@ -1171,6 +1175,15 @@ def capture_task_split_mutations(
         ({"splits": splits}, {"start_date": "2026-12-14", "duration": 0}),
         ({"splits": splits}, {"start_date": "2026-12-12", "duration": 1440}),
         ({"splits": splits}, {"start_date": "2026-12-14", "duration": None}),
+        ({"splits": splits}, {"start_date": None, "duration": 480}),
+        ({"splits": splits}, {"start_date": None, "duration": None}),
+        ({"splits": splits}, {"due_date": None, "duration": 480}),
+        ({"splits": splits}, {"due_date": None, "duration": None}),
+        ({"splits": splits}, {"start_date": None, "due_date": "2026-12-18"}),
+        ({"splits": splits}, {"start_date": "2026-12-14", "due_date": None}),
+        ({"splits": splits}, {"start_date": None, "due_date": None}),
+        ({"splits": splits}, {"start_date": None, "due_date": "2026-12-18", "duration": 480}),
+        ({"splits": splits}, {"start_date": "2026-12-14", "due_date": None, "duration": None}),
         ({"splits": splits}, {"start_date": "2026-12-14", "due_date": "2026-12-18"}),
         ({"splits": splits}, {"start_date": "2026-12-14", "due_date": "2026-12-15"}),
         ({"splits": splits}, {"start_date": "2026-12-14", "due_date": "2026-12-16"}),
@@ -1196,8 +1209,9 @@ def capture_task_split_mutations(
     for setup, update in transitions:
         task = client.create("Task", {"project": project, "content": "synthetic split reference"})
         try:
-            if setup:
-                client.update("Task", task["id"], setup)
+            for step in (setup if isinstance(setup, list) else [setup]):
+                if step:
+                    client.update("Task", task["id"], step)
             case = {"setup": setup, "update": update}
             try:
                 response = client.update("Task", task["id"], update)

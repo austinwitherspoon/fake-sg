@@ -52,7 +52,7 @@ split segments can be set or cleared; clearing an existing split can also
 update dates or duration. Existing splits can be moved by start date, resized
 by duration, or extended and shortened by due date. Non-null split payloads
 take precedence over simultaneous scheduling changes; existing milestone Tasks
-ignore them. Combined split scheduling changes containing null dates return faults.
+ignore them.
 Milestone tasks keep their dates synchronized, their duration at zero, and
 clear existing splits.
 Asset, Shot, Version, and Task identifiers receive source-style
