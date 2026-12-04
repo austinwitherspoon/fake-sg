@@ -95,6 +95,10 @@ def client(snapshot, tmp_path_factory):
                 milestone INTEGER, start_date TEXT, due_date TEXT, duration INTEGER,
                 splits TEXT, split_durations TEXT
             );
+            CREATE TABLE TaskAssigneeConnection (
+                id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
+                target__type TEXT, target__id INTEGER
+            );
             CREATE TABLE Version (
                 id INTEGER PRIMARY KEY, code TEXT, entity__type TEXT, entity__id INTEGER,
                 project__type TEXT, project__id INTEGER
@@ -123,6 +127,7 @@ def client(snapshot, tmp_path_factory):
                 VALUES ('Shot', '{}'), ('Task', '{}'), ('Version', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('AssetShotConnection', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('AssetSiblingConnection', NULL);
+            INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('TaskAssigneeConnection', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Project', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Department', '{}'), ('Step', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('ActionMenuItem', '{}');
@@ -183,7 +188,13 @@ def client(snapshot, tmp_path_factory):
                 VALUES ('Asset', 'shots', 'multi_entity', '{"properties":{"valid_types":{"value":["Shot"]}}}',
                     '{"through_join_entity_type":"AssetShotConnection","fake_sg_source_field":"asset","fake_sg_target_field":"shot"}'),
                        ('Shot', 'assets', 'multi_entity', '{"properties":{"valid_types":{"value":["Asset"]}}}',
-                    '{"through_join_entity_type":"AssetShotConnection","fake_sg_source_field":"shot","fake_sg_target_field":"asset"}');
+                    '{"through_join_entity_type":"AssetShotConnection","fake_sg_source_field":"shot","fake_sg_target_field":"asset"}'),
+                       ('Task', 'task_assignees', 'multi_entity', '{"properties":{"valid_types":{"value":["HumanUser"]}}}',
+                    '{"through_join_entity_type":"TaskAssigneeConnection","fake_sg_source_field":"source","fake_sg_target_field":"target"}');
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, entity_type_column, entity_id_column)
+                VALUES ('TaskAssigneeConnection', 'source', 'entity', 'source__type', 'source__id'),
+                       ('TaskAssigneeConnection', 'target', 'entity', 'target__type', 'target__id');
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, official_schema, javascript_schema, inferred_schema)
                 VALUES ('Asset', 'siblings', 'multi_entity',
@@ -344,7 +355,7 @@ def client(snapshot, tmp_path_factory):
                     )
             elif operation.get("entity_type") == "Group" and operation.get("key") == "group":
                 database.execute('INSERT INTO "Group" VALUES (?, ?)', (operation["id"], data["code"]))
-            elif operation.get("entity_type") == "HumanUser" and operation.get("key") == "recipient":
+            elif operation.get("entity_type") == "HumanUser" and operation.get("key") in {"recipient", "second_recipient"}:
                 database.execute(
                     "INSERT INTO HumanUser VALUES (?, ?)",
                     (operation["id"], f'{data["firstname"]} {data["lastname"]}'),
@@ -1658,9 +1669,115 @@ def test_project_calendar_reference_mutations(client, snapshot):
             database.execute("DELETE FROM WorkDayRule WHERE id = -100")
 
 
-def test_task_schedule_rejects_unimplemented_scoped_rules(client, snapshot):
-    """Fault on user rules and recurring project rules rather than guessing their effects."""
+def test_task_schedule_uses_assignee_workday_exceptions(client, snapshot):
+    """Use assigned-user exceptions and the union of multiple assignee calendars."""
     project = snapshot["seed"]["project"]
+    first = snapshot["seed"]["entities"]["recipient"]
+    second = snapshot["seed"]["entities"]["second_recipient"]
+    path = client._fake_sg_test_database
+    with sqlite3.connect(path) as database:
+        database.execute(
+            "INSERT INTO WorkDayRule (id, user__type, user__id, day_of_week, working, "
+            "start_date, end_date, precedence) VALUES "
+            "(-101, 'HumanUser', ?, 3, 0, '2026-12-09', '2026-12-09', 1)",
+            (first["id"],),
+        )
+    tasks = []
+    try:
+        for assignees, due in (([], "2026-12-09"), ([first], "2026-12-10"),
+                               ([second], "2026-12-09"), ([first, second], "2026-12-09")):
+            task = client.create("Task", {
+                "project": project, "content": "assignee calendar",
+                "task_assignees": assignees, "start_date": "2026-12-07", "duration": 1440,
+            }, return_fields=["due_date"])
+            tasks.append(task)
+            assert task["due_date"] == due
+        client.update("Task", tasks[0]["id"], {"task_assignees": [first]})
+        assert client.find_one("Task", [["id", "is", tasks[0]["id"]]], ["due_date"])["due_date"] == "2026-12-10"
+        client.update("Task", tasks[0]["id"], {"task_assignees": []})
+        assert client.find_one("Task", [["id", "is", tasks[0]["id"]]], ["due_date"])["due_date"] == "2026-12-09"
+        with sqlite3.connect(path) as database:
+            connection_id = database.execute(
+                "SELECT id FROM TaskAssigneeConnection WHERE source__id = ? AND target__id = ?",
+                (tasks[1]["id"], first["id"]),
+            ).fetchone()[0]
+            database.execute(
+                "INSERT INTO _fake_sg_retired_entities VALUES ('TaskAssigneeConnection', ?)",
+                (connection_id,),
+            )
+        client.update("Task", tasks[1]["id"], {"duration": 1440})
+        assert client.find_one("Task", [["id", "is", tasks[1]["id"]]], ["due_date"])["due_date"] == "2026-12-09"
+        with sqlite3.connect(path) as database:
+            database.execute(
+                "DELETE FROM _fake_sg_retired_entities WHERE entity_type = 'TaskAssigneeConnection' AND entity_id = ?",
+                (connection_id,),
+            )
+            database.execute(
+                "INSERT INTO _fake_sg_retired_entities VALUES ('HumanUser', ?)", (first["id"],),
+            )
+        client.update("Task", tasks[1]["id"], {"duration": 1440})
+        assert client.find_one("Task", [["id", "is", tasks[1]["id"]]], ["due_date"])["due_date"] == "2026-12-09"
+    finally:
+        with sqlite3.connect(path) as database:
+            database.execute(
+                "DELETE FROM _fake_sg_retired_entities WHERE entity_type = 'HumanUser' AND entity_id = ?",
+                (first["id"],),
+            )
+            database.execute(
+                "DELETE FROM _fake_sg_retired_entities WHERE entity_type = 'TaskAssigneeConnection' AND entity_id IN "
+                "(SELECT id FROM TaskAssigneeConnection WHERE source__id IN (%s))" % ",".join("?" * len(tasks)),
+                [task["id"] for task in tasks],
+            )
+        for task in tasks:
+            client.delete("Task", task["id"])
+        with sqlite3.connect(path) as database:
+            database.execute("DELETE FROM WorkDayRule WHERE id = -101")
+
+
+def test_user_calendar_reference_mutations(client, snapshot):
+    """Replay source user overrides, multiple assignees, and split reassignment."""
+    project = snapshot["seed"]["project"]
+    users = [snapshot["seed"]["entities"][key] for key in ("recipient", "second_recipient")]
+    path = client._fake_sg_test_database
+    with sqlite3.connect(path) as database:
+        database.execute(
+            "INSERT INTO WorkDayRule (id, project__type, project__id, day_of_week, working, "
+            "start_date, end_date, precedence) VALUES "
+            "(-100, 'Project', ?, 3, 0, '2026-12-09', '2026-12-09', 1)", (project["id"],),
+        )
+        database.execute(
+            "INSERT INTO WorkDayRule (id, user__type, user__id, day_of_week, working, "
+            "start_date, end_date, precedence) VALUES "
+            "(-101, 'HumanUser', ?, 3, 1, '2026-12-09', '2026-12-09', 1)", (users[0]["id"],),
+        )
+    fields = ["start_date", "due_date", "duration", "splits", "split_durations"]
+    try:
+        for case in snapshot["user_calendar_mutations"]:
+            task = client.create("Task", {
+                "project": project, "content": "user calendar replay",
+                "start_date": "2026-12-07", "duration": 1440,
+                "task_assignees": [users[index] for index in case["initial_users"]],
+            })
+            try:
+                if case["splits"]:
+                    client.update("Task", task["id"], {"splits": case["splits"]})
+                if case["updated_users"] is not None:
+                    client.update("Task", task["id"], {
+                        "task_assignees": [users[index] for index in case["updated_users"]],
+                    })
+                result = client.find_one("Task", [["id", "is", task["id"]]], fields)
+                assert {field: result[field] for field in fields} == case["result"], case
+            finally:
+                client.delete("Task", task["id"])
+    finally:
+        with sqlite3.connect(path) as database:
+            database.execute("DELETE FROM WorkDayRule WHERE id IN (-100, -101)")
+
+
+def test_task_schedule_rejects_unimplemented_scoped_rules(client, snapshot):
+    """Fault on recurring scoped calendars rather than guessing their effects."""
+    project = snapshot["seed"]["project"]
+    user = snapshot["seed"]["entities"]["recipient"]
     path = client._fake_sg_test_database
     with sqlite3.connect(path) as database:
         database.execute(
@@ -1675,13 +1792,26 @@ def test_task_schedule_rejects_unimplemented_scoped_rules(client, snapshot):
             })
         with sqlite3.connect(path) as database:
             database.execute(
-                "UPDATE WorkDayRule SET user__type = 'HumanUser', user__id = 1 WHERE id = -100"
+                "UPDATE WorkDayRule SET project__type = NULL, project__id = NULL, "
+                "user__type = 'HumanUser', user__id = ? WHERE id = -100", (user["id"],)
             )
-        with pytest.raises(Fault, match="user workday rules is not implemented"):
+        with pytest.raises(Fault, match="Recurring user workday rules are not implemented"):
             client.create("Task", {
                 "project": project, "content": "user calendar",
-                "start_date": "2026-12-07", "duration": 480,
+                "task_assignees": [user], "start_date": "2026-12-07", "duration": 480,
             })
+        task = client.create("Task", {
+            "project": project, "content": "calendar rollback",
+            "start_date": "2026-12-07", "duration": 480,
+        })
+        try:
+            with pytest.raises(Fault, match="Recurring user workday rules are not implemented"):
+                client.update("Task", task["id"], {"task_assignees": [user]})
+            saved = client.find_one("Task", [["id", "is", task["id"]]], ["task_assignees", "due_date"])
+            assert saved["task_assignees"] == []
+            assert saved["due_date"] == "2026-12-07"
+        finally:
+            client.delete("Task", task["id"])
     finally:
         with sqlite3.connect(path) as database:
             database.execute("DELETE FROM WorkDayRule WHERE id = -100")

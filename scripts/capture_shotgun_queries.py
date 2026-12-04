@@ -1283,6 +1283,74 @@ def capture_project_calendar_mutations(
     return cases
 
 
+def capture_user_calendar_mutations(
+    client: Shotgun, private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture disposable users' dated calendar overrides and reassignment effects."""
+    project = client.create("Project", {"name": f"synthetic calendar {uuid4().hex}"})
+    users = []
+    cases = []
+    fields = ["start_date", "due_date", "duration", "splits", "split_durations"]
+    try:
+        for name in ("first", "second"):
+            users.append(client.create("HumanUser", {
+                "login": f"fake_sg_calendar_{name}_{uuid4().hex}",
+                "firstname": name, "lastname": "Calendar", "sg_status_list": "dis",
+            }))
+        client.work_schedule_update(
+            "2026-12-09", False, description="synthetic project holiday",
+            project=project, recalculate_field="due_date",
+        )
+        client.work_schedule_update(
+            "2026-12-09", True, description="synthetic user workday",
+            user=users[0], recalculate_field="due_date",
+        )
+        scenarios = [
+            ([], None, None),
+            ([0], None, None),
+            ([1], None, None),
+            ([0, 1], None, None),
+            ([1, 0], None, None),
+            ([], [0], None),
+            ([0], [], None),
+            ([0], [1], None),
+            ([], [0], [
+                {"start": "2026-12-07", "end": "2026-12-08"},
+                {"start": "2026-12-14", "end": "2026-12-15"},
+            ]),
+        ]
+        for initial_users, updated_users, splits in scenarios:
+            data = {
+                "project": project, "content": "synthetic user calendar",
+                "start_date": "2026-12-07", "duration": 1440,
+                "task_assignees": [users[index] for index in initial_users],
+            }
+            task = client.create("Task", data)
+            try:
+                if splits:
+                    client.update("Task", task["id"], {"splits": splits})
+                if updated_users is not None:
+                    client.update("Task", task["id"], {
+                        "task_assignees": [users[index] for index in updated_users],
+                    })
+                result = client.find_one("Task", [["id", "is", task["id"]]], fields)
+                if result is None:
+                    raise RuntimeError("Synthetic user calendar Task disappeared")
+                case = {
+                    "initial_users": initial_users, "updated_users": updated_users,
+                    "splits": splits, "result": {field: result[field] for field in fields},
+                }
+                check_public_data(case, private_values)
+                cases.append(case)
+            finally:
+                client.delete("Task", task["id"])
+    finally:
+        client.delete("Project", project["id"])
+        for user in users:
+            client.delete("HumanUser", user["id"])
+    return cases
+
+
 def capture_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -1622,6 +1690,9 @@ def main() -> None:
             client, query_results["seed"], private_values,
         )
         query_results["project_calendar_mutations"] = capture_project_calendar_mutations(
+            client, private_values,
+        )
+        query_results["user_calendar_mutations"] = capture_user_calendar_mutations(
             client, private_values,
         )
         check_public_data(query_results, private_values)

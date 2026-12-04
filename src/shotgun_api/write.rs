@@ -417,6 +417,7 @@ fn update(
     let mut values = Vec::new();
     let mut return_fields = Vec::new();
     let mut changed = false;
+    let mut assignees_changed = false;
     for entry in fields {
         let field_name = entry
             .get("field_name")
@@ -477,7 +478,10 @@ fn update(
             continue;
         }
         if matches!(field.data_type, FieldType::MultiEntity(_)) {
-            changed |= update_multi(schema, transaction, name, id, field_name, field, entry)?;
+            let field_changed =
+                update_multi(schema, transaction, name, id, field_name, field, entry)?;
+            changed |= field_changed;
+            assignees_changed |= name == "Task" && field_name == "task_assignees" && field_changed;
         } else if let FieldType::Entity(metadata) = &field.data_type {
             let (kind_column, id_column) = field
                 .storage
@@ -681,7 +685,15 @@ fn update(
             changed |= apply_milestone_schedule(entity, transaction, id, fields)?;
         }
         if let Some(schedule) = task_schedule {
-            changed |= super::schedule::apply(schema, entity, transaction, id, fields, schedule)?;
+            changed |= super::schedule::apply(
+                schema,
+                entity,
+                transaction,
+                id,
+                fields,
+                schedule,
+                assignees_changed,
+            )?;
         }
     }
     if changed && !creating {

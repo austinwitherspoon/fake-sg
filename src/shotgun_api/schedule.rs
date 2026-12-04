@@ -39,7 +39,7 @@ pub(super) fn snapshot(
     if !fields.iter().any(|entry| {
         matches!(
             entry.get("field_name").and_then(Value::as_str),
-            Some("start_date" | "due_date" | "duration" | "splits")
+            Some("start_date" | "due_date" | "duration" | "splits" | "task_assignees")
         )
     }) {
         return Ok(None);
@@ -76,12 +76,14 @@ struct Rule {
     end: Option<i64>,
     precedence: i64,
     scope: i64,
+    user_id: Option<i64>,
 }
 
 /// Calendar configuration required for a schedule calculation.
 struct Calendar {
     minutes_per_day: i64,
     rules: Vec<Rule>,
+    assignees: Vec<i64>,
 }
 
 /// Convert an ISO date to a whole Julian day, rejecting invalid stored dates.
@@ -104,8 +106,87 @@ fn day_text(transaction: &Transaction<'_>, day: i64) -> Result<String, ReadError
         .ok_or_else(|| fault("Task schedule is outside the supported date range"))
 }
 
+/// Load dated rules for one project or user, rejecting unsupported recurring rules.
+fn scoped_rules(
+    entity: &Entity,
+    transaction: &Transaction<'_>,
+    owner_column: &str,
+    other_column: &str,
+    owner_id: i64,
+    scope: i64,
+    rules: &mut Vec<Rule>,
+) -> Result<(), ReadError> {
+    let columns = [
+        "day_of_week",
+        "working",
+        "start_date",
+        "end_date",
+        "precedence",
+    ]
+    .map(|name| {
+        entity
+            .fields
+            .get(name)
+            .and_then(|field| field.storage.scalar_column())
+    });
+    let [
+        Some(weekday),
+        Some(working),
+        Some(start),
+        Some(end),
+        Some(precedence),
+    ] = columns
+    else {
+        return Err(fault("WorkDayRule calendar storage is unavailable"));
+    };
+    let ambiguous: bool = transaction.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM \"WorkDayRule\" w WHERE w.{} = ?1 AND w.{} IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'WorkDayRule' AND r.entity_id = w.id))",
+            schema::quote(owner_column), schema::quote(other_column),
+        ),
+        [owner_id],
+        |row| row.get(0),
+    )?;
+    if ambiguous {
+        return Err(fault(
+            "Workday rule with both project and user is not implemented",
+        ));
+    }
+    let mut statement = transaction.prepare(&format!(
+        "SELECT w.{}, w.{}, w.{}, w.{}, w.{} FROM \"WorkDayRule\" w \
+         WHERE w.{} = ?1 AND w.{} IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'WorkDayRule' AND r.entity_id = w.id)",
+        schema::quote(weekday), schema::quote(working), schema::quote(start),
+        schema::quote(end), schema::quote(precedence), schema::quote(owner_column),
+        schema::quote(other_column)
+    ))?;
+    let mut rows = statement.query([owner_id])?;
+    while let Some(row) = rows.next()? {
+        let start: Option<String> = row.get(2)?;
+        let end: Option<String> = row.get(3)?;
+        let (Some(start), Some(end)) = (start, end) else {
+            return Err(fault(if scope == 1 {
+                "Recurring project workday rules are not implemented"
+            } else {
+                "Recurring user workday rules are not implemented"
+            }));
+        };
+        rules.push(Rule {
+            weekday: row.get(0)?,
+            working: row.get(1)?,
+            start: Some(day_number(transaction, &start)?),
+            end: Some(day_number(transaction, &end)?),
+            precedence: row.get(4)?,
+            scope,
+            user_id: (scope == 2).then_some(owner_id),
+        });
+    }
+    Ok(())
+}
+
 impl Calendar {
-    /// Load site and applicable project exceptions, rejecting unsupported user calendars.
+    /// Load site, project, and assignee exceptions for this Task.
     fn load(
         schema: &Schema,
         transaction: &Transaction<'_>,
@@ -167,11 +248,6 @@ impl Calendar {
             [],
             |row| row.get(0),
         )?;
-        if user_rules {
-            return Err(fault(
-                "Task scheduling with user workday rules is not implemented",
-            ));
-        }
         let mut statement = transaction.prepare(
             "SELECT day_of_week, working, start_date, end_date, precedence FROM _fake_sg_global_workday_rules",
         )?;
@@ -193,6 +269,7 @@ impl Calendar {
                     .transpose()?,
                 precedence: row.get(4)?,
                 scope: 0,
+                user_id: None,
             });
         }
         let task_entity = schema
@@ -207,74 +284,90 @@ impl Calendar {
         let has_project_rules: bool = transaction.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM \"WorkDayRule\" w JOIN \"Task\" t ON t.id = ?1 \
-                 WHERE w.{} = t.{} AND w.{} IS NULL \
+                 WHERE w.{} = t.{} \
                  AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'WorkDayRule' AND r.entity_id = w.id))",
-                schema::quote(project), schema::quote(task_project), schema::quote(user)
+                schema::quote(project), schema::quote(task_project)
             ),
             [task_id],
             |row| row.get(0),
         )?;
         if has_project_rules {
-            let columns = [
-                "day_of_week",
-                "working",
-                "start_date",
-                "end_date",
-                "precedence",
-            ]
-            .map(|name| {
-                rule_entity
-                    .fields
-                    .get(name)
-                    .and_then(|field| field.storage.scalar_column())
-            });
-            let [
-                Some(weekday),
-                Some(working),
-                Some(start),
-                Some(end),
-                Some(precedence),
-            ] = columns
-            else {
-                return Err(fault("WorkDayRule calendar storage is unavailable"));
-            };
+            let project_id: i64 = transaction.query_row(
+                &format!(
+                    "SELECT {} FROM \"Task\" WHERE id = ?1",
+                    schema::quote(task_project)
+                ),
+                [task_id],
+                |row| row.get(0),
+            )?;
+            scoped_rules(
+                rule_entity,
+                transaction,
+                project,
+                user,
+                project_id,
+                1,
+                &mut rules,
+            )?;
+        }
+        let mut assignees = Vec::new();
+        if user_rules {
+            let field = task_entity
+                .fields
+                .get("task_assignees")
+                .ok_or_else(|| fault("Task assignee routing is unavailable"))?;
+            let route = super::read::multi_route(schema, "Task", "task_assignees", field)?;
             let mut statement = transaction.prepare(&format!(
-                "SELECT w.{}, w.{}, w.{}, w.{}, w.{} FROM \"WorkDayRule\" w \
-                 JOIN \"Task\" t ON t.id = ?1 WHERE w.{} = t.{} AND w.{} IS NULL \
-                 AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'WorkDayRule' AND r.entity_id = w.id)",
-                schema::quote(weekday), schema::quote(working), schema::quote(start),
-                schema::quote(end), schema::quote(precedence), schema::quote(project),
-                schema::quote(task_project), schema::quote(user)
+                "SELECT DISTINCT c.{} FROM {} c WHERE c.{} = 'Task' AND c.{} = ?1 \
+                 AND c.{} = 'HumanUser' AND NOT EXISTS \
+                 (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'HumanUser' AND r.entity_id = c.{}) \
+                 AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?2 AND r.entity_id = c.id)",
+                schema::quote(route.target_id), super::read::route_source(&route),
+                schema::quote(route.source_type), schema::quote(route.source_id),
+                schema::quote(route.target_type), schema::quote(route.target_id),
             ))?;
-            let mut rows = statement.query([task_id])?;
-            while let Some(row) = rows.next()? {
-                let start: Option<String> = row.get(2)?;
-                let end: Option<String> = row.get(3)?;
-                let (Some(start), Some(end)) = (start, end) else {
-                    return Err(fault("Recurring project workday rules are not implemented"));
-                };
-                rules.push(Rule {
-                    weekday: row.get(0)?,
-                    working: row.get(1)?,
-                    start: Some(day_number(transaction, &start)?),
-                    end: Some(day_number(transaction, &end)?),
-                    precedence: row.get(4)?,
-                    scope: 1,
-                });
+            assignees = statement
+                .query_map(params![task_id, route.join], |row| row.get(0))?
+                .collect::<Result<Vec<i64>, _>>()?;
+            for user_id in &assignees {
+                scoped_rules(
+                    rule_entity,
+                    transaction,
+                    user,
+                    project,
+                    *user_id,
+                    2,
+                    &mut rules,
+                )?;
             }
         }
         Ok(Self {
             minutes_per_day: minutes as i64,
             rules,
+            assignees,
         })
     }
 
-    /// Resolve the highest-precedence site rule for a particular calendar day.
+    /// A day is working if any assigned user can work, or the project calendar allows it.
     fn working(&self, day: i64) -> Result<bool, ReadError> {
+        if self.assignees.is_empty() {
+            return self.working_for(day, None);
+        }
+        for user in &self.assignees {
+            if self.working_for(day, Some(*user))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Resolve one user's highest-precedence rule, falling back to project and site rules.
+    fn working_for(&self, day: i64, user: Option<i64>) -> Result<bool, ReadError> {
         let weekday = (day + 1).rem_euclid(7);
         let mut matched: Option<((i64, i64), bool, bool)> = None;
         for rule in &self.rules {
-            if rule.weekday != weekday
+            if rule.user_id.is_some() && rule.user_id != user
+                || rule.weekday != weekday
                 || rule.start.is_some_and(|start| day < start)
                 || rule.end.is_some_and(|end| day > end)
             {
@@ -924,7 +1017,7 @@ fn edit_combined_splits(
             &format!("UPDATE \"Task\" SET {column} = ?1 WHERE id = ?2 AND {column} IS NOT ?1"),
             params![value, id],
         )?;
-        apply(schema, entity, transaction, id, &one, before)?;
+        apply(schema, entity, transaction, id, &one, before, false)?;
     }
     if !due_supplied && let Some(value) = duration_value {
         let value = if value.is_null() {
@@ -953,6 +1046,7 @@ pub(super) fn apply(
     id: i64,
     fields: &[Value],
     mut schedule: Snapshot,
+    assignees_changed: bool,
 ) -> Result<bool, ReadError> {
     let Some([start_column, due_column, duration_column, milestone_column]) = columns(entity)
     else {
@@ -963,6 +1057,15 @@ pub(super) fn apply(
             .iter()
             .any(|field| field.get("field_name").and_then(Value::as_str) == Some(name))
     };
+    if assignees_changed
+        && !["start_date", "due_date", "duration", "splits"]
+            .iter()
+            .any(|name| has_field(name))
+        && let Some(start) = schedule.start.clone()
+    {
+        let entry = json!({"field_name": "start_date", "value": start});
+        return apply(schema, entity, transaction, id, &[entry], schedule, false);
+    }
     if (has_field("start_date") || has_field("splits"))
         && (!has_field("duration") || (has_field("start_date") && has_field("due_date")))
         && let Some(column) = entity

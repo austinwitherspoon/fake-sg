@@ -46,8 +46,9 @@ Entity-type fields accept source schema entity names; invalid-type faults do not
 yet include the source server's ordered list of valid types.
 Project tracking settings support JSON objects; SavedFilter filters support JSON
 objects and arrays. Task dates and durations use the cloned site-wide workday
-calendar, dated project exceptions, and workday length. Calculations require
-a full-data clone; recurring project rules and user workday rules return faults. Explicit
+calendar, dated project and assigned-user exceptions, and workday length. A day
+is working if any assigned user can work. Calculations require a full-data clone;
+recurring project and user rules return faults. Explicit
 split segments can be set or cleared; clearing an existing split can also
 update dates or duration. Existing splits can be moved by start date, resized
 by duration, or extended and shortened by due date. Non-null split payloads
