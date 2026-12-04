@@ -27,7 +27,9 @@ fn illegal_link(owner: &str, field_name: &str) -> ReadError {
 fn generated_identifier(entity_type: &str) -> Option<(&'static str, &str)> {
     match entity_type {
         "Asset" | "Shot" | "Version" | "Sequence" | "Episode" | "Playlist" | "Level" | "Cut"
-        | "Performer" => Some(("code", entity_type)),
+        | "Performer" | "Composition" => Some(("code", entity_type)),
+        "PublishedFile" => Some(("code", "Published File")),
+        "CutItem" => Some(("code", "Cut Item")),
         "MocapPass" => Some(("code", "Mocap Pass")),
         "MocapSetup" => Some(("code", "Mocap Setup")),
         "MocapTake" => Some(("code", "Mocap Take")),

@@ -1964,7 +1964,8 @@ def test_create_scalar_entity(client, snapshot):
 GENERATED_CODE_LABELS = {
     "Asset": "Asset", "Shot": "Shot", "Version": "Version",
     "Sequence": "Sequence", "Episode": "Episode", "Playlist": "Playlist",
-    "Level": "Level", "Cut": "Cut", "Performer": "Performer",
+    "Level": "Level", "Cut": "Cut", "CutItem": "Cut Item",
+    "PublishedFile": "Published File", "Composition": "Composition", "Performer": "Performer",
     "MocapPass": "Mocap Pass", "MocapSetup": "Mocap Setup",
     "MocapTake": "Mocap Take", "MocapTakeRange": "Mocap Take Range",
     "Routine": "Mocap Routine",
