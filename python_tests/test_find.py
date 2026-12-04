@@ -2554,8 +2554,8 @@ def test_thumbnail_uploads_through_create_and_update(client, snapshot, tmp_path)
         assert asset["image"].startswith(f"{client.base_url}/thumbnail/api_image/")
         assert asset["filmstrip_image"] == f"{client.base_url}/thumbnail/filmstrip/Asset/{asset['id']}"
         with urlopen(asset["image"]) as response:
-            assert response.headers["Content-Type"] == "image/png"
-            assert response.read() == contents
+            assert response.headers["Content-Type"] == "image/jpeg"
+            assert response.read().startswith(b"\xff\xd8")
         with urlopen(asset["filmstrip_image"]) as response:
             assert response.read() == contents
         result = client.update("Asset", asset["id"], {"image": str(path)})

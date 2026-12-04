@@ -45,8 +45,10 @@ cloned LocalStorage roots, with common MIME types inferred from file names.
 Ordinary file uploads through `shotgun_api3.upload` are stored in SQLite and
 can be downloaded while the Attachment is active. Uploaded files are limited
 to 64 MiB per multipart request. Direct thumbnail and filmstrip uploads are
-validated and stored, but are served as the original image without Shotgun's
-thumbnail processing. Stored thumbnails and filmstrips can be shared between
+validated and stored. Static thumbnails are rendered as 232-pixel-wide JPEGs
+with their aspect ratio preserved; filmstrips retain the uploaded image. Pixel
+values may differ from Shotgun's image processing. Stored thumbnails and
+filmstrips can be shared between
 entities; cloned filmstrips without stored bytes cannot be shared. Cloud upload
 endpoints remain unimplemented. Session tokens are server-local placeholders
 that preserve a caller's claimed identity but do not authenticate users; cloned Attachment files

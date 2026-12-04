@@ -277,9 +277,14 @@ pub(super) async fn publish_thumbnail(
         let format = reader
             .format()
             .ok_or_else(|| ReadError::Fault("Unsupported thumbnail image".into()))?;
-        reader
+        let image = reader
             .decode()
             .map_err(|error| ReadError::Fault(format!("Invalid thumbnail: {error}")))?;
+        let (content_type, bytes) = if filmstrip {
+            (format.to_mime_type().to_owned(), form.bytes)
+        } else {
+            ("image/jpeg".to_owned(), render_thumbnail(image)?)
+        };
         write::upload_thumbnail(
             &schema,
             &database,
@@ -287,8 +292,8 @@ pub(super) async fn publish_thumbnail(
                 entity_type,
                 entity_id,
                 filmstrip,
-                content_type: format.to_mime_type().to_owned(),
-                bytes: form.bytes,
+                content_type,
+                bytes,
             },
             claim.as_ref(),
         )
@@ -306,6 +311,38 @@ pub(super) async fn publish_thumbnail(
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// Render a static image at the source's observed width and JPEG quality.
+fn render_thumbnail(image: image::DynamicImage) -> Result<Vec<u8>, ReadError> {
+    let width = u64::from(image.width());
+    let height = u64::from(image.height());
+    if width == 0 || height == 0 {
+        return Err(ReadError::Fault(
+            "Thumbnail dimensions cannot be zero".into(),
+        ));
+    }
+    let target_height = ((height * 232 + width / 2) / width).max(1);
+    let target_height = u16::try_from(target_height)
+        .map(u32::from)
+        .map_err(|_| ReadError::Fault("Thumbnail dimensions exceed JPEG limits".into()))?;
+    let rgba = image
+        .resize_exact(232, target_height, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    let rgb = image::RgbImage::from_fn(232, target_height, |x, y| {
+        let pixel = rgba.get_pixel(x, y).0;
+        let alpha = u16::from(pixel[3]);
+        image::Rgb([
+            ((u16::from(pixel[0]) * alpha + 127) / 255) as u8,
+            ((u16::from(pixel[1]) * alpha + 127) / 255) as u8,
+            ((u16::from(pixel[2]) * alpha + 127) / 255) as u8,
+        ])
+    });
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
+        .encode_image(&rgb)
+        .map_err(|error| ReadError::Fault(format!("Could not encode thumbnail: {error}")))?;
+    Ok(bytes)
 }
 
 /// Share an existing thumbnail using the form submitted by `Shotgun.share_thumbnail`.
@@ -495,5 +532,49 @@ async fn thumbnail_response(
             eprintln!("Shotgun thumbnail download task failed: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Check the source-observed static thumbnail format and dimensions.
+
+    use super::*;
+
+    /// Resize source-observed aspect ratios to JPEG without changing their shape.
+    #[test]
+    fn static_thumbnail_geometry_matches_source() {
+        for (width, height, expected_height) in [
+            (512, 300, 136),
+            (512, 512, 232),
+            (100, 300, 696),
+            (500, 100, 46),
+            (1, 1, 232),
+            (100, 1, 2),
+            (100, 50, 116),
+        ] {
+            let image = image::DynamicImage::new_rgb8(width, height);
+            let bytes = render_thumbnail(image).unwrap();
+            assert_eq!(
+                image::guess_format(&bytes).unwrap(),
+                image::ImageFormat::Jpeg
+            );
+            let rendered = image::load_from_memory(&bytes).unwrap();
+            assert_eq!(
+                (rendered.width(), rendered.height()),
+                (232, expected_height)
+            );
+        }
+    }
+
+    /// Flatten transparent pixels onto black and reject dimensions JPEG cannot encode.
+    #[test]
+    fn static_thumbnail_handles_transparency_and_size_limits() {
+        let rgba = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 0]));
+        let bytes = render_thumbnail(image::DynamicImage::ImageRgba8(rgba)).unwrap();
+        let rendered = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        assert_eq!(rendered.get_pixel(0, 0).0, [0, 0, 0]);
+        let too_tall = image::DynamicImage::new_rgb8(1, 283);
+        assert!(render_thumbnail(too_tall).is_err());
     }
 }
