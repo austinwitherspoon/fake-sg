@@ -1122,7 +1122,20 @@ def capture_task_split_mutations(
         ({}, {"splits": [dict(first, label="synthetic"), second]}),
         ({}, {"splits": zero_gap}),
         ({}, {"splits": splits, "start_date": "2026-12-01", "duration": 1}),
+        ({}, {"splits": splits, "milestone": True}),
+        ({}, {"splits": splits, "milestone": True, "due_date": "2026-12-19"}),
+        ({}, {"splits": None, "start_date": "2026-12-07", "duration": 960}),
+        ({}, {"splits": [], "start_date": "2026-12-07", "duration": 960}),
+        ({}, {"splits": [first], "start_date": "2026-12-07"}),
+        ({}, {"splits": None, "milestone": True, "start_date": "2026-12-07"}),
+        ({"milestone": True, "start_date": "2026-12-07"},
+         {"splits": splits, "milestone": False, "duration": 480}),
+        ({"milestone": True, "start_date": "2026-12-07"},
+         {"splits": None, "milestone": False, "duration": 480}),
+        ({"milestone": True, "start_date": "2026-12-07"},
+         {"splits": None, "start_date": "2026-12-14"}),
         ({"splits": splits}, {"splits": splits}),
+        ({"splits": splits}, {"splits": splits, "milestone": True}),
         ({"splits": splits}, {"splits": None}),
         ({"splits": splits}, {"splits": []}),
         ({"splits": splits}, {"splits": [first]}),
@@ -1130,6 +1143,10 @@ def capture_task_split_mutations(
         ({"splits": splits}, {"splits": None, "start_date": None}),
         ({"splits": splits}, {"splits": None, "duration": 480}),
         ({"splits": splits}, {"splits": None, "due_date": "2026-12-18"}),
+        ({"splits": splits}, {"splits": None, "milestone": False}),
+        ({"splits": splits}, {"splits": None, "milestone": True}),
+        ({"splits": splits}, {"splits": None, "milestone": True, "start_date": "2026-12-14"}),
+        ({"splits": splits}, {"splits": [], "milestone": True, "start_date": "2026-12-14"}),
         ({"splits": splits}, {"start_date": "2026-12-08"}),
         ({"splits": splits}, {"start_date": "2026-12-12"}),
         ({"splits": splits}, {"start_date": None}),
@@ -1167,11 +1184,13 @@ def capture_task_split_mutations(
                 client.update("Task", task["id"], setup)
             case = {"setup": setup, "update": update}
             try:
-                client.update("Task", task["id"], update)
+                response = client.update("Task", task["id"], update)
             except AuthenticationFault:
                 raise
             except Fault as error:
                 case["error"] = str(error).replace(f"Task: {task['id']}", "Task: <id>")
+            else:
+                case["update_result"] = {field: response[field] for field in update}
             result = client.find_one("Task", [["id", "is", task["id"]]], fields)
             if result is None:
                 raise RuntimeError("Synthetic split Task disappeared")

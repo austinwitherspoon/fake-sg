@@ -11,6 +11,7 @@ pub(super) struct Snapshot {
     start: Option<String>,
     due: Option<String>,
     duration: Option<i64>,
+    milestone: Option<bool>,
 }
 
 /// Return a fault for scheduling cases that cannot be calculated faithfully.
@@ -43,15 +44,16 @@ pub(super) fn snapshot(
     }) {
         return Ok(None);
     }
-    let Some([start, due, duration, _]) = columns(entity) else {
+    let Some([start, due, duration, milestone]) = columns(entity) else {
         return Ok(None);
     };
     let row = transaction.query_row(
         &format!(
-            "SELECT {}, {}, {} FROM \"Task\" WHERE id = ?1",
+            "SELECT {}, {}, {}, {} FROM \"Task\" WHERE id = ?1",
             schema::quote(start),
             schema::quote(due),
-            schema::quote(duration)
+            schema::quote(duration),
+            schema::quote(milestone)
         ),
         [id],
         |row| {
@@ -59,6 +61,7 @@ pub(super) fn snapshot(
                 start: row.get(0)?,
                 due: row.get(1)?,
                 duration: row.get(2)?,
+                milestone: row.get(3)?,
             })
         },
     )?;
@@ -286,7 +289,6 @@ fn set_splits(
     entity: &Entity,
     transaction: &Transaction<'_>,
     id: i64,
-    fields: &[Value],
     original: &Snapshot,
     value: &Value,
 ) -> Result<bool, ReadError> {
@@ -317,20 +319,11 @@ fn set_splits(
     };
     let [start, due, duration, milestone, splits, split_durations] =
         [start, due, duration, milestone, splits, split_durations].map(schema::quote);
-    let (enabled, old_splits): (Option<bool>, Option<String>) = transaction.query_row(
-        &format!("SELECT {milestone}, {splits} FROM \"Task\" WHERE id = ?1"),
+    let old_splits: Option<String> = transaction.query_row(
+        &format!("SELECT {splits} FROM \"Task\" WHERE id = ?1"),
         [id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| row.get(0),
     )?;
-    if enabled == Some(true)
-        || fields
-            .iter()
-            .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some("milestone"))
-    {
-        return Err(fault(
-            "Task split and milestone interactions are not implemented",
-        ));
-    }
     let segments = match value {
         Value::Null => &[][..],
         Value::Array(values) => values.as_slice(),
@@ -348,18 +341,11 @@ fn set_splits(
             )));
         }
     };
+    if original.milestone == Some(true) && !value.is_null() {
+        return Ok(false);
+    }
     if segments.len() < 2 {
         if old_splits.is_none() {
-            if fields.iter().any(|entry| {
-                matches!(
-                    entry.get("field_name").and_then(Value::as_str),
-                    Some("start_date" | "due_date" | "duration")
-                )
-            }) {
-                return Err(fault(
-                    "Setting empty splits with simultaneous schedule updates is not implemented",
-                ));
-            }
             return Ok(false);
         }
         let adjusted_due = match (&original.start, original.duration) {
@@ -561,7 +547,6 @@ fn edit_splits(
             entity,
             transaction,
             id,
-            fields,
             original,
             &Value::Array(segments),
         )
@@ -670,7 +655,6 @@ fn edit_splits(
         entity,
         transaction,
         id,
-        fields,
         original,
         &Value::Array(segments),
     )
@@ -716,9 +700,8 @@ pub(super) fn apply(
     });
     let mut split_changed = false;
     if let Some(value) = split_value {
-        split_changed = set_splits(schema, entity, transaction, id, fields, &schedule, value)?;
-        let has_segments = value.as_array().is_some_and(|segments| segments.len() >= 2);
-        if has_segments {
+        split_changed = set_splits(schema, entity, transaction, id, &schedule, value)?;
+        if !value.is_null() {
             return Ok(split_changed);
         }
         if split_changed {
@@ -731,6 +714,7 @@ pub(super) fn apply(
                 |row| row.get(0),
             )?;
         }
+        split_changed |= super::write::apply_milestone_schedule(entity, transaction, id, fields)?;
     }
     let milestone: Option<bool> = transaction.query_row(
         &format!(
@@ -741,7 +725,7 @@ pub(super) fn apply(
         |row| row.get(0),
     )?;
     if milestone == Some(true) {
-        return Ok(false);
+        return Ok(split_changed);
     }
     if let Some(column) = entity
         .fields

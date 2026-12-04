@@ -50,9 +50,10 @@ workday calendar and workday length. Calculations require a full-data clone
 and return faults when project or user workday rules are present. Explicit
 split segments can be set or cleared; clearing an existing split can also
 update dates or duration. Existing splits can be moved by start date, resized
-by duration, or extended and shortened by due date. Due dates before the
-split's start, other combined scheduling updates, and combinations with
-milestone changes return faults.
+by duration, or extended and shortened by due date. Non-null split payloads
+take precedence over simultaneous scheduling changes; existing milestone Tasks
+ignore them. Due dates before the split's start and other combined scheduling
+changes can return faults.
 Milestone tasks keep their dates synchronized, their duration at zero, and
 clear existing splits.
 Asset, Shot, Version, and Task identifiers receive source-style

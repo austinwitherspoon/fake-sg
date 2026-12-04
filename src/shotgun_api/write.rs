@@ -407,6 +407,11 @@ fn update(
     } else {
         None
     };
+    let split_overrides_schedule = name == "Task"
+        && fields.iter().any(|entry| {
+            entry.get("field_name").and_then(Value::as_str) == Some("splits")
+                && entry.get("value").is_some_and(|value| !value.is_null())
+        });
     let mut assignments = Vec::new();
     let mut changed_columns = Vec::new();
     let mut values = Vec::new();
@@ -618,6 +623,15 @@ fn update(
             } else {
                 scalar_value(&field.data_type, value)?
             };
+            if split_overrides_schedule
+                && matches!(
+                    field_name,
+                    "start_date" | "due_date" | "duration" | "milestone"
+                )
+            {
+                return_fields.push(field_name.to_owned());
+                continue;
+            }
             assignments.push(format!("{} = ?", schema::quote(column)));
             changed_columns.push(schema::quote(column));
             values.push(sql_value);
@@ -702,7 +716,7 @@ fn update(
 }
 
 /// Keep milestone dates synchronized and its duration zero without workday calculations.
-fn apply_milestone_schedule(
+pub(super) fn apply_milestone_schedule(
     entity: &schema::Entity,
     transaction: &Transaction<'_>,
     id: i64,

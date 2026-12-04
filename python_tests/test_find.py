@@ -1423,7 +1423,11 @@ def test_set_and_clear_split_task(client, snapshot):
             database.execute(
                 "UPDATE Task SET updated_at = ? WHERE id = ?", ("2001-01-01T00:00:00Z", task["id"]),
             )
-        client.update("Task", task["id"], {"splits": splits})
+        result = client.update("Task", task["id"], {
+            "splits": splits, "milestone": True, "start_date": "2026-12-01",
+        })
+        assert result["milestone"] is False
+        assert result["start_date"] == "2026-12-07"
         assert client.find_one("Task", filters, ["updated_at"])["updated_at"].year == 2001
         adjacent = [splits[0], {"start": "2026-12-09", "end": "2026-12-10"}]
         with pytest.raises(Fault, match="only one calendar day away"):
@@ -1534,7 +1538,8 @@ def test_task_split_reference_mutations(client, snapshot):
                     client.update("Task", task["id"], case["update"])
                 assert str(caught.value).replace(f"Task: {task['id']}", "Task: <id>") == case["error"]
             else:
-                client.update("Task", task["id"], case["update"])
+                response = client.update("Task", task["id"], case["update"])
+                assert {field: response[field] for field in case["update"]} == case["update_result"], case
             result = client.find_one("Task", [["id", "is", task["id"]]], fields)
             assert {field: result[field] for field in fields} == case["result"], case
         finally:
