@@ -178,6 +178,7 @@ fn validate_fields(
             )));
         }
         if !(creating && create_only)
+            && !writable_despite_schema_read_only(name, field_name)
             && field
                 .official_schema()
                 .and_then(|schema| schema.get("editable"))
@@ -2690,6 +2691,10 @@ fn update_with(
                 .ok_or_else(|| fault(format!("Updating {name}.{field_name} is not implemented")))?;
             validate_scalar_input(method, name, field_name, &field.data_type, value)?;
             validate_integer_storage_range(creating, name, field_name, &field.data_type, value)?;
+            if name == "Status" && field_name == "code" {
+                validate_status_code(entity, transaction, id, value)?;
+            }
+            validate_text_length_limit(creating, name, field_name, &field.data_type, value)?;
             // Display names are computed, so the source ignores supplied values.
             if field_name == "cached_display_name"
                 || name == "Note" && field_name == "reply_content"
@@ -2948,6 +2953,19 @@ fn update_with(
     }
     if let Some(names) = human_names {
         for (field_name, value) in names {
+            if matches!(field_name, "firstname" | "lastname")
+                && let SqlValue::Text(text) = &value
+                && text.chars().count() > 40
+            {
+                let reported = if fields.iter().any(|entry| {
+                    entry.get("field_name").and_then(Value::as_str) == Some(field_name)
+                }) {
+                    field_name
+                } else {
+                    "name"
+                };
+                return Err(varchar_length_fault(creating, name, reported, 40));
+            }
             let column = entity
                 .fields
                 .get(field_name)
@@ -3467,6 +3485,166 @@ fn scalar_class(
         )));
     }
     Ok(())
+}
+
+/// Return whether Shotgun accepts writes to a field whose schema marks it
+/// non-editable.
+///
+/// Shotgun's `schema_field_read` reports `editable: false` for these fields
+/// (for example because UI editing or a site permission rule restricts them),
+/// even though the API layer accepts writes to them instead of returning an
+/// `is read only` fault.
+fn writable_despite_schema_read_only(entity: &str, field: &str) -> bool {
+    matches!(
+        (entity, field),
+        ("HumanUser", "oxygen_user_id" | "permission_rule_set")
+            | ("ApiUser", "permission_rule_set")
+            | ("TaskTemplate", "entity_type")
+            | (
+                "EventLogEntry",
+                "attribute_name"
+                    | "description"
+                    | "entity"
+                    | "event_type"
+                    | "meta"
+                    | "project"
+                    | "user"
+            )
+    )
+}
+
+/// Validate `Status.code` on create against null, empty, and active/retired
+/// case-insensitive uniqueness rules.
+fn validate_status_code(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+    value: &Value,
+) -> Result<(), ReadError> {
+    let Some(text) = value.as_str() else {
+        return Err(fault(
+            "API create() CRUD ERROR #6: Invalid field value, update failed [5 - Update failed for [Status.code]: undefined method 'downcase' for nil]",
+        ));
+    };
+    let Some(normalized) = normalized_text(text) else {
+        return Err(fault(
+            "API create() CRUD ERROR #6: Create failed for [Status]: Cannot set identifier field to empty. (Status)",
+        ));
+    };
+    let column = entity
+        .fields
+        .get("code")
+        .and_then(|field| field.storage.scalar_column())
+        .map(schema::quote)
+        .ok_or_else(|| fault("Status.code storage is unavailable"))?;
+    let mut statement = transaction.prepare(&format!(
+        "SELECT {column} FROM \"Status\" WHERE id != ?1 AND {column} IS NOT NULL"
+    ))?;
+    let target = normalized.to_lowercase();
+    let existing = statement.query_map([id], |row| row.get::<_, String>(0))?;
+    for code in existing {
+        if code?.to_lowercase() == target {
+            return Err(fault(
+                "API create() CRUD ERROR #6: Create failed for [Status]: Validation failed: The Short Code is already in use by an active or retired Status.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Length constraint on a text column observed on the source Shotgun server.
+enum TextLengthLimit {
+    /// ActiveRecord `validates_length_of` limit with its attribute label.
+    Validation { max: usize, label: &'static str },
+    /// PostgreSQL `character varying(max)` column limit.
+    Varchar(usize),
+}
+
+/// Look up the source server's character length limit for a standard text field.
+fn text_length_limit(entity: &str, field: &str) -> Option<TextLengthLimit> {
+    match (entity, field) {
+        ("Asset" | "Shot", "code") => Some(TextLengthLimit::Validation {
+            max: 100,
+            label: "Code",
+        }),
+        ("HumanUser", "login") => Some(TextLengthLimit::Validation {
+            max: 80,
+            label: "Login",
+        }),
+        ("Status", "code") => Some(TextLengthLimit::Varchar(6)),
+        ("ApiUser" | "HumanUser", "firstname" | "lastname") => Some(TextLengthLimit::Varchar(40)),
+        ("ApiUser", "email") => Some(TextLengthLimit::Varchar(60)),
+        ("Project", "name") => Some(TextLengthLimit::Varchar(100)),
+        ("HumanUser", "email") => Some(TextLengthLimit::Varchar(200)),
+        ("Attachment", "original_fname")
+        | ("ClientUser", "email" | "firstname" | "lastname" | "name")
+        | (
+            "Composition" | "Contract" | "Cut" | "CutItem" | "Department" | "Episode"
+            | "FilesystemLocation" | "Group" | "Level" | "MocapSetup" | "MocapTake"
+            | "MocapTakeRange" | "Performer" | "Playlist" | "Project" | "PublishedFile"
+            | "RvLicense" | "Sequence" | "Software" | "TaskTemplate",
+            "code",
+        )
+        | ("Icon", "html" | "image_map_key" | "name")
+        | (
+            "LocalStorage" | "PipelineConfiguration",
+            "code" | "linux_path" | "mac_path" | "windows_path",
+        )
+        | ("Page", "folder")
+        | ("PublishedFileType" | "Step", "code" | "short_name")
+        | ("Status" | "Tag", "name")
+        | ("Version", "code" | "frame_range") => Some(TextLengthLimit::Varchar(255)),
+        _ => None,
+    }
+}
+
+/// Build Shotgun's fault for a text value that exceeds a PostgreSQL `varchar` column.
+fn varchar_length_fault(creating: bool, entity: &str, field: &str, max: usize) -> ReadError {
+    if creating {
+        fault(format!(
+            "API create() CRUD ERROR #6: Create failed for [{entity}]: PG::StringDataRightTruncation: ERROR:  value too long for type character varying({max})\n"
+        ))
+    } else {
+        fault(format!(
+            "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: Value is too long."
+        ))
+    }
+}
+
+/// Enforce the source server's character length limits for standard text fields.
+fn validate_text_length_limit(
+    creating: bool,
+    entity: &str,
+    field: &str,
+    kind: &FieldType,
+    value: &Value,
+) -> Result<(), ReadError> {
+    if !matches!(kind, FieldType::Text(_)) {
+        return Ok(());
+    }
+    let Some(text) = value.as_str() else {
+        return Ok(());
+    };
+    let Some(limit) = text_length_limit(entity, field) else {
+        return Ok(());
+    };
+    match limit {
+        TextLengthLimit::Validation { max, label } if text.chars().count() > max => {
+            if creating {
+                Err(fault(format!(
+                    "API create() CRUD ERROR #6: Create failed for [{entity}]: Validation failed: {label} is too long (maximum is {max} characters)"
+                )))
+            } else {
+                Err(fault(format!(
+                    "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: {label} is too long (maximum is {max} characters)"
+                )))
+            }
+        }
+        TextLengthLimit::Varchar(max) if text.chars().count() > max => {
+            Err(varchar_length_fault(creating, entity, field, max))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Enforce the source's signed 32-bit storage for integer-like scalar fields.

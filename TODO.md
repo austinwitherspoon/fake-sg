@@ -4,26 +4,11 @@ Changes needed before `fake-sg` behaves exactly like a real Shotgun server. Each
 item matches a difference listed in [COMPATIBILITY.md](COMPATIBILITY.md). When an
 item is finished, remove it here and update that file.
 
-## Reading fields
-
-- [ ] Filter `uuid` fields with `is`, `is_not`, `in`, and `not_in`. Shotgun
-  rejects other relations and `None` values (`expected [String] data type(s)`).
-
 ## Fault text
 
 - [ ] List the valid entity types in faults for invalid `entity_type` field values.
 - [ ] Check the remaining `... is not implemented` faults against Shotgun and use
   its text wherever Shotgun also rejects the request.
-
-## Writing fields
-
-- [ ] Limit `Status.code` to six characters (`PG::StringDataRightTruncation:
-  ERROR:  value too long for type character varying(6)`) and reject codes used
-  by an active or retired Status (`Validation failed: The Short Code is already
-  in use by an active or retired Status.`). Check other text columns for length
-  limits too.
-- [ ] Accept writes to `HumanUser.oxygen_user_id`, which Shotgun allows even
-  though the schema marks it read-only. Look for other fields like it.
 
 ## Site permission rules
 

@@ -13,7 +13,7 @@ Currently, the Axum server, Python startup API, and site cloning are implemented
 `GET /` returns `Server running`; most Shotgun HTTP routes are stubs returning 501.
 The JSON-RPC info and read methods provide an initial subset of find/find_one:
 checkbox, number, float, currency, duration, percent, timecode, footage, list,
-status-list, text, single-entity, and routed multi-entity filters and values,
+status-list, text, uuid, single-entity, and routed multi-entity filters and values,
 ID values, ordering, pagination, retired records, and archived-project exclusion. Text filters use
 Unicode lowercase comparisons. Image presence filters are supported, but returning image
 values is not. Serializable, UUID, and password values can be returned (passwords

@@ -1167,9 +1167,16 @@ fn filter(
                     values,
                     super::user_state::expression(entity_name, name).map(SqlExpr::raw),
                 ),
+                FieldType::Uuid(_) => uuid_filter(
+                    entity_name,
+                    entity_name,
+                    name,
+                    relation,
+                    values,
+                    SqlExpr::raw(schema::quote(scalar_column(entity, name)?)),
+                ),
                 FieldType::Url(_)
                 | FieldType::Serializable(_)
-                | FieldType::Uuid(_)
                 | FieldType::Password(_)
                 | FieldType::Addressing(_)
                 | FieldType::TagList(_)
@@ -1357,6 +1364,7 @@ fn strong_and_filter(
             };
             let predicate = scalar_filter(
                 entity_name,
+                entity_name,
                 leaf_entity,
                 leaf_name,
                 path,
@@ -1470,6 +1478,7 @@ fn checkbox_filter(
     reason = "The filter needs the final field, its full path, operation, and reference clock"
 )]
 fn scalar_filter(
+    root_entity: &str,
     entity_name: &str,
     entity: &Entity,
     name: &str,
@@ -1592,9 +1601,16 @@ fn scalar_filter(
             values,
             column.ok_or_else(|| fault("Missing dotted column"))?,
         ),
+        FieldType::Uuid(_) => uuid_filter(
+            root_entity,
+            entity_name,
+            path,
+            relation,
+            values,
+            column.ok_or_else(|| fault("Missing dotted column"))?,
+        ),
         FieldType::Url(_)
         | FieldType::Serializable(_)
-        | FieldType::Uuid(_)
         | FieldType::Password(_)
         | FieldType::Entity(_)
         | FieldType::MultiEntity(_)
@@ -1642,6 +1658,175 @@ fn image_filter(
             " IS NULL)"
         },
     ))
+}
+
+/// Parse a PostgreSQL UUID string into its canonical lowercase hyphenated form.
+///
+/// Matches PostgreSQL's `uuid` input syntax: optional matching `{...}` braces,
+/// optional case-insensitive `urn:uuid:` prefix, and 32 ASCII hex digits either
+/// contiguous or separated by hyphens (with no leading, trailing, or adjacent
+/// hyphens, and no surrounding whitespace).
+fn parse_pg_uuid(input: &str) -> Option<String> {
+    let body = if let Some(inner) = input.strip_prefix('{') {
+        inner.strip_suffix('}')?
+    } else if input.ends_with('}') {
+        return None;
+    } else {
+        input
+    };
+    let body = if body.len() >= 9 && body[..9].eq_ignore_ascii_case("urn:uuid:") {
+        &body[9..]
+    } else {
+        body
+    };
+    let mut hex = String::with_capacity(32);
+    let mut prev_hyphen = true;
+    for byte in body.bytes() {
+        if byte == b'-' {
+            if prev_hyphen {
+                return None;
+            }
+            prev_hyphen = true;
+        } else if byte.is_ascii_hexdigit() {
+            hex.push((byte as char).to_ascii_lowercase());
+            prev_hyphen = false;
+        } else {
+            return None;
+        }
+    }
+    if prev_hyphen || hex.len() != 32 {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    ))
+}
+
+/// Compile `is`, `is_not`, `in`, and `not_in` filters on `uuid` fields.
+///
+/// Shotgun accepts only non-null string values, treats an empty string as
+/// `NULL` on `is` and `is_not`, and validates other strings with PostgreSQL's
+/// `uuid` syntax.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The filter needs root and leaf entity names for Shotgun-compatible faults"
+)]
+fn uuid_filter(
+    root_entity: &str,
+    entity_name: &str,
+    path: &str,
+    relation: ParsedRelation<'_>,
+    values: &[Value],
+    column: SqlExpr,
+) -> ReadResult<SqlExpr> {
+    const VALID: &[Relation] = &[Relation::Is, Relation::IsNot, Relation::In, Relation::NotIn];
+    let ParsedRelation::Known(
+        known @ (Relation::Is | Relation::IsNot | Relation::In | Relation::NotIn),
+    ) = relation
+    else {
+        return Err(unsupported_relation(
+            entity_name,
+            path,
+            "uuid",
+            VALID,
+            relation,
+            values,
+        ));
+    };
+    let rel = relation.as_str();
+    match known {
+        Relation::Is | Relation::IsNot if values.len() != 1 => {
+            return Err(fault(format!(
+                "API read() '{rel}' 'relation' expects a 1-element array:\n{}",
+                ruby_value(&Value::Array(values.to_vec()))
+            )));
+        }
+        Relation::In | Relation::NotIn if values.is_empty() => {
+            return Err(fault(format!(
+                "API read() '{rel}' 'relation' expects at least a 1-element array:\n{}",
+                ruby_value(&Value::Array(values.to_vec()))
+            )));
+        }
+        _ => {}
+    }
+    let mut texts = Vec::with_capacity(values.len());
+    for value in values {
+        let Some(text) = value.as_str() else {
+            return Err(invalid_value(entity_name, path, "String", value));
+        };
+        texts.push(text);
+    }
+    match known {
+        Relation::Is | Relation::IsNot => {
+            let text = texts[0];
+            if text.is_empty() {
+                return Ok(SqlExpr::wrap(
+                    "(",
+                    column,
+                    if known == Relation::IsNot {
+                        " IS NOT NULL)"
+                    } else {
+                        " IS NULL)"
+                    },
+                ));
+            }
+            let normalized = parse_pg_uuid(text).ok_or_else(|| {
+                fault(format!(
+                    "API read() CRUD ERROR #10: Please check your filters for possible invalid value, invalid input syntax for type uuid: \"{text}\". -- Read failed for entity type [{root_entity}]"
+                ))
+            })?;
+            let mut expr = SqlExpr::raw("(");
+            if known == Relation::IsNot {
+                expr.push_expr(column.clone());
+                expr.push_sql(" IS NULL OR lower(");
+                expr.push_expr(column);
+                expr.push_sql(") != ");
+            } else {
+                expr.push_sql("lower(");
+                expr.push_expr(column);
+                expr.push_sql(") = ");
+            }
+            expr.push_param(SqlValue::Text(normalized));
+            expr.push_sql(")");
+            Ok(expr)
+        }
+        Relation::In | Relation::NotIn => {
+            let mut normalized = Vec::with_capacity(texts.len());
+            for text in texts {
+                let uuid = parse_pg_uuid(text).ok_or_else(|| {
+                    fault(format!(
+                        "API read() CRUD ERROR #10: Please check your filters for possible invalid value, invalid input syntax for type uuid: \"{text}\". -- Read failed for entity type [{root_entity}]"
+                    ))
+                })?;
+                normalized.push(uuid);
+            }
+            let mut expr = SqlExpr::raw("(");
+            if known == Relation::NotIn {
+                expr.push_expr(column.clone());
+                expr.push_sql(" IS NULL OR lower(");
+                expr.push_expr(column);
+                expr.push_sql(") NOT IN (");
+            } else {
+                expr.push_sql("lower(");
+                expr.push_expr(column);
+                expr.push_sql(") IN (");
+            }
+            for (index, uuid) in normalized.into_iter().enumerate() {
+                if index > 0 {
+                    expr.push_sql(", ");
+                }
+                expr.push_param(SqlValue::Text(uuid));
+            }
+            expr.push_sql("))");
+            Ok(expr)
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// Match stored color strings exactly, validating `r,g,b` values outside Task.

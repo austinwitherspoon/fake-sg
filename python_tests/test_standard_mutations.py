@@ -120,7 +120,10 @@ def build_database(path: Path) -> None:
             [(name, 10000 * (index + 1)) for index, name in enumerate(sorted(schema))],
         )
         # The field type capture links new Status records to the stock "Active" icon.
-        database.execute("INSERT INTO \"Icon\" (id, name, cached_display_name) VALUES (1, 'Active', 'Active')")
+        database.execute(
+            "INSERT INTO \"Icon\" (id, name, cached_display_name, uuid) "
+            "VALUES (1, 'Active', 'Active', '567b687c-def7-11df-9e1e-00304898dbee')"
+        )
         database.execute(
             'INSERT INTO "HumanUser" (id, login, name, firstname, lastname, cached_display_name, sg_status_list) '
             "VALUES (900001, ?, 'Synthetic Author', 'Synthetic', 'Author', 'Synthetic Author', 'act')",
@@ -259,3 +262,231 @@ def test_recorder_hides_caller_and_site_details():
         "<uuid>\nValid entity types:\n<entity types>"
     )
     assert recorder.normalize({"type": "HumanUser", "id": 7, "name": "Private Person"}) == "<caller>"
+
+
+def test_dotted_uuid_filters_on_status_icon(client):
+    """Filter Status records through dotted icon.Icon.uuid paths with Shotgun's faults."""
+    from shotgun_api3 import Fault
+
+    icon = {"type": "Icon", "id": 1}
+    icon_uuid = "567b687c-def7-11df-9e1e-00304898dbee"
+    other_uuid = "11111111-2222-3333-4444-555555555555"
+    status = client.create("Status", {"code": "duuid", "name": "Dotted UUID", "icon": icon})
+    scope = [["id", "is", status["id"]]]
+    try:
+        assert client.find_one("Status", scope + [["icon.Icon.uuid", "is", icon_uuid.upper()]], ["id"])["id"] == status["id"]
+        assert client.find_one("Status", scope + [["icon.Icon.uuid", "is_not", icon_uuid]], ["id"]) is None
+        assert client.find_one("Status", scope + [["icon.Icon.uuid", "in", [icon_uuid, other_uuid]]], ["id"])["id"] == status["id"]
+        assert client.find_one("Status", scope + [["icon.Icon.uuid", "not_in", [other_uuid]]], ["id"])["id"] == status["id"]
+
+        with pytest.raises(Fault) as err:
+            client.find("Status", scope + [["icon.Icon.uuid", "is", None]], ["id"])
+        assert str(err.value) == "API read() Icon.uuid expected [String] data type(s) but got NilClass:\nnil"
+
+        with pytest.raises(Fault) as err:
+            client.find("Status", scope + [["icon.Icon.uuid", "is", "bad"]], ["id"])
+        assert str(err.value) == (
+            'API read() CRUD ERROR #10: Please check your filters for possible invalid value, '
+            'invalid input syntax for type uuid: "bad". -- Read failed for entity type [Status]'
+        )
+
+        with pytest.raises(Fault) as err:
+            client.find("Status", scope + [["icon.Icon.uuid", "contains", icon_uuid]], ["id"])
+        assert "Icon.uuid's 'uuid' data type doesn't support 'contains' 'relation':" in str(err.value)
+    finally:
+        client.delete("Status", status["id"])
+
+
+def test_status_code_validation_and_text_length_limits(client):
+    """Enforce Status.code uniqueness/length and standard text column length limits."""
+    from shotgun_api3 import Fault
+
+    icon = {"type": "Icon", "id": 1}
+    # Status.code length (6 chars, counting Unicode characters) and active/retired uniqueness.
+    with pytest.raises(Fault) as err:
+        client.create("Status", {"code": "1234567", "name": "Too Long", "icon": icon})
+    assert str(err.value) == (
+        "API create() CRUD ERROR #6: Create failed for [Status]: "
+        "PG::StringDataRightTruncation: ERROR:  value too long for type character varying(6)\n"
+    )
+
+    with pytest.raises(Fault) as err:
+        client.create("Status", {"code": "\u00e9234567", "name": "UTF8 Too Long", "icon": icon})
+    assert "character varying(6)\n" in str(err.value)
+
+    st_utf8 = client.create("Status", {"code": "\u00e923456", "name": "UTF8 Six", "icon": icon})
+    st1 = client.create("Status", {"code": "u12345", "name": "Unique One", "icon": icon})
+    try:
+        # Case-insensitive duplicate against active Status.
+        for dup in ("u12345", "U12345"):
+            with pytest.raises(Fault) as err:
+                client.create("Status", {"code": dup, "name": "Dup Active", "icon": icon})
+            assert str(err.value) == (
+                "API create() CRUD ERROR #6: Create failed for [Status]: "
+                "Validation failed: The Short Code is already in use by an active or retired Status."
+            )
+
+        # Retire st1, then verify duplicate against retired Status is also rejected.
+        client.delete("Status", st1["id"])
+        for dup in ("u12345", "U12345"):
+            with pytest.raises(Fault) as err:
+                client.create("Status", {"code": dup, "name": "Dup Retired", "icon": icon})
+            assert str(err.value) == (
+                "API create() CRUD ERROR #6: Create failed for [Status]: "
+                "Validation failed: The Short Code is already in use by an active or retired Status."
+            )
+
+        # Null and empty Status.code faults.
+        with pytest.raises(Fault) as err:
+            client.create("Status", {"code": None, "name": "Null Code", "icon": icon})
+        assert str(err.value) == (
+            "API create() CRUD ERROR #6: Invalid field value, update failed "
+            "[5 - Update failed for [Status.code]: undefined method 'downcase' for nil]"
+        )
+
+        with pytest.raises(Fault) as err:
+            client.create("Status", {"code": "", "name": "Empty Code", "icon": icon})
+        assert str(err.value) == (
+            "API create() CRUD ERROR #6: Create failed for [Status]: "
+            "Cannot set identifier field to empty. (Status)"
+        )
+
+        # Status.name varchar(255) on create and update.
+        with pytest.raises(Fault) as err:
+            client.create("Status", {"code": "ok255", "name": "n" * 256, "icon": icon})
+        assert "character varying(255)\n" in str(err.value)
+        with pytest.raises(Fault) as err:
+            client.update("Status", st_utf8["id"], {"name": "n" * 256})
+        assert str(err.value) == "API update() CRUD ERROR #5: Update failed for [Status.name]: Value is too long."
+    finally:
+        client.delete("Status", st_utf8["id"])
+
+    # ActiveRecord validates_length_of limits: Shot.code (100), Asset.code (100), HumanUser.login (80).
+    project = client.create("Project", {"name": "length limits"})
+    try:
+        with pytest.raises(Fault) as err:
+            client.create("Project", {"name": "p" * 101})
+        assert str(err.value) == (
+            "API create() CRUD ERROR #6: Create failed for [Project]: "
+            "PG::StringDataRightTruncation: ERROR:  value too long for type character varying(100)\n"
+        )
+        with pytest.raises(Fault) as err:
+            client.update("Project", project["id"], {"name": "p" * 101})
+        assert str(err.value) == "API update() CRUD ERROR #5: Update failed for [Project.name]: Value is too long."
+
+        shot = client.create("Shot", {"project": project, "code": "s" * 100})
+        with pytest.raises(Fault) as err:
+            client.create("Shot", {"project": project, "code": "s" * 101})
+        assert str(err.value) == (
+            "API create() CRUD ERROR #6: Create failed for [Shot]: "
+            "Validation failed: Code is too long (maximum is 100 characters)"
+        )
+        with pytest.raises(Fault) as err:
+            client.update("Shot", shot["id"], {"code": "s" * 101})
+        assert str(err.value) == (
+            "API update() CRUD ERROR #5: Update failed for [Shot.code]: "
+            "Code is too long (maximum is 100 characters)"
+        )
+
+        # HumanUser login (80), firstname/lastname/name (40 per part), email (200).
+        user = client.create("HumanUser", {"login": "l" * 80, "name": f"{'a' * 40} {'b' * 40}"})
+        try:
+            with pytest.raises(Fault) as err:
+                client.create("HumanUser", {"login": "l" * 81})
+            assert str(err.value) == (
+                "API create() CRUD ERROR #6: Create failed for [HumanUser]: "
+                "Validation failed: Login is too long (maximum is 80 characters)"
+            )
+            with pytest.raises(Fault) as err:
+                client.update("HumanUser", user["id"], {"login": "l" * 81})
+            assert str(err.value) == (
+                "API update() CRUD ERROR #5: Update failed for [HumanUser.login]: "
+                "Login is too long (maximum is 80 characters)"
+            )
+            with pytest.raises(Fault) as err:
+                client.create("HumanUser", {"login": "short_login_41", "name": f"{'a' * 41} b"})
+            assert "character varying(40)\n" in str(err.value)
+            with pytest.raises(Fault) as err:
+                client.update("HumanUser", user["id"], {"name": f"{'a' * 41} b"})
+            assert str(err.value) == "API update() CRUD ERROR #5: Update failed for [HumanUser.name]: Value is too long."
+            with pytest.raises(Fault) as err:
+                client.update("HumanUser", user["id"], {"email": "e" * 201})
+            assert str(err.value) == "API update() CRUD ERROR #5: Update failed for [HumanUser.email]: Value is too long."
+        finally:
+            client.delete("HumanUser", user["id"])
+    finally:
+        client.delete("Project", project["id"])
+
+
+def test_writable_despite_schema_read_only(client, tmp_path):
+    """Accept writes to fields Shotgun allows even though schema marks them read-only."""
+    user = client.create(
+        "HumanUser",
+        {"login": "oxygen-writer", "firstname": "Oxy", "lastname": "Gen", "oxygen_user_id": "oxy-123"},
+        ["oxygen_user_id"],
+    )
+    try:
+        assert user["oxygen_user_id"] == "oxy-123"
+        updated = client.update("HumanUser", user["id"], {"oxygen_user_id": "oxy-456"})
+        assert updated["oxygen_user_id"] == "oxy-456"
+        found = client.find_one("HumanUser", [["id", "is", user["id"]]], ["oxygen_user_id"])
+        assert found["oxygen_user_id"] == "oxy-456"
+    finally:
+        client.delete("HumanUser", user["id"])
+
+    # Verify TaskTemplate.entity_type and EventLogEntry fields are writable even when schema marks editable=false.
+    import fake_sg
+
+    db_path = tmp_path / "readonly_overrides.sqlite"
+    with sqlite3.connect(db_path) as db:
+        db.executescript("""
+            CREATE TABLE _fake_sg_entities (
+                name TEXT PRIMARY KEY, official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT
+            );
+            CREATE TABLE _fake_sg_display_columns (
+                entity_type TEXT NOT NULL, name TEXT NOT NULL, display_column_id INTEGER,
+                data_type TEXT NOT NULL, display_name TEXT, description TEXT,
+                value_column TEXT, entity_type_column TEXT, entity_id_column TEXT,
+                official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT,
+                PRIMARY KEY (entity_type, name)
+            );
+            CREATE TABLE _fake_sg_retired_entities (
+                entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
+                PRIMARY KEY (entity_type, entity_id)
+            );
+            CREATE TABLE TaskTemplate (id INTEGER PRIMARY KEY, code TEXT, entity_type TEXT, cached_display_name TEXT);
+            CREATE TABLE EventLogEntry (id INTEGER PRIMARY KEY, event_type TEXT, description TEXT, cached_display_name TEXT);
+            CREATE TABLE Shot (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT);
+            CREATE TABLE Asset (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT);
+        """)
+        for et in ("TaskTemplate", "EventLogEntry", "Shot", "Asset"):
+            db.execute("INSERT INTO _fake_sg_entities VALUES (?, '{}', '{}', NULL)", (et,))
+        ro_text = json.dumps({"data_type": {"value": "text"}, "editable": {"value": False}, "properties": {}})
+        ro_et = json.dumps({"data_type": {"value": "entity_type"}, "editable": {"value": False}, "properties": {}})
+        ed_text = json.dumps({"data_type": {"value": "text"}, "editable": {"value": True}, "properties": {}})
+        db.executemany(
+            "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column, official_schema) VALUES (?, ?, ?, ?, ?)",
+            [
+                ("TaskTemplate", "code", "text", "code", ed_text),
+                ("TaskTemplate", "entity_type", "entity_type", "entity_type", ro_et),
+                ("TaskTemplate", "cached_display_name", "text", "cached_display_name", ro_text),
+                ("EventLogEntry", "event_type", "text", "event_type", ro_text),
+                ("EventLogEntry", "description", "text", "description", ro_text),
+                ("EventLogEntry", "cached_display_name", "text", "cached_display_name", ro_text),
+                ("Shot", "code", "text", "code", ed_text),
+                ("Shot", "cached_display_name", "text", "cached_display_name", ro_text),
+                ("Asset", "code", "text", "code", ed_text),
+                ("Asset", "cached_display_name", "text", "cached_display_name", ro_text),
+            ],
+        )
+    port = fake_sg.start_server(str(db_path))
+    sg = Shotgun(f"http://127.0.0.1:{port}", script_name="test", api_key="key")
+    try:
+        tt = sg.create("TaskTemplate", {"code": "tt-entity-type", "entity_type": "Shot"}, ["entity_type"])
+        assert tt["entity_type"] == "Shot"
+        assert sg.update("TaskTemplate", tt["id"], {"entity_type": "Asset"})["entity_type"] == "Asset"
+        ev = sg.create("EventLogEntry", {"event_type": "Custom_Event", "description": "hello"}, ["event_type", "description"])
+        assert ev["event_type"] == "Custom_Event"
+        assert ev["description"] == "hello"
+    finally:
+        sg.close()

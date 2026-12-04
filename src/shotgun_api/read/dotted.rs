@@ -369,7 +369,9 @@ pub(super) fn filter(
                 },
                 has_retired_table,
             )?;
-            scalar_filter(owner, entity, leaf, path, relation, values, clock, column)
+            scalar_filter(
+                root, owner, entity, leaf, path, relation, values, clock, column,
+            )
         }
         _ => {
             let column = if leaf == "id" {
@@ -400,6 +402,7 @@ pub(super) fn filter(
             let Some((positive, negate)) = positive_scalar_relation(relation, values) else {
                 // Report the leaf type's own fault for relations it does not support.
                 scalar_filter(
+                    root,
                     owner,
                     entity,
                     leaf,
@@ -416,6 +419,7 @@ pub(super) fn filter(
             };
             let predicate = |alias: &str| {
                 scalar_filter(
+                    root,
                     owner,
                     entity,
                     leaf,

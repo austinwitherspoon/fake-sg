@@ -816,3 +816,75 @@ def test_calculated_fields_and_formulas(sg_client):
 
     desc = sg_client.find("Task", [], ["workload"], order=[{"field_name": "workload", "direction": "desc"}])
     assert [(r["id"], r["workload"]) for r in desc] == [(303, None), (300, 4200), (301, 3600), (302, 0)]
+
+
+def test_uuid_filters_match_shotgun(sg_client):
+    """Filter uuid fields with is, is_not, in, and not_in, matching Shotgun faults and NULL handling."""
+    from shotgun_api3 import Fault
+
+    target = "567b687c-def7-11df-9e1e-00304898dbee"
+    other = "11111111-2222-3333-4444-555555555555"
+
+    # Exact, uppercase, no-dash, and braced UUIDs all normalize and match row 1.
+    for variant in (target, target.upper(), target.replace("-", ""), f"{{{target}}}"):
+        rows = sg_client.find("EventLogEntry", [["session_uuid", "is", variant]], ["id"])
+        assert [r["id"] for r in rows] == [1]
+
+    # Empty string on is/is_not checks NULL vs non-NULL.
+    assert [r["id"] for r in sg_client.find("EventLogEntry", [["session_uuid", "is", ""]], ["id"])] == [2]
+    assert [r["id"] for r in sg_client.find("EventLogEntry", [["session_uuid", "is_not", ""]], ["id"])] == [1, 3]
+
+    # is_not and not_in include NULL rows.
+    assert [r["id"] for r in sg_client.find("EventLogEntry", [["session_uuid", "is_not", target.upper()]], ["id"])] == [2, 3]
+    assert [r["id"] for r in sg_client.find("EventLogEntry", [["session_uuid", "in", [target.upper(), other]]], ["id"])] == [1]
+    assert [r["id"] for r in sg_client.find("EventLogEntry", [["session_uuid", "not_in", [target]]], ["id"])] == [2, 3]
+
+    # Reject None and non-string values with Shotgun's expected [String] fault.
+    for rel, val in (("is", None), ("is_not", None), ("in", [None]), ("not_in", [target, None])):
+        with pytest.raises(Fault) as err:
+            sg_client.find("EventLogEntry", [["session_uuid", rel, val]], ["id"])
+        assert str(err.value) == "API read() EventLogEntry.session_uuid expected [String] data type(s) but got NilClass:\nnil"
+
+    with pytest.raises(Fault) as err:
+        sg_client.find("EventLogEntry", [["session_uuid", "is", 123]], ["id"])
+    assert str(err.value) == "API read() EventLogEntry.session_uuid expected [String] data type(s) but got Integer:\n123"
+
+    # Reject invalid UUID syntax (including empty string in in/not_in and padded whitespace).
+    for rel, val, bad in (
+        ("is", "not-a-uuid", "not-a-uuid"),
+        ("is_not", f" {target} ", f" {target} "),
+        ("in", [""], ""),
+        ("not_in", [target, ""], ""),
+    ):
+        with pytest.raises(Fault) as err:
+            sg_client.find("EventLogEntry", [["session_uuid", rel, val]], ["id"])
+        assert str(err.value) == (
+            f'API read() CRUD ERROR #10: Please check your filters for possible invalid value, '
+            f'invalid input syntax for type uuid: "{bad}". -- Read failed for entity type [EventLogEntry]'
+        )
+
+    # Reject unsupported relations with Shotgun's valid relations list.
+    with pytest.raises(Fault) as err:
+        sg_client.find("EventLogEntry", [["session_uuid", "contains", target]], ["id"])
+    assert "EventLogEntry.session_uuid's 'uuid' data type doesn't support 'contains' 'relation':" in str(err.value)
+    assert 'Valid relations:\n["is", "is_not", "in", "not_in"]' in str(err.value)
+
+    # Raw RPC empty/multi-element array validation.
+    def raw_read(cond):
+        return sg_client._call_rpc("read", {
+            "type": "EventLogEntry",
+            "return_fields": ["id"],
+            "return_only": "active",
+            "filters": {"logical_operator": "and", "conditions": [cond]},
+            "paging": {"entities_per_page": 20, "current_page": 1},
+        })
+
+    for rel in ("in", "not_in"):
+        with pytest.raises(Fault) as err:
+            raw_read({"path": "session_uuid", "relation": rel, "values": []})
+        assert str(err.value) == f"API read() '{rel}' 'relation' expects at least a 1-element array:\n[]"
+
+    for rel in ("is", "is_not"):
+        with pytest.raises(Fault) as err:
+            raw_read({"path": "session_uuid", "relation": rel, "values": [target, other]})
+        assert f"API read() '{rel}' 'relation' expects a 1-element array:" in str(err.value)

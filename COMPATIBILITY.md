@@ -75,9 +75,9 @@ Query options (`fields`, `order`, `limit`, `page`, `retired_only`,
 presets), result layout, and filtering match Shotgun for these field types:
 `id`, `text`, `list`, `status_list`, `checkbox`, `number`, `float`, `currency`,
 `duration`, `percent`, `timecode`, `footage`, `date`, `date_time`, `entity_type`,
-`jsonb`, `image`, `color`, single-entity, and multi-entity (including tags,
+`jsonb`, `image`, `color`, `uuid`, single-entity, and multi-entity (including tags,
 addressings, and reverse links). `url`, `password` (returned as `"*******"`),
-`uuid`, `system_task_type`, all `serializable` fields, and computed
+`system_task_type`, all `serializable` fields, and computed
 `summary`, `pivot_column`, and `calculated` fields can be returned (including
 across single-entity dotted paths). Computed fields remain metadata-only in
 cloned databases and are evaluated dynamically on read. Filters on `url`,
@@ -102,8 +102,6 @@ Dotted paths (such as `entity.Shot.sg_sequence.Sequence.code`) match Shotgun:
 
 ### Differences
 
-- **UUID filters:** Filters on `uuid` fields (for example, `Icon.uuid`) return a
-  fault. Shotgun allows `is`, `is_not`, `in`, and `not_in` with string values.
 - **Date range limits:** Relative date ranges longer than 1,000 years (or the
   same span in smaller units) and calendar-week offsets over 52,000 return a fault.
 - **Symmetric links:** Self-referencing multi-entity links are read in both
@@ -125,6 +123,9 @@ characters, not blank, and an empty password on update keeps the old one). This 
 `set`/`add`/`remove` modes, Connection entities, Shot smart cut fields, per-user
 fields such as `read_by_current_user` and `current_user_favorite`, Note and Reply
 publishing and read state, locked Playlists, unique Tag and Project names,
+`Status.code` six-character and active/retired uniqueness rules, standard text
+column length limits, writable schema-read-only fields (such as
+`HumanUser.oxygen_user_id`, `permission_rule_set`, and `TaskTemplate.entity_type`),
 Booking and Contract date rules, and `url` writes that create linked Attachments.
 
 ### Differences
@@ -137,10 +138,6 @@ Booking and Contract date rules, and `url` writes that create linked Attachments
   them later, but `fake-sg` doesn't check them yet (see
   [Authentication](#authentication-sessions-and-user-attribution)). Cloned users
   have no password, because Shotgun only returns `"*******"`.
-- **Status codes:** Shotgun limits `Status.code` to six characters and requires
-  it to be unique among active and retired Statuses. `fake-sg` checks neither.
-- **`HumanUser.oxygen_user_id`:** Shotgun accepts writes to this field even
-  though its schema says it isn't editable. `fake-sg` returns a `read only` fault.
 - **Entity-type fault text:** Faults for invalid `entity_type` values leave out
   Shotgun's list of valid types.
 
