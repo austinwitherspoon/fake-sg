@@ -1103,6 +1103,56 @@ def capture_task_schedule_mutations(
     return cases
 
 
+def capture_task_split_mutations(
+    client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture disposable split Task updates and validation faults for replay."""
+    project = seed["entities"]["secondary_project"]
+    fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
+    first = {"start": "2026-12-07", "end": "2026-12-08"}
+    second = {"start": "2026-12-10", "end": "2026-12-11"}
+    splits = [first, second]
+    transitions = [
+        ({}, {"splits": splits}),
+        ({}, {"splits": [dict(first, label="synthetic"), second]}),
+        ({}, {"splits": [{"start": "2026-12-11", "end": "2026-12-11"},
+                          {"start": "2026-12-14", "end": "2026-12-14"}]}),
+        ({}, {"splits": splits, "start_date": "2026-12-01", "duration": 1}),
+        ({"splits": splits}, {"splits": splits}),
+        ({"splits": splits}, {"splits": None}),
+        ({"splits": splits}, {"splits": []}),
+        ({"splits": splits}, {"splits": [first]}),
+        ({"splits": splits}, {"splits": None, "start_date": "2026-12-14"}),
+        ({"splits": splits}, {"splits": None, "start_date": None}),
+        ({"splits": splits}, {"splits": None, "duration": 480}),
+        ({"splits": splits}, {"splits": None, "due_date": "2026-12-18"}),
+        ({"splits": splits}, {"splits": [first, {"start": "2026-12-08", "end": "2026-12-11"}]}),
+        ({"splits": splits}, {"splits": [first, {"start": "2026-12-09", "end": "2026-12-10"}]}),
+        ({"splits": splits}, {"splits": [first, {"start": "2026-12-12", "end": "2026-12-13"}]}),
+        ({"splits": splits}, {"splits": [first, {"start": "2026-12-11", "end": "2026-12-10"}]}),
+    ]
+    cases = []
+    for setup, update in transitions:
+        task = client.create("Task", {"project": project, "content": "synthetic split reference"})
+        try:
+            if setup:
+                client.update("Task", task["id"], setup)
+            case = {"setup": setup, "update": update}
+            try:
+                client.update("Task", task["id"], update)
+            except Fault as error:
+                case["error"] = str(error).replace(f"Task: {task['id']}", "Task: <id>")
+            result = client.find_one("Task", [["id", "is", task["id"]]], fields)
+            if result is None:
+                raise RuntimeError("Synthetic split Task disappeared")
+            case["result"] = {field: result[field] for field in fields}
+            check_public_data(case, private_values)
+            cases.append(case)
+        finally:
+            client.delete("Task", task["id"])
+    return cases
+
+
 def capture_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -1436,6 +1486,9 @@ def main() -> None:
             client, query_results["seed"], private_values,
         )
         query_results["task_schedule_mutations"] = capture_task_schedule_mutations(
+            client, query_results["seed"], private_values,
+        )
+        query_results["task_split_mutations"] = capture_task_split_mutations(
             client, query_results["seed"], private_values,
         )
         check_public_data(query_results, private_values)

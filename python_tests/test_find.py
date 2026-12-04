@@ -1389,12 +1389,50 @@ def test_milestone_clears_existing_split_task(client, snapshot):
     filters = [["id", "is", task["id"]]]
     try:
         assert client.find_one("Task", filters, fields)["splits"] == splits
-        with pytest.raises(Fault, match="Updating Task.splits is not implemented"):
-            client.update("Task", task["id"], {"splits": None})
+        with pytest.raises(Fault, match="Task scheduling with splits is not implemented"):
+            client.update("Task", task["id"], {"duration": 480})
         client.update("Task", task["id"], {"milestone": True})
         result = client.find_one("Task", filters, fields)
         assert [result[field] for field in fields] == [
             "2026-12-11", "2026-12-11", 0, True, None, [2, 1, 2],
+        ]
+    finally:
+        client.delete("Task", task["id"])
+
+
+def test_set_and_clear_split_task(client, snapshot):
+    """Set split segments, validate their gaps, and clear them without losing duration."""
+    project = snapshot["seed"]["project"]
+    task = client.create("Task", {"project": project, "content": "split task test"})
+    splits = [{"start": "2026-12-07", "end": "2026-12-08"},
+              {"start": "2026-12-10", "end": "2026-12-11"}]
+    fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
+    filters = [["id", "is", task["id"]]]
+    try:
+        result = client.update("Task", task["id"], {
+            "splits": splits, "start_date": "2026-12-01", "duration": 1,
+        })
+        assert result["splits"] == splits
+        assert result["start_date"] == "2026-12-07"
+        assert result["duration"] == 1920
+        row = client.find_one("Task", filters, fields)
+        assert [row[field] for field in fields] == [
+            "2026-12-07", "2026-12-11", 1920, False, splits, [2, 1, 2],
+        ]
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute(
+                "UPDATE Task SET updated_at = ? WHERE id = ?", ("2001-01-01T00:00:00Z", task["id"]),
+            )
+        client.update("Task", task["id"], {"splits": splits})
+        assert client.find_one("Task", filters, ["updated_at"])["updated_at"].year == 2001
+        adjacent = [splits[0], {"start": "2026-12-09", "end": "2026-12-10"}]
+        with pytest.raises(Fault, match="only one calendar day away"):
+            client.update("Task", task["id"], {"splits": adjacent})
+        assert client.find_one("Task", filters, fields) == row
+        assert client.update("Task", task["id"], {"splits": None})["splits"] is None
+        row = client.find_one("Task", filters, fields)
+        assert [row[field] for field in fields] == [
+            "2026-12-07", "2026-12-10", 1920, False, None, None,
         ]
     finally:
         client.delete("Task", task["id"])
@@ -1476,6 +1514,27 @@ def test_task_schedule_reference_mutations(client, snapshot):
         })
         try:
             client.update("Task", task["id"], case["update"])
+            result = client.find_one("Task", [["id", "is", task["id"]]], fields)
+            assert {field: result[field] for field in fields} == case["result"], case
+        finally:
+            client.delete("Task", task["id"])
+
+
+def test_task_split_reference_mutations(client, snapshot):
+    """Replay source split transitions and confirm validation faults roll back."""
+    project = snapshot["seed"]["entities"]["secondary_project"]
+    fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
+    for case in snapshot["task_split_mutations"]:
+        task = client.create("Task", {"project": project, "content": "split reference replay"})
+        try:
+            if case["setup"]:
+                client.update("Task", task["id"], case["setup"])
+            if "error" in case:
+                with pytest.raises(Fault) as caught:
+                    client.update("Task", task["id"], case["update"])
+                assert str(caught.value).replace(f"Task: {task['id']}", "Task: <id>") == case["error"]
+            else:
+                client.update("Task", task["id"], case["update"])
             result = client.find_one("Task", [["id", "is", task["id"]]], fields)
             assert {field: result[field] for field in fields} == case["result"], case
         finally:

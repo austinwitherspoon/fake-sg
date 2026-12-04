@@ -1,4 +1,4 @@
-//! Calculate unsplit Task schedules using cloned site calendar settings.
+//! Calculate Task schedules and explicit splits using cloned site calendar settings.
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
@@ -38,7 +38,7 @@ pub(super) fn snapshot(
     if !fields.iter().any(|entry| {
         matches!(
             entry.get("field_name").and_then(Value::as_str),
-            Some("start_date" | "due_date" | "duration")
+            Some("start_date" | "due_date" | "duration" | "splits")
         )
     }) {
         return Ok(None);
@@ -280,6 +280,166 @@ fn shift(
     calendar(cached, schema, transaction)?.shift(day, duration, direction)
 }
 
+/// Apply explicit split segments or remove an existing split without guessing other updates.
+fn set_splits(
+    schema: &Schema,
+    entity: &Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+    fields: &[Value],
+    original: &Snapshot,
+    value: &Value,
+) -> Result<bool, ReadError> {
+    let columns = [
+        "start_date",
+        "due_date",
+        "duration",
+        "milestone",
+        "splits",
+        "split_durations",
+    ]
+    .map(|name| {
+        entity
+            .fields
+            .get(name)
+            .and_then(|field| field.storage.scalar_column())
+    });
+    let [
+        Some(start),
+        Some(due),
+        Some(duration),
+        Some(milestone),
+        Some(splits),
+        Some(split_durations),
+    ] = columns
+    else {
+        return Err(fault("Task split storage is unavailable"));
+    };
+    let [start, due, duration, milestone, splits, split_durations] =
+        [start, due, duration, milestone, splits, split_durations].map(schema::quote);
+    let (enabled, old_splits): (Option<bool>, Option<String>) = transaction.query_row(
+        &format!("SELECT {milestone}, {splits} FROM \"Task\" WHERE id = ?1"),
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if enabled == Some(true)
+        || fields
+            .iter()
+            .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some("milestone"))
+    {
+        return Err(fault(
+            "Task split and milestone interactions are not implemented",
+        ));
+    }
+    let segments = match value {
+        Value::Null => &[][..],
+        Value::Array(values) => values.as_slice(),
+        Value::Object(object) if object.is_empty() => &[][..],
+        Value::Object(_) => {
+            return Err(fault(
+                "API update() CRUD ERROR #5: Update failed for [Task.splits]: no implicit conversion of String into Integer",
+            ));
+        }
+        _ => {
+            return Err(ReadError::Fault(format!(
+                "API update() Task.splits expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n Array,\n NilClass] data type(s) but got {}:\n{}",
+                super::write::ruby_class(value),
+                super::read::ruby_value(value)
+            )));
+        }
+    };
+    if segments.len() < 2 {
+        if old_splits.is_none() {
+            if fields.iter().any(|entry| {
+                matches!(
+                    entry.get("field_name").and_then(Value::as_str),
+                    Some("start_date" | "due_date" | "duration")
+                )
+            }) {
+                return Err(fault(
+                    "Setting empty splits with simultaneous schedule updates is not implemented",
+                ));
+            }
+            return Ok(false);
+        }
+        let adjusted_due = match (&original.start, original.duration) {
+            (Some(start), Some(duration)) => {
+                let anchor = day_number(transaction, start)?;
+                let target = shift(&mut None, schema, transaction, anchor, duration, 1)?;
+                Some(day_text(transaction, target)?)
+            }
+            _ => original.due.clone(),
+        };
+        return Ok(transaction.execute(
+            &format!("UPDATE \"Task\" SET {splits} = NULL, {split_durations} = NULL, {start} = ?1, {due} = ?2, {duration} = ?3 WHERE id = ?4"),
+            params![original.start, adjusted_due, original.duration, id],
+        )? != 0);
+    }
+    let calendar = Calendar::load(schema, transaction)?;
+    let mut previous_end = None;
+    let mut split_days = Vec::new();
+    let mut total = 0i64;
+    let mut first_date = None;
+    let mut last_date = None;
+    for (index, segment) in segments.iter().enumerate() {
+        let start_text = segment.get("start").and_then(Value::as_str)
+            .ok_or_else(|| fault("API update() CRUD ERROR #5: Update failed for [Task.splits]: undefined method '<' for nil"))?;
+        let end_text = segment.get("end").and_then(Value::as_str)
+            .ok_or_else(|| fault("API update() CRUD ERROR #5: Update failed for [Task.splits]: undefined method '<' for nil"))?;
+        if !valid_date(start_text) || !valid_date(end_text) {
+            return Err(fault(
+                "API update() CRUD ERROR #5: Update failed for [Task.splits]: invalid date",
+            ));
+        }
+        let start_day = day_number(transaction, start_text)?;
+        let end_day = day_number(transaction, end_text)?;
+        if end_day < start_day {
+            return Err(ReadError::Fault(format!(
+                "API update() CRUD ERROR #5: Update failed for [Task.splits]: The end date in split date segment {} is earlier than it's start date. Task: {id}",
+                index + 1
+            )));
+        }
+        if let Some(previous) = previous_end {
+            if start_day <= previous {
+                return Err(ReadError::Fault(format!(
+                    "API update() CRUD ERROR #5: Update failed for [Task.splits]: The start date in split segment {} comes before the end date of the previous segment. Task: {id}",
+                    index + 1
+                )));
+            }
+            if start_day == previous + 1 {
+                return Err(ReadError::Fault(format!(
+                    "API update() CRUD ERROR #5: Update failed for [Task.splits]: The start date in split segment {} is only one calendar day away from  the end date of the previous segment. There must be calendar days between split segments.  Task: {id}",
+                    index + 1
+                )));
+            }
+            split_days
+                .push(calendar.duration(previous + 1, start_day - 1)? / calendar.minutes_per_day);
+        }
+        let minutes = calendar.duration(start_day, end_day)?;
+        if minutes == 0 {
+            return Err(ReadError::Fault(format!(
+                "API update() CRUD ERROR #5: Update failed for [Task.splits]: The split date segment {} has 0 working days. Task: {id}",
+                index + 1
+            )));
+        }
+        total = total
+            .checked_add(minutes)
+            .ok_or_else(|| fault("Task duration is too large"))?;
+        split_days.push(minutes / calendar.minutes_per_day);
+        first_date.get_or_insert(start_text);
+        last_date = Some(end_text);
+        previous_end = Some(end_day);
+    }
+    let serialized =
+        serde_json::to_string(value).map_err(|error| ReadError::Internal(Box::new(error)))?;
+    let durations =
+        serde_json::to_string(&split_days).map_err(|error| ReadError::Internal(Box::new(error)))?;
+    Ok(transaction.execute(
+        &format!("UPDATE \"Task\" SET {splits} = ?1, {split_durations} = ?2, {start} = ?3, {due} = ?4, {duration} = ?5, {milestone} = 0 WHERE id = ?6 AND ({splits} IS NOT ?1 OR {split_durations} IS NOT ?2 OR {start} IS NOT ?3 OR {due} IS NOT ?4 OR {duration} IS NOT ?5 OR {milestone} IS NOT 0)"),
+        params![serialized, durations, first_date, last_date, total, id],
+    )? != 0)
+}
+
 /// Apply source scheduling precedence after ordinary fields and milestone handling.
 pub(super) fn apply(
     schema: &Schema,
@@ -293,6 +453,29 @@ pub(super) fn apply(
     else {
         return Ok(false);
     };
+    let split_value = fields.iter().find_map(|field| {
+        (field.get("field_name").and_then(Value::as_str) == Some("splits"))
+            .then(|| field.get("value"))
+            .flatten()
+    });
+    let mut split_changed = false;
+    if let Some(value) = split_value {
+        split_changed = set_splits(schema, entity, transaction, id, fields, &schedule, value)?;
+        let has_segments = value.as_array().is_some_and(|segments| segments.len() >= 2);
+        if has_segments {
+            return Ok(split_changed);
+        }
+        if split_changed {
+            schedule.due = transaction.query_row(
+                &format!(
+                    "SELECT {} FROM \"Task\" WHERE id = ?1",
+                    schema::quote(due_column)
+                ),
+                [id],
+                |row| row.get(0),
+            )?;
+        }
+    }
     let milestone: Option<bool> = transaction.query_row(
         &format!(
             "SELECT {} FROM \"Task\" WHERE id = ?1",
@@ -420,7 +603,7 @@ pub(super) fn apply(
             }
         }
     }
-    Ok(transaction.execute(
+    Ok((transaction.execute(
         &format!(
             "UPDATE \"Task\" SET {start} = ?1, {due} = ?2, {duration} = ?3 \
              WHERE id = ?4 AND ({start} IS NOT ?1 OR {due} IS NOT ?2 OR {duration} IS NOT ?3)",
@@ -430,4 +613,5 @@ pub(super) fn apply(
         ),
         params![schedule.start, schedule.due, schedule.duration, id],
     )? != 0)
+        || split_changed)
 }

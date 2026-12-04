@@ -420,9 +420,6 @@ fn update(
         let value = entry
             .get("value")
             .ok_or_else(|| fault("Mutation field value is missing"))?;
-        if name == "Task" && field_name == "splits" {
-            return Err(fault("Updating Task.splits is not implemented"));
-        }
         if !creating && requires_project(name) && field_name == "project" && value.is_null() {
             return Err(fault(format!(
                 "API update() CRUD ERROR #31: Update failed for [{name}.project]. Project entities must belong to a project."
@@ -469,6 +466,10 @@ fn update(
                 == Some(false)
         {
             return Err(fault(format!("Field {name}.{field_name} is not editable")));
+        }
+        if name == "Task" && field_name == "splits" {
+            return_fields.push(field_name.to_owned());
+            continue;
         }
         if matches!(field.data_type, FieldType::MultiEntity(_)) {
             changed |= update_multi(schema, transaction, name, id, field_name, field, entry)?;
@@ -659,7 +660,12 @@ fn update(
         )? != 0;
     }
     if name == "Task" {
-        changed |= apply_milestone_schedule(entity, transaction, id, fields)?;
+        if !fields
+            .iter()
+            .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some("splits"))
+        {
+            changed |= apply_milestone_schedule(entity, transaction, id, fields)?;
+        }
         if let Some(schedule) = task_schedule {
             changed |= super::schedule::apply(schema, entity, transaction, id, fields, schedule)?;
         }
@@ -952,7 +958,7 @@ fn entity_type_value(
 }
 
 /// Describe a JSON value using the Ruby class names reported by the source API.
-fn ruby_class(value: &Value) -> &'static str {
+pub(super) fn ruby_class(value: &Value) -> &'static str {
     match value {
         Value::Null => "NilClass",
         Value::Bool(true) => "TrueClass",
