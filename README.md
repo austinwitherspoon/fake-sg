@@ -96,7 +96,9 @@ Sequence, Playlist, and Department, also retire Notes with no remaining links; a
 Task link still prevents this cascade. Retiring a Note retires its Replies.
 Revival restores these automatically retired records. Contract revival requires
 an active linked user, and Contract writes enforce observed date-order and
-per-user overlap rules. Retiring a HumanUser also retires their active
+per-user overlap rules. New Bookings require start and end dates in order and
+either a project or a vacation flag, but not both; existing Booking dates
+cannot be cleared. Retiring a HumanUser also retires their active
 Contracts and recalculates assigned Task schedules; revival restores those
 automatic retirements and calendar effects. Deleting a Project
 retires several observed project-owned entity types. Project revival also

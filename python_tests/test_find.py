@@ -476,6 +476,15 @@ def client(snapshot, tmp_path_factory):
                     "(entity_type, name, data_type, value_column) "
                     "VALUES (?, 'cached_display_name', 'text', 'cached_display_name')", (kind,)
                 )
+            if kind == "Booking":
+                for field, data_type in (("vacation", "checkbox"), ("start_date", "date"), ("end_date", "date")):
+                    sql_type = "INTEGER" if data_type == "checkbox" else "TEXT"
+                    database.execute(f'ALTER TABLE Booking ADD COLUMN "{field}" {sql_type}')
+                    database.execute(
+                        "INSERT INTO _fake_sg_display_columns "
+                        "(entity_type, name, data_type, value_column, official_schema) VALUES ('Booking', ?, ?, ?, '{}')",
+                        (field, data_type, field),
+                    )
             if kind == "Contract":
                 database.execute('ALTER TABLE "Contract" ADD COLUMN user__type TEXT')
                 database.execute('ALTER TABLE "Contract" ADD COLUMN user__id INTEGER')
@@ -1638,6 +1647,7 @@ def test_linked_owner_retirement_cascades_to_note_and_reply(client, snapshot, ki
     project = snapshot["seed"]["project"]
     data = {"name": "synthetic retirement"} if kind == "Department" else {
         "project": project, "code": "synthetic retirement",
+        "start_date": "2031-02-04", "end_date": "2031-02-06",
     }
     owner = client.create(kind, data)
     note = client.create("Note", {"project": project, "subject": "owner", "note_links": [owner]})
@@ -2032,6 +2042,50 @@ def test_project_scoped_mutations_require_a_project(client, snapshot, kind):
         assert client.find_one(kind, [["id", "is", record["id"]]], ["project"])["project"]["id"] == snapshot["seed"]["project"]["id"]
     finally:
         client.delete(kind, record["id"])
+
+
+def test_booking_create_and_update_validation(client, snapshot):
+    """Enforce observed Booking creation rules without rejecting valid updates."""
+    project = snapshot["seed"]["project"]
+    dates = {"start_date": "2031-02-04", "end_date": "2031-02-06"}
+    for data, message in [
+        ({"vacation": False}, "API create() Invalid booking: a non-vacation booking must have a project"),
+        ({"project": project, "vacation": True}, "API create() Invalid booking: a vacation booking may not have a project"),
+        ({"project": project}, "API create() CRUD ERROR #6: Create failed for [Booking]: Invalid properties for new Booking: start_date is required."),
+        ({"project": project, "start_date": dates["start_date"]}, "API create() CRUD ERROR #6: Create failed for [Booking]: Invalid properties for new Booking: end_date is required."),
+        ({"project": project, "start_date": dates["end_date"], "end_date": dates["start_date"]},
+         "API create() CRUD ERROR #6: Create failed for [Booking]: Invalid properties for new Booking: start_date must be before end_date."),
+    ]:
+        with pytest.raises(Fault) as error:
+            client.create("Booking", data)
+        assert str(error.value) == message
+    records = [
+        client.create("Booking", {"project": project, **dates}),
+        client.create("Booking", {"vacation": True, **dates}),
+        client.create("Booking", {"project": project, "start_date": dates["start_date"], "end_date": dates["start_date"]}),
+    ]
+    try:
+        record = records[0]
+        for field in ("start_date", "end_date"):
+            with pytest.raises(Fault) as error:
+                client.update("Booking", record["id"], {field: None})
+            assert str(error.value) == (
+                f"API update() CRUD ERROR #5: Update failed for [Booking.{field}]: "
+                f"Invalid properties for new Booking: {field} is required."
+            )
+        client.update("Booking", record["id"], {"start_date": "2031-02-07"})
+        client.update("Booking", record["id"], {"project": None})
+        with pytest.raises(Fault):
+            client.batch([
+                {"request_type": "update", "entity_type": "Booking", "entity_id": record["id"],
+                 "data": {"start_date": "2031-02-05"}},
+                {"request_type": "update", "entity_type": "Booking", "entity_id": record["id"],
+                 "data": {"end_date": None}},
+            ])
+        assert str(client.find_one("Booking", [["id", "is", record["id"]]], ["start_date"])["start_date"]) == "2031-02-07"
+    finally:
+        for record in records:
+            client.delete("Booking", record["id"])
 
 
 def test_update_scalars(client, snapshot):
@@ -3579,10 +3633,11 @@ def test_reverse_and_cascade_timestamps(client, snapshot):
 def test_project_retirement_children(client, kind):
     """Distinguish earlier retirements from the Project's same-second retirement window."""
     project = client.create("Project", {"name": "project retirement test"})
-    child = client.create(kind, {"project": project, "code": "project retirement child"})
-    same_second = client.create(kind, {"project": project, "code": "same-second child"})
-    later = client.create(kind, {"project": project, "code": "later retired child"})
-    active = client.create(kind, {"project": project, "code": "active project retirement child"})
+    extra = {"start_date": "2031-02-04", "end_date": "2031-02-06"} if kind == "Booking" else {}
+    child = client.create(kind, {"project": project, "code": "project retirement child", **extra})
+    same_second = client.create(kind, {"project": project, "code": "same-second child", **extra})
+    later = client.create(kind, {"project": project, "code": "later retired child", **extra})
+    active = client.create(kind, {"project": project, "code": "active project retirement child", **extra})
     filters = [["id", "is", child["id"]]]
     try:
         client.delete(kind, child["id"])

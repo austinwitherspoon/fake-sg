@@ -1038,6 +1038,9 @@ fn create(
         }
         other => other,
     })?;
+    if name == "Booking" {
+        validate_booking_create(entity, transaction, id)?;
+    }
     if name == "WorkDayRule" {
         recalculate_rule_tasks(schema, transaction, id, true)?;
     }
@@ -1409,6 +1412,15 @@ fn update(
                 )));
             }
             validate_scalar_input(method, name, field_name, &field.data_type, value)?;
+            if !creating
+                && name == "Booking"
+                && matches!(field_name, "start_date" | "end_date")
+                && value.is_null()
+            {
+                return Err(fault(format!(
+                    "API update() CRUD ERROR #5: Update failed for [Booking.{field_name}]: Invalid properties for new Booking: {field_name} is required."
+                )));
+            }
             if human_names.is_some()
                 && matches!(
                     field_name,
@@ -2586,6 +2598,63 @@ fn retire(
         }
     }
     Ok(json!(changed != 0))
+}
+
+/// Validate a new Booking's vacation/project combination and inclusive date range.
+fn validate_booking_create(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<(), ReadError> {
+    let scalar_column = |name: &str| {
+        entity
+            .fields
+            .get(name)
+            .and_then(|field| field.storage.scalar_column())
+            .map(schema::quote)
+            .ok_or_else(|| fault(format!("Booking {name} storage is unavailable")))
+    };
+    let project_id_column = entity
+        .fields
+        .get("project")
+        .and_then(|field| field.storage.entity_columns())
+        .map(|(_, id_column)| schema::quote(id_column))
+        .ok_or_else(|| fault("Booking project storage is unavailable"))?;
+    let (project_id, vacation, start, end): (Option<i64>, bool, Option<String>, Option<String>) =
+        transaction.query_row(
+            &format!(
+                "SELECT {}, {}, {}, {} FROM {} WHERE id = ?1",
+                project_id_column,
+                scalar_column("vacation")?,
+                scalar_column("start_date")?,
+                scalar_column("end_date")?,
+                schema::quote("Booking")
+            ),
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    if vacation && project_id.is_some() {
+        return Err(fault(
+            "API create() Invalid booking: a vacation booking may not have a project",
+        ));
+    }
+    if !vacation && project_id.is_none() {
+        return Err(fault(
+            "API create() Invalid booking: a non-vacation booking must have a project",
+        ));
+    }
+    let message = match (start, end) {
+        (None, _) => Some("start_date is required"),
+        (_, None) => Some("end_date is required"),
+        (Some(start), Some(end)) if start > end => Some("start_date must be before end_date"),
+        _ => None,
+    };
+    if let Some(message) = message {
+        return Err(fault(format!(
+            "API create() CRUD ERROR #6: Create failed for [Booking]: Invalid properties for new Booking: {message}."
+        )));
+    }
+    Ok(())
 }
 
 /// Stored values needed to validate a Contract's owner and date range.
