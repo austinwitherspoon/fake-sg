@@ -1090,8 +1090,11 @@ def test_deep_single_entity_reference_queries(client, snapshot):
     for query in snapshot["queries"]:
         if query["query_id"].startswith("deep/"):
             assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
-    with pytest.raises(Fault, match="not allowed"):
-        client.find("Task", [["entity.Project.code", "is", "test"]])
+    # A type the link does not allow never matches, like an empty link.
+    project = snapshot["seed"]["project"]
+    scope = [["project", "is", project]]
+    assert client.find("Task", scope + [["entity.Project.code", "is", "test"]]) == []
+    assert len(client.find("Task", scope + [["entity.Project.code", "is", None]])) == 3
 
 
 def test_dotted_multi_entity_filters(client, snapshot):
@@ -5132,14 +5135,16 @@ def test_latest_version_preset_for_same_second_creates(client, snapshot):
 
 
 def test_color_presence_filters(client):
-    """Filter colors by presence and reject the server's unsupported value comparisons."""
+    """Filter colors by presence and exact value, validating the value format."""
     department = client.create("Department", {"name": "color-filter-test", "color": "255,0,0"})
     scope = [["id", "is", department["id"]]]
     try:
         assert client.find_one("Department", scope + [["color", "is_not", None]])
         assert client.find_one("Department", scope + [["color", "is", None]]) is None
-        with pytest.raises(Fault):
-            client.find("Department", scope + [["color", "is", "255,0,0"]])
+        assert client.find_one("Department", scope + [["color", "in", ["255,0,0"]]])
+        assert client.find_one("Department", scope + [["color", "is", "1,2,3"]]) is None
+        with pytest.raises(Fault, match="invalid format for color value"):
+            client.find("Department", scope + [["color", "is", "x"]])
         client.update("Department", department["id"], {"color": None})
         assert client.find_one("Department", scope + [["color", "is", None]])
     finally:

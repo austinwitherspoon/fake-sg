@@ -199,7 +199,7 @@ uv run pytest python_tests
 ```
 
 To recapture only some standalone sections (`note_mutations`,
-`entity_mutations`, or `task_dependency_mutations`), keeping the rest of the
+`entity_mutations`, `task_dependency_mutations`, or `dotted_queries`), keeping the rest of the
 existing fixture, pass `--section` once for each:
 
 ```sh

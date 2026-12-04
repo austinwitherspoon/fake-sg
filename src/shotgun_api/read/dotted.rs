@@ -1,0 +1,516 @@
+//! Resolve and query dotted field paths such as `entity.Shot.sg_sequence.Sequence.code`.
+//!
+//! A dotted path alternates link fields and entity type names and ends at a
+//! field of the last entity type. Each link may be a single-entity or a
+//! multi-entity field, and the final field may be a scalar or another link.
+//! This module checks a path against the schema once and turns it into SQL for
+//! filters and returned fields, following observed Shotgun behavior:
+//!
+//! - A link to a type the field does not allow never matches, as if it were empty.
+//! - Filters through multi-entity links match when any linked record matches.
+//!   Negative relations are tested as "no linked record matches the positive
+//!   relation", so records without links match them.
+//! - Returned fields through a multi-entity link are left out of the result.
+
+use super::{
+    EntityRelation, LinkContext, MultiRoute, ParsedRelation, ReadResult, Relation, SqlExpr,
+    connection_visibility, entity_columns, entity_filter, fault, field, multi_filter, multi_route,
+    null_type_relation, route_source, ruby_condition, scalar_column, scalar_filter,
+};
+use crate::schema::{self, Entity, FieldType, Schema};
+use rusqlite::types::Value as SqlValue;
+use serde_json::Value;
+
+/// One link step of a dotted path.
+pub(super) enum Hop<'a> {
+    /// A single-entity link stored in a type and ID column pair.
+    Single {
+        kind_column: &'a str,
+        id_column: &'a str,
+        target: &'a str,
+        /// False when the link field does not allow `target`; such a hop never matches.
+        allowed: bool,
+    },
+    /// A multi-entity link read through its connection route.
+    Multi {
+        owner: &'a str,
+        route: MultiRoute<'a>,
+        target: &'a str,
+    },
+}
+
+/// A dotted path checked against the schema.
+pub(super) struct DottedPath<'a> {
+    /// Link steps from the queried entity to the leaf entity.
+    pub(super) hops: Vec<Hop<'a>>,
+    /// Entity type name that owns the final field.
+    pub(super) owner: &'a str,
+    /// Schema of the entity type that owns the final field.
+    pub(super) entity: &'a Entity,
+    /// Final field name, which may be `id`.
+    pub(super) leaf: &'a str,
+}
+
+/// Why a dotted path cannot be used, matching Shotgun's two fault kinds.
+pub(super) enum PathError {
+    /// An entity type or field does not exist, or a middle field is not a link.
+    Missing,
+    /// The path is incomplete, or a multi-entity link names a type it does not allow.
+    Unreadable,
+}
+
+impl<'a> DottedPath<'a> {
+    /// Check each part of `path` against the schema, starting at the queried entity.
+    ///
+    /// Returns `Ok(Err(..))` for paths Shotgun rejects, and `Err` only for
+    /// unexpected schema problems such as missing connection routing.
+    pub(super) fn resolve(
+        schema: &'a Schema,
+        root: &'a str,
+        root_entity: &'a Entity,
+        path: &'a str,
+    ) -> ReadResult<Result<Self, PathError>> {
+        let parts: Vec<&str> = path.split('.').collect();
+        let mut owner = root;
+        let mut entity = root_entity;
+        let mut hops = Vec::new();
+        let mut index = 0;
+        loop {
+            let name = parts[index];
+            if index + 1 == parts.len() {
+                if name != "id" && !entity.fields.contains_key(name) {
+                    return Ok(Err(PathError::Missing));
+                }
+                return Ok(Ok(Self {
+                    hops,
+                    owner,
+                    entity,
+                    leaf: name,
+                }));
+            }
+            let Some(link) = entity.fields.get(name) else {
+                return Ok(Err(PathError::Missing));
+            };
+            let allowed_types = match &link.data_type {
+                FieldType::Entity(metadata) => metadata.allowed_types()?,
+                FieldType::MultiEntity(metadata) => metadata.allowed_types()?,
+                _ => return Ok(Err(PathError::Missing)),
+            };
+            if index + 2 == parts.len() {
+                return Ok(Err(PathError::Unreadable));
+            }
+            let target_name = parts[index + 1];
+            let Some((target, target_entity)) = schema
+                .entities
+                .get_key_value(target_name)
+                .filter(|(_, target)| target.official_schema.is_some())
+            else {
+                return Ok(Err(PathError::Missing));
+            };
+            let allowed = allowed_types.is_none_or(|types| types.contains(&target_name));
+            if matches!(link.data_type, FieldType::Entity(_)) {
+                let (kind_column, id_column) = entity_columns(link)?;
+                hops.push(Hop::Single {
+                    kind_column,
+                    id_column,
+                    target,
+                    allowed,
+                });
+            } else {
+                if !allowed {
+                    return Ok(Err(PathError::Unreadable));
+                }
+                hops.push(Hop::Multi {
+                    owner,
+                    route: multi_route(schema, owner, name, link)?,
+                    target,
+                });
+            }
+            owner = target;
+            entity = target_entity;
+            index += 2;
+        }
+    }
+
+    /// Whether any hop goes through a multi-entity link.
+    pub(super) fn has_multi_hop(&self) -> bool {
+        self.hops.iter().any(|hop| matches!(hop, Hop::Multi { .. }))
+    }
+
+    /// Whether every single-entity hop names a type its field allows.
+    pub(super) fn all_allowed(&self) -> bool {
+        self.hops
+            .iter()
+            .all(|hop| !matches!(hop, Hop::Single { allowed: false, .. }))
+    }
+
+    /// The final field's type, or `None` for `id`.
+    pub(super) fn leaf_type(&self) -> ReadResult<Option<&'a FieldType>> {
+        if self.leaf == "id" {
+            return Ok(None);
+        }
+        Ok(Some(&field(self.entity, self.leaf)?.data_type))
+    }
+}
+
+/// Build a correlated scalar subquery that reads `column` after single-entity hops.
+///
+/// The value is `NULL` when a link is empty, points at another type, or
+/// points at a retired record. Callers must only pass single-entity hops.
+pub(super) fn scalar_through(
+    hops: &[Hop<'_>],
+    alias: &str,
+    column: &str,
+    has_retired_table: bool,
+) -> ReadResult<SqlExpr> {
+    /// Add one hop per nesting level, giving each target its own SQL alias.
+    fn resolve(
+        hops: &[Hop<'_>],
+        alias: &str,
+        column: &str,
+        depth: usize,
+        has_retired_table: bool,
+    ) -> ReadResult<SqlExpr> {
+        let Some((hop, rest)) = hops.split_first() else {
+            return Ok(SqlExpr::raw(format!("{alias}.{}", schema::quote(column))));
+        };
+        let Hop::Single {
+            kind_column,
+            id_column,
+            target,
+            allowed,
+        } = hop
+        else {
+            return Err(fault(
+                "Dotted values cannot pass through multi-entity links",
+            ));
+        };
+        let child = format!("d{depth}");
+        let inner = resolve(rest, &child, column, depth + 1, has_retired_table)?;
+        let mut expr = SqlExpr::raw("(SELECT ");
+        expr.push_expr(inner);
+        expr.push_sql(&format!(" FROM {} {child} WHERE ", schema::quote(target)));
+        expr.push_expr(single_join(
+            alias,
+            &child,
+            kind_column,
+            id_column,
+            target,
+            *allowed,
+            has_retired_table,
+        ));
+        expr.push_sql(")");
+        Ok(expr)
+    }
+    resolve(hops, alias, column, 0, has_retired_table)
+}
+
+/// Join condition from `alias`'s single-entity link to the target row `child`.
+fn single_join(
+    alias: &str,
+    child: &str,
+    kind_column: &str,
+    id_column: &str,
+    target: &str,
+    allowed: bool,
+    has_retired_table: bool,
+) -> SqlExpr {
+    let kind = format!("{alias}.{}", schema::quote(kind_column));
+    let id = format!("{alias}.{}", schema::quote(id_column));
+    let mut expr = SqlExpr::raw(format!("{kind} IS "));
+    expr.push_param(SqlValue::Text(target.to_owned()));
+    expr.push_sql(&format!(" AND {child}.id = {id}"));
+    if !allowed {
+        expr.push_sql(" AND 0");
+    }
+    if has_retired_table {
+        expr.push_sql(&format!(
+            " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = {kind} AND r.entity_id = {id})"
+        ));
+    }
+    expr
+}
+
+/// Build an `EXISTS` query that walks every hop and tests `leaf` on the final row.
+///
+/// `leaf` receives the SQL alias of the row that owns the final field.
+fn exists_through(
+    hops: &[Hop<'_>],
+    alias: &str,
+    depth: usize,
+    has_retired_table: bool,
+    leaf: &dyn Fn(&str) -> ReadResult<SqlExpr>,
+) -> ReadResult<SqlExpr> {
+    let Some((hop, rest)) = hops.split_first() else {
+        return leaf(alias);
+    };
+    let child = format!("d{depth}");
+    let mut expr = SqlExpr::raw("EXISTS (SELECT 1 FROM ");
+    match hop {
+        Hop::Single {
+            kind_column,
+            id_column,
+            target,
+            allowed,
+        } => {
+            expr.push_sql(&format!("{} {child} WHERE ", schema::quote(target)));
+            expr.push_expr(single_join(
+                alias,
+                &child,
+                kind_column,
+                id_column,
+                target,
+                *allowed,
+                has_retired_table,
+            ));
+        }
+        Hop::Multi {
+            owner,
+            route,
+            target,
+        } => {
+            let connection = format!("c{depth}");
+            expr.push_sql(&format!(
+                "{} {connection} JOIN {} {child} ON {connection}.{} IS ",
+                route_source(route),
+                schema::quote(target),
+                schema::quote(route.target_type),
+            ));
+            expr.push_param(SqlValue::Text((*target).to_owned()));
+            expr.push_sql(&format!(
+                " AND {child}.id = {connection}.{} WHERE {connection}.{} IS ",
+                schema::quote(route.target_id),
+                schema::quote(route.source_type),
+            ));
+            expr.push_param(SqlValue::Text((*owner).to_owned()));
+            expr.push_sql(&format!(
+                " AND {connection}.{} = {alias}.id",
+                schema::quote(route.source_id)
+            ));
+            if has_retired_table {
+                expr.push_sql(&connection_visibility(route, &connection));
+            }
+        }
+    }
+    expr.push_sql(" AND (");
+    expr.push_expr(exists_through(
+        rest,
+        &child,
+        depth + 1,
+        has_retired_table,
+        leaf,
+    )?);
+    expr.push_sql("))");
+    Ok(expr)
+}
+
+/// Build the filter for one dotted condition on the queried entity `root`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The filter needs schema, root entity, condition, and reference clock"
+)]
+pub(super) fn filter(
+    schema: &Schema,
+    root: &str,
+    root_entity: &Entity,
+    path: &str,
+    relation: ParsedRelation<'_>,
+    values: &[Value],
+    clock: &str,
+    has_retired_table: bool,
+) -> ReadResult<SqlExpr> {
+    let dotted = match DottedPath::resolve(schema, root, root_entity, path)? {
+        Ok(dotted) => dotted,
+        Err(PathError::Missing) => {
+            return Err(fault(format!(
+                "API read() {root}.{path} doesn't exist:\n{}",
+                ruby_condition(path, relation.as_str(), values)
+            )));
+        }
+        Err(PathError::Unreadable) => {
+            return Err(fault(format!(
+                "API read() CRUD ERROR #10: Read failed for entity type [{root}]"
+            )));
+        }
+    };
+    let owner = dotted.owner;
+    let entity = dotted.entity;
+    let leaf = dotted.leaf;
+    let leaf_type = dotted.leaf_type()?;
+    match leaf_type {
+        Some(FieldType::Entity(_) | FieldType::MultiEntity(_)) => {
+            let link = field(entity, leaf)?;
+            let (positive, negate) = positive_link_relation(relation, values);
+            let is_multi = matches!(link.data_type, FieldType::MultiEntity(_));
+            let predicate = |alias: &str| {
+                let context = LinkContext {
+                    root,
+                    owner,
+                    alias,
+                    path,
+                };
+                if is_multi {
+                    multi_filter(schema, context, link, positive, values, has_retired_table)
+                } else {
+                    entity_filter(schema, context, link, positive, values, has_retired_table)
+                }
+            };
+            let matched = exists_through(&dotted.hops, "t", 0, has_retired_table, &predicate)?;
+            Ok(negated(matched, negate))
+        }
+        _ if !dotted.has_multi_hop() => {
+            let column = scalar_through(
+                &dotted.hops,
+                "t",
+                if leaf == "id" {
+                    "id"
+                } else {
+                    scalar_column(entity, leaf)?
+                },
+                has_retired_table,
+            )?;
+            scalar_filter(owner, entity, leaf, path, relation, values, clock, column)
+        }
+        _ => {
+            let column = if leaf == "id" {
+                "id"
+            } else {
+                scalar_column(entity, leaf)?
+            };
+            let empty_value = values == [Value::String(String::new())];
+            // Shotgun treats empty containment operands as constants on dotted JSONB paths.
+            if matches!(leaf_type, Some(FieldType::Jsonb(_))) && empty_value {
+                match relation {
+                    ParsedRelation::Known(Relation::Contains) => return Ok(SqlExpr::raw("1")),
+                    ParsedRelation::Known(Relation::NotContains) => {
+                        return Ok(SqlExpr::raw("0"));
+                    }
+                    _ => {}
+                }
+            }
+            let null_value = [Value::Null];
+            let values = match (leaf_type, relation, empty_value) {
+                (
+                    Some(FieldType::Jsonb(_) | FieldType::EntityType(_)),
+                    ParsedRelation::Known(Relation::Is | Relation::IsNot),
+                    true,
+                ) => null_value.as_slice(),
+                _ => values,
+            };
+            let Some((positive, negate)) = positive_scalar_relation(relation, values) else {
+                // Report the leaf type's own fault for relations it does not support.
+                scalar_filter(
+                    owner,
+                    entity,
+                    leaf,
+                    path,
+                    relation,
+                    values,
+                    clock,
+                    SqlExpr::raw("NULL"),
+                )?;
+                return Err(fault(format!(
+                    "Dotted multi-entity filter {:?} is not implemented",
+                    relation.as_str()
+                )));
+            };
+            let predicate = |alias: &str| {
+                scalar_filter(
+                    owner,
+                    entity,
+                    leaf,
+                    path,
+                    positive,
+                    values,
+                    clock,
+                    SqlExpr::raw(format!("{alias}.{}", schema::quote(column))),
+                )
+            };
+            let matched = exists_through(&dotted.hops, "t", 0, has_retired_table, &predicate)?;
+            Ok(negated(matched, negate))
+        }
+    }
+}
+
+/// Wrap an expression in `NOT (...)` when `negate` is set.
+fn negated(expr: SqlExpr, negate: bool) -> SqlExpr {
+    if negate {
+        SqlExpr::wrap("NOT (", expr, ")")
+    } else {
+        expr
+    }
+}
+
+/// Turn a link relation into its positive form and whether to negate the match.
+///
+/// Through links, Shotgun tests negative relations as "no reachable record
+/// matches the positive relation", so missing links match them.
+fn positive_link_relation<'a>(
+    relation: ParsedRelation<'a>,
+    values: &[Value],
+) -> (ParsedRelation<'a>, bool) {
+    let null = values == [Value::Null];
+    match EntityRelation::from_parsed(relation).map(|known| null_type_relation(known, values)) {
+        Some(EntityRelation::Is) if null => (ParsedRelation::Known(Relation::IsNot), true),
+        Some(EntityRelation::IsNot) if null => (relation, false),
+        Some(EntityRelation::IsNot) => (ParsedRelation::Known(Relation::Is), true),
+        Some(EntityRelation::NotIn) => (ParsedRelation::Known(Relation::In), true),
+        Some(EntityRelation::TypeIsNot) => (ParsedRelation::Known(Relation::TypeIs), true),
+        Some(EntityRelation::NameNotContains) => {
+            (ParsedRelation::Known(Relation::NameContains), true)
+        }
+        _ => (relation, false),
+    }
+}
+
+/// Turn a scalar relation into its positive form and whether to negate the match.
+///
+/// Returns `None` for relations Shotgun does not accept through multi-entity links.
+fn positive_scalar_relation<'a>(
+    relation: ParsedRelation<'a>,
+    values: &[Value],
+) -> Option<(ParsedRelation<'a>, bool)> {
+    let null = values == [Value::Null];
+    Some(match relation {
+        ParsedRelation::Known(Relation::IsNot) if null => (relation, false),
+        ParsedRelation::Known(Relation::Is) if null => {
+            (ParsedRelation::Known(Relation::IsNot), true)
+        }
+        ParsedRelation::Known(Relation::IsNot) => (ParsedRelation::Known(Relation::Is), true),
+        ParsedRelation::Known(Relation::NotContains) => {
+            (ParsedRelation::Known(Relation::Contains), true)
+        }
+        ParsedRelation::Known(Relation::NotIn) => (ParsedRelation::Known(Relation::In), true),
+        ParsedRelation::Known(Relation::NotInLast) => {
+            (ParsedRelation::Known(Relation::InLast), true)
+        }
+        ParsedRelation::Known(Relation::NotInNext) => {
+            (ParsedRelation::Known(Relation::InNext), true)
+        }
+        ParsedRelation::Known(
+            Relation::Is
+            | Relation::Contains
+            | Relation::StartsWith
+            | Relation::EndsWith
+            | Relation::GreaterThan
+            | Relation::LessThan
+            | Relation::Between
+            | Relation::In
+            | Relation::InLast
+            | Relation::InNext
+            | Relation::InCalendarDay
+            | Relation::InCalendarWeek
+            | Relation::InCalendarMonth
+            | Relation::InCalendarYear,
+        ) => (relation, false),
+        ParsedRelation::Known(
+            Relation::NotBetween
+            | Relation::TypeIs
+            | Relation::TypeIsNot
+            | Relation::NameIs
+            | Relation::NameContains
+            | Relation::NameNotContains,
+        )
+        | ParsedRelation::Unknown(_) => return None,
+    })
+}

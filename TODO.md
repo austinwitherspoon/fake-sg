@@ -19,30 +19,12 @@ item is finished, remove it here and update that file.
   `pivot_column`, `calculated`). These fields are metadata-only today, so they
   have to be stored at clone time or recomputed on read.
 
-## Dotted paths
-
-- [ ] Support dotted paths that end at a single-entity or multi-entity field,
-  both as return fields (`entity.Shot.sg_sequence`, `entity.Shot.assets`) and as
-  filters (`["entity.Shot.sg_sequence", "is", None]`).
-- [ ] Support entity relations on a dotted link leaf: `type_is`, `type_is_not`,
-  `name_is`, `name_contains`, `name_not_contains` (e.g. on `tasks.Task.entity`).
-- [ ] For dotted return fields that go through a multi-entity link (e.g.
-  `assets.Asset.code`), leave the key out of the result like Shotgun does,
-  instead of returning a fault.
-- [ ] Allow a multi-entity hop anywhere in a dotted filter, not only as the first
-  hop (e.g. `entity.Shot.assets.Asset.code`).
-- [ ] Allow more than one multi-entity hop in a dotted filter (e.g.
-  `assets.Asset.shots.Shot.code`).
-- [ ] Allow `is` / `is_not` `None` filters on dotted `image` and `color` fields.
-
 ## Fault text
 
 - [ ] Use Shotgun's fault for filters on types it can't filter (`url`,
   `serializable`, `calculated`, `summary`), including dotted paths:
   `API read() <Entity>.<field>'s '<type>' data type cannot be used in a filter:`
   followed by the Ruby `pp` condition.
-- [ ] Use Shotgun's fault for relations a dotted multi-entity filter doesn't
-  allow (e.g. `not_between`), including its `Valid relations:` list.
 - [ ] List the valid entity types in faults for invalid `entity_type` field values.
 - [ ] Check the remaining `... is not implemented` faults against Shotgun and use
   its text wherever Shotgun also rejects the request.
@@ -312,6 +294,8 @@ These preferences had no API effect in the tests:
   filmstrips, so cloned files can be downloaded and shared and cloned `image`
   URLs no longer point at the original site.
 - [ ] Match Shotgun's thumbnail resizing pixel for pixel, if that's possible.
+- [ ] Accept thumbnail uploads that can't be decoded, as Shotgun does (for
+  example, a PNG with a bad checksum), instead of returning an error.
 
 ## Server info and authentication
 

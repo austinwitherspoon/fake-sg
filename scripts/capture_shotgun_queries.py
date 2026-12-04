@@ -2046,6 +2046,10 @@ def capture_local_url_attachments(
     return cases
 
 
+# A valid one-pixel PNG for uploads that the receiving server must decode.
+PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+
 def capture_thumbnail_mutations(
     client: Shotgun, private_values: list[str | None],
 ) -> dict[str, Any]:
@@ -2056,9 +2060,7 @@ def capture_thumbnail_mutations(
         asset = client.create("Asset", {"project": project, "code": "synthetic thumbnails"})
         with TemporaryDirectory() as directory:
             path = Path(directory) / "synthetic.png"
-            path.write_bytes(base64.b64decode(
-                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-            ))
+            path.write_bytes(base64.b64decode(PIXEL_PNG))
             thumbnail_id = client.upload_thumbnail("Asset", asset["id"], str(path))
             client.upload_filmstrip_thumbnail("Asset", asset["id"], str(path))
         record = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
@@ -2091,9 +2093,7 @@ def capture_thumbnail_sharing(
         source, target, second = assets
         with TemporaryDirectory() as directory:
             path = Path(directory) / "synthetic.png"
-            path.write_bytes(base64.b64decode(
-                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
-            ))
+            path.write_bytes(base64.b64decode(PIXEL_PNG))
             image_id = client.upload_thumbnail("Asset", source["id"], str(path))
             film_id = client.upload_filmstrip_thumbnail("Asset", source["id"], str(path))
         invalid_fault = False
@@ -2944,6 +2944,206 @@ def _capture_task_dependency_mutations(
             client.delete("HumanUser", user["id"])
 
 
+# Dotted path filters and returned fields, as (label, value) pairs per leaf kind.
+DOTTED_LINK_RELATIONS = (
+    "is_none", "is_not_none", "is", "is_not", "in", "not_in", "type_is", "type_is_not",
+    "type_is_other", "type_is_not_other", "name_is", "name_contains", "name_not_contains",
+)
+DOTTED_TEXT_RELATIONS = (
+    ("contains", "alpha"), ("not_contains", "alpha"), ("is", None), ("is_not", None),
+    ("is", "Alpha asset"), ("is_not", "Alpha asset"), ("starts_with", "Beta"),
+    ("in", ["Beta asset"]), ("not_in", ["Beta asset"]),
+)
+
+
+def capture_dotted_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture dotted-path filters and returned fields on disposable records.
+
+    The records cover links that are empty, point at another entity type, or
+    point at a retired record, and paths through single-entity, multi-entity,
+    and reverse links. Images use uploaded thumbnails on Sequences and Assets
+    because Shot thumbnails are computed from Versions in the standard schema.
+    """
+    previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
+    shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
+    try:
+        return _capture_dotted_queries(client, private_values)
+    finally:
+        shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
+
+
+def _capture_dotted_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Run the dotted-path capture steps with client entity trimming already disabled."""
+    recorder = NoteMutationRecorder(client)
+    run = recorder.run
+
+    def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create a setup record and return only its type and ID."""
+        return entity_link(recorder.create(entity_type, data))
+
+    project = create("Project", {"name": f"fake-sg dotted capture {uuid4().hex}"})
+    scope = [["project", "is", project]]
+    try:
+        seq_alpha = create("Sequence", {"project": project, "code": "Seq Alpha"})
+        seq_beta = create("Sequence", {"project": project, "code": "Seq Beta"})
+        seq_retired = create("Sequence", {"project": project, "code": "Seq Retired"})
+        alpha = create("Asset", {"project": project, "code": "Alpha asset"})
+        beta = create("Asset", {"project": project, "code": "Beta asset"})
+        lonely = create("Asset", {"project": project, "code": "Lonely asset"})
+        shot_one = create("Shot", {
+            "project": project, "code": "Shot one", "sg_sequence": seq_alpha, "assets": [alpha, beta],
+        })
+        shot_two = create("Shot", {"project": project, "code": "Shot two"})
+        shot_three = create("Shot", {
+            "project": project, "code": "Shot three", "sg_sequence": seq_beta, "assets": [beta],
+        })
+        shot_four = create("Shot", {"project": project, "code": "Shot four", "sg_sequence": seq_retired})
+        for index, (link, extra) in enumerate((
+            (shot_one, {"color": "255,0,0"}), (shot_two, {}), (shot_three, {}), (alpha, {}),
+            (lonely, {}), (None, {}), (shot_four, {}), (seq_alpha, {}),
+        )):
+            create("Task", {"project": project, "content": f"task {index}", "entity": link, **extra})
+        if not client.delete("Sequence", seq_retired["id"]):
+            raise RuntimeError("The synthetic Sequence retirement failed")
+        with TemporaryDirectory() as directory:
+            image = Path(directory) / "synthetic.png"
+            image.write_bytes(base64.b64decode(PIXEL_PNG))
+            client.upload_thumbnail("Sequence", seq_alpha["id"], str(image))
+            client.upload_thumbnail("Asset", alpha["id"], str(image))
+
+        def find(label: str, entity_type: str, filters: list[Any], fields: list[str] | None = None) -> None:
+            """Record one project-scoped find ordered by ID."""
+            run(label, lambda: client.find(
+                entity_type, scope + filters, fields or ["id"],
+                order=[{"field_name": "id", "direction": "asc"}],
+            ))
+
+        def link_values(link: dict[str, Any], other: dict[str, Any], kind: str, name: str) -> dict[str, Any]:
+            """Pick one value per entity relation for a link leaf."""
+            return {
+                "is_none": ("is", None), "is_not_none": ("is_not", None), "is": ("is", link),
+                "is_not": ("is_not", link), "in": ("in", [link, other]), "not_in": ("not_in", [link]),
+                "type_is": ("type_is", kind), "type_is_not": ("type_is_not", kind),
+                "type_is_other": ("type_is", "Shot" if kind != "Shot" else "Asset"),
+                "type_is_not_other": ("type_is_not", "Shot" if kind != "Shot" else "Asset"),
+                "name_is": ("name_is", name), "name_contains": ("name_contains", name.split()[0].lower()),
+                "name_not_contains": ("name_not_contains", name.split()[0].lower()),
+            }
+
+        find("return/task", "Task", [], [
+            "entity", "entity.Shot.sg_sequence", "entity.Shot.assets", "entity.Asset.shots",
+            "entity.Shot.sg_sequence.Sequence.code", "entity.Shot.sg_sequence.Sequence.shots",
+            "entity.Shot.assets.Asset.code", "entity.Shot.project", "entity.Shot.tasks",
+            "entity.Sequence.shots", "entity.Project.name", "entity.Shot.nope", "entity.Shot",
+            "entity.Nope.code", "entity.Shot.code.Shot.code", "entity.Shot.sg_sequence.Shot.code",
+        ])
+        find("return/shot", "Shot", [], [
+            "assets.Asset.code", "sg_sequence.Sequence.shots", "assets.Asset.shots", "sg_sequence",
+            "sg_sequence.Sequence.code",
+        ])
+        for path, root, (link, other, kind, name) in (
+            ("entity.Shot.sg_sequence", "Task", (seq_alpha, seq_beta, "Sequence", "Seq Alpha")),
+            ("entity.Shot.assets", "Task", (alpha, lonely, "Asset", "Beta asset")),
+            ("shots.Shot.sg_sequence", "Asset", (seq_alpha, seq_beta, "Sequence", "Seq Alpha")),
+            ("shots.Shot.assets", "Asset", (alpha, lonely, "Asset", "Beta asset")),
+            ("tasks.Task.entity", "Shot", (shot_one, shot_two, "Shot", "Shot one")),
+            ("entity.Project.users", "Task", (alpha, lonely, "HumanUser", "Nobody")),
+        ):
+            values = link_values(link, other, kind, name)
+            for key in DOTTED_LINK_RELATIONS:
+                relation, value = values[key]
+                find(f"link/{path}/{key}", root, [[path, relation, value]])
+        find("link/retired_name", "Task", [["entity.Shot.sg_sequence", "name_is", "Seq Retired"]])
+        find("link/retired_is", "Task", [["entity.Shot.sg_sequence", "is", seq_retired]])
+        for path, root in (
+            ("entity.Shot.assets.Asset.code", "Task"), ("shots.Shot.assets.Asset.code", "Asset"),
+            ("shots.Shot.assets.Asset.code", "Sequence"),
+            ("entity.Shot.sg_sequence.Sequence.shots.Shot.code", "Task"),
+            ("entity.Project.users.HumanUser.name", "Task"), ("entity.Project.name", "Task"),
+        ):
+            for relation, value in DOTTED_TEXT_RELATIONS:
+                find(f"text/{root}/{path}/{relation}/{value}", root, [[path, relation, value]])
+        for relation in ("is", "is_not"):
+            find(f"image/single/{relation}", "Task", [["entity.Shot.sg_sequence.Sequence.image", relation, None]])
+            find(f"image/multi/{relation}", "Shot", [["assets.Asset.image", relation, None]])
+            find(f"image/deep_multi/{relation}", "Task", [["entity.Shot.assets.Asset.image", relation, None]])
+            find(f"color/multi/{relation}", "Shot", [["tasks.Task.color", relation, None]])
+            find(f"color/single/{relation}", "Task", [["project.Project.color", relation, None]])
+        for label, root, condition in (
+            ("image_value", "Task", ["entity.Shot.sg_sequence.Sequence.image", "is", "x"]),
+            ("image_relation", "Task", ["entity.Shot.assets.Asset.image", "contains", "x"]),
+            ("color_task_value", "Shot", ["tasks.Task.color", "is", "255,0,0"]),
+            ("color_task_unchecked", "Shot", ["tasks.Task.color", "is", "x"]),
+            ("color_task_in", "Shot", ["tasks.Task.color", "in", ["pipeline_step", "1,2,3"]]),
+            ("color_task_not_in", "Shot", ["tasks.Task.color", "not_in", ["pipeline_step"]]),
+            ("color_task_class", "Shot", ["tasks.Task.color", "in", ["x", 5]]),
+            ("color_format", "Task", ["project.Project.color", "is", "x"]),
+            ("color_range", "Task", ["project.Project.color", "is", "256,0,0"]),
+            ("color_padded", "Task", ["project.Project.color", "is_not", "01,2,3"]),
+            ("color_relation", "Task", ["project.Project.color", "contains", "x"]),
+            ("color_deep_format", "Shot", ["tasks.Task.project.Project.color", "is", "x"]),
+            ("missing_field", "Task", ["entity.Shot.nope", "is", None]),
+            ("missing_type", "Task", ["entity.Nope.code", "is", "x"]),
+            ("missing_disallowed_field", "Task", ["entity.Project.nope", "is", None]),
+            ("missing_middle_scalar", "Task", ["entity.Shot.code.Shot.code", "is", None]),
+            ("missing_multi_field", "Shot", ["assets.Asset.nope", "is", None]),
+            ("incomplete", "Task", ["entity.Shot", "is", None]),
+            ("incomplete_multi", "Task", ["entity.Shot.assets.Asset", "is", None]),
+            ("disallowed_multi", "Shot", ["assets.Shot.code", "is", None]),
+            ("disallowed_deep_multi", "Task", ["entity.Shot.assets.Shot.code", "is", None]),
+            ("disallowed_single", "Task", ["entity.Shot.sg_sequence.Shot.code", "is", None]),
+            ("text_relation", "Task", ["entity.Shot.assets.Asset.code", "not_between", ["a", "b"]]),
+            ("text_relation_single", "Task", ["entity.Shot.code", "type_is", "Shot"]),
+            ("status_relation", "Task", ["entity.Shot.assets.Asset.sg_status_list", "greater_than", "x"]),
+            ("number_relation", "Asset", ["shots.Shot.cut_in", "not_between", [1, 2]]),
+            ("datetime_relation", "Asset", ["shots.Shot.created_at", "not_between", [
+                "2020-01-01T00:00:00Z", "2021-01-01T00:00:00Z",
+            ]]),
+            ("date_relation", "Task", ["start_date", "contains", "x"]),
+            ("entity_relation", "Task", ["entity.Shot.sg_sequence", "greater_than", 1]),
+            ("multi_relation", "Task", ["entity.Shot.assets", "contains", alpha]),
+            ("entity_string", "Task", ["entity.Shot.sg_sequence", "is", "x"]),
+            ("multi_string", "Task", ["entity.Shot.assets", "is", "x"]),
+            ("entity_missing_id", "Task", ["entity.Shot.sg_sequence", "is", {"type": "Sequence"}]),
+            ("entity_string_id", "Task", ["entity.Shot.sg_sequence", "in", [{"type": "Sequence", "id": "1"}]]),
+            ("entity_unknown_type", "Task", ["entity.Shot.sg_sequence", "is", {"type": "Nope", "id": 1}]),
+            ("entity_type_class", "Task", ["entity.Shot.sg_sequence", "type_is", 5]),
+            ("entity_name_class", "Task", ["entity.Shot.assets", "name_is", 5]),
+            ("direct_entity_string", "Task", ["entity", "is", "x"]),
+            ("direct_entity_integer", "Task", ["entity", "in", [shot_one, 5]]),
+            ("direct_entity_missing_id", "Task", ["entity", "is", {"type": "Shot"}]),
+            ("direct_entity_type_none", "Task", ["entity", "type_is", None]),
+            ("direct_entity_name_none", "Task", ["entity", "name_contains", None]),
+            ("direct_entity_relation", "Task", ["entity", "greater_than", 5]),
+            ("direct_multi_string", "Shot", ["assets", "is", "x"]),
+            ("direct_multi_type_class", "Shot", ["assets", "type_is", 5]),
+            ("direct_multi_type_none", "Shot", ["assets", "type_is", None]),
+            ("direct_multi_type_not_none", "Shot", ["assets", "type_is_not", None]),
+            ("direct_multi_in_disallowed", "Shot", ["assets", "in", [shot_one]]),
+            ("direct_multi_not_in_null", "Shot", ["assets", "not_in", [None]]),
+            ("direct_entity_in_null", "Task", ["entity", "in", [None]]),
+            ("direct_entity_in_other_type", "Task", ["entity", "in", [project]]),
+            ("multi_in_disallowed", "Task", ["entity.Shot.assets", "in", [shot_one]]),
+            ("entity_in_other_type", "Task", ["entity.Shot.sg_sequence", "in", [shot_one]]),
+            ("entity_not_in_null", "Task", ["entity.Shot.sg_sequence", "not_in", [None]]),
+            ("entity_type_none", "Task", ["entity.Shot.sg_sequence", "type_is", None]),
+            ("entity_type_not_none", "Task", ["entity.Shot.sg_sequence", "type_is_not", None]),
+            ("multi_type_none", "Task", ["entity.Shot.assets", "type_is", None]),
+            ("multi_type_not_none", "Task", ["entity.Shot.assets", "type_is_not", None]),
+            ("multi_hop_type_none", "Asset", ["shots.Shot.sg_sequence", "type_is", None]),
+            ("multi_hop_type_not_none", "Asset", ["shots.Shot.assets", "type_is_not", None]),
+            ("direct_color_value", "Task", ["color", "is", "pipeline_step"]),
+            ("direct_color_relation", "Task", ["color", "contains", "x"]),
+            ("direct_image_value", "Sequence", ["image", "is", "x"]),
+            ("direct_image_relation", "Sequence", ["image", "contains", "x"]),
+        ):
+            find(f"condition/{label}", root, [condition])
+        check_public_data(recorder.steps, private_values)
+        return recorder.steps
+    finally:
+        client.delete("Project", project["id"])
+
+
 def capture_mutation_defaults(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -3335,6 +3535,7 @@ STANDALONE_SECTIONS = {
     "note_mutations": capture_note_mutations,
     "entity_mutations": capture_entity_mutations,
     "task_dependency_mutations": capture_task_dependency_mutations,
+    "dotted_queries": capture_dotted_queries,
 }
 
 
@@ -3385,6 +3586,7 @@ def main() -> None:
         query_results["task_dependency_mutations"] = capture_task_dependency_mutations(
             client, private_values,
         )
+        query_results["dotted_queries"] = capture_dotted_queries(client, private_values)
         query_results["actor_mutations"] = capture_actor_mutations(
             client, query_results["seed"], settings, private_values,
         )

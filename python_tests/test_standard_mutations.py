@@ -1,10 +1,11 @@
-"""Replay captured create, update, and delete behavior on a standard-schema test server.
+"""Replay captured mutations and dotted-path queries on a standard-schema test server.
 
 The schema comes from ``test_data/standard_schema.json``, a filtered export of
 standard (non-custom) fields for common entity types made with
 ``scripts/export_test_schema.py``. The expected results come from
-``capture_note_mutations``, ``capture_entity_mutations``, and
-``capture_task_dependency_mutations`` in the trusted reference snapshot.
+``capture_note_mutations``, ``capture_entity_mutations``,
+``capture_task_dependency_mutations``, and ``capture_dotted_queries`` in the
+trusted reference snapshot.
 """
 
 import json
@@ -16,7 +17,7 @@ import pytest
 from shotgun_api3 import Shotgun
 
 from scripts.capture_shotgun_queries import (
-    NoteMutationRecorder, capture_entity_mutations, capture_note_mutations,
+    NoteMutationRecorder, capture_dotted_queries, capture_entity_mutations, capture_note_mutations,
     capture_task_dependency_mutations,
 )
 
@@ -150,6 +151,17 @@ def test_task_dependency_reference_cases(client, snapshot):
     expected = snapshot["task_dependency_mutations"]
     actual = capture_task_dependency_mutations(client, [])
     assert [step["label"] for step in actual] == [step["label"] for step in expected]
+    for observed, reference in zip(actual, expected):
+        assert observed == reference, reference["label"]
+
+
+def test_dotted_query_reference_cases(client, snapshot):
+    """Match captured dotted filters, returned fields, and faults through every link kind."""
+    expected = snapshot["dotted_queries"]
+    actual = capture_dotted_queries(client, [])
+    assert [step["label"] for step in actual] == [step["label"] for step in expected]
+    mismatches = [reference["label"] for observed, reference in zip(actual, expected) if observed != reference]
+    assert not mismatches, mismatches
     for observed, reference in zip(actual, expected):
         assert observed == reference, reference["label"]
 

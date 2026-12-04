@@ -23,8 +23,10 @@ ranges have a 1,000-year equivalent limit; calendar week offsets are limited to
 52,000. Month/year
 relative arithmetic uses SQLite floor behavior, not yet verified at source
 month-end boundaries.
-Dotted filters support single-entity traversal and one routed multi-entity hop;
-dotted returned fields support single-entity traversal. Unambiguous
+Dotted filters support any mix of single-entity and routed multi-entity hops
+and end at scalar, image, color, or link fields; dotted returned fields support
+single-entity traversal and omit paths through multi-entity links, as Shotgun
+does. `src/shotgun_api/read/dotted.rs` resolves dotted paths. Unambiguous
 single-entity reverse lookups and symmetric multi-entity links can be read and
 filtered; symmetric links are not yet verified against a real site that has one.
 Unsupported reads return faults.

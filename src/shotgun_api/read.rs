@@ -11,6 +11,8 @@ use serde_json::{Map, Value, json};
 
 use crate::schema::{self, Entity, Field, FieldType, Schema};
 
+mod dotted;
+
 /// Distinct error categories for Shotgun `read` execution.
 #[derive(Debug)]
 pub(super) enum ReadError {
@@ -391,6 +393,25 @@ enum DateRelation {
 }
 
 impl DateRelation {
+    /// Valid relations reported in Shotgun date and date_time relation fault messages.
+    const VALID: &'static [Relation] = &[
+        Relation::Is,
+        Relation::IsNot,
+        Relation::GreaterThan,
+        Relation::LessThan,
+        Relation::InLast,
+        Relation::NotInLast,
+        Relation::InNext,
+        Relation::NotInNext,
+        Relation::InCalendarWeek,
+        Relation::InCalendarMonth,
+        Relation::InCalendarDay,
+        Relation::InCalendarYear,
+        Relation::Between,
+        Relation::In,
+        Relation::NotIn,
+    ];
+
     /// Narrow a parsed relation to a supported date/datetime relation.
     fn from_parsed(relation: ParsedRelation<'_>) -> Option<Self> {
         match relation {
@@ -909,34 +930,15 @@ fn filter(
                 )));
             }
             if name.contains('.') {
-                let first = name
-                    .split('.')
-                    .next()
-                    .ok_or_else(|| fault("Invalid dotted path"))?;
-                let first_field = field(entity, first)?;
-                if matches!(first_field.data_type, FieldType::MultiEntity(_)) {
-                    return multi_dotted_filter(
-                        schema,
-                        entity_name,
-                        first,
-                        first_field,
-                        name,
-                        relation,
-                        values,
-                        clock,
-                        has_retired_table,
-                    );
-                }
-                let (target, leaf, column) =
-                    dotted_scalar(schema, entity, name, "t", has_retired_table)?;
-                return scalar_filter(
+                return dotted::filter(
+                    schema,
                     entity_name,
-                    target,
-                    leaf,
+                    entity,
+                    name,
                     relation,
                     values,
                     clock,
-                    Some(column),
+                    has_retired_table,
                 );
             }
             if name == "id" {
@@ -1009,35 +1011,32 @@ fn filter(
                     entity_type_filter(entity, name, relation, values, None)
                 }
                 FieldType::Jsonb(_) => jsonb_filter(entity, name, relation, values, None),
-                FieldType::Image(_) | FieldType::Color(_) => {
-                    let Some(eq) = EqualityRelation::from_parsed(relation) else {
-                        return Err(fault(
-                            "Only presence filters are implemented for this field",
-                        ));
-                    };
-                    if values != [Value::Null] {
-                        return Err(fault(
-                            "Only presence filters are implemented for this field",
-                        ));
-                    }
-                    let column = target_field
-                        .storage
-                        .scalar_column()
-                        .ok_or_else(|| fault("Presence-filtered field has no stored value"))?;
-                    Ok(SqlExpr::raw(format!(
-                        "{} IS {}NULL",
-                        schema::quote(column),
-                        if eq == EqualityRelation::IsNot {
-                            "NOT "
-                        } else {
-                            ""
-                        }
-                    )))
-                }
-                FieldType::Date(_) => {
-                    date_filter(entity, name, false, relation, values, clock, None)
-                }
+                FieldType::Image(_) => image_filter(
+                    entity_name,
+                    name,
+                    relation,
+                    values,
+                    SqlExpr::raw(schema::quote(scalar_column(entity, name)?)),
+                ),
+                FieldType::Color(_) => color_filter(
+                    entity_name,
+                    name,
+                    relation,
+                    values,
+                    SqlExpr::raw(schema::quote(scalar_column(entity, name)?)),
+                ),
+                FieldType::Date(_) => date_filter(
+                    entity_name,
+                    entity,
+                    name,
+                    false,
+                    relation,
+                    values,
+                    clock,
+                    None,
+                ),
                 FieldType::DateTime(_) => date_filter(
+                    entity_name,
                     entity,
                     name,
                     true,
@@ -1046,13 +1045,27 @@ fn filter(
                     clock,
                     super::user_state::expression(entity_name, name).map(SqlExpr::raw),
                 ),
-                FieldType::Entity(_) => {
-                    entity_filter(schema, target_field, relation, values, has_retired_table)
-                }
+                FieldType::Entity(_) => entity_filter(
+                    schema,
+                    LinkContext {
+                        root: entity_name,
+                        owner: entity_name,
+                        alias: "t",
+                        path: name,
+                    },
+                    target_field,
+                    relation,
+                    values,
+                    has_retired_table,
+                ),
                 FieldType::MultiEntity(_) => multi_filter(
                     schema,
-                    entity_name,
-                    name,
+                    LinkContext {
+                        root: entity_name,
+                        owner: entity_name,
+                        alias: "t",
+                        path: name,
+                    },
                     target_field,
                     relation,
                     values,
@@ -1122,251 +1135,30 @@ fn checkbox_filter(
     Ok(expr)
 }
 
-/// Resolve one or more single-entity hops into a correlated scalar expression.
-fn dotted_scalar<'a>(
-    schema: &'a Schema,
-    entity: &'a Entity,
-    path: &'a str,
-    alias: &str,
-    has_retired_table: bool,
-) -> ReadResult<(&'a Entity, &'a str, SqlExpr)> {
-    /// Resolve the remaining hops while using a distinct SQL alias for each target.
-    fn resolve<'a>(
-        schema: &'a Schema,
-        entity: &'a Entity,
-        parts: &[&'a str],
-        alias: &str,
-        depth: usize,
-        has_retired_table: bool,
-    ) -> ReadResult<(&'a Entity, &'a str, SqlExpr)> {
-        if parts.len() == 1 {
-            let column = scalar_column(entity, parts[0])?;
-            return Ok((
-                entity,
-                parts[0],
-                SqlExpr::raw(format!("{alias}.{}", schema::quote(column))),
-            ));
-        }
-        if parts.len() < 3 || parts.len().is_multiple_of(2) {
-            return Err(fault("Invalid dotted field path"));
-        }
-        let link = field(entity, parts[0])?;
-        let FieldType::Entity(metadata) = &link.data_type else {
-            return Err(fault(
-                "Dotted traversal currently requires single-entity links",
-            ));
-        };
-        let (kind_column, id_column) = entity_columns(link)?;
-        let target_name = parts[1];
-        if metadata
-            .allowed_types()?
-            .is_some_and(|types| !types.contains(&target_name))
-        {
-            return Err(fault(format!(
-                "Entity type {target_name:?} is not allowed in dotted path"
-            )));
-        }
-        let target = schema
-            .entities
-            .get(target_name)
-            .ok_or_else(|| fault(format!("Unknown dotted entity type {target_name:?}")))?;
-        let child_alias = format!("d{depth}");
-        let (leaf_entity, leaf_name, inner) = resolve(
-            schema,
-            target,
-            &parts[2..],
-            &child_alias,
-            depth + 1,
-            has_retired_table,
-        )?;
-        let mut expr = SqlExpr::raw("(SELECT ");
-        expr.push_expr(inner);
-        expr.push_sql(&format!(
-            " FROM {} {child_alias} WHERE {alias}.{} IS ",
-            schema::quote(target_name),
-            schema::quote(kind_column),
-        ));
-        expr.push_param(SqlValue::Text(target_name.to_owned()));
-        expr.push_sql(&format!(
-            " AND {child_alias}.id = {alias}.{}",
-            schema::quote(id_column)
-        ));
-        if has_retired_table {
-            expr.push_sql(&format!(
-                " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = {alias}.{} AND r.entity_id = {alias}.{})",
-                schema::quote(kind_column), schema::quote(id_column)
-            ));
-        }
-        expr.push_sql(")");
-        Ok((leaf_entity, leaf_name, expr))
-    }
-    let parts: Vec<_> = path.split('.').collect();
-    resolve(schema, entity, &parts, alias, 0, has_retired_table)
-}
-
-/// Match a dotted path through a routed multi-entity field using any-match semantics.
+/// Apply supported scalar filters to a resolved dotted field expression.
+///
+/// `entity_name` and `name` identify the final field, and `path` is the full
+/// dotted path that Shotgun echoes in faults.
 #[allow(
     clippy::too_many_arguments,
-    reason = "The filter needs schema, route, path, operation, and reference clock"
+    reason = "The filter needs the final field, its full path, operation, and reference clock"
 )]
-fn multi_dotted_filter(
-    schema: &Schema,
-    owner: &str,
-    field_name: &str,
-    link: &Field,
-    path: &str,
-    relation: ParsedRelation<'_>,
-    values: &[Value],
-    clock: &str,
-    has_retired_table: bool,
-) -> ReadResult<SqlExpr> {
-    let parts: Vec<_> = path.split('.').collect();
-    if parts.len() < 3 || parts.len().is_multiple_of(2) {
-        return Err(fault("Invalid dotted field path"));
-    }
-    let target_name = parts[1];
-    let FieldType::MultiEntity(metadata) = &link.data_type else {
-        return Err(fault("Not a multi-entity field"));
-    };
-    if metadata
-        .allowed_types()?
-        .is_some_and(|types| !types.contains(&target_name))
-    {
-        return Err(fault(format!(
-            "Entity type {target_name:?} is not allowed in dotted path"
-        )));
-    }
-    let target = schema
-        .entities
-        .get(target_name)
-        .ok_or_else(|| fault(format!("Unknown dotted entity type {target_name:?}")))?;
-    let rest = parts[2..].join(".");
-    let (leaf_entity, leaf_name, column) =
-        dotted_scalar(schema, target, &rest, "m", has_retired_table)?;
-    let leaf_type = leaf_entity
-        .fields
-        .get(leaf_name)
-        .map(|field| &field.data_type);
-    let empty_value = values == [Value::String(String::new())];
-    let route = multi_route(schema, owner, field_name, link)?;
-    // Shotgun treats empty containment operands as constants on dotted JSONB paths.
-    if matches!(leaf_type, Some(FieldType::Jsonb(_))) && empty_value {
-        match relation {
-            ParsedRelation::Known(Relation::Contains) => return Ok(SqlExpr::raw("1")),
-            ParsedRelation::Known(Relation::NotContains) => return Ok(SqlExpr::raw("0")),
-            _ => {}
-        }
-    }
-    let null_value = [Value::Null];
-    let (relation, values) = match (leaf_type, relation, empty_value) {
-        (
-            Some(FieldType::Jsonb(_) | FieldType::EntityType(_)),
-            ParsedRelation::Known(Relation::Is | Relation::IsNot),
-            true,
-        ) => (relation, null_value.as_slice()),
-        _ => (relation, values),
-    };
-    let (positive, negate) = match relation {
-        ParsedRelation::Known(Relation::IsNot) if values == [Value::Null] => {
-            (ParsedRelation::Known(Relation::IsNot), false)
-        }
-        ParsedRelation::Known(Relation::Is) if values == [Value::Null] => {
-            (ParsedRelation::Known(Relation::IsNot), true)
-        }
-        ParsedRelation::Known(Relation::IsNot) => (ParsedRelation::Known(Relation::Is), true),
-        ParsedRelation::Known(Relation::NotContains) => {
-            (ParsedRelation::Known(Relation::Contains), true)
-        }
-        ParsedRelation::Known(Relation::NotIn) => (ParsedRelation::Known(Relation::In), true),
-        ParsedRelation::Known(Relation::NotInLast) => {
-            (ParsedRelation::Known(Relation::InLast), true)
-        }
-        ParsedRelation::Known(Relation::NotInNext) => {
-            (ParsedRelation::Known(Relation::InNext), true)
-        }
-        ParsedRelation::Known(
-            positive @ (Relation::Is
-            | Relation::Contains
-            | Relation::StartsWith
-            | Relation::EndsWith
-            | Relation::GreaterThan
-            | Relation::LessThan
-            | Relation::Between
-            | Relation::In
-            | Relation::InLast
-            | Relation::InNext
-            | Relation::InCalendarDay
-            | Relation::InCalendarWeek
-            | Relation::InCalendarMonth
-            | Relation::InCalendarYear),
-        ) => (ParsedRelation::Known(positive), false),
-        ParsedRelation::Known(
-            Relation::NotBetween
-            | Relation::TypeIs
-            | Relation::TypeIsNot
-            | Relation::NameIs
-            | Relation::NameContains
-            | Relation::NameNotContains,
-        )
-        | ParsedRelation::Unknown(_) => {
-            return Err(fault(format!(
-                "Dotted multi-entity filter {:?} is not implemented",
-                relation.as_str()
-            )));
-        }
-    };
-    let predicate = scalar_filter(
-        owner,
-        leaf_entity,
-        leaf_name,
-        positive,
-        values,
-        clock,
-        Some(column),
-    )?;
-    let mut expr = SqlExpr::raw(if negate {
-        "NOT EXISTS (SELECT 1 FROM "
-    } else {
-        "EXISTS (SELECT 1 FROM "
-    });
-    expr.push_sql(&format!(
-        "{} c JOIN {} m ON c.{} IS ",
-        route_source(&route),
-        schema::quote(target_name),
-        schema::quote(route.target_type),
-    ));
-    expr.push_param(SqlValue::Text(target_name.to_owned()));
-    expr.push_sql(&format!(
-        " AND m.id = c.{} WHERE c.{} IS ",
-        schema::quote(route.target_id),
-        schema::quote(route.source_type),
-    ));
-    expr.push_param(SqlValue::Text(owner.to_owned()));
-    expr.push_sql(&format!(" AND c.{} = t.id", schema::quote(route.source_id)));
-    if has_retired_table {
-        expr.push_sql(&connection_visibility(&route, "c"));
-    }
-    expr.push_sql(" AND (");
-    expr.push_expr(predicate);
-    expr.push_sql("))");
-    Ok(expr)
-}
-
-/// Apply supported scalar filters to a resolved dotted field expression.
 fn scalar_filter(
     entity_name: &str,
     entity: &Entity,
     name: &str,
+    path: &str,
     relation: ParsedRelation<'_>,
     values: &[Value],
     clock: &str,
-    column: Option<SqlExpr>,
+    column: SqlExpr,
 ) -> ReadResult<SqlExpr> {
+    let column = Some(column);
     if name == "id" {
         return number_filter(
             entity_name,
             entity,
-            name,
+            path,
             "number",
             NumericKind::Integer,
             relation,
@@ -1375,12 +1167,13 @@ fn scalar_filter(
         );
     }
     let target_field = field(entity, name)?;
+    let data_type = target_field.data_type.as_str();
     match &target_field.data_type {
         FieldType::Number(_) | FieldType::Duration(_) | FieldType::Percent(_) => number_filter(
             entity_name,
             entity,
-            name,
-            target_field.data_type.as_str(),
+            path,
+            data_type,
             NumericKind::Integer,
             relation,
             values,
@@ -1389,8 +1182,8 @@ fn scalar_filter(
         FieldType::Float(_) | FieldType::Currency(_) => number_filter(
             entity_name,
             entity,
-            name,
-            target_field.data_type.as_str(),
+            path,
+            data_type,
             NumericKind::Real,
             relation,
             values,
@@ -1399,8 +1192,8 @@ fn scalar_filter(
         FieldType::Timecode(_) => number_filter(
             entity_name,
             entity,
-            name,
-            target_field.data_type.as_str(),
+            path,
+            data_type,
             NumericKind::Timecode,
             relation,
             values,
@@ -1409,8 +1202,8 @@ fn scalar_filter(
         FieldType::Text(_) => text_filter(
             entity_name,
             entity,
-            name,
-            target_field.data_type.as_str(),
+            path,
+            data_type,
             false,
             relation,
             values,
@@ -1419,25 +1212,52 @@ fn scalar_filter(
         FieldType::List(_) | FieldType::StatusList(_) => text_filter(
             entity_name,
             entity,
-            name,
-            target_field.data_type.as_str(),
+            path,
+            data_type,
             true,
             relation,
             values,
             column,
         ),
-        FieldType::EntityType(_) => entity_type_filter(entity, name, relation, values, column),
-        FieldType::Jsonb(_) => jsonb_filter(entity, name, relation, values, column),
-        FieldType::Date(_) => date_filter(entity, name, false, relation, values, clock, column),
-        FieldType::DateTime(_) => date_filter(entity, name, true, relation, values, clock, column),
-        FieldType::Checkbox(_) => {
-            let column = column.ok_or_else(|| fault("Missing dotted column"))?;
-            checkbox_filter(entity, name, relation, values, Some(column))
-        }
-        FieldType::Image(_)
-        | FieldType::Url(_)
+        FieldType::EntityType(_) => entity_type_filter(entity, path, relation, values, column),
+        FieldType::Jsonb(_) => jsonb_filter(entity, path, relation, values, column),
+        FieldType::Date(_) => date_filter(
+            entity_name,
+            entity,
+            path,
+            false,
+            relation,
+            values,
+            clock,
+            column,
+        ),
+        FieldType::DateTime(_) => date_filter(
+            entity_name,
+            entity,
+            path,
+            true,
+            relation,
+            values,
+            clock,
+            column,
+        ),
+        FieldType::Checkbox(_) => checkbox_filter(entity, path, relation, values, column),
+        FieldType::Image(_) => image_filter(
+            entity_name,
+            path,
+            relation,
+            values,
+            column.ok_or_else(|| fault("Missing dotted column"))?,
+        ),
+        FieldType::Color(_) => color_filter(
+            entity_name,
+            path,
+            relation,
+            values,
+            column.ok_or_else(|| fault("Missing dotted column"))?,
+        ),
+        FieldType::Url(_)
         | FieldType::Serializable(_)
-        | FieldType::Color(_)
         | FieldType::Uuid(_)
         | FieldType::Password(_)
         | FieldType::Entity(_)
@@ -1451,6 +1271,119 @@ fn scalar_filter(
         | FieldType::PivotColumn(_)
         | FieldType::Unknown(_) => Err(fault("Dotted field type is not implemented")),
     }
+}
+
+/// Match image presence, the only image filter Shotgun accepts.
+fn image_filter(
+    entity_name: &str,
+    path: &str,
+    relation: ParsedRelation<'_>,
+    values: &[Value],
+    column: SqlExpr,
+) -> ReadResult<SqlExpr> {
+    let Some(eq) = EqualityRelation::from_parsed(relation) else {
+        return Err(unsupported_relation(
+            entity_name,
+            path,
+            "image",
+            &[Relation::Is, Relation::IsNot],
+            relation,
+            values,
+        ));
+    };
+    if values != [Value::Null] {
+        return Err(fault(format!(
+            "API read() '{}' 'relation' expects a nil value for 'image' data type:\n{}",
+            relation.as_str(),
+            ruby_value(&Value::Array(values.to_vec()))
+        )));
+    }
+    Ok(SqlExpr::wrap(
+        "(",
+        column,
+        if eq == EqualityRelation::IsNot {
+            " IS NOT NULL)"
+        } else {
+            " IS NULL)"
+        },
+    ))
+}
+
+/// Match stored color strings exactly, validating `r,g,b` values outside Task.
+///
+/// Task colors also accept `pipeline_step` and legacy names, and Shotgun does
+/// not validate Task color filter values at all.
+fn color_filter(
+    entity_name: &str,
+    path: &str,
+    relation: ParsedRelation<'_>,
+    values: &[Value],
+    column: SqlExpr,
+) -> ReadResult<SqlExpr> {
+    const VALID: &[Relation] = &[Relation::Is, Relation::IsNot, Relation::In, Relation::NotIn];
+    let ParsedRelation::Known(
+        known @ (Relation::Is | Relation::IsNot | Relation::In | Relation::NotIn),
+    ) = relation
+    else {
+        return Err(unsupported_relation(
+            entity_name,
+            path,
+            "color",
+            VALID,
+            relation,
+            values,
+        ));
+    };
+    for value in values {
+        let text = match value {
+            Value::Null => continue,
+            Value::String(text) => text,
+            _ => return Err(invalid_value(entity_name, path, "String", value)),
+        };
+        if entity_name == "Task" {
+            continue;
+        }
+        let parts: Vec<_> = text.split(',').collect();
+        let is_format = parts.len() == 3
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+        if !is_format || parts.iter().any(|part| part.parse::<u8>().is_err()) {
+            return Err(fault(format!(
+                "API read() invalid {} color value:\n{}\nCorrect format is '127,127,127' with values from 0 to 255 inclusive.",
+                if is_format { "range in" } else { "format for" },
+                ruby_value(value)
+            )));
+        }
+    }
+    if matches!(known, Relation::Is | Relation::IsNot) && values.len() != 1 {
+        return Err(fault(format!(
+            "Color filter {:?} requires one value",
+            relation.as_str()
+        )));
+    }
+    let mut choices = Vec::new();
+    for value in values {
+        let mut choice = SqlExpr::raw("(");
+        choice.push_expr(column.clone());
+        choice.push_sql(" IS ");
+        choice.push_param(match value {
+            Value::String(text) => SqlValue::Text(text.clone()),
+            _ => SqlValue::Null,
+        });
+        choice.push_sql(")");
+        choices.push(choice);
+    }
+    let matched = if choices.is_empty() {
+        SqlExpr::raw("0")
+    } else {
+        SqlExpr::wrap("(", SqlExpr::join(choices, " OR "), ")")
+    };
+    Ok(if matches!(known, Relation::IsNot | Relation::NotIn) {
+        SqlExpr::wrap("NOT ", matched, "")
+    } else {
+        matched
+    })
 }
 
 /// Resolve the inferred connection and the two physical endpoint pairs.
@@ -1540,15 +1473,23 @@ pub(super) fn route_source(route: &MultiRoute<'_>) -> String {
     )
 }
 
-/// Build the base connection-table subquery for one owning entity type.
-fn multi_base_query(route: &MultiRoute<'_>, owner: &str, has_retired_table: bool) -> SqlExpr {
+/// Build the base connection-table subquery for the owning row at SQL `alias`.
+fn multi_base_query(
+    route: &MultiRoute<'_>,
+    owner: &str,
+    alias: &str,
+    has_retired_table: bool,
+) -> SqlExpr {
     let mut expr = SqlExpr::raw(format!(
         "SELECT 1 FROM {} c WHERE c.{} IS ",
         route_source(route),
         schema::quote(route.source_type),
     ));
     expr.push_param(SqlValue::Text(owner.to_owned()));
-    expr.push_sql(&format!(" AND c.{} = t.id", schema::quote(route.source_id)));
+    expr.push_sql(&format!(
+        " AND c.{} = {alias}.id",
+        schema::quote(route.source_id)
+    ));
     if has_retired_table {
         expr.push_sql(&connection_visibility(route, "c"));
     }
@@ -1576,21 +1517,56 @@ pub(super) fn connection_visibility(route: &MultiRoute<'_>, alias: &str) -> Stri
     )
 }
 
+/// Where a link filter applies, for SQL correlation and Shotgun's fault text.
+#[derive(Clone, Copy)]
+struct LinkContext<'a> {
+    /// The entity type being queried, named in `CRUD ERROR` faults.
+    root: &'a str,
+    /// The entity type that owns the link field.
+    owner: &'a str,
+    /// SQL alias of the owning row.
+    alias: &'a str,
+    /// Full filter path, which ends at the link field.
+    path: &'a str,
+}
+
+impl LinkContext<'_> {
+    /// Shotgun's generic fault for filter values its query builder cannot handle.
+    fn read_failed(&self) -> ReadError {
+        fault(format!(
+            "API read() CRUD ERROR #10: Read failed for entity type [{}]",
+            self.root
+        ))
+    }
+}
+
+/// Treat `type_is None` like `is None`, which is how Shotgun compares an empty link's type.
+fn null_type_relation(relation: EntityRelation, values: &[Value]) -> EntityRelation {
+    match relation {
+        EntityRelation::TypeIs if values == [Value::Null] => EntityRelation::Is,
+        EntityRelation::TypeIsNot if values == [Value::Null] => EntityRelation::IsNot,
+        relation => relation,
+    }
+}
+
 /// Filter a connection-backed multi-entity field with any-match semantics.
 fn multi_filter(
     schema: &Schema,
-    owner: &str,
-    name: &str,
+    context: LinkContext<'_>,
     link: &Field,
     relation: ParsedRelation<'_>,
     values: &[Value],
     has_retired_table: bool,
 ) -> ReadResult<SqlExpr> {
+    let LinkContext {
+        owner, alias, path, ..
+    } = context;
+    let name = leaf_name(path);
     let route = multi_route(schema, owner, name, link)?;
     let Some(entity_relation) = EntityRelation::from_parsed(relation) else {
         return Err(unsupported_relation(
             owner,
-            name,
+            path,
             "multi_entity",
             EntityRelation::MULTI_VALID,
             relation,
@@ -1600,13 +1576,28 @@ fn multi_filter(
     if matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot) && values.len() != 1 {
         return Err(unsupported_relation(
             owner,
-            name,
+            path,
             "multi_entity",
             EntityRelation::MULTI_VALID,
             relation,
             values,
         ));
     }
+    validate_entity_values(schema, owner, path, entity_relation, values, true)?;
+    if matches!(entity_relation, EntityRelation::In | EntityRelation::NotIn) {
+        let FieldType::MultiEntity(metadata) = &link.data_type else {
+            return Err(fault("Not a multi-entity field"));
+        };
+        let allowed = metadata.allowed_types()?;
+        for value in values {
+            let kind = value.get("type").and_then(Value::as_str);
+            if kind.is_none_or(|kind| allowed.as_ref().is_some_and(|types| !types.contains(&kind)))
+            {
+                return Err(context.read_failed());
+            }
+        }
+    }
+    let entity_relation = null_type_relation(entity_relation, values);
     let kind = format!("c.{}", schema::quote(route.target_type));
     let id = format!("c.{}", schema::quote(route.target_id));
     if matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot)
@@ -1618,7 +1609,7 @@ fn multi_filter(
             } else {
                 "EXISTS ("
             },
-            multi_base_query(&route, owner, has_retired_table),
+            multi_base_query(&route, owner, alias, has_retired_table),
             ")",
         ));
     }
@@ -1631,11 +1622,14 @@ fn multi_filter(
     );
     let predicate = match entity_relation {
         EntityRelation::TypeIs | EntityRelation::TypeIsNot => {
-            let [Value::String(value)] = values else {
+            let [value] = values else {
                 return Err(fault("Multi-entity type filter requires one type"));
             };
             let mut expr = SqlExpr::raw(format!("{kind} IS "));
-            expr.push_param(SqlValue::Text(value.clone()));
+            expr.push_param(match value {
+                Value::String(value) => SqlValue::Text(value.clone()),
+                _ => SqlValue::Null,
+            });
             expr
         }
         EntityRelation::NameIs | EntityRelation::NameContains | EntityRelation::NameNotContains => {
@@ -1649,7 +1643,11 @@ fn multi_filter(
                 .allowed_types()?
                 .ok_or_else(|| fault("Multi-entity name filter requires allowed target types"))?;
             let mut choices = Vec::new();
-            for target in types {
+            // Types missing from a partial schema cannot have records to match.
+            for target in types
+                .into_iter()
+                .filter(|target| schema.entities.contains_key(*target))
+            {
                 let display = schema::quote(display_column(schema, target)?);
                 let mut choice = SqlExpr::raw(format!("({kind} IS "));
                 choice.push_param(SqlValue::Text(target.to_owned()));
@@ -1707,7 +1705,7 @@ fn multi_filter(
         }
     };
     let mut matched = SqlExpr::raw("EXISTS (");
-    matched.push_expr(multi_base_query(&route, owner, has_retired_table));
+    matched.push_expr(multi_base_query(&route, owner, alias, has_retired_table));
     matched.push_sql(" AND ");
     matched.push_expr(predicate);
     matched.push_sql(")");
@@ -1743,7 +1741,7 @@ fn multi_filter(
             expr.push_param(SqlValue::Integer(tag_id));
         }
         expr.push_sql(")) AND NOT EXISTS (");
-        expr.push_expr(multi_base_query(&route, owner, has_retired_table));
+        expr.push_expr(multi_base_query(&route, owner, alias, has_retired_table));
         expr.push_sql(")))");
         return Ok(expr);
     }
@@ -1798,8 +1796,9 @@ fn unsupported_relation(
         format!("[{}]", rendered.join(",\n "))
     };
     let relation_str = relation.as_str();
+    let field = leaf_name(name);
     fault(format!(
-        "API read() {entity}.{name}'s '{data_type}' data type doesn't support '{relation_str}' 'relation':\n{}\nValid relations:\n{relations}",
+        "API read() {entity}.{field}'s '{data_type}' data type doesn't support '{relation_str}' 'relation':\n{}\nValid relations:\n{relations}",
         ruby_condition(name, relation_str, values)
     ))
 }
@@ -1817,9 +1816,67 @@ fn invalid_value(entity: &str, name: &str, expected: &str, value: &Value) -> Rea
         Value::Object(_) => "Hash",
     };
     fault(format!(
-        "API read() {entity}.{name} expected [{expected}, NilClass] data type(s) but got {kind}:\n{}",
+        "API read() {entity}.{} expected [{expected}, NilClass] data type(s) but got {kind}:\n{}",
+        leaf_name(name),
         ruby_value(value)
     ))
+}
+
+/// Return the final field of a possibly dotted filter path.
+fn leaf_name(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
+}
+
+/// Reject entity filter values with Shotgun's messages before building SQL.
+///
+/// `owner` and `path` identify the link field; `multi` selects the
+/// multi-entity wording for values that are not entity hashes.
+fn validate_entity_values(
+    schema: &Schema,
+    owner: &str,
+    path: &str,
+    relation: EntityRelation,
+    values: &[Value],
+    multi: bool,
+) -> ReadResult<()> {
+    let field = leaf_name(path);
+    for value in values {
+        match relation {
+            EntityRelation::Is
+            | EntityRelation::IsNot
+            | EntityRelation::In
+            | EntityRelation::NotIn => {
+                if value.is_null() {
+                    continue;
+                }
+                if !multi && !value.is_object() {
+                    return Err(fault(format!(
+                        "API read() {owner}.{field} expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n NilClass] data type(s) but got {}:\n{}",
+                        super::write::ruby_class(value),
+                        ruby_value(value)
+                    )));
+                }
+                super::write::entity_hash(schema, "read", value)?;
+            }
+            EntityRelation::TypeIs | EntityRelation::TypeIsNot => {
+                if !value.is_null() && !value.is_string() {
+                    return Err(invalid_value(owner, path, "String", value));
+                }
+            }
+            EntityRelation::NameIs
+            | EntityRelation::NameContains
+            | EntityRelation::NameNotContains => {
+                if !value.is_string() {
+                    return Err(fault(format!(
+                        "API read() {owner}.{field} expected [String] data type(s) but got {}:\n{}",
+                        super::write::ruby_class(value),
+                        ruby_value(value)
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Return the physical type and ID columns of a single-entity reference.
@@ -1846,14 +1903,18 @@ fn display_column<'a>(schema: &'a Schema, kind: &str) -> ReadResult<&'a str> {
 /// Match entity IDs, types, and cached display names, including null-aware negatives.
 fn entity_filter(
     schema: &Schema,
+    context: LinkContext<'_>,
     link: &Field,
     relation: ParsedRelation<'_>,
     values: &[Value],
     has_retired_table: bool,
 ) -> ReadResult<SqlExpr> {
+    let LinkContext {
+        owner, alias, path, ..
+    } = context;
     let (kind, id) = entity_columns(link)?;
-    let kind = format!("t.{}", schema::quote(kind));
-    let id = format!("t.{}", schema::quote(id));
+    let kind = format!("{alias}.{}", schema::quote(kind));
+    let id = format!("{alias}.{}", schema::quote(id));
     let (kind, id) = if has_retired_table {
         let visible = format!(
             "NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = {kind} AND r.entity_id = {id})"
@@ -1866,11 +1927,21 @@ fn entity_filter(
         (kind, id)
     };
     let Some(entity_relation) = EntityRelation::from_parsed(relation) else {
-        return Err(fault(format!(
-            "Entity filter {:?} is not implemented",
-            relation.as_str()
-        )));
+        return Err(unsupported_relation(
+            owner,
+            path,
+            "entity",
+            EntityRelation::MULTI_VALID,
+            relation,
+            values,
+        ));
     };
+    validate_entity_values(schema, owner, path, entity_relation, values, false)?;
+    if matches!(entity_relation, EntityRelation::In | EntityRelation::NotIn)
+        && values.iter().any(Value::is_null)
+    {
+        return Err(context.read_failed());
+    }
     match entity_relation {
         EntityRelation::NameIs | EntityRelation::NameContains | EntityRelation::NameNotContains => {
             let [Value::String(value)] = values else {
@@ -1883,7 +1954,11 @@ fn entity_filter(
                 .allowed_types()?
                 .ok_or_else(|| fault("Entity name filter requires allowed target types"))?;
             let mut choices = Vec::new();
-            for target in types {
+            // Types missing from a partial schema cannot have records to match.
+            for target in types
+                .into_iter()
+                .filter(|target| schema.entities.contains_key(*target))
+            {
                 let display = schema::quote(display_column(schema, target)?);
                 let mut choice = SqlExpr::raw(format!("({kind} IS "));
                 choice.push_param(SqlValue::Text(target.to_owned()));
@@ -1922,7 +1997,7 @@ fn entity_filter(
             ))
         }
         EntityRelation::TypeIs | EntityRelation::TypeIsNot => {
-            let [Value::String(value)] = values else {
+            let [value] = values else {
                 return Err(fault("Entity type filter requires one type"));
             };
             let mut expr = SqlExpr::raw(if entity_relation == EntityRelation::TypeIsNot {
@@ -1930,7 +2005,10 @@ fn entity_filter(
             } else {
                 format!("({kind} IS ")
             });
-            expr.push_param(SqlValue::Text(value.clone()));
+            expr.push_param(match value {
+                Value::String(value) => SqlValue::Text(value.clone()),
+                _ => SqlValue::Null,
+            });
             expr.push_sql(")");
             Ok(expr)
         }
@@ -2047,7 +2125,12 @@ pub(super) fn valid_datetime(value: &str) -> bool {
 }
 
 /// Match supported date and datetime filters using their sortable ISO representation.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The filter needs the field, its type, operation, and reference clock"
+)]
 fn date_filter(
+    entity_name: &str,
     entity: &Entity,
     name: &str,
     is_datetime: bool,
@@ -2061,10 +2144,14 @@ fn date_filter(
         None => SqlExpr::raw(schema::quote(scalar_column(entity, name)?)),
     };
     let Some(date_relation) = DateRelation::from_parsed(relation) else {
-        return Err(fault(format!(
-            "Date filter {:?} is not implemented",
-            relation.as_str()
-        )));
+        return Err(unsupported_relation(
+            entity_name,
+            name,
+            if is_datetime { "date_time" } else { "date" },
+            DateRelation::VALID,
+            relation,
+            values,
+        ));
     };
     if let DateRelation::Relative(relative) = date_relation {
         return relative_date_filter(&column, relative, values, clock, is_datetime);
@@ -2819,6 +2906,15 @@ enum Projection<'a> {
         name: &'a str,
         field: &'a Field,
     },
+    /// A multi-entity field read after single-entity hops; `id_index` holds
+    /// the owning record's ID, or `NULL` when the hops do not reach one.
+    DottedMulti {
+        name: &'a str,
+        owner: &'a str,
+        leaf: &'a str,
+        field: &'a Field,
+        id_index: usize,
+    },
 }
 
 /// Look up an entity's cached display name, returning `None` if the referenced row is missing.
@@ -3231,19 +3327,79 @@ pub(super) fn read_in_transaction(
     let mut fields = Vec::with_capacity(request.return_fields.len());
     for &field_name in &request.return_fields {
         if field_name.contains('.') {
-            let (target, leaf, expression) =
-                dotted_scalar(schema, entity, field_name, "t", has_retired_table)?;
-            if leaf != "id" && matches!(field(target, leaf)?.data_type, FieldType::Timecode(_)) {
-                return Err(fault("Dotted timecode values are not implemented"));
+            // The source leaves out dotted fields it cannot read through single-entity links.
+            let Ok(dotted) = dotted::DottedPath::resolve(schema, name, entity, field_name)? else {
+                continue;
+            };
+            if dotted.has_multi_hop() || !dotted.all_allowed() {
+                continue;
             }
-            let column_index = select_columns.len();
-            select_columns.push(expression);
-            fields.push(Projection::Dotted {
-                name: field_name,
-                target,
-                leaf,
-                column_index,
-            });
+            let (target, leaf) = (dotted.entity, dotted.leaf);
+            match dotted.leaf_type()? {
+                Some(FieldType::Entity(_)) => {
+                    let (kind, id) = entity_columns(field(target, leaf)?)?;
+                    let type_index = select_columns.len();
+                    select_columns.push(dotted::scalar_through(
+                        &dotted.hops,
+                        "t",
+                        kind,
+                        has_retired_table,
+                    )?);
+                    let id_index = select_columns.len();
+                    select_columns.push(dotted::scalar_through(
+                        &dotted.hops,
+                        "t",
+                        id,
+                        has_retired_table,
+                    )?);
+                    fields.push(Projection::Entity {
+                        name: field_name,
+                        type_index,
+                        id_index,
+                    });
+                }
+                Some(FieldType::MultiEntity(_)) => {
+                    let link = field(target, leaf)?;
+                    multi_route(schema, dotted.owner, leaf, link)?;
+                    let id_index = select_columns.len();
+                    select_columns.push(dotted::scalar_through(
+                        &dotted.hops,
+                        "t",
+                        "id",
+                        has_retired_table,
+                    )?);
+                    fields.push(Projection::DottedMulti {
+                        name: field_name,
+                        owner: dotted.owner,
+                        leaf,
+                        field: link,
+                        id_index,
+                    });
+                }
+                data_type => {
+                    if matches!(data_type, Some(FieldType::Timecode(_))) {
+                        return Err(fault("Dotted timecode values are not implemented"));
+                    }
+                    let column = if leaf == "id" {
+                        "id"
+                    } else {
+                        scalar_column(target, leaf)?
+                    };
+                    let column_index = select_columns.len();
+                    select_columns.push(dotted::scalar_through(
+                        &dotted.hops,
+                        "t",
+                        column,
+                        has_retired_table,
+                    )?);
+                    fields.push(Projection::Dotted {
+                        name: field_name,
+                        target,
+                        leaf,
+                        column_index,
+                    });
+                }
+            }
         } else if field_name == "id" {
             let column_index = select_columns.len();
             select_columns.push(SqlExpr::raw(format!("t.{}", schema::quote("id"))));
@@ -3501,6 +3657,28 @@ pub(super) fn read_in_transaction(
                                     "Invalid stored reference for {field_name:?}"
                                 )));
                             }
+                        };
+                        record.insert((*field_name).into(), value);
+                    }
+                    Projection::DottedMulti {
+                        name: field_name,
+                        owner,
+                        leaf,
+                        field: link,
+                        id_index,
+                    } => {
+                        let owner_id: Option<i64> = row.get(*id_index)?;
+                        let value = match owner_id {
+                            Some(owner_id) => multi_values(
+                                schema,
+                                transaction,
+                                owner,
+                                owner_id,
+                                leaf,
+                                link,
+                                has_retired_table,
+                            )?,
+                            None => Value::Null,
                         };
                         record.insert((*field_name).into(), value);
                     }

@@ -88,7 +88,7 @@ fn request_id(method: &str, params: &Value) -> Result<i64, ReadError> {
 }
 
 /// Validate the shape of one entity hash and return its type and ID.
-fn entity_hash<'a>(
+pub(super) fn entity_hash<'a>(
     schema: &Schema,
     method: &str,
     value: &'a Value,

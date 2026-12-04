@@ -20,7 +20,7 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `find`, `find_one` | Partial | Some field types can't be read or filtered, and some dotted paths are rejected. See [Finding and filtering records](#finding-and-filtering-records). |
+| `find`, `find_one` | Partial | Some field types can't be read or filtered. See [Finding and filtering records](#finding-and-filtering-records). |
 | `summarize` | Not supported | Returns `501`. |
 | `text_search` | Not supported | Returns `501`. |
 | `note_thread_read` | Not supported | Returns `501`. |
@@ -78,8 +78,23 @@ presets), result layout, and filtering match Shotgun for these field types:
 `jsonb`, `image`, `color`, single-entity, and multi-entity (including tags,
 addressings, and reverse links). `url` fields and the serialized fields
 `Project.tracking_settings`, `SavedFilter.filters`, `Task.splits`, and
-`Task.split_durations` can be returned. Dotted fields work for any number of
-single-entity hops, and dotted filters can also take one multi-entity hop.
+`Task.split_durations` can be returned.
+
+Dotted paths (such as `entity.Shot.sg_sequence.Sequence.code`) match Shotgun:
+
+- Paths can end at any field above, including single-entity and multi-entity
+  fields, and filters accept every relation those fields accept.
+- Filters can go through any number of single-entity and multi-entity links in
+  any order. Through a multi-entity link, a filter matches when any linked
+  record matches. Negative relations match when no linked record matches the
+  positive relation, so records without links match them.
+- An empty link, a link to another entity type, or a link to a retired record
+  reads as empty. A link to a type the field doesn't allow never matches.
+- Returned fields through a multi-entity link, or with a missing or misspelled
+  part, are left out of the result. Returned link fields read as `None`
+  when the path doesn't reach a record.
+- Unknown types and fields, incomplete paths, and faults for unsupported
+  relations and values use Shotgun's text.
 
 ### Differences
 
@@ -93,26 +108,10 @@ single-entity hops, and dotted filters can also take one multi-entity hop.
   - `footage` and `system_task_type`
   - `serializable` fields other than the four listed above (for example,
     `EventLogEntry.meta`)
-- **Dotted paths that end at a link field:** These return a fault. Shotgun
-  returns the link value, or filters on it.
-  - In returned fields, for example `entity.Shot.sg_sequence` and `entity.Shot.assets`.
-  - In filters, for example `["entity.Shot.sg_sequence", "is", None]`, and
-    `type_is` or `name_contains` on `tasks.Task.entity`.
-- **Dotted returned fields through a multi-entity link:** A field such as
-  `assets.Asset.code` returns a fault. Shotgun leaves the key out of the result
-  instead.
-- **Dotted filters:**
-  - A multi-entity hop must be the first hop. `entity.Shot.assets.Asset.code`
-    and `assets.Asset.shots.Shot.code` return a fault. Shotgun accepts both.
-  - Filters on a dotted `image` or `color` field (for example,
-    `["sg_sequence.Sequence.image", "is", None]`) return a fault. Shotgun
-    accepts them.
 - **Fault text:** Shotgun can't filter `url`, `serializable`, `calculated`, or
   `summary` fields, and `fake-sg` rejects them too. Its faults use its own
   messages (for example, `Filtering field "sg_uploaded_movie" is not implemented`
-  instead of Shotgun's `... 'url' data type cannot be used in a filter`). This
-  also applies to dotted multi-entity filters with relations that Shotgun doesn't
-  allow there, such as `not_between`.
+  instead of Shotgun's `... 'url' data type cannot be used in a filter`).
 - **Timecode values:** `timecode` values that are not integers return a fault.
 - **Date range limits:** Relative date ranges longer than 1,000 years (or the
   same span in smaller units) and calendar-week offsets over 52,000 return a fault.
@@ -175,7 +174,8 @@ and Connection rules match Shotgun. The differences are:
   downloaded, cloned filmstrips can't be shared, and cloned `image` URLs may
   still point to the original site.
 - **Thumbnail processing:** Static thumbnails are resized to 232px-wide JPEGs,
-  like Shotgun, but pixel values can differ slightly.
+  like Shotgun, but pixel values can differ slightly. Images that can't be
+  decoded return an error; Shotgun accepts them.
 
 ---
 
