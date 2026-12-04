@@ -1429,9 +1429,16 @@ def test_set_and_clear_split_task(client, snapshot):
         assert result["milestone"] is False
         assert result["start_date"] == "2026-12-07"
         assert client.find_one("Task", filters, ["updated_at"])["updated_at"].year == 2001
+        client.update("Task", task["id"], {
+            "start_date": "2026-12-07", "due_date": "2026-12-11",
+        })
+        assert client.find_one("Task", filters, ["updated_at"])["updated_at"].year > 2001
         adjacent = [splits[0], {"start": "2026-12-09", "end": "2026-12-10"}]
         with pytest.raises(Fault, match="only one calendar day away"):
             client.update("Task", task["id"], {"splits": adjacent})
+        assert client.find_one("Task", filters, fields) == row
+        with pytest.raises(Fault, match="Combined Task scheduling with null split dates"):
+            client.update("Task", task["id"], {"start_date": None, "duration": 480})
         assert client.find_one("Task", filters, fields) == row
         assert client.update("Task", task["id"], {"splits": None})["splits"] is None
         row = client.find_one("Task", filters, fields)

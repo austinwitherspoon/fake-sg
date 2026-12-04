@@ -1,6 +1,6 @@
 //! Calculate Task schedules and explicit splits using cloned site calendar settings.
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params, types::Value as SqlValue};
 use serde_json::{Value, json};
 
 use super::read::{ReadError, valid_date};
@@ -444,6 +444,9 @@ fn edit_splits(
             )
         })
         .collect();
+    if updates.len() > 1 {
+        return edit_combined_splits(schema, entity, transaction, id, &updates, original);
+    }
     if updates.len() != 1 {
         return Err(fault(
             "Combined Task scheduling with splits is not implemented",
@@ -678,6 +681,96 @@ fn edit_splits(
         params![duration, id],
     )? != 0)
         || changed)
+}
+
+/// Apply combined split edits in source order; the source timestamps even no-op requests.
+fn edit_combined_splits(
+    schema: &Schema,
+    entity: &Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+    updates: &[&Value],
+    original: &Snapshot,
+) -> Result<bool, ReadError> {
+    if updates.iter().any(|entry| {
+        entry.get("field_name").and_then(Value::as_str) != Some("duration")
+            && entry.get("value").is_none_or(Value::is_null)
+    }) {
+        return Err(fault(
+            "Combined Task scheduling with null split dates is not implemented",
+        ));
+    }
+    let [start, due, duration, _] =
+        columns(entity).ok_or_else(|| fault("Task schedule storage is unavailable"))?;
+    let (start, due, duration) = (
+        schema::quote(start),
+        schema::quote(due),
+        schema::quote(duration),
+    );
+    transaction.execute(
+        &format!("UPDATE \"Task\" SET {start} = ?1, {due} = ?2, {duration} = ?3 WHERE id = ?4"),
+        params![original.start, original.due, original.duration, id],
+    )?;
+    let due_supplied = updates
+        .iter()
+        .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some("due_date"));
+    let duration_null = updates.iter().any(|entry| {
+        entry.get("field_name").and_then(Value::as_str) == Some("duration")
+            && entry.get("value").is_some_and(Value::is_null)
+    });
+    let order = if duration_null {
+        [
+            ("start_date", &start),
+            ("duration", &duration),
+            ("due_date", &due),
+        ]
+    } else {
+        [
+            ("duration", &duration),
+            ("start_date", &start),
+            ("due_date", &due),
+        ]
+    };
+    for (name, column) in order {
+        if name == "duration" && due_supplied {
+            continue;
+        }
+        let Some(entry) = updates
+            .iter()
+            .find(|entry| entry.get("field_name").and_then(Value::as_str) == Some(name))
+        else {
+            continue;
+        };
+        let value = entry
+            .get("value")
+            .ok_or_else(|| fault("Mutation field value is missing"))?;
+        let value = if value.is_null() {
+            SqlValue::Null
+        } else if name == "duration" {
+            SqlValue::Integer(
+                value
+                    .as_i64()
+                    .or_else(|| value.as_f64().map(|number| number as i64))
+                    .ok_or_else(|| fault("Invalid Task duration"))?,
+            )
+        } else {
+            SqlValue::Text(
+                value
+                    .as_str()
+                    .ok_or_else(|| fault("Invalid Task schedule date"))?
+                    .to_owned(),
+            )
+        };
+        let one = [(*entry).clone()];
+        let before = snapshot(entity, transaction, id, &one)?
+            .ok_or_else(|| fault("Task schedule storage is unavailable"))?;
+        transaction.execute(
+            &format!("UPDATE \"Task\" SET {column} = ?1 WHERE id = ?2 AND {column} IS NOT ?1"),
+            params![value, id],
+        )?;
+        apply(schema, entity, transaction, id, &one, before)?;
+    }
+    Ok(true)
 }
 
 /// Apply source scheduling precedence after ordinary fields and milestone handling.
