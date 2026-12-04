@@ -328,6 +328,19 @@ fn create(
     {
         defaults.push((column, SqlValue::Integer(0)));
     }
+    if name == "WorkDayRule" {
+        for field_name in ["day_of_week", "working", "precedence"] {
+            if !supplied.contains(field_name)
+                && let Some(column) = entity
+                    .fields
+                    .get(field_name)
+                    .and_then(|field| field.storage.scalar_column())
+                && !defaults.iter().any(|(existing, _)| *existing == column)
+            {
+                defaults.push((column, SqlValue::Integer(0)));
+            }
+        }
+    }
     let timestamp: String =
         transaction.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')", [], |row| {
             row.get(0)
@@ -362,7 +375,26 @@ fn create(
         &json!({"type":name, "id":id, "fields":fields}),
         true,
     )?;
+    if name == "WorkDayRule" {
+        recalculate_rule_tasks(schema, transaction, id)?;
+    }
     project(schema, transaction, name, id, return_fields, false)
+}
+
+/// Update affected task schedules and timestamps after a workday rule changes.
+fn recalculate_rule_tasks(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    rule_id: i64,
+) -> Result<(), ReadError> {
+    let task = schema
+        .entities
+        .get("Task")
+        .ok_or_else(|| fault("Task schema is unavailable"))?;
+    for task_id in super::schedule::recalculate_rule(schema, transaction, rule_id)? {
+        touch_updated_at(task, transaction, "Task", task_id)?;
+    }
+    Ok(())
 }
 
 /// Update supported scalar and single-entity fields and return their stored values.
@@ -452,6 +484,13 @@ fn update(
                 super::read::ruby_value(entry)
             ))
         })?;
+        if creating
+            && name == "WorkDayRule"
+            && matches!(field_name, "day_of_week" | "precedence")
+            && value.is_null()
+        {
+            return Err(fault(format!("WorkDayRule.{field_name} cannot be null")));
+        }
         let create_only = field
             .javascript_schema()
             .and_then(|schema| schema.get("create_only"))
@@ -1484,6 +1523,8 @@ fn retire(
             retire_dependents(schema, transaction, name, id, method == "delete")?;
         } else if name == "Project" {
             retire_project_entities(schema, transaction, id, method == "delete", retired_at)?;
+        } else if name == "WorkDayRule" {
+            recalculate_rule_tasks(schema, transaction, id)?;
         }
         if method == "revive" {
             transaction.execute(

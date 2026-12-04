@@ -1835,6 +1835,94 @@ def test_calendar_precedence_reference_mutations(client, snapshot):
                 database.execute("DELETE FROM WorkDayRule WHERE id IN (-100, -99)")
 
 
+def test_workday_rule_reference_mutations(client, snapshot):
+    """Replay scheduling side effects of creating, deleting, and reviving scoped rules."""
+    project = snapshot["seed"]["project"]
+    user = snapshot["seed"]["entities"]["recipient"]
+    fields = ["start_date", "due_date", "duration", "milestone"]
+    tasks = []
+    try:
+        for assigned, initial in (
+            (False, {"start_date": "2026-12-07", "duration": 1440}),
+            (True, {"start_date": "2026-12-07", "duration": 1440}),
+            (True, {"start_date": "2026-12-07"}),
+            (True, {"start_date": "2026-12-09", "milestone": True}),
+        ):
+            tasks.append(client.create("Task", {
+                "project": project, "content": "rule lifecycle replay",
+                "task_assignees": [user] if assigned else [], **initial,
+            }))
+
+        def capture():
+            """Read only schedule fields for comparison with the source."""
+            rows = []
+            for task in tasks:
+                row = client.find_one("Task", [["id", "is", task["id"]]], fields)
+                rows.append({field: row[field] for field in fields})
+            return rows
+
+        for case in snapshot["workday_rule_mutations"]:
+            owner = case["owner"]
+            rule = client.create("WorkDayRule", {
+                owner: user if owner == "user" else project,
+                "day_of_week": 3, "working": False, "precedence": 1,
+            })
+            try:
+                assert capture() == case["created"], case
+                assert client.delete("WorkDayRule", rule["id"])
+                assert capture() == case["deleted"], case
+                assert client.revive("WorkDayRule", rule["id"])
+                assert capture() == case["revived"], case
+            finally:
+                client.delete("WorkDayRule", rule["id"])
+    finally:
+        for task in tasks:
+            client.delete("Task", task["id"])
+
+
+def test_workday_rule_split_recalculation_rolls_back(client, snapshot):
+    """Reject unsupported split reflow without persisting the new rule or changing the task."""
+    project = snapshot["seed"]["project"]
+    task = client.create("Task", {
+        "project": project, "content": "split rule rollback",
+        "start_date": "2026-12-07", "duration": 1440,
+    })
+    splits = [
+        {"start": "2026-12-07", "end": "2026-12-08"},
+        {"start": "2026-12-14", "end": "2026-12-15"},
+    ]
+    path = client._fake_sg_test_database
+    try:
+        client.update("Task", task["id"], {"splits": splits})
+        with sqlite3.connect(path) as database:
+            count = database.execute("SELECT COUNT(*) FROM WorkDayRule").fetchone()[0]
+        with pytest.raises(Fault, match="Workday rule changes affecting split Tasks"):
+            client.create("WorkDayRule", {
+                "project": project, "day_of_week": 3, "working": False, "precedence": 1,
+            })
+        with sqlite3.connect(path) as database:
+            assert database.execute("SELECT COUNT(*) FROM WorkDayRule").fetchone()[0] == count
+        assert client.find_one("Task", [["id", "is", task["id"]]], ["splits"])["splits"] == splits
+    finally:
+        client.delete("Task", task["id"])
+
+
+def test_workday_rule_creation_defaults(client, snapshot):
+    """Apply observed default weekday, working flag, and precedence to new rules."""
+    project = snapshot["seed"]["project"]
+    fields = ["day_of_week", "working", "precedence"]
+    rule = client.create("WorkDayRule", {"project": project}, return_fields=fields)
+    try:
+        assert {field: rule[field] for field in fields} == {
+            "day_of_week": 0, "working": False, "precedence": 0,
+        }
+    finally:
+        client.delete("WorkDayRule", rule["id"])
+    for field in ("day_of_week", "precedence"):
+        with pytest.raises(Fault, match="cannot be null"):
+            client.create("WorkDayRule", {"project": project, field: None})
+
+
 def test_task_schedule_rejects_unimplemented_scoped_rules(client, snapshot):
     """Reject ambiguous rule ownership and roll back a failed assignment."""
     project = snapshot["seed"]["project"]

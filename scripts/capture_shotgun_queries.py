@@ -1451,6 +1451,66 @@ def capture_calendar_precedence_mutations(
     return cases
 
 
+def capture_workday_rule_mutations(
+    client: Shotgun, private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture how rule creation, retirement, and revival reschedule existing tasks."""
+    project = client.create("Project", {"name": f"synthetic rule changes {uuid4().hex}"})
+    user = None
+    tasks = []
+    cases = []
+    fields = ["start_date", "due_date", "duration", "milestone"]
+    try:
+        user = client.create("HumanUser", {
+            "login": f"fake_sg_rule_{uuid4().hex}", "firstname": "Rule",
+            "lastname": "Calendar", "sg_status_list": "dis",
+        })
+        for assigned, initial in (
+            (False, {"start_date": "2026-12-07", "duration": 1440}),
+            (True, {"start_date": "2026-12-07", "duration": 1440}),
+            (True, {"start_date": "2026-12-07"}),
+            (True, {"start_date": "2026-12-09", "milestone": True}),
+        ):
+            tasks.append(client.create("Task", {
+                "project": project, "content": "synthetic rule change",
+                "task_assignees": [user] if assigned else [], **initial,
+            }))
+
+        def capture() -> list[dict[str, Any]]:
+            """Record only synthetic Task scheduling fields, not source identities."""
+            result = []
+            for task in tasks:
+                row = client.find_one("Task", [["id", "is", task["id"]]], fields)
+                if row is None:
+                    raise RuntimeError("Synthetic calendar Task disappeared")
+                result.append({field: row[field] for field in fields})
+            return result
+
+        for owner in ("user", "project"):
+            rule = client.create("WorkDayRule", {
+                owner: user if owner == "user" else project,
+                "day_of_week": 3, "working": False, "precedence": 1,
+            })
+            try:
+                created = capture()
+                client.delete("WorkDayRule", rule["id"])
+                deleted = capture()
+                client.revive("WorkDayRule", rule["id"])
+                revived = capture()
+                case = {"owner": owner, "created": created, "deleted": deleted, "revived": revived}
+                check_public_data(case, private_values)
+                cases.append(case)
+            finally:
+                client.delete("WorkDayRule", rule["id"])
+    finally:
+        for task in tasks:
+            client.delete("Task", task["id"])
+        if user is not None:
+            client.delete("HumanUser", user["id"])
+        client.delete("Project", project["id"])
+    return cases
+
+
 def capture_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -1799,6 +1859,9 @@ def main() -> None:
             client, private_values,
         )
         query_results["calendar_precedence_mutations"] = capture_calendar_precedence_mutations(
+            client, private_values,
+        )
+        query_results["workday_rule_mutations"] = capture_workday_rule_mutations(
             client, private_values,
         )
         check_public_data(query_results, private_values)

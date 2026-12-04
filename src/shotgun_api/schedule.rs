@@ -432,6 +432,111 @@ fn calendar<'a>(
         .ok_or_else(|| fault("Task calendar could not be loaded"))
 }
 
+/// Recalculate active tasks affected by a scoped rule after its visibility changes.
+pub(super) fn recalculate_rule(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    rule_id: i64,
+) -> Result<Vec<i64>, ReadError> {
+    let rule = schema
+        .entities
+        .get("WorkDayRule")
+        .ok_or_else(|| fault("WorkDayRule schema is unavailable"))?;
+    let (_, project) = rule
+        .fields
+        .get("project")
+        .and_then(|field| field.storage.entity_columns())
+        .ok_or_else(|| fault("WorkDayRule project storage is unavailable"))?;
+    let (_, user) = rule
+        .fields
+        .get("user")
+        .and_then(|field| field.storage.entity_columns())
+        .ok_or_else(|| fault("WorkDayRule user storage is unavailable"))?;
+    let (project_id, user_id): (Option<i64>, Option<i64>) = transaction.query_row(
+        &format!(
+            "SELECT {}, {} FROM \"WorkDayRule\" WHERE id = ?1",
+            schema::quote(project),
+            schema::quote(user)
+        ),
+        [rule_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if project_id.is_some() && user_id.is_some() {
+        return Err(fault(
+            "Workday rule with both project and user is not implemented",
+        ));
+    }
+    if project_id.is_none() && user_id.is_none() {
+        return Err(fault("Mutating site-wide workday rules is not implemented"));
+    }
+    let task = schema
+        .entities
+        .get("Task")
+        .ok_or_else(|| fault("Task schema is unavailable"))?;
+    let [start, _, duration, milestone] =
+        columns(task).ok_or_else(|| fault("Task schedule storage is unavailable"))?;
+    let splits = task
+        .fields
+        .get("splits")
+        .and_then(|field| field.storage.scalar_column())
+        .ok_or_else(|| fault("Task split storage is unavailable"))?;
+    let (_, task_project) = task
+        .fields
+        .get("project")
+        .and_then(|field| field.storage.entity_columns())
+        .ok_or_else(|| fault("Task project storage is unavailable"))?;
+    let owner_filter = if project_id.is_some() {
+        format!("t.{} = ?1", schema::quote(task_project))
+    } else {
+        let field = task
+            .fields
+            .get("task_assignees")
+            .ok_or_else(|| fault("Task assignee routing is unavailable"))?;
+        let route = super::read::multi_route(schema, "Task", "task_assignees", field)?;
+        format!(
+            "EXISTS (SELECT 1 FROM {} c WHERE c.{} = 'Task' AND c.{} = t.id \
+             AND c.{} = 'HumanUser' AND c.{} = ?1 AND NOT EXISTS \
+             (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = '{}' AND r.entity_id = c.id))",
+            super::read::route_source(&route),
+            schema::quote(route.source_type),
+            schema::quote(route.source_id),
+            schema::quote(route.target_type),
+            schema::quote(route.target_id),
+            route.join.replace('\'', "''"),
+        )
+    };
+    let owner = project_id
+        .or(user_id)
+        .ok_or_else(|| fault("Missing rule owner"))?;
+    let mut statement = transaction.prepare(&format!(
+        "SELECT t.id, t.{} IS NOT NULL FROM \"Task\" t WHERE {owner_filter} \
+         AND t.{} IS NOT NULL AND t.{} IS NOT NULL AND t.{} IS NOT 1 \
+         AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'Task' AND r.entity_id = t.id) \
+         ORDER BY t.id",
+        schema::quote(splits), schema::quote(start), schema::quote(duration), schema::quote(milestone)
+    ))?;
+    let tasks = statement
+        .query_map([owner], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut changed = Vec::new();
+    for (id, split) in tasks {
+        if split {
+            return Err(fault(
+                "Workday rule changes affecting split Tasks are not implemented",
+            ));
+        }
+        let fields = [json!({"field_name": "task_assignees"})];
+        let before = snapshot(task, transaction, id, &fields)?
+            .ok_or_else(|| fault("Task schedule storage is unavailable"))?;
+        if apply(schema, task, transaction, id, &fields, before, true)? {
+            changed.push(id);
+        }
+    }
+    Ok(changed)
+}
+
 /// Shift a schedule date, avoiding calendar lookups for zero or negative durations.
 fn shift(
     cached: &mut Option<Calendar>,
