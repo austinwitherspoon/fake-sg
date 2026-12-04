@@ -46,7 +46,9 @@ Ordinary file uploads through `shotgun_api3.upload` are stored in SQLite and
 can be downloaded while the Attachment is active. Uploaded files are limited
 to 64 MiB per multipart request; thumbnail and cloud upload endpoints remain
 unimplemented. Session tokens are placeholders and do not authenticate users;
-cloned Attachment files are not downloaded during cloning. Task color writes use different source
+cloned Attachment files are not downloaded during cloning. Stored image URLs
+can be read, and clearing `image` also clears `filmstrip_image`; cloned image
+URLs may still refer to the source site. Task color writes use different source
 validation and normalization rules from Project, Department, and Step colors.
 Entity-type fields accept source schema entity names; invalid-type faults do not
 yet include the source server's ordered list of valid types.

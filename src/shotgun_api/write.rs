@@ -1085,6 +1085,17 @@ fn update(
             assignments.push(format!("{} = ?", schema::quote(column)));
             changed_columns.push(schema::quote(column));
             values.push(sql_value);
+            if field_name == "image"
+                && matches!(field.data_type, FieldType::Image(_))
+                && value.is_null()
+                && let Some(filmstrip) = entity.fields.get("filmstrip_image")
+                && matches!(filmstrip.data_type, FieldType::Image(_))
+                && let Some(column) = filmstrip.storage.scalar_column()
+            {
+                assignments.push(format!("{} = ?", schema::quote(column)));
+                changed_columns.push(schema::quote(column));
+                values.push(SqlValue::Null);
+            }
             let display_source = match name {
                 "Asset" | "Shot" => Some("code"),
                 "Project" | "Tag" => Some("name"),

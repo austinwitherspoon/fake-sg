@@ -292,6 +292,11 @@ def client(snapshot, tmp_path_factory):
         database.execute("ALTER TABLE Asset ADD COLUMN sg_fake_sg_entity__type TEXT")
         database.execute("ALTER TABLE Asset ADD COLUMN sg_fake_sg_entity__id INTEGER")
         database.execute("ALTER TABLE Asset ADD COLUMN sg_creative_brief TEXT")
+        database.execute("ALTER TABLE Asset ADD COLUMN filmstrip_image TEXT")
+        database.execute(
+            "INSERT INTO _fake_sg_display_columns "
+            "(entity_type, name, data_type, value_column) VALUES ('Asset', 'filmstrip_image', 'image', 'filmstrip_image')"
+        )
         database.execute("ALTER TABLE Task ADD COLUMN color TEXT")
         database.execute("ALTER TABLE Project ADD COLUMN color TEXT")
         database.execute("ALTER TABLE Project ADD COLUMN name TEXT")
@@ -2093,6 +2098,27 @@ def test_split_task_noop_assignee_update_reflows(client, snapshot):
     finally:
         client.update("Task", task["id"], {"splits": None})
         client.delete("Task", task["id"])
+
+
+def test_image_clear_also_clears_filmstrip(client, snapshot):
+    """Return stored image URLs and clear both thumbnail fields together."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "image clear"})
+    try:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute(
+                "UPDATE Asset SET image = ?, filmstrip_image = ? WHERE id = ?",
+                ("https://example.invalid/image", "https://example.invalid/filmstrip", asset["id"]),
+            )
+        before = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
+        assert before["image"] == "https://example.invalid/image"
+        assert before["filmstrip_image"] == "https://example.invalid/filmstrip"
+        assert client.update("Asset", asset["id"], {"image": None})["image"] is None
+        after = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
+        assert after["image"] is None
+        assert after["filmstrip_image"] is None
+    finally:
+        client.delete("Asset", asset["id"])
 
 
 def test_local_url_attachment_reference_mutations(client, snapshot):
