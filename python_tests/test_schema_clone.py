@@ -139,6 +139,11 @@ def shotgun_site():
                 self.respond({"session_id": "test-token", "user_id": 1})
             elif body["method_name"] == "preferences_read":
                 self.respond({"hours_per_day": state.get("hours_per_day", 8.0)})
+            elif body["method_name"] == "work_schedule_read":
+                date = body["params"][1]["start_date"]
+                self.respond({"results": {
+                    date: state["work_schedule"][date]
+                } if date in state["work_schedule"] else {}})
             elif body["method_name"] == "read":
                 if state["mode"] == "read-fault":
                     self.respond({"exception": True, "error_code": 103, "message": "Read denied"})
@@ -245,6 +250,77 @@ def test_clone_captures_task_workday_preference(shotgun_site, tmp_path, all_data
         {"path": "project", "relation": "is", "values": [None]},
         {"path": "user", "relation": "is", "values": [None]},
     ]
+
+
+def test_clone_excludes_single_day_rules_from_retired_owners(shotgun_site, tmp_path):
+    """Keep actual studio exceptions while excluding rules whose retired owners read as null."""
+    import fake_sg
+
+    server, requests, state = shotgun_site
+    state["official"]["Task"].update({
+        "start_date": api_field("date"), "due_date": api_field("date"),
+        "duration": api_field("duration"),
+    })
+    state["official"]["WorkDayRule"] = {
+        "day_of_week": api_field("number"), "working": api_field("checkbox"),
+        "start_date": api_field("date"), "end_date": api_field("date"),
+        "precedence": api_field("number"), "project": api_field("entity"),
+        "user": api_field("entity"),
+    }
+    state["records"][("WorkDayRule", "active")] = [
+        {"type": "WorkDayRule", "id": 1, "day_of_week": 1, "working": True,
+         "start_date": None, "end_date": None, "precedence": 0},
+        {"type": "WorkDayRule", "id": 2, "day_of_week": 4, "working": False,
+         "start_date": "2026-12-10", "end_date": "2026-12-10", "precedence": 1},
+        {"type": "WorkDayRule", "id": 3, "day_of_week": 5, "working": False,
+         "start_date": "2026-12-11", "end_date": "2026-12-11", "precedence": 1},
+        {"type": "WorkDayRule", "id": 4, "day_of_week": 5, "working": True,
+         "start_date": "2026-12-11", "end_date": "2026-12-11", "precedence": 1},
+    ]
+    state["work_schedule"] = {
+        "2026-12-10": {"reason": "STUDIO_WORK_WEEK", "working": True},
+        "2026-12-11": {"reason": "STUDIO_EXCEPTION", "working": False},
+    }
+    output = tmp_path / "calendar.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret")
+    with sqlite3.connect(output) as database:
+        assert database.execute(
+            "SELECT day_of_week, working, start_date, end_date, precedence "
+            "FROM _fake_sg_global_workday_rules ORDER BY day_of_week"
+        ).fetchall() == [
+            (1, 1, None, None, 0), (5, 0, "2026-12-11", "2026-12-11", 1),
+        ]
+    calls = [
+        body["params"][1] for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "work_schedule_read"
+    ]
+    assert {call["start_date"] for call in calls} == {"2026-12-10", "2026-12-11"}
+
+
+def test_clone_rejects_missing_effective_calendar_date(shotgun_site, tmp_path):
+    """Do not publish a clone when the source omits an exception's effective date."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["official"]["Task"].update({
+        "start_date": api_field("date"), "due_date": api_field("date"),
+        "duration": api_field("duration"),
+    })
+    state["official"]["WorkDayRule"] = {
+        "day_of_week": api_field("number"), "working": api_field("checkbox"),
+        "start_date": api_field("date"), "end_date": api_field("date"),
+        "precedence": api_field("number"), "project": api_field("entity"),
+        "user": api_field("entity"),
+    }
+    state["records"][("WorkDayRule", "active")] = [{
+        "type": "WorkDayRule", "id": 1, "day_of_week": 4, "working": False,
+        "start_date": "2026-12-10", "end_date": "2026-12-10", "precedence": 1,
+    }]
+    state["work_schedule"] = {}
+    output = tmp_path / "calendar.sqlite"
+    with pytest.raises(RuntimeError, match="missing a requested date"):
+        fake_sg.clone_schema(server, str(output), login="tester", password="secret")
+    assert not output.exists()
 
 
 def test_clone_rejects_invalid_task_workday_preference(shotgun_site, tmp_path):

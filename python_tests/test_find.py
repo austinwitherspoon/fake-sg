@@ -1617,6 +1617,21 @@ def test_task_schedule_reference_mutations(client, snapshot):
             client.delete("Task", task["id"])
 
 
+def test_task_create_schedule_reference_mutations(client, snapshot):
+    """Replay source Task creation precedence for split and unsplit schedules."""
+    project = snapshot["seed"]["entities"]["secondary_project"]
+    fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
+    for case in snapshot["task_create_mutations"]:
+        task = client.create(
+            "Task", {"project": project, "content": "create schedule replay", **case["data"]},
+            return_fields=fields,
+        )
+        try:
+            assert {field: task[field] for field in fields} == case["result"]
+        finally:
+            client.delete("Task", task["id"])
+
+
 def test_task_split_reference_mutations(client, snapshot):
     """Replay source split transitions and confirm validation faults roll back."""
     project = snapshot["seed"]["entities"]["secondary_project"]

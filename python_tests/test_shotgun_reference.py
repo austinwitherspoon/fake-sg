@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 from shotgun_api3.shotgun import AuthenticationFault, Fault, ShotgunError
@@ -62,6 +62,21 @@ def test_mutation_reference_outcomes(query_results: dict[str, Any]) -> None:
         step["kwargs"]["multi_entity_update_modes"]["shots"]
         for step in steps if "multi_entity_update_modes" in step["kwargs"]
     } == {"set", "add", "remove"}
+
+
+def test_calendar_capture_retires_rules_before_their_owner() -> None:
+    """Clean up a scoped rule even if calendar capture fails after creating it."""
+    client = MagicMock()
+    project = {"type": "Project", "id": 123}
+    client.create.return_value = project
+    client.find.return_value = [{"type": "WorkDayRule", "id": 456}]
+    client.work_schedule_update.side_effect = Fault("synthetic capture failure")
+    with pytest.raises(Fault, match="synthetic capture failure"):
+        capture_shotgun_queries.capture_project_calendar_mutations(client, [])
+    client.find.assert_called_once_with("WorkDayRule", [["project", "is", project]], ["id"])
+    assert client.delete.call_args_list == [
+        call("WorkDayRule", 456), call("Project", 123),
+    ]
 
 
 def has_project_filter(
@@ -506,6 +521,7 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
     monkeypatch.setattr(capture_shotgun_queries, "capture_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_relationship_mutations", lambda *_args: {})
     monkeypatch.setattr(capture_shotgun_queries, "capture_task_schedule_mutations", lambda *_args: [])
+    monkeypatch.setattr(capture_shotgun_queries, "capture_task_create_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_task_split_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_project_calendar_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_user_calendar_mutations", lambda *_args: [])

@@ -3,7 +3,13 @@
 //! The official API supplies field definitions; the web application's schema
 //! supplements them with hidden fields and relationship metadata.
 
-use std::{collections::BTreeSet, error::Error, fmt, io, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt, io,
+    path::Path,
+    time::Duration,
+};
 
 use reqwest::{Url, blocking::Client, header::COOKIE, redirect::Policy};
 use serde_json::{Map, Value, json};
@@ -301,6 +307,46 @@ impl Source {
             }
             page += 1;
         }
+        // A retired owner can read as null, making its scoped rule look site-wide.
+        // Check single-day exceptions against the source's effective site calendar.
+        let dates: BTreeSet<_> = rules
+            .iter()
+            .filter_map(|rule| match (&rule.2, &rule.3) {
+                (Some(start), Some(end)) if start == end => Some(start.clone()),
+                _ => None,
+            })
+            .collect();
+        let mut exceptions = BTreeMap::new();
+        for date in dates {
+            let result = self.rpc(
+                "work_schedule_read",
+                Some(&json!({"start_date": date, "end_date": date, "project": null, "user": null})),
+            )?;
+            let entry = result.get(&date).ok_or_else(|| {
+                io::Error::other("work_schedule_read is missing a requested date")
+            })?;
+            let working = entry
+                .get("working")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| io::Error::other("work_schedule_read has invalid working value"))?;
+            let effective = match entry.get("reason").and_then(Value::as_str) {
+                Some("STUDIO_WORK_WEEK") => None,
+                Some("STUDIO_EXCEPTION") => Some(working),
+                _ => {
+                    return Err(io::Error::other(
+                        "work_schedule_read has invalid site-wide reason",
+                    )
+                    .into());
+                }
+            };
+            exceptions.insert(date, effective);
+        }
+        rules.retain(|rule| match (&rule.2, &rule.3) {
+            (Some(start), Some(end)) if start == end => exceptions
+                .get(start)
+                .is_some_and(|value| *value == Some(rule.1)),
+            _ => true,
+        });
         Ok(rules)
     }
 

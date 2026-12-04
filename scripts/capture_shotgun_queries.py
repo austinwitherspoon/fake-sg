@@ -1103,6 +1103,36 @@ def capture_task_schedule_mutations(
     return cases
 
 
+def capture_task_create_mutations(
+    client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture scheduling precedence when creating disposable split and unsplit Tasks."""
+    project = seed["entities"]["secondary_project"]
+    fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
+    splits = [
+        {"start": "2026-12-07", "end": "2026-12-08"},
+        {"start": "2026-12-10", "end": "2026-12-11"},
+    ]
+    cases = []
+    for data in (
+        {"splits": splits},
+        {"splits": splits, "start_date": "2026-12-01", "duration": 1},
+        {"splits": splits, "milestone": True},
+        {"start_date": "2026-12-07", "due_date": "2026-12-11", "duration": 480},
+        {"milestone": True, "start_date": "2026-12-07", "duration": 480},
+    ):
+        task = client.create("Task", {
+            "project": project, "content": "synthetic create schedule", **data,
+        }, return_fields=fields)
+        try:
+            case = {"data": data, "result": {field: task[field] for field in fields}}
+            check_public_data(case, private_values)
+            cases.append(case)
+        finally:
+            client.delete("Task", task["id"])
+    return cases
+
+
 def capture_task_split_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -1240,6 +1270,12 @@ def capture_task_split_mutations(
     return cases
 
 
+def retire_calendar_rules(client: Shotgun, owner_field: str, owner: dict[str, Any]) -> None:
+    """Retire rules belonging to a disposable owner before retiring that owner."""
+    for rule in client.find("WorkDayRule", [[owner_field, "is", owner]], ["id"]):
+        client.delete("WorkDayRule", rule["id"])
+
+
 def capture_project_calendar_mutations(
     client: Shotgun, private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -1279,6 +1315,7 @@ def capture_project_calendar_mutations(
             finally:
                 client.delete("Task", task["id"])
     finally:
+        retire_calendar_rules(client, "project", project)
         client.delete("Project", project["id"])
     return cases
 
@@ -1345,6 +1382,9 @@ def capture_user_calendar_mutations(
             finally:
                 client.delete("Task", task["id"])
     finally:
+        retire_calendar_rules(client, "project", project)
+        for user in users:
+            retire_calendar_rules(client, "user", user)
         client.delete("Project", project["id"])
         for user in users:
             client.delete("HumanUser", user["id"])
@@ -2116,6 +2156,9 @@ def main() -> None:
             client, query_results["seed"], private_values,
         )
         query_results["task_schedule_mutations"] = capture_task_schedule_mutations(
+            client, query_results["seed"], private_values,
+        )
+        query_results["task_create_mutations"] = capture_task_create_mutations(
             client, query_results["seed"], private_values,
         )
         query_results["task_split_mutations"] = capture_task_split_mutations(
