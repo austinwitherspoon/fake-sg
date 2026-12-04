@@ -130,6 +130,11 @@ pub fn clone_schema_with_data(
                 "INSERT INTO _fake_sg_site_preferences (name, value) VALUES ('hours_per_day', ?1)",
                 [hours],
             )?;
+            let complete_rules = matches!(selection, DataSelection::All);
+            database.execute(
+                "INSERT INTO _fake_sg_site_preferences (name, value) VALUES ('workday_rules_complete', ?1)",
+                [i64::from(complete_rules)],
+            )?;
         }
         if let Some(rules) = &global_workday_rules {
             database.execute_batch(

@@ -318,6 +318,16 @@ fn create(
             defaults.push((display, value));
         }
     }
+    if name == "Task"
+        && !supplied.contains("milestone")
+        && let Some(column) = entity
+            .fields
+            .get("milestone")
+            .and_then(|field| field.storage.scalar_column())
+        && !defaults.iter().any(|(existing, _)| *existing == column)
+    {
+        defaults.push((column, SqlValue::Integer(0)));
+    }
     let timestamp: String =
         transaction.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%SZ', 'now')", [], |row| {
             row.get(0)
@@ -392,6 +402,11 @@ fn update(
         .get("fields")
         .and_then(Value::as_array)
         .ok_or_else(|| fault("Mutation fields must be a list"))?;
+    let task_schedule = if name == "Task" {
+        super::schedule::snapshot(entity, transaction, id, fields)?
+    } else {
+        None
+    };
     let mut assignments = Vec::new();
     let mut changed_columns = Vec::new();
     let mut values = Vec::new();
@@ -642,6 +657,9 @@ fn update(
     }
     if name == "Task" {
         changed |= apply_milestone_schedule(entity, transaction, id, fields)?;
+        if let Some(schedule) = task_schedule {
+            changed |= super::schedule::apply(schema, entity, transaction, id, fields, schedule)?;
+        }
     }
     if changed && !creating {
         touch_updated_at(entity, transaction, name, id)?;

@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::schema::Schema;
 
 mod read;
+mod schedule;
 mod write;
 
 /// Register the client's fixed server routes so both server entry points share them.

@@ -220,6 +220,9 @@ def test_clone_captures_task_workday_preference(shotgun_site, tmp_path, all_data
             "SELECT value FROM _fake_sg_site_preferences WHERE name = 'hours_per_day'"
         ).fetchone() == (7.5,)
         assert database.execute(
+            "SELECT value FROM _fake_sg_site_preferences WHERE name = 'workday_rules_complete'"
+        ).fetchone() == (float(all_data),)
+        assert database.execute(
             "SELECT day_of_week, working, start_date, end_date, precedence "
             "FROM _fake_sg_global_workday_rules"
         ).fetchall() == [(1, 1, None, None, 10)]

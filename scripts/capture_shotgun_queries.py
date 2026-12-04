@@ -1062,6 +1062,47 @@ def capture_queries(
     return query_results
 
 
+def capture_task_schedule_mutations(
+    client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture disposable unsplit Task scheduling transitions for replay."""
+    project = seed["entities"]["secondary_project"]
+    fields = ["start_date", "due_date", "duration", "milestone"]
+    initials = [
+        {}, {"start_date": "2026-12-07"}, {"due_date": "2026-12-10"},
+        {"duration": 960}, {"start_date": "2026-12-07", "duration": 960},
+        {"start_date": "2026-12-11", "duration": 1},
+    ]
+    updates = [
+        {"start_date": "2026-12-11"}, {"due_date": "2026-12-06"},
+        {"duration": 480}, {"duration": 0}, {"duration": -480}, {"duration": None},
+        {"start_date": None}, {"due_date": None},
+        {"start_date": "2026-12-07", "due_date": "2026-12-10", "duration": 120},
+        {"start_date": "2026-12-10", "due_date": "2026-12-07"},
+        {"duration": 960, "due_date": "2026-12-10"},
+    ]
+    cases = []
+    for initial in initials:
+        for update in updates:
+            task = client.create("Task", {
+                "project": project, "content": "synthetic schedule reference", **initial,
+            })
+            try:
+                client.update("Task", task["id"], update)
+                result = client.find_one("Task", [["id", "is", task["id"]]], fields)
+                if result is None:
+                    raise RuntimeError("Synthetic schedule Task disappeared")
+                case = {
+                    "initial": initial, "update": update,
+                    "result": {field: result[field] for field in fields},
+                }
+                check_public_data(case, private_values)
+                cases.append(case)
+            finally:
+                client.delete("Task", task["id"])
+    return cases
+
+
 def capture_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -1392,6 +1433,9 @@ def main() -> None:
         query_results = capture_queries(client, shotgun_data_snapshot, private_values)
         query_results["mutations"] = capture_mutations(client, query_results["seed"], private_values)
         query_results["relationship_mutations"] = capture_relationship_mutations(
+            client, query_results["seed"], private_values,
+        )
+        query_results["task_schedule_mutations"] = capture_task_schedule_mutations(
             client, query_results["seed"], private_values,
         )
         check_public_data(query_results, private_values)
