@@ -42,7 +42,7 @@ fn generated_identifier(entity_type: &str) -> Option<(&'static str, &str)> {
 
 /// Identify the common project-scoped entities verified against the source server.
 fn requires_project(entity_type: &str) -> bool {
-    generated_identifier(entity_type).is_some() || entity_type == "Note"
+    generated_identifier(entity_type).is_some() || matches!(entity_type, "Note" | "TimeLog")
 }
 
 /// Record the current maximum before a connection can be removed or an ID allocated.
@@ -953,6 +953,16 @@ fn create(
     {
         defaults.push((column, SqlValue::Text("pipeline_step".to_owned())));
     }
+    if name == "TimeLog"
+        && !supplied.contains("date")
+        && let Some(field) = entity.fields.get("date")
+        && matches!(field.data_type, FieldType::Date(_))
+        && let Some(column) = field.storage.scalar_column()
+        && !defaults.iter().any(|(existing, _)| *existing == column)
+    {
+        let today: String = transaction.query_row("SELECT date('now')", [], |row| row.get(0))?;
+        defaults.push((column, SqlValue::Text(today)));
+    }
     if name == "WorkDayRule" {
         for field_name in ["day_of_week", "working", "precedence"] {
             if !supplied.contains(field_name)
@@ -968,7 +978,10 @@ fn create(
     }
     if let Some((kind, actor_id)) = current_actor(transaction)? {
         for field_name in ["created_by", "updated_by", "user"] {
-            if field_name == "user" && name != "Version" {
+            if field_name == "user"
+                && name != "Version"
+                && !(name == "TimeLog" && kind == "HumanUser")
+            {
                 continue;
             }
             if supplied.contains(field_name) {

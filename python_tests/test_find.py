@@ -485,6 +485,24 @@ def client(snapshot, tmp_path_factory):
                         "(entity_type, name, data_type, value_column, official_schema) VALUES ('Booking', ?, ?, ?, '{}')",
                         (field, data_type, field),
                     )
+            if kind == "TimeLog":
+                database.execute('ALTER TABLE TimeLog ADD COLUMN date TEXT')
+                database.execute('ALTER TABLE TimeLog ADD COLUMN duration INTEGER')
+                database.execute('ALTER TABLE TimeLog ADD COLUMN user__type TEXT')
+                database.execute('ALTER TABLE TimeLog ADD COLUMN user__id INTEGER')
+                database.execute(
+                    "INSERT INTO _fake_sg_display_columns "
+                    "(entity_type, name, data_type, value_column, official_schema) VALUES "
+                    "('TimeLog', 'date', 'date', 'date', '{}'), "
+                    "('TimeLog', 'duration', 'duration', 'duration', "
+                    "'{\"editable\":{\"value\":true},\"properties\":{\"default_value\":{\"value\":0}}}')"
+                )
+                database.execute(
+                    "INSERT INTO _fake_sg_display_columns "
+                    "(entity_type, name, data_type, entity_type_column, entity_id_column, official_schema) "
+                    "VALUES ('TimeLog', 'user', 'entity', 'user__type', 'user__id', "
+                    "'{\"properties\":{\"valid_types\":{\"value\":[\"HumanUser\"]}}}')"
+                )
             if kind == "Contract":
                 database.execute('ALTER TABLE "Contract" ADD COLUMN user__type TEXT')
                 database.execute('ALTER TABLE "Contract" ADD COLUMN user__id INTEGER')
@@ -1055,6 +1073,32 @@ def test_mutation_default_reference_cases(client, snapshot):
             client.delete(case["entity_type"], entity["id"])
 
 
+def test_timelog_creation_defaults_and_project(identity_clients, snapshot):
+    """Default omitted TimeLog fields while preserving explicit nulls and project rules."""
+    human, _, actor, _, _ = identity_clients
+    project = snapshot["seed"]["project"]
+    before = datetime.now(timezone.utc).date()
+    record = human.create("TimeLog", {"project": project}, return_fields=["date", "duration", "user"])
+    after = datetime.now(timezone.utc).date()
+    explicit = human.create("TimeLog", {
+        "project": project, "date": None, "duration": None, "user": None,
+    })
+    try:
+        assert record["date"] in (before.isoformat(), after.isoformat())
+        assert record["duration"] == 0
+        assert_actor(record["user"], actor)
+        assert explicit["date"] is None and explicit["duration"] is None and explicit["user"] is None
+        with pytest.raises(Fault, match="missing 'project' attribute"):
+            human.create("TimeLog", {"duration": 3})
+        with pytest.raises(Fault, match="Project entities must belong to a project"):
+            human.update("TimeLog", record["id"], {"project": None})
+        human.update("TimeLog", record["id"], {"date": None, "user": None})
+        assert human.find_one("TimeLog", [["id", "is", record["id"]]], ["date", "user"])["date"] is None
+    finally:
+        human.delete("TimeLog", record["id"])
+        human.delete("TimeLog", explicit["id"])
+
+
 def test_claimed_user_and_script_attribution(identity_clients, snapshot):
     """Attribute creates and sessions to matching users without authenticating credentials."""
     from fake_sg import start_server
@@ -1278,7 +1322,11 @@ def test_multi_entity_update_modes(client, snapshot):
         with pytest.raises(Fault):
             client.update("Note", note_id, {"note_links": [{"type": "Shot", "id": -1}]})
     finally:
-        client.update("Note", note_id, {"note_links": [asset]})
+        try:
+            client.update("Note", note_id, {"note_links": [asset]})
+        finally:
+            with sqlite3.connect(client._fake_sg_test_database) as database:
+                database.execute("ALTER TABLE NoteLink DROP COLUMN test_metadata")
 
 
 def test_relink_allocates_a_new_connection_id(client, snapshot):

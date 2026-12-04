@@ -111,6 +111,8 @@ Created and updated timestamps are maintained for supported mutations when
 present in the schema. For author fields, the server matches the claimed user
 login or script name to a unique active cloned HumanUser or ApiUser; session
 tokens preserve that claim, and Version `user` defaults to the matched caller.
+TimeLog creation requires a project and defaults its date to the current UTC
+date and its user to a matched human caller when those fields are omitted.
 Login matching is ASCII case-insensitive; script-name matching is case-sensitive.
 Passwords, API keys, and tokens are **not authenticated**, so these fields are
 only test attribution, not proof of identity. An unknown caller leaves author
