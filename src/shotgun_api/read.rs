@@ -1,9 +1,11 @@
 //! Read supported Shotgun fields from a cloned SQLite database.
 
-use std::{collections::BTreeSet, fmt, path::Path};
+use std::{collections::BTreeSet, fmt, path::Path, str::FromStr};
 
+use bigdecimal::BigDecimal;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, params_from_iter, types::Value as SqlValue,
+    Connection, OpenFlags, OptionalExtension, functions::FunctionFlags, params_from_iter,
+    types::Value as SqlValue,
 };
 use serde_json::{Map, Value, json};
 
@@ -658,9 +660,21 @@ struct PagingSpec {
     offset: i64,
 }
 
+/// Supported variants of the server's `LATEST` additional filter preset.
+#[derive(Clone, Copy)]
+enum LatestPreset {
+    VersionCreated,
+    VersionPipeline,
+    PublishedCreated,
+    PublishedVersion,
+    CutRevision,
+}
+
 /// Validated parameters for a Shotgun `read` JSON-RPC request.
 struct ReadRequest<'a> {
     entity_type: &'a str,
+    latest: Option<LatestPreset>,
+    cut_shot_versions: Option<Option<i64>>,
     return_fields: Vec<&'a str>,
     filters: FilterNode<'a>,
     return_only: ReturnOnly,
@@ -677,8 +691,52 @@ impl<'a> ReadRequest<'a> {
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| fault("Missing entity type"))?;
-        if params.get("additional_filter_presets").is_some() {
-            return Err(fault("Requested read options are not implemented"));
+        let mut latest = None;
+        let mut cut_shot_versions = None;
+        if let Some(raw) = params
+            .get("additional_filter_presets")
+            .filter(|v| !v.is_null())
+        {
+            let presets = raw
+                .as_array()
+                .ok_or_else(|| fault("Invalid additional filter presets"))?;
+            for preset in presets {
+                match (
+                    entity_type,
+                    preset.get("preset_name").and_then(Value::as_str),
+                ) {
+                    ("Version", Some("CUT_SHOT_VERSIONS")) if cut_shot_versions.is_none() => {
+                        let cut_id = preset.get("cut_id").and_then(|value| {
+                            value
+                                .as_i64()
+                                .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+                        });
+                        cut_shot_versions = Some(cut_id);
+                    }
+                    (kind, Some("LATEST")) => {
+                        latest = Some(
+                            match (kind, preset.get("latest_by").and_then(Value::as_str)) {
+                                ("Version", Some("ENTITIES_CREATED_AT")) => {
+                                    LatestPreset::VersionCreated
+                                }
+                                (
+                                    "Version",
+                                    Some("BY_PIPELINE_STEP_NUMBER_AND_ENTITIES_CREATED_AT"),
+                                ) => LatestPreset::VersionPipeline,
+                                ("PublishedFile", Some("ENTITIES_CREATED_AT")) => {
+                                    LatestPreset::PublishedCreated
+                                }
+                                ("PublishedFile", Some("VERSION_NUMBER")) => {
+                                    LatestPreset::PublishedVersion
+                                }
+                                ("Cut", Some("REVISION_NUMBER")) => LatestPreset::CutRevision,
+                                _ => return Err(fault("Invalid additional filter preset")),
+                            },
+                        );
+                    }
+                    _ => return Err(fault("Invalid additional filter preset")),
+                }
+            }
         }
         let return_fields = params
             .get("return_fields")
@@ -731,6 +789,8 @@ impl<'a> ReadRequest<'a> {
             .ok_or_else(|| fault("Page offset is too large"))?;
         Ok(Self {
             entity_type,
+            latest,
+            cut_shot_versions,
             return_fields,
             filters,
             return_only,
@@ -785,6 +845,7 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a str> {
         | FieldType::DateTime(_)
         | FieldType::Color(_)
         | FieldType::EntityType(_)
+        | FieldType::Jsonb(_)
         | FieldType::Url(_)
         | FieldType::Image(_) => field
             .storage
@@ -793,7 +854,6 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a str> {
         FieldType::Serializable(_)
         | FieldType::Uuid(_)
         | FieldType::Password(_)
-        | FieldType::Jsonb(_)
         | FieldType::Entity(_)
         | FieldType::MultiEntity(_)
         | FieldType::Addressing(_)
@@ -945,17 +1005,25 @@ fn filter(
                     values,
                     None,
                 ),
-                FieldType::Image(_) => {
+                FieldType::EntityType(_) => {
+                    entity_type_filter(entity, name, relation, values, None)
+                }
+                FieldType::Jsonb(_) => jsonb_filter(entity, name, relation, values, None),
+                FieldType::Image(_) | FieldType::Color(_) => {
                     let Some(eq) = EqualityRelation::from_parsed(relation) else {
-                        return Err(fault("Only image presence filters are implemented"));
+                        return Err(fault(
+                            "Only presence filters are implemented for this field",
+                        ));
                     };
                     if values != [Value::Null] {
-                        return Err(fault("Only image presence filters are implemented"));
+                        return Err(fault(
+                            "Only presence filters are implemented for this field",
+                        ));
                     }
                     let column = target_field
                         .storage
                         .scalar_column()
-                        .ok_or_else(|| fault("Image field has no stored value"))?;
+                        .ok_or_else(|| fault("Presence-filtered field has no stored value"))?;
                     Ok(SqlExpr::raw(format!(
                         "{} IS {}NULL",
                         schema::quote(column),
@@ -987,11 +1055,8 @@ fn filter(
                 FieldType::Checkbox(_) => checkbox_filter(entity, name, relation, values, None),
                 FieldType::Url(_)
                 | FieldType::Serializable(_)
-                | FieldType::EntityType(_)
-                | FieldType::Color(_)
                 | FieldType::Uuid(_)
                 | FieldType::Password(_)
-                | FieldType::Jsonb(_)
                 | FieldType::Addressing(_)
                 | FieldType::TagList(_)
                 | FieldType::Footage(_)
@@ -1166,7 +1231,29 @@ fn multi_dotted_filter(
     let rest = parts[2..].join(".");
     let (leaf_entity, leaf_name, column) =
         dotted_scalar(schema, target, &rest, "m", has_retired_table)?;
+    let leaf_type = leaf_entity
+        .fields
+        .get(leaf_name)
+        .map(|field| &field.data_type);
+    let empty_value = values == [Value::String(String::new())];
     let route = multi_route(schema, owner, field_name, link)?;
+    // Shotgun treats empty containment operands as constants on dotted JSONB paths.
+    if matches!(leaf_type, Some(FieldType::Jsonb(_))) && empty_value {
+        match relation {
+            ParsedRelation::Known(Relation::Contains) => return Ok(SqlExpr::raw("1")),
+            ParsedRelation::Known(Relation::NotContains) => return Ok(SqlExpr::raw("0")),
+            _ => {}
+        }
+    }
+    let null_value = [Value::Null];
+    let (relation, values) = match (leaf_type, relation, empty_value) {
+        (
+            Some(FieldType::Jsonb(_) | FieldType::EntityType(_)),
+            ParsedRelation::Known(Relation::Is | Relation::IsNot),
+            true,
+        ) => (relation, null_value.as_slice()),
+        _ => (relation, values),
+    };
     let (positive, negate) = match relation {
         ParsedRelation::Known(Relation::IsNot) if values == [Value::Null] => {
             (ParsedRelation::Known(Relation::IsNot), false)
@@ -1327,6 +1414,8 @@ fn scalar_filter(
             values,
             column,
         ),
+        FieldType::EntityType(_) => entity_type_filter(entity, name, relation, values, column),
+        FieldType::Jsonb(_) => jsonb_filter(entity, name, relation, values, column),
         FieldType::Date(_) => date_filter(entity, name, false, relation, values, clock, column),
         FieldType::DateTime(_) => date_filter(entity, name, true, relation, values, clock, column),
         FieldType::Checkbox(_) => {
@@ -1336,11 +1425,9 @@ fn scalar_filter(
         FieldType::Image(_)
         | FieldType::Url(_)
         | FieldType::Serializable(_)
-        | FieldType::EntityType(_)
         | FieldType::Color(_)
         | FieldType::Uuid(_)
         | FieldType::Password(_)
-        | FieldType::Jsonb(_)
         | FieldType::Entity(_)
         | FieldType::MultiEntity(_)
         | FieldType::Addressing(_)
@@ -1559,11 +1646,15 @@ fn multi_filter(
                     schema::quote(target)
                 ));
                 if entity_relation == EntityRelation::NameIs {
-                    choice.push_sql(&format!("COALESCE(j.{display}, '') = "));
+                    choice.push_sql(&format!(
+                        "fake_sg_lower(COALESCE(j.{display}, '')) = fake_sg_lower("
+                    ));
                     choice.push_param(SqlValue::Text(value.clone()));
-                    choice.push_sql(" COLLATE NOCASE))");
+                    choice.push_sql(")))");
                 } else {
-                    choice.push_sql(&format!("instr(lower(COALESCE(j.{display}, '')), lower("));
+                    choice.push_sql(&format!(
+                        "instr(fake_sg_lower(COALESCE(j.{display}, '')), fake_sg_lower("
+                    ));
                     choice.push_param(SqlValue::Text(value.clone()));
                     choice.push_sql(")) > 0))");
                 }
@@ -1817,11 +1908,15 @@ fn entity_filter(
                     schema::quote(target)
                 ));
                 if entity_relation == EntityRelation::NameIs {
-                    choice.push_sql(&format!("COALESCE(j.{display}, '') = "));
+                    choice.push_sql(&format!(
+                        "fake_sg_lower(COALESCE(j.{display}, '')) = fake_sg_lower("
+                    ));
                     choice.push_param(SqlValue::Text(value.clone()));
-                    choice.push_sql(" COLLATE NOCASE))");
+                    choice.push_sql(")))");
                 } else {
-                    choice.push_sql(&format!("instr(lower(COALESCE(j.{display}, '')), lower("));
+                    choice.push_sql(&format!(
+                        "instr(fake_sg_lower(COALESCE(j.{display}, '')), fake_sg_lower("
+                    ));
                     choice.push_param(SqlValue::Text(value.clone()));
                     choice.push_sql(")) > 0))");
                 }
@@ -2218,6 +2313,205 @@ fn relative_date_filter(
     }
 }
 
+/// Match entity-type names case-sensitively, including null-aware negative filters.
+fn entity_type_filter(
+    entity: &Entity,
+    name: &str,
+    relation: ParsedRelation<'_>,
+    values: &[Value],
+    column: Option<SqlExpr>,
+) -> ReadResult<SqlExpr> {
+    let (membership, negative) = match relation {
+        ParsedRelation::Known(Relation::Is) => (false, false),
+        ParsedRelation::Known(Relation::IsNot) => (false, true),
+        ParsedRelation::Known(Relation::In) => (true, false),
+        ParsedRelation::Known(Relation::NotIn) => (true, true),
+        _ => return Err(fault("Unsupported entity-type filter relation")),
+    };
+    if values.is_empty() || (!membership && values.len() != 1) {
+        return Err(fault("Invalid entity-type filter values"));
+    }
+    let column = match column {
+        Some(column) => column,
+        None => SqlExpr::raw(schema::quote(scalar_column(entity, name)?)),
+    };
+    let mut comparisons = Vec::new();
+    for value in values {
+        let operand = match value {
+            Value::Null if !membership => SqlValue::Null,
+            Value::String(value) if !membership && value.is_empty() => SqlValue::Null,
+            Value::String(value) => SqlValue::Text(value.clone()),
+            _ => return Err(fault("Invalid entity-type filter value")),
+        };
+        let mut comparison = column.clone();
+        comparison.push_sql(" IS ");
+        comparison.push_param(operand);
+        comparisons.push(comparison);
+    }
+    Ok(SqlExpr::wrap(
+        if negative { "NOT (" } else { "(" },
+        SqlExpr::join(comparisons, " OR "),
+        ")",
+    ))
+}
+
+/// Build JSONB equality or containment filters using PostgreSQL-style structural comparison.
+fn jsonb_filter(
+    entity: &Entity,
+    name: &str,
+    relation: ParsedRelation<'_>,
+    values: &[Value],
+    column: Option<SqlExpr>,
+) -> ReadResult<SqlExpr> {
+    let (contains, negative) = match relation {
+        ParsedRelation::Known(Relation::Is) => (false, false),
+        ParsedRelation::Known(Relation::IsNot) => (false, true),
+        ParsedRelation::Known(Relation::Contains) => (true, false),
+        ParsedRelation::Known(Relation::NotContains) => (true, true),
+        _ => return Err(fault("Unsupported JSONB filter relation")),
+    };
+    let [value] = values else {
+        return Err(fault("JSONB filter requires one value"));
+    };
+    let operand = match value {
+        Value::Null if !contains => None,
+        Value::String(value) if value.is_empty() && contains => {
+            return Ok(SqlExpr::raw(if column.is_some() && !negative {
+                "1"
+            } else {
+                "0"
+            }));
+        }
+        Value::String(value) if value.is_empty() => None,
+        Value::String(value) => Some(
+            serde_json::from_str::<Value>(value)
+                .map_err(|_| fault("Invalid JSONB filter value"))?,
+        ),
+        Value::Object(_) => Some(value.clone()),
+        _ => return Err(fault("Invalid JSONB filter value")),
+    };
+    let column = match column {
+        Some(column) => column,
+        None => SqlExpr::raw(schema::quote(scalar_column(entity, name)?)),
+    };
+    let Some(operand) = operand else {
+        let mut expression = column;
+        expression.push_sql(if negative { " IS NOT NULL" } else { " IS NULL" });
+        return Ok(expression);
+    };
+    let mut expression = SqlExpr::raw(if negative { "NOT (" } else { "(" });
+    expression.push_expr(column.clone());
+    expression.push_sql(" IS NOT NULL AND ");
+    expression.push_sql(if contains {
+        "fake_sg_jsonb_contains("
+    } else {
+        "fake_sg_jsonb_equal("
+    });
+    expression.push_expr(column);
+    expression.push_sql(", ");
+    expression.push_param(SqlValue::Text(operand.to_string()));
+    expression.push_sql("))");
+    Ok(expression)
+}
+
+/// Compare JSON values structurally, with decimal numbers compared by numeric value.
+fn jsonb_equal(
+    left: &Value,
+    right: &Value,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(match (left, right) {
+        (Value::Number(a), Value::Number(b)) => {
+            BigDecimal::from_str(&a.to_string())? == BigDecimal::from_str(&b.to_string())?
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            if a.len() != b.len() {
+                false
+            } else {
+                let mut equal = true;
+                for (left, right) in a.iter().zip(b) {
+                    if !jsonb_equal(left, right)? {
+                        equal = false;
+                        break;
+                    }
+                }
+                equal
+            }
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            if a.len() != b.len() {
+                false
+            } else {
+                let mut equal = true;
+                for (key, left) in a {
+                    match b.get(key) {
+                        Some(right) if jsonb_equal(left, right)? => {}
+                        _ => {
+                            equal = false;
+                            break;
+                        }
+                    }
+                }
+                equal
+            }
+        }
+        _ => left == right,
+    })
+}
+
+/// Match JSONB containment recursively, ignoring array order and duplicate elements.
+fn jsonb_contains(
+    left: &Value,
+    right: &Value,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    match (left, right) {
+        (Value::Object(a), Value::Object(b)) => {
+            for (key, value) in b {
+                match a.get(key) {
+                    Some(candidate)
+                        if match (candidate, value) {
+                            (Value::Array(_), Value::Array(_))
+                            | (Value::Object(_), Value::Object(_)) => {
+                                jsonb_contains(candidate, value)?
+                            }
+                            _ => jsonb_equal(candidate, value)?,
+                        } => {}
+                    _ => return Ok(false),
+                }
+            }
+            Ok(true)
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            for value in b {
+                let mut found = false;
+                for candidate in a {
+                    let matches = match (candidate, value) {
+                        (Value::Array(_), Value::Array(_))
+                        | (Value::Object(_), Value::Object(_)) => jsonb_contains(candidate, value)?,
+                        _ => jsonb_equal(candidate, value)?,
+                    };
+                    if matches {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Value::Array(a), value) if !value.is_array() && !value.is_object() => {
+            for candidate in a {
+                if jsonb_equal(candidate, value)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => jsonb_equal(left, right),
+    }
+}
+
 /// Match text case-insensitively while treating null and empty text alike.
 #[allow(
     clippy::too_many_arguments,
@@ -2274,10 +2568,11 @@ fn text_filter(
             } else {
                 "("
             });
+            expr.push_sql("fake_sg_lower(");
             expr.push_expr(column);
-            expr.push_sql(" = ");
+            expr.push_sql(") = fake_sg_lower(");
             expr.push_param(SqlValue::Text(operand.clone()));
-            expr.push_sql(" COLLATE NOCASE)");
+            expr.push_sql("))");
             Ok(expr)
         }
         TextRelation::In | TextRelation::NotIn => {
@@ -2291,10 +2586,10 @@ fn text_filter(
             let parts = operands
                 .into_iter()
                 .map(|operand| {
-                    let mut part = column.clone();
-                    part.push_sql(" = ");
+                    let mut part =
+                        SqlExpr::wrap("fake_sg_lower(", column.clone(), ") = fake_sg_lower(");
                     part.push_param(SqlValue::Text(operand));
-                    part.push_sql(" COLLATE NOCASE");
+                    part.push_sql(")");
                     part
                 })
                 .collect();
@@ -2321,12 +2616,12 @@ fn text_filter(
                 "> 0"
             };
             let mut expr = SqlExpr::raw(if text_relation == TextRelation::NotContains {
-                "NOT (instr(lower("
+                "NOT (instr(fake_sg_lower("
             } else {
-                "(instr(lower("
+                "(instr(fake_sg_lower("
             });
             expr.push_expr(column);
-            expr.push_sql("), lower(");
+            expr.push_sql("), fake_sg_lower(");
             expr.push_param(SqlValue::Text(operand.clone()));
             expr.push_sql(&format!(")) {comparison})"));
             Ok(expr)
@@ -2341,11 +2636,11 @@ fn text_filter(
             if operand.is_empty() {
                 return Ok(SqlExpr::raw("1"));
             }
-            let mut expr = SqlExpr::raw("substr(lower(");
+            let mut expr = SqlExpr::raw("substr(fake_sg_lower(");
             expr.push_expr(column);
             expr.push_sql("), -length(");
             expr.push_param(SqlValue::Text(operand.clone()));
-            expr.push_sql(")) = lower(");
+            expr.push_sql(")) = fake_sg_lower(");
             expr.push_param(SqlValue::Text(operand.clone()));
             expr.push_sql(")");
             Ok(expr)
@@ -2638,6 +2933,8 @@ fn decode_scalar_value(
             }
             super::url::materialize(schema, database, parsed)
         }
+        (Some(FieldType::Jsonb(_)), SqlValue::Text(value)) => serde_json::from_str(&value)
+            .map_err(|_| fault(format!("Invalid stored JSONB for {field_name:?}"))),
         (Some(FieldType::Serializable(_)), SqlValue::Text(value))
             if matches!(
                 field_name,
@@ -2679,6 +2976,143 @@ fn decode_scalar_value(
     }
 }
 
+/// Match Versions linked to active CutItems belonging to the requested Cut.
+fn cut_shot_versions_filter(
+    schema: &Schema,
+    entity: &Entity,
+    cut_id: Option<i64>,
+    has_retired_table: bool,
+) -> ReadResult<SqlExpr> {
+    let Some(cut_id) = cut_id else {
+        return Ok(SqlExpr::raw("0"));
+    };
+    let (version_kind, version_id) = entity_columns(field(entity, "entity")?)?;
+    let cut_item = schema
+        .entities
+        .get("CutItem")
+        .ok_or_else(|| fault("CutItem schema is missing"))?;
+    let (cut_kind, cut_column) = entity_columns(field(cut_item, "cut")?)?;
+    let (shot_kind, shot_column) = entity_columns(field(cut_item, "shot")?)?;
+    let mut expr = SqlExpr::raw(format!(
+        "(t.{} = 'Shot' AND EXISTS (SELECT 1 FROM {} ci WHERE ci.{} = 'Cut' AND ci.{} = ",
+        schema::quote(version_kind),
+        schema::quote("CutItem"),
+        schema::quote(cut_kind),
+        schema::quote(cut_column),
+    ));
+    expr.push_param(SqlValue::Integer(cut_id));
+    expr.push_sql(&format!(
+        " AND ci.{} = 'Shot' AND ci.{} = t.{}",
+        schema::quote(shot_kind),
+        schema::quote(shot_column),
+        schema::quote(version_id),
+    ));
+    if has_retired_table {
+        expr.push_sql(&format!(
+            " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE \
+             (r.entity_type = 'CutItem' AND r.entity_id = ci.id) OR \
+             (r.entity_type = 'Shot' AND r.entity_id = t.{}))",
+            schema::quote(version_id)
+        ));
+    }
+    expr.push_sql("))");
+    Ok(expr)
+}
+
+/// Rank the already-filtered candidates using the selected server preset.
+fn latest_preset_filter(
+    schema: &Schema,
+    entity: &Entity,
+    table: &str,
+    preset: LatestPreset,
+    predicate: &SqlExpr,
+    has_retired_table: bool,
+) -> ReadResult<SqlExpr> {
+    let (entity_kind, entity_id) = entity_columns(field(entity, "entity")?)?;
+    let entity_kind = schema::quote(entity_kind);
+    let entity_id = schema::quote(entity_id);
+    let mut partition = vec![format!("t.{entity_kind}"), format!("t.{entity_id}")];
+    let mut required = String::new();
+    let order = match preset {
+        LatestPreset::VersionCreated | LatestPreset::VersionPipeline => {
+            required.push_str(&format!(
+                "t.{entity_kind} IS NOT NULL AND t.{entity_id} IS NOT NULL AND "
+            ));
+            if has_retired_table {
+                required.push_str(&format!(
+                    "NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = t.{entity_kind} AND r.entity_id = t.{entity_id}) AND "
+                ));
+            }
+            let created = schema::quote(scalar_column(entity, "created_at")?);
+            let step_order = if matches!(preset, LatestPreset::VersionPipeline) {
+                let (task_kind, task_id) = entity_columns(field(entity, "sg_task")?)?;
+                let task = schema
+                    .entities
+                    .get("Task")
+                    .ok_or_else(|| fault("Task schema is missing"))?;
+                let (step_kind, step_id) = entity_columns(field(task, "step")?)?;
+                let step = schema
+                    .entities
+                    .get("Step")
+                    .ok_or_else(|| fault("Step schema is missing"))?;
+                let list_order = schema::quote(scalar_column(step, "list_order")?);
+                format!(
+                    "(SELECT s.{list_order} FROM {} q JOIN {} s ON q.{} = 'Step' AND s.id = q.{} WHERE t.{} = 'Task' AND q.id = t.{}) DESC, ",
+                    schema::quote("Task"),
+                    schema::quote("Step"),
+                    schema::quote(step_kind),
+                    schema::quote(step_id),
+                    schema::quote(task_kind),
+                    schema::quote(task_id)
+                )
+            } else {
+                String::new()
+            };
+            format!("{step_order}t.{created} DESC, t.id DESC")
+        }
+        LatestPreset::CutRevision => {
+            partition.push(format!(
+                "t.{}",
+                schema::quote(scalar_column(entity, "code")?)
+            ));
+            let revision = schema::quote(scalar_column(entity, "revision_number")?);
+            format!("t.{revision} DESC, t.id DESC")
+        }
+        LatestPreset::PublishedCreated | LatestPreset::PublishedVersion => {
+            let name = schema::quote(scalar_column(entity, "name")?);
+            partition.push(format!("t.{name}"));
+            required.push_str(&format!("t.{entity_kind} IS NOT NULL AND t.{entity_id} IS NOT NULL AND t.{name} IS NOT NULL AND "));
+            for link_name in ["task", "published_file_type"] {
+                let (kind, id) = entity_columns(field(entity, link_name)?)?;
+                let kind = schema::quote(kind);
+                let id = schema::quote(id);
+                partition.extend([format!("t.{kind}"), format!("t.{id}")]);
+                required.push_str(&format!("t.{kind} IS NOT NULL AND t.{id} IS NOT NULL AND "));
+            }
+            let field_name = if matches!(preset, LatestPreset::PublishedVersion) {
+                "version_number"
+            } else {
+                "created_at"
+            };
+            let column = schema::quote(scalar_column(entity, field_name)?);
+            let id_order = if matches!(preset, LatestPreset::PublishedCreated) {
+                "DESC"
+            } else {
+                "ASC"
+            };
+            format!("t.{column} DESC, t.id {id_order}")
+        }
+    };
+    let mut latest = SqlExpr::raw(format!(
+        "t.id IN (SELECT id FROM (SELECT t.id, ROW_NUMBER() OVER \
+         (PARTITION BY {} ORDER BY {order}) AS position FROM {table} t WHERE {required}(",
+        partition.join(", ")
+    ));
+    latest.push_expr(predicate.clone());
+    latest.push_sql(")) ranked WHERE position = 1)");
+    Ok(latest)
+}
+
 /// Read a page of records, returning paging information expected by shotgun_api3.
 pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> ReadResult<Value> {
     let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -2694,6 +3128,48 @@ pub(super) fn read_in_transaction(
     transaction: &Connection,
     params: Option<&Value>,
 ) -> ReadResult<Value> {
+    transaction.create_scalar_function(
+        "fake_sg_lower",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let value: String = context.get(0)?;
+            Ok(value
+                .chars()
+                .flat_map(|character| {
+                    if character == '\u{130}' {
+                        'i'.to_lowercase()
+                    } else {
+                        character.to_lowercase()
+                    }
+                })
+                .collect::<String>())
+        },
+    )?;
+    for (name, contains) in [
+        ("fake_sg_jsonb_equal", false),
+        ("fake_sg_jsonb_contains", true),
+    ] {
+        transaction.create_scalar_function(
+            name,
+            2,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            move |context| {
+                let left: String = context.get(0)?;
+                let right: String = context.get(1)?;
+                let left: Value = serde_json::from_str(&left)
+                    .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+                let right: Value = serde_json::from_str(&right)
+                    .map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+                let result = if contains {
+                    jsonb_contains(&left, &right)
+                } else {
+                    jsonb_equal(&left, &right)
+                };
+                result.map_err(rusqlite::Error::UserFunctionError)
+            },
+        )?;
+    }
     let request = ReadRequest::parse(params)?;
     let name = request.entity_type;
     let entity = schema
@@ -2825,6 +3301,29 @@ pub(super) fn read_in_transaction(
     predicate.push_sql(") AND (");
     predicate.push_expr(archived);
     predicate.push_sql(")");
+    if let Some(cut_id) = request.cut_shot_versions {
+        predicate.push_sql(" AND (");
+        predicate.push_expr(cut_shot_versions_filter(
+            schema,
+            entity,
+            cut_id,
+            has_retired_table,
+        )?);
+        predicate.push_sql(")");
+    }
+    if let Some(preset) = request.latest {
+        let latest = latest_preset_filter(
+            schema,
+            entity,
+            &table,
+            preset,
+            &predicate,
+            has_retired_table,
+        )?;
+        predicate.push_sql(" AND (");
+        predicate.push_expr(latest);
+        predicate.push_sql(")");
+    }
 
     let mut count_query = SqlExpr::raw(format!("SELECT count(*) FROM {table} t WHERE "));
     count_query.push_expr(predicate.clone());

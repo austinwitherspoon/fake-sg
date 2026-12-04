@@ -14,8 +14,8 @@ Currently, the Axum server, Python startup API, and site cloning are implemented
 The JSON-RPC info and read methods provide an initial subset of find/find_one:
 checkbox, number, float, currency, duration, percent, integer timecode, list,
 status-list, text, single-entity, and routed multi-entity filters and values,
-ID values, ordering, pagination, retired records, and archived-project exclusion. Text case-insensitivity is
-currently ASCII-only. Image presence filters are supported, but returning image
+ID values, ordering, pagination, retired records, and archived-project exclusion. Text filters use
+Unicode lowercase comparisons. Image presence filters are supported, but returning image
 values is not. Date and UTC datetime fields also support relative and calendar
 day, week, month, and year filters in UTC. Calendar weeks start Sunday, and
 nonzero offsets include that many consecutive previous or next weeks. Relative

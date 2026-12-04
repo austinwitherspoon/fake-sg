@@ -65,21 +65,19 @@ worked.
 ### What works
 
 - **Query options:** `fields`, `order`, `limit`, `page`, `retired_only`, and `include_archived_projects`.
-- **Supported field types (reading and filtering):** `id`, `text`, `list`, `status_list`, `checkbox`, `number`, `float`, `currency`, `duration`, `percent`, integer `timecode`, `date`, `date_time`, `image` (presence filters like `is` / `is_not` `None`), single-entity links, and multi-entity links (including tags and addressing fields like `addressings_to`).
-- **Additional readable-only fields:** `color`, `entity_type`, `url`, and specific serialized fields (`Project.tracking_settings`, `SavedFilter.filters`, `Task.splits`, `Task.split_durations`).
+- **Supported field types (reading and filtering):** `id`, `text`, `list`, `status_list`, `checkbox`, `number`, `float`, `currency`, `duration`, `percent`, integer `timecode`, `date`, `date_time`, `entity_type`, `jsonb`, `image` and `color` (presence filters like `is` / `is_not` `None`), single-entity links, and multi-entity links (including tags and addressing fields like `addressings_to`).
+- **Additional readable-only fields:** `url` and specific serialized fields (`Project.tracking_settings`, `SavedFilter.filters`, `Task.splits`, `Task.split_durations`).
 - **Following linked fields (dotted paths):**
   - Returning dotted fields works across single-entity links (for example, `entity.Shot.project.Project.code`).
   - Filtering on dotted fields works across single-entity links and one multi-entity hop.
 - **Reverse and two-way links:** Unambiguous reverse lookups of single-entity links work, as do two-way (symmetric) multi-entity links. *(Symmetric links have not yet been verified against a real site that has one.)*
 - **Date and datetime filters:** Relative and calendar day, week, month, and year filters run in UTC. Calendar weeks run Sunday through Saturday, and nonzero offsets include that many consecutive previous or next weeks.
+- **Additional filter presets:** `Cut` supports `LATEST` by `REVISION_NUMBER`; `Version` supports `CUT_SHOT_VERSIONS` and `LATEST` by `ENTITIES_CREATED_AT` or `BY_PIPELINE_STEP_NUMBER_AND_ENTITIES_CREATED_AT`; `PublishedFile` supports `LATEST` by `ENTITIES_CREATED_AT` or `VERSION_NUMBER`.
 
 ### Limitations
 
-- `additional_filter_presets` is not supported and returns an error.
-- Case-insensitive text filtering only handles ASCII letters (`A–Z` / `a–z`).
-- Filtering is not supported on `url`, `color`, `entity_type`, `serializable`, `uuid`, `password`, `jsonb`, `footage`, `calculated`, `summary`, or `pivot_column` fields.
-- Reading is not supported on `uuid`, `password`, `jsonb`, `footage`, `calculated`, `summary`, `pivot_column`, or `serializable` fields other than the four listed above.
-- Relative date ranges over 1,000 years (or the equivalent in smaller units) and week offsets over 52,000 return an error. Month and year arithmetic uses SQLite's floor behavior at month ends, which has not been verified against a real server yet.
+- Reading is not supported on fields such as `EventLogEntry.session_uuid`, `HumanUser.password_proxy`, `Task.workload`, `Asset.open_notes_count`, `Asset.step_0`, and `EventLogEntry.meta`, although the real server can read them.
+- Relative date ranges over 1,000 years (or the equivalent in smaller units) and week offsets over 52,000 return an error.
 
 ---
 

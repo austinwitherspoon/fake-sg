@@ -948,7 +948,12 @@ fn insert_record(
         match &field.storage {
             FieldStorage::None => {}
             FieldStorage::Scalar(column) => {
-                columns.insert(column.clone(), scalar(value)?);
+                let stored = if matches!(field.data_type, FieldType::Jsonb(_)) && !value.is_null() {
+                    SqlValue::Text(serde_json::to_string(value)?)
+                } else {
+                    scalar(value)?
+                };
+                columns.insert(column.clone(), stored);
             }
             FieldStorage::EntityRef {
                 type_column,
@@ -984,10 +989,11 @@ fn insert_record(
 
 #[cfg(test)]
 mod tests {
-    //! Verify record cloning invariants for symmetric relationships and numeric bounds.
+    //! Verify record cloning invariants for relationships, scalar values, and numeric bounds.
 
     use super::*;
     use crate::schema::{Field, Metadata};
+    use rusqlite::Connection;
 
     /// Detect symmetric multi-entity relationships even when `inverse_association` is an array.
     #[test]
@@ -1131,5 +1137,42 @@ mod tests {
     fn scalar_rejects_non_finite_float() {
         let huge: Value = serde_json::from_str("1e500").unwrap();
         assert!(scalar(&huge).is_err());
+    }
+
+    /// Keep JSONB strings and other scalar values encoded as JSON when cloning records.
+    #[test]
+    fn clone_jsonb_values_preserves_json_types() {
+        let entity = Entity {
+            fields: BTreeMap::from([(
+                "meta".into(),
+                Field {
+                    display_column_id: None,
+                    data_type: FieldType::new("jsonb", Metadata::new(Some(json!({})), None, None))
+                        .unwrap(),
+                    display_name: None,
+                    description: None,
+                    storage: FieldStorage::Scalar("meta".into()),
+                },
+            )]),
+            ..Entity::default()
+        };
+        let mut database = Connection::open_in_memory().unwrap();
+        database
+            .execute("CREATE TABLE Note (id INTEGER PRIMARY KEY, meta TEXT)", [])
+            .unwrap();
+        let transaction = database.transaction().unwrap();
+        for (index, value) in [json!("string"), json!(true), json!(42), json!({"a": 1})]
+            .into_iter()
+            .enumerate()
+        {
+            let id = (index + 1) as i64;
+            let row = json!({"id": id, "type": "Note", "meta": value});
+            let record = validate_record("Note", &row, &["meta"]).unwrap();
+            insert_record(&transaction, "Note", &entity, &record, false, &["meta"]).unwrap();
+            let stored: String = transaction
+                .query_row("SELECT meta FROM Note WHERE id = ?", [id], |row| row.get(0))
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), value);
+        }
     }
 }

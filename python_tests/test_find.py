@@ -278,6 +278,12 @@ def client(snapshot, tmp_path_factory):
                     inferred_schema = '{"through_join_entity_type":"NoteLink",
                         "fake_sg_source_field":"source","fake_sg_target_field":"target"}'
                 WHERE entity_type = 'Note' AND name = 'note_links';
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, official_schema, inferred_schema)
+                VALUES ('Asset', 'notes', 'multi_entity',
+                    '{"properties":{"valid_types":{"value":["Note"]}}}',
+                    '{"through_join_entity_type":"NoteLink",
+                        "fake_sg_source_field":"target","fake_sg_target_field":"source"}');
             UPDATE _fake_sg_display_columns
                 SET official_schema = '{"properties":{"valid_types":{"value":["Group","HumanUser"]}}}',
                     inferred_schema = '{"through_join_entity_type":"NoteAddressing",
@@ -330,6 +336,15 @@ def client(snapshot, tmp_path_factory):
             "(entity_type, name, data_type, value_column) VALUES ('Asset', 'filmstrip_image', 'image', 'filmstrip_image')"
         )
         database.execute("ALTER TABLE Task ADD COLUMN color TEXT")
+        database.execute("ALTER TABLE Task ADD COLUMN step__type TEXT")
+        database.execute("ALTER TABLE Task ADD COLUMN step__id INTEGER")
+        database.execute("ALTER TABLE Step ADD COLUMN entity_type TEXT")
+        database.execute("ALTER TABLE Note ADD COLUMN meta TEXT")
+        database.execute(
+            "INSERT INTO _fake_sg_display_columns "
+            "(entity_type, name, data_type, entity_type_column, entity_id_column) "
+            "VALUES ('Task', 'step', 'entity', 'step__type', 'step__id')"
+        )
         database.execute("ALTER TABLE Project ADD COLUMN color TEXT")
         database.execute("ALTER TABLE Project ADD COLUMN name TEXT")
         database.execute("ALTER TABLE Project ADD COLUMN sg_description TEXT")
@@ -353,6 +368,8 @@ def client(snapshot, tmp_path_factory):
             "VALUES ('Asset', 'sg_creative_brief', 'url', 'sg_creative_brief'), "
             "('Task', 'color', 'color', 'color'), ('Project', 'color', 'color', 'color'), "
             "('Department', 'color', 'color', 'color'), ('Step', 'color', 'color', 'color'), "
+            "('Step', 'entity_type', 'entity_type', 'entity_type'), "
+            "('Note', 'meta', 'jsonb', 'meta'), "
             "('Department', 'name', 'text', 'name'), "
             "('Department', 'code', 'text', 'code'), "
             "('Department', 'cached_display_name', 'text', 'cached_display_name'), "
@@ -466,7 +483,7 @@ def client(snapshot, tmp_path_factory):
         )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
         database.execute("INSERT INTO _fake_sg_retired_entities VALUES ('Asset', ?)", (retired,))
-        for kind in ("Asset", "Task"):
+        for kind in ("Asset", "Task", "Version"):
             for name in ("created_at", "updated_at"):
                 database.execute(f'ALTER TABLE "{kind}" ADD COLUMN "{name}" TEXT')
                 database.execute(
@@ -4469,6 +4486,111 @@ def test_entity_type_mutations(client):
         client.delete("ActionMenuItem", action["id"])
 
 
+def test_entity_type_filters(client):
+    """Match entity types case-sensitively and handle nulls in direct and dotted filters."""
+    ids = [900000001, 900000002, 900000003]
+    with sqlite3.connect(client._fake_sg_test_database) as database:
+        database.executemany("INSERT INTO Step (id, entity_type) VALUES (?, ?)",
+                             zip(ids, [None, "Asset", "Shot"]))
+        database.executemany("INSERT INTO Task (id, step__type, step__id) VALUES (?, 'Step', ?)",
+                             ((ident, ident) for ident in ids))
+    try:
+        def matches(kind, field, relation, value):
+            """Return only the synthetic IDs matching a direct or linked field."""
+            return {row["id"] for row in client.find(
+                kind, [["id", "in", ids], [field, relation, value]], ["id"])}
+
+        for kind, field in (("Step", "entity_type"), ("Task", "step.Step.entity_type")):
+            assert matches(kind, field, "is", "Asset") == {ids[1]}
+            assert matches(kind, field, "is", "asset") == set()
+            assert matches(kind, field, "is", None) == {ids[0]}
+            assert matches(kind, field, "is", "") == {ids[0]}
+            assert matches(kind, field, "is_not", "Asset") == {ids[0], ids[2]}
+            assert matches(kind, field, "in", ["Asset", "Shot"]) == {ids[1], ids[2]}
+            assert matches(kind, field, "not_in", ["Asset"]) == {ids[0], ids[2]}
+            with pytest.raises(Fault):
+                matches(kind, field, "in", [None])
+            with pytest.raises(Fault):
+                matches(kind, field, "contains", "Asset")
+    finally:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.executemany("DELETE FROM Task WHERE id = ?", ((ident,) for ident in ids))
+            database.executemany("DELETE FROM Step WHERE id = ?", ((ident,) for ident in ids))
+
+
+def test_jsonb_reads_and_filters(client):
+    """Read JSONB and match structural equality, containment, nulls, and dotted fields."""
+    ids = [900000001, 900000002, 900000003, 900000004]
+    value = {"b": [1, 2], "a": {"x": 1, "y": True}}
+    with sqlite3.connect(client._fake_sg_test_database) as database:
+        database.executemany("INSERT INTO Note (id, meta) VALUES (?, ?)",
+                             zip(ids, [None, json.dumps(value), "{}", '"scalar"']))
+        database.executemany("INSERT INTO Reply (id, entity__type, entity__id) VALUES (?, 'Note', ?)",
+                             ((ident, ident) for ident in ids))
+    try:
+        def matches(kind, field, relation, operand):
+            """Return synthetic IDs matching the supplied JSONB condition."""
+            return {row["id"] for row in client.find(
+                kind, [["id", "in", ids], [field, relation, operand]], ["id"])}
+
+        assert client.find_one("Note", [["id", "is", ids[1]]], ["meta"])["meta"] == value
+        assert client.find_one("Note", [["id", "is", ids[3]]], ["meta"])["meta"] == "scalar"
+        for kind, field in (("Note", "meta"), ("Reply", "entity.Note.meta")):
+            assert matches(kind, field, "is", None) == {ids[0]}
+            assert matches(kind, field, "is", "") == {ids[0]}
+            assert matches(kind, field, "is_not", None) == set(ids[1:])
+            assert matches(kind, field, "is", {"a": {"y": True, "x": 1.0}, "b": [1, 2]}) == {ids[1]}
+            assert matches(kind, field, "is", "{}") == {ids[2]}
+            assert matches(kind, field, "is_not", {}) == {ids[0], ids[1], ids[3]}
+            assert matches(kind, field, "contains", {"a": {"x": 1}, "b": [2]}) == {ids[1]}
+            assert matches(kind, field, "contains", {"b": [2, 1, 1]}) == {ids[1]}
+            assert matches(kind, field, "contains", {"b": 2}) == set()
+            assert matches(kind, field, "contains", {}) == {ids[1], ids[2]}
+            assert matches(kind, field, "not_contains", {}) == {ids[0], ids[3]}
+            if kind == "Note":
+                assert matches(kind, field, "contains", "") == set()
+                assert matches(kind, field, "not_contains", "") == set()
+            else:
+                assert matches(kind, field, "contains", "") == set(ids)
+                assert matches(kind, field, "not_contains", "") == set()
+            for relation, operand in (("contains", None), ("is", "invalid"),
+                                      ("is", 1), ("in", [{}])):
+                with pytest.raises(Fault):
+                    matches(kind, field, relation, operand)
+        assert client.find_one("Reply", [["id", "is", ids[1]]],
+                               ["entity.Note.meta"])["entity.Note.meta"] == value
+    finally:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.executemany("DELETE FROM Reply WHERE id = ?", ((ident,) for ident in ids))
+            database.executemany("DELETE FROM Note WHERE id = ?", ((ident,) for ident in ids))
+
+
+def test_jsonb_multi_link_empty_filters(client):
+    """Match empty JSONB operands across populated and missing multi-entity links."""
+    ids = [900000001, 900000002, 900000003]
+    with sqlite3.connect(client._fake_sg_test_database) as database:
+        database.executemany("INSERT INTO Asset (id) VALUES (?)", ((ident,) for ident in ids))
+        database.execute("INSERT INTO Note (id, meta) VALUES (?, NULL)", [ids[0]])
+        database.execute("INSERT INTO Note (id, meta) VALUES (?, '{}')", [ids[1]])
+        database.executemany(
+            "INSERT INTO NoteLink (id, source__type, source__id, target__type, target__id) "
+            "VALUES (?, 'Note', ?, 'Asset', ?)", ((ident, ident, ident) for ident in ids[:2]))
+    try:
+        for relation, value, expected in (
+            ("is", None, {ids[0], ids[2]}), ("is", "", {ids[0], ids[2]}),
+            ("is_not", "", {ids[1]}), ("contains", "", set(ids)),
+            ("not_contains", "", set()),
+        ):
+            result = client.find(
+                "Asset", [["id", "in", ids], ["notes.Note.meta", relation, value]], ["id"])
+            assert {row["id"] for row in result} == expected
+    finally:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.executemany("DELETE FROM NoteLink WHERE id = ?", ((ident,) for ident in ids[:2]))
+            database.executemany("DELETE FROM Note WHERE id = ?", ((ident,) for ident in ids[:2]))
+            database.executemany("DELETE FROM Asset WHERE id = ?", ((ident,) for ident in ids))
+
+
 def test_project_tracking_settings_mutations(client, snapshot):
     """Round-trip nested tracking settings and preserve them when a write fails."""
     project_id = snapshot["seed"]["entities"]["secondary_project"]["id"]
@@ -4908,3 +5030,151 @@ def test_connection_endpoint_cascades_and_duplicate_revive_rules(client, snapsho
         ):
             if record:
                 client.delete(kind, record["id"])
+
+
+def test_unicode_text_filters(client, snapshot):
+    """Match the server's Unicode lowercase behavior without folding accents or sharp s."""
+    project = snapshot["seed"]["project"]
+    asset = client.create(
+        "Asset",
+        {"project": project, "code": "unicode-filter-test", "sg_fake_sg_text": "\u00c9cole \u0130 Stra\u00dfe \u03a3"},
+    )
+    try:
+        scope = [["id", "is", asset["id"]]]
+        for relation, value in [
+            ("is", "\u00e9COLE i stra\u00dfe \u03c3"),
+            ("contains", "\u00e9COLE"),
+            ("contains", "\u03c3"),
+            ("starts_with", "\u00e9c"),
+            ("ends_with", "\u03c3"),
+            ("in", ["\u00e9cole i stra\u00dfe \u03c3"]),
+        ]:
+            assert client.find_one("Asset", scope + [["sg_fake_sg_text", relation, value]])
+        for relation, value in [
+            ("is", "ecole i strasse \u03c3"),
+            ("contains", "STRASSE"),
+            ("not_contains", "\u00e9COLE"),
+            ("is_not", "\u00e9COLE i stra\u00dfe \u03c3"),
+            ("not_in", ["\u00e9cole i stra\u00dfe \u03c3"]),
+        ]:
+            assert client.find_one("Asset", scope + [["sg_fake_sg_text", relation, value]]) is None
+    finally:
+        client.delete("Asset", asset["id"])
+
+
+def test_latest_version_preset_uses_filtered_records(client, snapshot):
+    """Pick the latest filtered Version per linked entity and omit unlinked Versions."""
+    project = snapshot["seed"]["project"]
+    first = snapshot["seed"]["entities"]["asset_alpha"]
+    second = snapshot["seed"]["entities"]["asset_beta"]
+    versions = []
+    try:
+        for index, (entity, year) in enumerate((
+            (first, 2020), (first, 2019), (second, 2019), (None, 2019), (first, 2020),
+        )):
+            versions.append(client.create(
+                "Version",
+                {
+                    "project": project, "entity": entity, "code": f"preset-version-{index}",
+                    "created_at": datetime(year, 1, 1, tzinfo=timezone.utc),
+                },
+            ))
+        ids = [version["id"] for version in versions]
+        preset = [{"preset_name": "LATEST", "latest_by": "ENTITIES_CREATED_AT"}]
+        def find_latest(candidates):
+            """Query only the specified candidates with the latest-per-entity preset."""
+            return [
+                row["id"] for row in client.find(
+                    "Version", [["id", "in", candidates]],
+                    additional_filter_presets=preset,
+                )
+            ]
+        assert find_latest(ids) == [ids[2], ids[4]]
+        assert find_latest(ids[:2]) == [ids[0]]
+        assert find_latest(ids[:1]) == [ids[0]]
+        assert find_latest(ids[3:4]) == []
+        with pytest.raises(Fault):
+            client.find("Asset", [], additional_filter_presets=preset)
+    finally:
+        for version in versions:
+            client.delete("Version", version["id"])
+
+
+def test_latest_version_preset_for_same_second_creates(client, snapshot):
+    """Prefer the most recently created Version when timestamps share a second."""
+    project = snapshot["seed"]["project"]
+    entity = snapshot["seed"]["entities"]["asset_alpha"]
+    versions = client.batch([
+        {
+            "request_type": "create", "entity_type": "Version",
+            "data": {"project": project, "entity": entity, "code": f"same-second-{index}"},
+        }
+        for index in range(6)
+    ])
+    ids = [version["id"] for version in versions]
+    try:
+        rows = client.find("Version", [["id", "in", ids]], ["created_at"])
+        timestamps = {}
+        for row in rows:
+            timestamps.setdefault(row["created_at"], []).append(row["id"])
+        same_second = next((group for group in timestamps.values() if len(group) > 1), None)
+        assert same_second is not None, "Batch did not create multiple Versions in one second"
+        result = client.find(
+            "Version", [["id", "in", same_second]],
+            additional_filter_presets=[{"preset_name": "LATEST", "latest_by": "ENTITIES_CREATED_AT"}],
+        )
+        assert [row["id"] for row in result] == [max(same_second)]
+    finally:
+        for entity_id in ids:
+            client.delete("Version", entity_id)
+
+
+def test_color_presence_filters(client):
+    """Filter colors by presence and reject the server's unsupported value comparisons."""
+    department = client.create("Department", {"name": "color-filter-test", "color": "255,0,0"})
+    scope = [["id", "is", department["id"]]]
+    try:
+        assert client.find_one("Department", scope + [["color", "is_not", None]])
+        assert client.find_one("Department", scope + [["color", "is", None]]) is None
+        with pytest.raises(Fault):
+            client.find("Department", scope + [["color", "is", "255,0,0"]])
+        client.update("Department", department["id"], {"color": None})
+        assert client.find_one("Department", scope + [["color", "is", None]])
+    finally:
+        client.delete("Department", department["id"])
+
+
+def test_latest_version_preset_ignores_retired_link(client, snapshot):
+    """A Version linked to a retired entity is excluded even when reading retired records."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "retired-preset-asset"})
+    version = None
+    try:
+        version = client.create("Version", {"project": project, "entity": asset, "code": "retired-preset-version"})
+        client.delete("Asset", asset["id"])
+        preset = [{"preset_name": "LATEST", "latest_by": "ENTITIES_CREATED_AT"}]
+        assert client.find_one(
+            "Version", [["id", "is", version["id"]]],
+            retired_only=True, additional_filter_presets=preset,
+        ) is None
+    finally:
+        if version:
+            client.delete("Version", version["id"])
+        client.delete("Asset", asset["id"])
+
+
+def test_unicode_link_name_filters(client, snapshot):
+    """Apply Unicode-insensitive matching to linked entity display names."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "\u00c9cole"})
+    task = None
+    try:
+        task = client.create("Task", {"project": project, "entity": asset, "content": "unicode-link"})
+        scope = [["id", "is", task["id"]]]
+        assert client.find_one("Task", scope + [["entity", "name_is", "\u00e9COLE"]])
+        assert client.find_one("Task", scope + [["entity", "name_contains", "\u00e9CO"]])
+        assert client.find_one("Task", scope + [["entity", "name_not_contains", "\u00e9CO"]]) is None
+    finally:
+        if task:
+            client.delete("Task", task["id"])
+        client.delete("Asset", asset["id"])
