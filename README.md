@@ -97,12 +97,16 @@ from an explicit name, with source-style defaults for omitted components.
 Unsupported name characters are replaced with hyphens. Routed
 multi-entity `set`, `add`, and `remove` updates preserve
 unchanged Connection rows, including symmetric links. Unambiguous single-entity
-reverse links can also be updated. Newly allocated record and Connection IDs are not reused after
+reverse links can also be updated. Task and Version `entity` and Note
+`note_links` accept existing entity types outside their schema's `valid_types`.
+Newly allocated record and Connection IDs are not reused after
 the server removes a Connection row or rolls back a failed mutation. `delete` and `revive` retire and restore records without removing their data;
 retired Connection endpoints hide their relationships until revival, but other
-retirement side effects are only partially implemented. Retiring an Asset or
-Shot, Sequence, Level, or observed mocap entities also retires linked Tasks and
-Versions and Notes with no remaining active
+retirement side effects are only partially implemented. Retiring an Asset,
+Shot, Sequence, Episode, Level, PublishedFile, Performer, or observed mocap entities
+also retires linked Tasks and Versions. Playlist, Composition, Cut, and
+CutItem, Group, HumanUser, Department, Tag, and Version retire linked Tasks but
+not Versions. These types also retire Notes with no remaining active
 links; revival restores records retired automatically by this server, not
 records retired independently. Several other observed types, including Version,
 Sequence, Playlist, and Department, also retire Notes with no remaining links; a retired

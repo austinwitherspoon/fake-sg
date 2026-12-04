@@ -53,12 +53,12 @@ fn requires_project(entity_type: &str) -> bool {
             | "Sequence"
             | "Episode"
             | "Playlist"
+            | "PublishedFile"
+            | "Composition"
             | "Level"
             | "Cut"
             | "CutItem"
             | "Performer"
-            | "Composition"
-            | "PublishedFile"
             | "MocapPass"
             | "MocapSetup"
             | "MocapTake"
@@ -1440,9 +1440,12 @@ fn update(
                 if target_id <= 0 {
                     return Err(illegal_link(name, field_name));
                 }
-                if metadata
-                    .allowed_types()?
-                    .is_some_and(|types| !types.contains(&kind))
+                let polymorphic_parent =
+                    matches!(name, "Task" | "Version") && field_name == "entity";
+                if !polymorphic_parent
+                    && metadata
+                        .allowed_types()?
+                        .is_some_and(|types| !types.contains(&kind))
                 {
                     return Err(illegal_link(name, field_name));
                 }
@@ -2248,9 +2251,9 @@ fn update_multi(
             .and_then(Value::as_i64)
             .filter(|id| *id > 0)
             .ok_or_else(|| illegal_link(owner, field_name))?;
-        // Shotgun accepts Task links here even when schema valid_types omits Task.
-        let task_note_link = owner == "Note" && field_name == "note_links" && kind == "Task";
-        if (allowed.as_ref().is_some_and(|types| !types.contains(&kind)) && !task_note_link)
+        // These links accept entities outside the source schema's UI type list.
+        let polymorphic_note_link = owner == "Note" && field_name == "note_links";
+        if (allowed.as_ref().is_some_and(|types| !types.contains(&kind)) && !polymorphic_note_link)
             || !schema.entities.contains_key(kind)
         {
             return Err(illegal_link(owner, field_name));
@@ -2711,7 +2714,8 @@ fn retire(
         }
         if has_note_retirement_cascade(name) {
             retire_dependents(schema, transaction, name, id, method == "delete")?;
-        } else if name == "Note" {
+        }
+        if name == "Note" {
             retire_note_replies(schema, transaction, id, method == "delete")?;
         } else if name == "HumanUser" {
             retire_user_contracts(schema, transaction, id, method == "delete")?;
@@ -3275,14 +3279,19 @@ fn has_note_retirement_cascade(kind: &str) -> bool {
             | "Version"
             | "Department"
             | "Group"
+            | "HumanUser"
+            | "Tag"
             | "TaskTemplate"
             | "Booking"
             | "Contract"
             | "Sequence"
             | "Episode"
             | "Playlist"
+            | "PublishedFile"
+            | "Composition"
             | "Level"
             | "Cut"
+            | "CutItem"
             | "MocapPass"
             | "MocapSetup"
             | "MocapTake"
@@ -3302,9 +3311,45 @@ fn retire_dependents(
 ) -> Result<(), ReadError> {
     if matches!(
         parent,
-        "Asset" | "Shot" | "Sequence" | "Level" | "MocapSetup" | "MocapTake" | "MocapTakeRange"
+        "Asset"
+            | "Shot"
+            | "Version"
+            | "Department"
+            | "Group"
+            | "HumanUser"
+            | "Tag"
+            | "Sequence"
+            | "Episode"
+            | "Playlist"
+            | "PublishedFile"
+            | "Composition"
+            | "Level"
+            | "Cut"
+            | "CutItem"
+            | "MocapPass"
+            | "MocapSetup"
+            | "MocapTake"
+            | "MocapTakeRange"
+            | "Routine"
+            | "Performer"
     ) {
         for kind in ["Task", "Version"] {
+            if kind == "Version"
+                && matches!(
+                    parent,
+                    "Playlist"
+                        | "Composition"
+                        | "Cut"
+                        | "CutItem"
+                        | "Version"
+                        | "Department"
+                        | "Group"
+                        | "HumanUser"
+                        | "Tag"
+                )
+            {
+                continue;
+            }
             let Some(entity) = schema.entities.get(kind) else {
                 continue;
             };

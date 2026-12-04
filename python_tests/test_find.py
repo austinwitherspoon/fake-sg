@@ -1700,6 +1700,62 @@ def test_sequence_retirement_cascades_through_task_and_version(client, snapshot)
             client.delete(kind, row["id"])
 
 
+@pytest.mark.parametrize(("parent_kind", "retire_version"), [
+    ("Episode", True), ("Playlist", False), ("Cut", False),
+    ("MocapPass", True), ("Routine", True), ("Performer", True),
+    ("PublishedFile", True), ("Composition", False), ("CutItem", False),
+])
+def test_additional_parent_retirement_cascades(client, snapshot, parent_kind, retire_version):
+    """Apply observed Task, Version, and Note retirement rules and restore dependents."""
+    project = snapshot["seed"]["project"]
+    parent = client.create(parent_kind, {"project": project, "code": "cascade parent"})
+    task = client.create("Task", {"project": project, "content": "cascade", "entity": parent})
+    version = client.create("Version", {"project": project, "code": "cascade", "entity": parent})
+    note = client.create("Note", {"project": project, "subject": "cascade", "note_links": [parent]})
+    try:
+        assert client.delete(parent_kind, parent["id"])
+        for kind, row in [("Task", task), ("Note", note)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]], retired_only=True)
+        assert bool(client.find_one("Version", [["id", "is", version["id"]]], retired_only=True)) is retire_version
+        assert client.revive(parent_kind, parent["id"])
+        for kind, row in [("Task", task), ("Version", version), ("Note", note)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]])
+    finally:
+        client.revive(parent_kind, parent["id"])
+        for kind, row in [("Note", note), ("Version", version), ("Task", task), (parent_kind, parent)]:
+            client.delete(kind, row["id"])
+
+
+@pytest.mark.parametrize(("parent_kind", "parent_data"), [
+    ("Group", {"code": "cascade"}),
+    ("HumanUser", {"name": "Cascade Parent"}),
+    ("Department", {"name": "cascade"}),
+    ("Tag", {"name": "cascade"}),
+    ("Version", {"code": "cascade"}),
+])
+def test_nonproject_parent_retirement_cascades(client, snapshot, parent_kind, parent_data):
+    """Retire linked Tasks and Notes, but not Versions, for additional parent types."""
+    project = snapshot["seed"]["project"]
+    if parent_kind == "Version":
+        parent_data = {**parent_data, "project": project}
+    parent = client.create(parent_kind, parent_data)
+    task = client.create("Task", {"project": project, "content": "cascade", "entity": parent})
+    version = client.create("Version", {"project": project, "code": "cascade", "entity": parent})
+    note = client.create("Note", {"project": project, "subject": "cascade", "note_links": [parent]})
+    try:
+        assert client.delete(parent_kind, parent["id"])
+        for kind, row in [("Task", task), ("Note", note)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]], retired_only=True)
+        assert client.find_one("Version", [["id", "is", version["id"]]])
+        assert client.revive(parent_kind, parent["id"])
+        for kind, row in [("Task", task), ("Version", version), ("Note", note)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]])
+    finally:
+        client.revive(parent_kind, parent["id"])
+        for kind, row in [("Note", note), ("Version", version), ("Task", task), (parent_kind, parent)]:
+            client.delete(kind, row["id"])
+
+
 @pytest.mark.parametrize("kind", ["Department", "Booking"])
 def test_linked_owner_retirement_cascades_to_note_and_reply(client, snapshot, kind):
     """Retire linked Notes and Replies when an observed owner is retired."""
