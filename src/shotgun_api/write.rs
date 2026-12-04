@@ -1323,7 +1323,10 @@ fn update(
         if (name != "Task"
             && generated_identifier(name).is_some_and(|(identifier, _)| identifier == field_name)
             || name == "Department" && field_name == "name")
-            && (value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty()))
+            && (value.is_null()
+                || value
+                    .as_str()
+                    .is_some_and(|text| normalized_text(text).is_none()))
         {
             let (method, code) = if creating {
                 ("create", 6)
@@ -2353,6 +2356,13 @@ fn project(
         .ok_or_else(|| fault("Mutated entity could not be read"))
 }
 
+/// Trim source-style ASCII boundaries and treat Unicode whitespace-only text as null.
+fn normalized_text(value: &str) -> Option<&str> {
+    let value =
+        value.trim_matches(|character: char| character == '\0' || character.is_ascii_whitespace());
+    (!value.chars().all(char::is_whitespace)).then_some(value)
+}
+
 /// Validate a supported scalar value before storing it in SQLite.
 fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, ReadError> {
     if value.is_null() {
@@ -2380,10 +2390,12 @@ fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, ReadError> 
             .as_f64()
             .filter(|value| value.is_finite())
             .map(SqlValue::Real),
-        FieldType::Text(_)
-        | FieldType::List(_)
-        | FieldType::StatusList(_)
-        | FieldType::EntityType(_) => value.as_str().map(|value| SqlValue::Text(value.to_owned())),
+        FieldType::Text(_) => value.as_str().map(|value| {
+            normalized_text(value).map_or(SqlValue::Null, |value| SqlValue::Text(value.to_owned()))
+        }),
+        FieldType::List(_) | FieldType::StatusList(_) | FieldType::EntityType(_) => {
+            value.as_str().map(|value| SqlValue::Text(value.to_owned()))
+        }
         FieldType::Date(_) => value
             .as_str()
             .filter(|value| super::read::valid_date(value))

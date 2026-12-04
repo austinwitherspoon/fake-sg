@@ -2212,6 +2212,29 @@ def test_booking_create_and_update_validation(client, snapshot):
             client.delete("Booking", record["id"])
 
 
+def test_text_mutation_normalization(client, snapshot):
+    """Trim source-style text boundaries and turn blank values into null."""
+    project = snapshot["seed"]["project"]
+    record = client.create("Asset", {
+        "project": project, "code": "  synthetic identifier  ", "sg_fake_sg_text": "\t text \n",
+    })
+    try:
+        assert record["code"] == "synthetic identifier"
+        assert record["sg_fake_sg_text"] == "text"
+        for value, expected in (
+            ("", None), (" \t\n", None), ("\x00", None), ("\u00a0", None),
+            (" \u2003x\u2003 ", "\u2003x\u2003"), ("\x00x\x00", "x"),
+        ):
+            result = client.update("Asset", record["id"], {"sg_fake_sg_text": value})
+            assert result["sg_fake_sg_text"] == expected
+            assert client.find_one("Asset", [["id", "is", record["id"]]], ["sg_fake_sg_text"])["sg_fake_sg_text"] == expected
+        for value in ("\x00", "\u2003"):
+            with pytest.raises(Fault, match="Cannot set identifier field to empty"):
+                client.update("Asset", record["id"], {"code": value})
+    finally:
+        client.delete("Asset", record["id"])
+
+
 def test_update_scalars(client, snapshot):
     """Update scalar values atomically, including on retired entities."""
     entity_id = snapshot["seed"]["entities"]["asset_beta"]["id"]

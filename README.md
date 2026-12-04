@@ -39,7 +39,8 @@ API-visible records from an existing Shotgun site, and both servers load its
 schema into memory on startup. Other Shotgun API behavior and the compatibility
 features below are not fully implemented yet. Basic
 scalar and single-entity `create`/`update` are supported; unsupported fields
-return faults. Web and local-path URL values can be read, set, and cleared;
+return faults. Text writes trim ASCII boundaries and store blank text as null.
+Web and local-path URL values can be read, set, and cleared;
 URL writes create linked Attachment records. Local paths are resolved through
 cloned LocalStorage roots, with common MIME types inferred from file names.
 Ordinary file uploads through `shotgun_api3.upload` are stored in SQLite and
