@@ -406,6 +406,17 @@ def client(snapshot, tmp_path_factory):
             if kind == "WorkDayRule":
                 database.execute('ALTER TABLE "WorkDayRule" ADD COLUMN user__type TEXT')
                 database.execute('ALTER TABLE "WorkDayRule" ADD COLUMN user__id INTEGER')
+                for name, data_type in (
+                    ("day_of_week", "number"), ("working", "checkbox"),
+                    ("start_date", "date"), ("end_date", "date"), ("precedence", "number"),
+                ):
+                    sql_type = "TEXT" if data_type == "date" else "INTEGER"
+                    database.execute(f'ALTER TABLE "WorkDayRule" ADD COLUMN "{name}" {sql_type}')
+                    database.execute(
+                        "INSERT INTO _fake_sg_display_columns "
+                        "(entity_type, name, data_type, value_column) VALUES ('WorkDayRule', ?, ?, ?)",
+                        (name, data_type, name),
+                    )
                 database.execute(
                     "INSERT INTO _fake_sg_display_columns "
                     "(entity_type, name, data_type, entity_type_column, entity_id_column) "
@@ -1574,8 +1585,81 @@ def test_task_schedule_rejects_unavailable_workday_rules(client, snapshot):
             )
 
 
-def test_task_schedule_rejects_scoped_workday_rules(client, snapshot):
-    """Reject scoped calendars until their project and user precedence is supported."""
+def test_task_schedule_uses_project_workday_exceptions(client, snapshot):
+    """Apply a project's dated exception without affecting another project."""
+    project = snapshot["seed"]["project"]
+    other_project = snapshot["seed"]["entities"]["secondary_project"]
+    path = client._fake_sg_test_database
+    with sqlite3.connect(path) as database:
+        database.execute(
+            "INSERT INTO WorkDayRule (id, project__type, project__id, day_of_week, working, "
+            "start_date, end_date, precedence) VALUES "
+            "(-100, 'Project', ?, 3, 0, '2026-12-09', '2026-12-09', 1)",
+            (project["id"],),
+        )
+    tasks = []
+    try:
+        for owner, due in ((project, "2026-12-10"), (other_project, "2026-12-09")):
+            task = client.create("Task", {
+                "project": owner, "content": "project calendar",
+                "start_date": "2026-12-07", "duration": 1440,
+            }, return_fields=["due_date"])
+            tasks.append(task)
+            assert task["due_date"] == due
+        client.update("Task", tasks[1]["id"], {"project": project, "duration": 1440})
+        moved = client.find_one("Task", [["id", "is", tasks[1]["id"]]], ["due_date"])
+        assert moved["due_date"] == "2026-12-10"
+        with sqlite3.connect(path) as database:
+            database.execute("UPDATE WorkDayRule SET working = 1 WHERE id = -100")
+            database.execute(
+                "INSERT INTO _fake_sg_global_workday_rules VALUES "
+                "(3, 0, '2026-12-09', '2026-12-09', 10)"
+            )
+        task = client.create("Task", {
+            "project": project, "content": "project calendar precedence",
+            "start_date": "2026-12-07", "duration": 1440,
+        }, return_fields=["due_date"])
+        tasks.append(task)
+        assert task["due_date"] == "2026-12-09"
+    finally:
+        for task in tasks:
+            client.delete("Task", task["id"])
+        with sqlite3.connect(path) as database:
+            database.execute("DELETE FROM WorkDayRule WHERE id = -100")
+            database.execute("DELETE FROM _fake_sg_global_workday_rules WHERE precedence = 10")
+
+
+def test_project_calendar_reference_mutations(client, snapshot):
+    """Replay source Task scheduling against a project-specific holiday."""
+    project = snapshot["seed"]["project"]
+    path = client._fake_sg_test_database
+    with sqlite3.connect(path) as database:
+        database.execute(
+            "INSERT INTO WorkDayRule (id, project__type, project__id, day_of_week, working, "
+            "start_date, end_date, precedence) VALUES "
+            "(-100, 'Project', ?, 3, 0, '2026-12-09', '2026-12-09', 1)",
+            (project["id"],),
+        )
+    fields = ["start_date", "due_date", "duration", "splits", "split_durations"]
+    try:
+        for case in snapshot["project_calendar_mutations"]:
+            task = client.create("Task", {
+                "project": project, "content": "project calendar replay", **case["initial"],
+            })
+            try:
+                if case["update"]:
+                    client.update("Task", task["id"], case["update"])
+                result = client.find_one("Task", [["id", "is", task["id"]]], fields)
+                assert {field: result[field] for field in fields} == case["result"], case
+            finally:
+                client.delete("Task", task["id"])
+    finally:
+        with sqlite3.connect(path) as database:
+            database.execute("DELETE FROM WorkDayRule WHERE id = -100")
+
+
+def test_task_schedule_rejects_unimplemented_scoped_rules(client, snapshot):
+    """Fault on user rules and recurring project rules rather than guessing their effects."""
     project = snapshot["seed"]["project"]
     path = client._fake_sg_test_database
     with sqlite3.connect(path) as database:
@@ -1584,12 +1668,20 @@ def test_task_schedule_rejects_scoped_workday_rules(client, snapshot):
             (project["id"],),
         )
     try:
-        with pytest.raises(Fault, match="project or user workday rules is not implemented"):
+        with pytest.raises(Fault, match="Recurring project workday rules are not implemented"):
             client.create("Task", {
-                "project": project, "content": "scoped calendar",
+                "project": project, "content": "recurring calendar",
                 "start_date": "2026-12-07", "duration": 480,
             })
-        assert client.find_one("Task", [["content", "is", "scoped calendar"]]) is None
+        with sqlite3.connect(path) as database:
+            database.execute(
+                "UPDATE WorkDayRule SET user__type = 'HumanUser', user__id = 1 WHERE id = -100"
+            )
+        with pytest.raises(Fault, match="user workday rules is not implemented"):
+            client.create("Task", {
+                "project": project, "content": "user calendar",
+                "start_date": "2026-12-07", "duration": 480,
+            })
     finally:
         with sqlite3.connect(path) as database:
             database.execute("DELETE FROM WorkDayRule WHERE id = -100")

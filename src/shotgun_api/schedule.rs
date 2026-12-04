@@ -75,6 +75,7 @@ struct Rule {
     start: Option<i64>,
     end: Option<i64>,
     precedence: i64,
+    scope: i64,
 }
 
 /// Calendar configuration required for a schedule calculation.
@@ -104,8 +105,12 @@ fn day_text(transaction: &Transaction<'_>, day: i64) -> Result<String, ReadError
 }
 
 impl Calendar {
-    /// Load complete cloned site rules, rejecting unsupported scoped calendars.
-    fn load(schema: &Schema, transaction: &Transaction<'_>) -> Result<Self, ReadError> {
+    /// Load site and applicable project exceptions, rejecting unsupported user calendars.
+    fn load(
+        schema: &Schema,
+        transaction: &Transaction<'_>,
+        task_id: i64,
+    ) -> Result<Self, ReadError> {
         let has_settings: bool = transaction.query_row(
             "SELECT COUNT(*) = 2 FROM sqlite_master WHERE type = 'table' AND name IN \
              ('_fake_sg_site_preferences', '_fake_sg_global_workday_rules')",
@@ -153,18 +158,18 @@ impl Calendar {
             .get("user")
             .and_then(|field| field.storage.entity_columns())
             .ok_or_else(|| fault("WorkDayRule user storage is unavailable"))?;
-        let scoped: bool = transaction.query_row(
+        let user_rules: bool = transaction.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 FROM \"WorkDayRule\" w WHERE (w.{} IS NOT NULL OR w.{} IS NOT NULL) \
+                "SELECT EXISTS(SELECT 1 FROM \"WorkDayRule\" w WHERE w.{} IS NOT NULL \
                  AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'WorkDayRule' AND r.entity_id = w.id))",
-                schema::quote(project), schema::quote(user)
+                schema::quote(user)
             ),
             [],
             |row| row.get(0),
         )?;
-        if scoped {
+        if user_rules {
             return Err(fault(
-                "Task scheduling with project or user workday rules is not implemented",
+                "Task scheduling with user workday rules is not implemented",
             ));
         }
         let mut statement = transaction.prepare(
@@ -187,7 +192,76 @@ impl Calendar {
                     .map(|date| day_number(transaction, date))
                     .transpose()?,
                 precedence: row.get(4)?,
+                scope: 0,
             });
+        }
+        let task_entity = schema
+            .entities
+            .get("Task")
+            .ok_or_else(|| fault("Task schema is unavailable"))?;
+        let (_, task_project) = task_entity
+            .fields
+            .get("project")
+            .and_then(|field| field.storage.entity_columns())
+            .ok_or_else(|| fault("Task project storage is unavailable"))?;
+        let has_project_rules: bool = transaction.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM \"WorkDayRule\" w JOIN \"Task\" t ON t.id = ?1 \
+                 WHERE w.{} = t.{} AND w.{} IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'WorkDayRule' AND r.entity_id = w.id))",
+                schema::quote(project), schema::quote(task_project), schema::quote(user)
+            ),
+            [task_id],
+            |row| row.get(0),
+        )?;
+        if has_project_rules {
+            let columns = [
+                "day_of_week",
+                "working",
+                "start_date",
+                "end_date",
+                "precedence",
+            ]
+            .map(|name| {
+                rule_entity
+                    .fields
+                    .get(name)
+                    .and_then(|field| field.storage.scalar_column())
+            });
+            let [
+                Some(weekday),
+                Some(working),
+                Some(start),
+                Some(end),
+                Some(precedence),
+            ] = columns
+            else {
+                return Err(fault("WorkDayRule calendar storage is unavailable"));
+            };
+            let mut statement = transaction.prepare(&format!(
+                "SELECT w.{}, w.{}, w.{}, w.{}, w.{} FROM \"WorkDayRule\" w \
+                 JOIN \"Task\" t ON t.id = ?1 WHERE w.{} = t.{} AND w.{} IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'WorkDayRule' AND r.entity_id = w.id)",
+                schema::quote(weekday), schema::quote(working), schema::quote(start),
+                schema::quote(end), schema::quote(precedence), schema::quote(project),
+                schema::quote(task_project), schema::quote(user)
+            ))?;
+            let mut rows = statement.query([task_id])?;
+            while let Some(row) = rows.next()? {
+                let start: Option<String> = row.get(2)?;
+                let end: Option<String> = row.get(3)?;
+                let (Some(start), Some(end)) = (start, end) else {
+                    return Err(fault("Recurring project workday rules are not implemented"));
+                };
+                rules.push(Rule {
+                    weekday: row.get(0)?,
+                    working: row.get(1)?,
+                    start: Some(day_number(transaction, &start)?),
+                    end: Some(day_number(transaction, &end)?),
+                    precedence: row.get(4)?,
+                    scope: 1,
+                });
+            }
         }
         Ok(Self {
             minutes_per_day: minutes as i64,
@@ -198,7 +272,7 @@ impl Calendar {
     /// Resolve the highest-precedence site rule for a particular calendar day.
     fn working(&self, day: i64) -> Result<bool, ReadError> {
         let weekday = (day + 1).rem_euclid(7);
-        let mut matched: Option<(i64, bool, bool)> = None;
+        let mut matched: Option<((i64, i64), bool, bool)> = None;
         for rule in &self.rules {
             if rule.weekday != weekday
                 || rule.start.is_some_and(|start| day < start)
@@ -206,12 +280,13 @@ impl Calendar {
             {
                 continue;
             }
+            let priority = (rule.scope, rule.precedence);
             match matched {
-                Some((precedence, working, conflict)) if precedence == rule.precedence => {
+                Some((precedence, working, conflict)) if precedence == priority => {
                     matched = Some((precedence, working, conflict || working != rule.working));
                 }
-                Some((precedence, _, _)) if precedence > rule.precedence => {}
-                _ => matched = Some((rule.precedence, rule.working, false)),
+                Some((precedence, _, _)) if precedence > priority => {}
+                _ => matched = Some((priority, rule.working, false)),
             }
         }
         match matched {
@@ -259,9 +334,10 @@ fn calendar<'a>(
     cached: &'a mut Option<Calendar>,
     schema: &Schema,
     transaction: &Transaction<'_>,
+    task_id: i64,
 ) -> Result<&'a Calendar, ReadError> {
     if cached.is_none() {
-        *cached = Some(Calendar::load(schema, transaction)?);
+        *cached = Some(Calendar::load(schema, transaction, task_id)?);
     }
     cached
         .as_ref()
@@ -273,6 +349,7 @@ fn shift(
     cached: &mut Option<Calendar>,
     schema: &Schema,
     transaction: &Transaction<'_>,
+    task_id: i64,
     day: i64,
     duration: i64,
     direction: i64,
@@ -280,7 +357,7 @@ fn shift(
     if duration <= 0 {
         return Ok(day);
     }
-    calendar(cached, schema, transaction)?.shift(day, duration, direction)
+    calendar(cached, schema, transaction, task_id)?.shift(day, duration, direction)
 }
 
 /// Read and validate alternating segment and gap lengths from a split Task.
@@ -388,7 +465,7 @@ fn set_splits(
         let adjusted_due = match (&original.start, original.duration) {
             (Some(start), Some(duration)) => {
                 let anchor = day_number(transaction, start)?;
-                let target = shift(&mut None, schema, transaction, anchor, duration, 1)?;
+                let target = shift(&mut None, schema, transaction, id, anchor, duration, 1)?;
                 Some(day_text(transaction, target)?)
             }
             _ => original.due.clone(),
@@ -398,7 +475,7 @@ fn set_splits(
             params![original.start, adjusted_due, original.duration, id],
         )? != 0);
     }
-    let calendar = Calendar::load(schema, transaction)?;
+    let calendar = Calendar::load(schema, transaction, id)?;
     let mut previous_end = None;
     let mut split_days = Vec::new();
     let mut total = 0i64;
@@ -575,7 +652,7 @@ fn edit_splits(
                 .as_deref()
                 .ok_or_else(|| fault("Task split start date is unavailable"))?;
             let start_day = day_number(transaction, start)?;
-            let duration = Calendar::load(schema, transaction)?
+            let duration = Calendar::load(schema, transaction, id)?
                 .duration(start_day.min(due_day), start_day.max(due_day))?;
             let duration_column = entity
                 .fields
@@ -606,7 +683,7 @@ fn edit_splits(
         });
     }
     let values = split_counts(entity, transaction, id)?;
-    let calendar = Calendar::load(schema, transaction)?;
+    let calendar = Calendar::load(schema, transaction, id)?;
     let (start, duration, remaining) = if name == "start_date" {
         let start = value
             .as_str()
@@ -763,7 +840,7 @@ fn edit_combined_splits(
             && let (Some(due_date), Some(duration)) = (&due_date, duration_minutes)
         {
             let day = day_number(transaction, due_date)?;
-            let target = shift(&mut None, schema, transaction, day, duration, -1)?;
+            let target = shift(&mut None, schema, transaction, id, day, duration, -1)?;
             start_date = Some(day_text(transaction, target)?);
         }
         let split_column = entity
@@ -908,7 +985,7 @@ pub(super) fn apply(
                 .try_fold(0i64, |total, days| total.checked_add(*days))
                 .ok_or_else(|| fault("Task duration is too large"))?;
             schedule.duration = Some(
-                days.checked_mul(Calendar::load(schema, transaction)?.minutes_per_day)
+                days.checked_mul(Calendar::load(schema, transaction, id)?.minutes_per_day)
                     .ok_or_else(|| fault("Task duration is too large"))?,
             );
         }
@@ -986,11 +1063,27 @@ pub(super) fn apply(
         if let Some(duration) = schedule.duration {
             if let Some(start) = &schedule.start {
                 let day = day_number(transaction, start)?;
-                let target = shift(&mut cached_calendar, schema, transaction, day, duration, 1)?;
+                let target = shift(
+                    &mut cached_calendar,
+                    schema,
+                    transaction,
+                    id,
+                    day,
+                    duration,
+                    1,
+                )?;
                 schedule.due = Some(day_text(transaction, target)?);
             } else if let Some(due) = &schedule.due {
                 let day = day_number(transaction, due)?;
-                let target = shift(&mut cached_calendar, schema, transaction, day, duration, -1)?;
+                let target = shift(
+                    &mut cached_calendar,
+                    schema,
+                    transaction,
+                    id,
+                    day,
+                    duration,
+                    -1,
+                )?;
                 schedule.start = Some(day_text(transaction, target)?);
             }
         }
@@ -1004,6 +1097,7 @@ pub(super) fn apply(
                     &mut cached_calendar,
                     schema,
                     transaction,
+                    id,
                     start_day,
                     duration,
                     1,
@@ -1016,7 +1110,7 @@ pub(super) fn apply(
                     schedule.duration = Some(0);
                 } else {
                     schedule.duration = Some(
-                        calendar(&mut cached_calendar, schema, transaction)?
+                        calendar(&mut cached_calendar, schema, transaction, id)?
                             .duration(start_day, due_day)?,
                     );
                 }
@@ -1035,6 +1129,7 @@ pub(super) fn apply(
                             &mut cached_calendar,
                             schema,
                             transaction,
+                            id,
                             due_day,
                             duration,
                             -1,
@@ -1046,7 +1141,7 @@ pub(super) fn apply(
                     }
                 } else {
                     schedule.duration = Some(
-                        calendar(&mut cached_calendar, schema, transaction)?
+                        calendar(&mut cached_calendar, schema, transaction, id)?
                             .duration(start_day, due_day)?,
                     );
                 }
@@ -1055,6 +1150,7 @@ pub(super) fn apply(
                     &mut cached_calendar,
                     schema,
                     transaction,
+                    id,
                     due_day,
                     duration,
                     -1,

@@ -1240,6 +1240,49 @@ def capture_task_split_mutations(
     return cases
 
 
+def capture_project_calendar_mutations(
+    client: Shotgun, private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture schedules using a disposable project's dated workday exception."""
+    project = client.create("Project", {"name": f"synthetic calendar {uuid4().hex}"})
+    cases = []
+    fields = ["start_date", "due_date", "duration", "splits", "split_durations"]
+    try:
+        client.work_schedule_update(
+            "2026-12-09", False, description="synthetic holiday",
+            project=project, recalculate_field="due_date",
+        )
+        for initial, update in [
+            ({"start_date": "2026-12-07", "duration": 1440}, None),
+            ({"due_date": "2026-12-10", "duration": 1440}, None),
+            ({"start_date": "2026-12-07", "due_date": "2026-12-10"}, None),
+            ({}, {"splits": [
+                {"start": "2026-12-07", "end": "2026-12-08"},
+                {"start": "2026-12-10", "end": "2026-12-11"},
+            ]}),
+        ]:
+            task = client.create("Task", {
+                "project": project, "content": "synthetic project calendar", **initial,
+            })
+            try:
+                if update:
+                    client.update("Task", task["id"], update)
+                result = client.find_one("Task", [["id", "is", task["id"]]], fields)
+                if result is None:
+                    raise RuntimeError("Synthetic project calendar Task disappeared")
+                case = {
+                    "initial": initial, "update": update,
+                    "result": {field: result[field] for field in fields},
+                }
+                check_public_data(case, private_values)
+                cases.append(case)
+            finally:
+                client.delete("Task", task["id"])
+    finally:
+        client.delete("Project", project["id"])
+    return cases
+
+
 def capture_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -1577,6 +1620,9 @@ def main() -> None:
         )
         query_results["task_split_mutations"] = capture_task_split_mutations(
             client, query_results["seed"], private_values,
+        )
+        query_results["project_calendar_mutations"] = capture_project_calendar_mutations(
+            client, private_values,
         )
         check_public_data(query_results, private_values)
     finally:

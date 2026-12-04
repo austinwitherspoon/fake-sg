@@ -45,9 +45,9 @@ validation and normalization rules from Project, Department, and Step colors.
 Entity-type fields accept source schema entity names; invalid-type faults do not
 yet include the source server's ordered list of valid types.
 Project tracking settings support JSON objects; SavedFilter filters support JSON
-objects and arrays. Unsplit Task dates and durations use the cloned site-wide
-workday calendar and workday length. Calculations require a full-data clone
-and return faults when project or user workday rules are present. Explicit
+objects and arrays. Task dates and durations use the cloned site-wide workday
+calendar, dated project exceptions, and workday length. Calculations require
+a full-data clone; recurring project rules and user workday rules return faults. Explicit
 split segments can be set or cleared; clearing an existing split can also
 update dates or duration. Existing splits can be moved by start date, resized
 by duration, or extended and shortened by due date. Non-null split payloads
