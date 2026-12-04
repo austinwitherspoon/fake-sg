@@ -86,17 +86,17 @@ def client(snapshot, tmp_path_factory):
                 target__type TEXT, target__id INTEGER
             );
             CREATE TABLE Project (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT, archived INTEGER);
-            CREATE TABLE Department (id INTEGER PRIMARY KEY, color TEXT);
+            CREATE TABLE Department (id INTEGER PRIMARY KEY, color TEXT, name TEXT, cached_display_name TEXT);
             CREATE TABLE Step (id INTEGER PRIMARY KEY, color TEXT);
             CREATE TABLE ActionMenuItem (id INTEGER PRIMARY KEY, title TEXT, entity_type TEXT);
             CREATE TABLE SavedFilter (id INTEGER PRIMARY KEY, code TEXT, entity_type TEXT, filters TEXT);
-            INSERT INTO Department VALUES (1, NULL);
+            INSERT INTO Department (id, color) VALUES (1, NULL);
             INSERT INTO Step VALUES (1, NULL);
             CREATE TABLE Task (
                 id INTEGER PRIMARY KEY, content TEXT, entity__type TEXT, entity__id INTEGER,
                 project__type TEXT, project__id INTEGER,
                 milestone INTEGER, start_date TEXT, due_date TEXT, duration INTEGER,
-                splits TEXT, split_durations TEXT
+                splits TEXT, split_durations TEXT, cached_display_name TEXT
             );
             CREATE TABLE TaskAssigneeConnection (
                 id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
@@ -185,6 +185,7 @@ def client(snapshot, tmp_path_factory):
                        ('Project', 'archived', 'checkbox', 'archived', NULL, NULL),
                        ('Task', 'id', 'number', 'id', NULL, NULL),
                        ('Task', 'content', 'text', 'content', NULL, NULL),
+                       ('Task', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
                        ('Task', 'entity', 'entity', NULL, 'entity__type', 'entity__id'),
                        ('Task', 'project', 'entity', NULL, 'project__type', 'project__id'),
                        ('Task', 'milestone', 'checkbox', 'milestone', NULL, NULL),
@@ -260,7 +261,7 @@ def client(snapshot, tmp_path_factory):
                        ('Tagging', 'source', 'entity', NULL, 'source__type', 'source__id'),
                        ('Tagging', 'target', 'entity', NULL, 'target__type', 'target__id');
             UPDATE _fake_sg_display_columns
-                SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot","Version"]}}}',
+                SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot","Version","Sequence","Department","Booking"]}}}',
                     inferred_schema = '{"through_join_entity_type":"NoteLink",
                         "fake_sg_source_field":"source","fake_sg_target_field":"target"}'
                 WHERE entity_type = 'Note' AND name = 'note_links';
@@ -332,6 +333,8 @@ def client(snapshot, tmp_path_factory):
             "VALUES ('Asset', 'sg_creative_brief', 'url', 'sg_creative_brief'), "
             "('Task', 'color', 'color', 'color'), ('Project', 'color', 'color', 'color'), "
             "('Department', 'color', 'color', 'color'), ('Step', 'color', 'color', 'color'), "
+            "('Department', 'name', 'text', 'name'), "
+            "('Department', 'cached_display_name', 'text', 'cached_display_name'), "
             "('ActionMenuItem', 'title', 'text', 'title'), "
             "('ActionMenuItem', 'entity_type', 'entity_type', 'entity_type'), "
             "('Project', 'name', 'text', 'name'), "
@@ -456,6 +459,13 @@ def client(snapshot, tmp_path_factory):
                 "VALUES (?, 'code', 'text', 'code', NULL, NULL), "
                 "(?, 'project', 'entity', NULL, 'project__type', 'project__id')", (kind, kind),
             )
+            if kind in ("Sequence", "Booking"):
+                database.execute(f'ALTER TABLE "{kind}" ADD COLUMN cached_display_name TEXT')
+                database.execute(
+                    "INSERT INTO _fake_sg_display_columns "
+                    "(entity_type, name, data_type, value_column) "
+                    "VALUES (?, 'cached_display_name', 'text', 'cached_display_name')", (kind,)
+                )
             if kind == "WorkDayRule":
                 database.execute('ALTER TABLE "WorkDayRule" ADD COLUMN user__type TEXT')
                 database.execute('ALTER TABLE "WorkDayRule" ADD COLUMN user__id INTEGER')
@@ -1529,6 +1539,69 @@ def test_nested_retirement_cascades_through_version_and_note(client, parent_kind
         for kind, row in [("Reply", reply), ("Note", note), ("Version", version),
                           ("Asset", asset), ("Project", project)]:
             client.delete(kind, row["id"])
+
+
+def test_note_links_to_retired_tasks_block_automatic_retirement(client, snapshot):
+    """Keep a Note active when a hidden, retired Task is still linked to it."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "mixed links"})
+    task = client.create("Task", {"project": project, "content": "mixed links"})
+    note = client.create("Note", {"project": project, "subject": "mixed", "note_links": [asset, task]})
+    try:
+        assert client.delete("Task", task["id"])
+        assert client.delete("Asset", asset["id"])
+        assert client.find_one("Note", [["id", "is", note["id"]]])
+    finally:
+        client.revive("Task", task["id"])
+        client.revive("Asset", asset["id"])
+        for kind, row in [("Note", note), ("Task", task), ("Asset", asset)]:
+            client.delete(kind, row["id"])
+
+
+def test_sequence_note_retirement_respects_other_links(client, snapshot):
+    """Retire Notes only after their linked Sequence and Asset are both retired."""
+    project = snapshot["seed"]["project"]
+    sequence = client.create("Sequence", {"project": project, "code": "mixed links"})
+    asset = client.create("Asset", {"project": project, "code": "mixed links"})
+    note = client.create("Note", {"project": project, "subject": "mixed", "note_links": [sequence, asset]})
+    reply = client.create("Reply", {"entity": note, "content": "mixed"})
+    try:
+        assert client.delete("Sequence", sequence["id"])
+        assert client.find_one("Note", [["id", "is", note["id"]]])
+        assert client.delete("Asset", asset["id"])
+        for child_kind, row in [("Note", note), ("Reply", reply)]:
+            assert client.find_one(child_kind, [["id", "is", row["id"]]], retired_only=True)
+        assert client.revive("Sequence", sequence["id"])
+        for kind, row in [("Note", note), ("Reply", reply)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]])
+    finally:
+        client.revive("Sequence", sequence["id"])
+        client.revive("Asset", asset["id"])
+        for kind, row in [("Reply", reply), ("Note", note), ("Sequence", sequence), ("Asset", asset)]:
+            client.delete(kind, row["id"])
+
+
+@pytest.mark.parametrize("kind", ["Department", "Booking"])
+def test_linked_owner_retirement_cascades_to_note_and_reply(client, snapshot, kind):
+    """Retire linked Notes and Replies when an observed owner is retired."""
+    project = snapshot["seed"]["project"]
+    data = {"name": "synthetic retirement"} if kind == "Department" else {
+        "project": project, "code": "synthetic retirement",
+    }
+    owner = client.create(kind, data)
+    note = client.create("Note", {"project": project, "subject": "owner", "note_links": [owner]})
+    reply = client.create("Reply", {"entity": note, "content": "owner"})
+    try:
+        assert client.delete(kind, owner["id"])
+        for child_kind, row in [("Note", note), ("Reply", reply)]:
+            assert client.find_one(child_kind, [["id", "is", row["id"]]], retired_only=True)
+        assert client.revive(owner["type"], owner["id"])
+        for child_kind, row in [("Note", note), ("Reply", reply)]:
+            assert client.find_one(child_kind, [["id", "is", row["id"]]])
+    finally:
+        client.revive(owner["type"], owner["id"])
+        for child_kind, row in [("Reply", reply), ("Note", note), (owner["type"], owner)]:
+            client.delete(child_kind, row["id"])
 
 
 def test_batch_atomicity(client, snapshot):

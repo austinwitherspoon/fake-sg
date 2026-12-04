@@ -1950,7 +1950,9 @@ fn update_multi(
             .and_then(Value::as_i64)
             .filter(|id| *id > 0)
             .ok_or_else(|| illegal_link(owner, field_name))?;
-        if allowed.as_ref().is_some_and(|types| !types.contains(&kind))
+        // Shotgun accepts Task links here even when schema valid_types omits Task.
+        let task_note_link = owner == "Note" && field_name == "note_links" && kind == "Task";
+        if (allowed.as_ref().is_some_and(|types| !types.contains(&kind)) && !task_note_link)
             || !schema.entities.contains_key(kind)
         {
             return Err(illegal_link(owner, field_name));
@@ -2389,7 +2391,7 @@ fn retire(
                 (name, id),
             )?;
         }
-        if matches!(name, "Asset" | "Shot" | "Version") {
+        if has_note_retirement_cascade(name) {
             retire_dependents(schema, transaction, name, id, method == "delete")?;
         } else if name == "Note" {
             retire_note_replies(schema, transaction, id, method == "delete")?;
@@ -2511,7 +2513,7 @@ fn retire_project_entities(
             };
             if changed {
                 touch_updated_at(entity, transaction, kind, id)?;
-                if matches!(kind, "Asset" | "Shot" | "Version") {
+                if has_note_retirement_cascade(kind) {
                     retire_dependents(schema, transaction, kind, id, deleting)?;
                 } else if kind == "Note" {
                     retire_note_replies(schema, transaction, id, deleting)?;
@@ -2522,6 +2524,31 @@ fn retire_project_entities(
     Ok(())
 }
 
+/// Identify source-observed entity types that retire Notes with no remaining links.
+fn has_note_retirement_cascade(kind: &str) -> bool {
+    matches!(
+        kind,
+        "Asset"
+            | "Shot"
+            | "Version"
+            | "Department"
+            | "Group"
+            | "TaskTemplate"
+            | "Booking"
+            | "Sequence"
+            | "Episode"
+            | "Playlist"
+            | "Level"
+            | "Cut"
+            | "MocapPass"
+            | "MocapSetup"
+            | "MocapTake"
+            | "MocapTakeRange"
+            | "Routine"
+            | "Performer"
+    )
+}
+
 /// Reconcile observed parent retirement effects without reviving manually retired rows.
 fn retire_dependents(
     schema: &Schema,
@@ -2530,7 +2557,7 @@ fn retire_dependents(
     parent_id: i64,
     deleting: bool,
 ) -> Result<(), ReadError> {
-    if parent != "Version" {
+    if matches!(parent, "Asset" | "Shot") {
         for kind in ["Task", "Version"] {
             let Some(entity) = schema.entities.get(kind) else {
                 continue;
@@ -2593,11 +2620,12 @@ fn retire_dependents(
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
     for id in notes {
+        // A retired Task is hidden from reads but still prevents this cascade.
         let active_link: bool = transaction.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM {source} c WHERE c.{source_type} = 'Note' AND c.{source_id} = ?1
                  AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE
-                   (r.entity_type = c.{target_type} AND r.entity_id = c.{target_id})
+                   (c.{target_type} <> 'Task' AND r.entity_type = c.{target_type} AND r.entity_id = c.{target_id})
                    OR (r.entity_type = ?2 AND r.entity_id = c.id)))"
             ),
             (id, route.join),
