@@ -20,7 +20,7 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `find`, `find_one` | Partial | Some field types can't be read or filtered. See [Finding and filtering records](#finding-and-filtering-records). |
+| `find`, `find_one` | Partial | Some field types can't be filtered. See [Finding and filtering records](#finding-and-filtering-records). |
 | `summarize` | Not supported | Returns `501`. |
 | `text_search` | Not supported | Returns `501`. |
 | `note_thread_read` | Not supported | Returns `501`. |
@@ -76,9 +76,11 @@ presets), result layout, and filtering match Shotgun for these field types:
 `id`, `text`, `list`, `status_list`, `checkbox`, `number`, `float`, `currency`,
 `duration`, `percent`, integer `timecode`, `date`, `date_time`, `entity_type`,
 `jsonb`, `image`, `color`, single-entity, and multi-entity (including tags,
-addressings, and reverse links). `url` fields and the serialized fields
-`Project.tracking_settings`, `SavedFilter.filters`, `Task.splits`, and
-`Task.split_durations` can be returned.
+addressings, and reverse links). `url`, `password` (returned as `"*******"`),
+`uuid`, `footage`, `system_task_type`, all `serializable` fields, and computed
+`summary`, `pivot_column`, and `calculated` fields can be returned (including
+across single-entity dotted paths). Computed fields remain metadata-only in
+cloned databases and are evaluated dynamically on read.
 
 Dotted paths (such as `entity.Shot.sg_sequence.Sequence.code`) match Shotgun:
 
@@ -98,16 +100,6 @@ Dotted paths (such as `entity.Shot.sg_sequence.Sequence.code`) match Shotgun:
 
 ### Differences
 
-- **Fields that can't be read:** Requesting a field of one of these types returns
-  a fault. Shotgun returns a value.
-  - `summary` (for example, `Asset.open_notes_count`)
-  - `pivot_column` (for example, `Asset.step_0`)
-  - `calculated` (for example, `Task.workload`)
-  - `password` (Shotgun returns `"*******"` for `HumanUser.password_proxy`)
-  - `uuid` (for example, `EventLogEntry.session_uuid`)
-  - `footage` and `system_task_type`
-  - `serializable` fields other than the four listed above (for example,
-    `EventLogEntry.meta`)
 - **Fault text:** Shotgun can't filter `url`, `serializable`, `calculated`, or
   `summary` fields, and `fake-sg` rejects them too. Its faults use its own
   messages (for example, `Filtering field "sg_uploaded_movie" is not implemented`

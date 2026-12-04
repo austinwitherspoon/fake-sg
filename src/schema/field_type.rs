@@ -534,6 +534,20 @@ impl SummaryMetadata {
         }
     }
 
+    /// Read the official or JavaScript summary aggregation mode (for example, `record_count` or `sum`).
+    pub fn summary_default(&self) -> Result<Option<&str>> {
+        match string(
+            self.metadata.official_property("summary_default")?,
+            "summary_default",
+        )? {
+            Some(mode) => Ok(Some(mode)),
+            None => string(
+                self.metadata.javascript_property("summary_default")?,
+                "summary_default",
+            ),
+        }
+    }
+
     /// Read the official or JavaScript summary query without modifying its contents.
     pub fn query(&self) -> Result<Option<&Map<String, Value>>> {
         match object(self.metadata.official_property("query")?, "query")? {

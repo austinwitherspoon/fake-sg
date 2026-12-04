@@ -49,23 +49,23 @@ impl From<Box<dyn std::error::Error + Send + Sync>> for ReadError {
 }
 
 /// Result type for Shotgun `read` operations.
-type ReadResult<T> = std::result::Result<T, ReadError>;
+pub(super) type ReadResult<T> = std::result::Result<T, ReadError>;
 
 /// Return an explicit client-facing fault for an unsupported or malformed read request.
-fn fault(message: impl Into<String>) -> ReadError {
+pub(super) fn fault(message: impl Into<String>) -> ReadError {
     ReadError::Fault(message.into())
 }
 
 /// A SQL fragment paired with its bound parameters in exact placeholder order.
 #[derive(Clone, Default)]
-struct SqlExpr {
-    sql: String,
-    params: Vec<SqlValue>,
+pub(super) struct SqlExpr {
+    pub(super) sql: String,
+    pub(super) params: Vec<SqlValue>,
 }
 
 impl SqlExpr {
     /// Create a SQL fragment with no bound parameters.
-    fn raw(sql: impl Into<String>) -> Self {
+    pub(super) fn raw(sql: impl Into<String>) -> Self {
         Self {
             sql: sql.into(),
             params: Vec::new(),
@@ -73,18 +73,18 @@ impl SqlExpr {
     }
 
     /// Append raw SQL text without parameters.
-    fn push_sql(&mut self, fragment: &str) {
+    pub(super) fn push_sql(&mut self, fragment: &str) {
         self.sql.push_str(fragment);
     }
 
     /// Append a `?` placeholder and its corresponding parameter atomically.
-    fn push_param(&mut self, value: SqlValue) {
+    pub(super) fn push_param(&mut self, value: SqlValue) {
         self.sql.push('?');
         self.params.push(value);
     }
 
     /// Append another SQL fragment together with all of its bound parameters.
-    fn push_expr(&mut self, other: Self) {
+    pub(super) fn push_expr(&mut self, other: Self) {
         self.sql.push_str(&other.sql);
         self.params.extend(other.params);
     }
@@ -835,23 +835,12 @@ fn field<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a Field> {
 }
 
 /// Resolve a stored scalar column, rejecting fields whose values cannot yet be returned.
-fn scalar_column<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a str> {
+pub(super) fn scalar_column<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a str> {
     if name == "id" {
         return Ok("id");
     }
     let field = field(entity, name)?;
     match &field.data_type {
-        FieldType::Serializable(_)
-            if matches!(
-                name,
-                "tracking_settings" | "filters" | "splits" | "split_durations"
-            ) =>
-        {
-            field
-                .storage
-                .scalar_column()
-                .ok_or_else(|| fault(format!("Field {name:?} has no stored value")))
-        }
         FieldType::Text(_)
         | FieldType::Checkbox(_)
         | FieldType::Number(_)
@@ -868,23 +857,70 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a str> {
         | FieldType::EntityType(_)
         | FieldType::Jsonb(_)
         | FieldType::Url(_)
-        | FieldType::Image(_) => field
+        | FieldType::Image(_)
+        | FieldType::Serializable(_)
+        | FieldType::Uuid(_)
+        | FieldType::Password(_)
+        | FieldType::Footage(_)
+        | FieldType::SystemTaskType(_) => field
             .storage
             .scalar_column()
             .ok_or_else(|| fault(format!("Field {name:?} has no stored value"))),
-        FieldType::Serializable(_)
-        | FieldType::Uuid(_)
-        | FieldType::Password(_)
-        | FieldType::Entity(_)
+        FieldType::Entity(_)
         | FieldType::MultiEntity(_)
         | FieldType::Addressing(_)
         | FieldType::TagList(_)
-        | FieldType::Footage(_)
-        | FieldType::SystemTaskType(_)
         | FieldType::Calculated(_)
         | FieldType::Summary(_)
         | FieldType::PivotColumn(_)
         | FieldType::Unknown(_) => Err(fault(format!("Reading field {name:?} is not implemented"))),
+    }
+}
+
+/// Parse and compile a raw JSON filter object into a parameterized SQL predicate.
+pub(super) fn compile_filter_value(
+    schema: &Schema,
+    entity_name: &str,
+    entity: &Entity,
+    raw_filter: &Value,
+    clock: &str,
+    has_retired_table: bool,
+) -> ReadResult<SqlExpr> {
+    let node = FilterNode::parse(raw_filter)?;
+    filter(schema, entity_name, entity, &node, clock, has_retired_table)
+}
+
+/// Build the archived-project exclusion SQL predicate for an entity query.
+pub(super) fn archived_project_predicate(
+    schema: &Schema,
+    entity_name: &str,
+    entity: &Entity,
+    include_archived_projects: bool,
+) -> ReadResult<SqlExpr> {
+    if include_archived_projects {
+        return Ok(SqlExpr::raw("1"));
+    }
+    let project = schema
+        .entities
+        .get("Project")
+        .ok_or_else(|| fault("Project schema is missing"))?;
+    let archived_column = schema::quote(scalar_column(project, "archived")?);
+    if entity_name == "Project" {
+        Ok(SqlExpr::raw(format!("t.{archived_column} IS NOT 1")))
+    } else if let Some(link) = entity.fields.get("project") {
+        if !matches!(link.data_type, FieldType::Entity(_)) {
+            return Err(fault("Project field is not an entity reference"));
+        }
+        let (kind, id) = entity_columns(link)?;
+        Ok(SqlExpr::raw(format!(
+            "(t.{} IS NULL OR (t.{} IS 'Project' AND EXISTS (SELECT 1 FROM {} p WHERE p.id = t.{} AND p.{archived_column} IS NOT 1)))",
+            schema::quote(kind),
+            schema::quote(kind),
+            schema::quote("Project"),
+            schema::quote(id)
+        )))
+    } else {
+        Ok(SqlExpr::raw("1"))
     }
 }
 
@@ -2915,6 +2951,27 @@ enum Projection<'a> {
         field: &'a Field,
         id_index: usize,
     },
+    Password {
+        name: &'a str,
+    },
+    PivotColumn {
+        name: &'a str,
+    },
+    Summary {
+        name: &'a str,
+        metadata: &'a crate::schema::SummaryMetadata,
+    },
+    Calculated {
+        name: &'a str,
+        metadata: &'a crate::schema::CalculatedMetadata,
+    },
+    DottedComputed {
+        name: &'a str,
+        target_name: &'a str,
+        target: &'a Entity,
+        leaf: &'a str,
+        target_id_index: usize,
+    },
 }
 
 /// Look up an entity's cached display name, returning `None` if the referenced row is missing.
@@ -3025,7 +3082,7 @@ fn multi_values(
 }
 
 /// Decode a SQLite scalar value according to its schema `FieldType`.
-fn decode_scalar_value(
+pub(super) fn decode_scalar_value(
     schema: &Schema,
     database: &Connection,
     field_name: &str,
@@ -3054,6 +3111,7 @@ fn decode_scalar_value(
         }
         (Some(FieldType::Checkbox(_)), SqlValue::Integer(0)) => Ok(json!(false)),
         (Some(FieldType::Checkbox(_)), SqlValue::Integer(1)) => Ok(json!(true)),
+        (Some(FieldType::Password(_)), _) => Ok(Value::String("*******".to_owned())),
         (Some(FieldType::Url(_)), SqlValue::Text(value)) => {
             let parsed: Value = serde_json::from_str(&value)
                 .map_err(|_| fault(format!("Invalid stored URL for {field_name:?}")))?;
@@ -3064,24 +3122,36 @@ fn decode_scalar_value(
         }
         (Some(FieldType::Jsonb(_)), SqlValue::Text(value)) => serde_json::from_str(&value)
             .map_err(|_| fault(format!("Invalid stored JSONB for {field_name:?}"))),
-        (Some(FieldType::Serializable(_)), SqlValue::Text(value))
+        (Some(FieldType::Serializable(_)), SqlValue::Text(value)) => {
+            let leaf_name = field_name.rsplit('.').next().unwrap_or(field_name);
             if matches!(
-                field_name,
+                leaf_name,
                 "tracking_settings" | "filters" | "splits" | "split_durations"
-            ) =>
-        {
-            let parsed: Value = serde_json::from_str(&value)
-                .map_err(|_| fault(format!("Invalid stored value for {field_name:?}")))?;
-            let valid = match field_name {
-                "tracking_settings" => parsed.is_object(),
-                "filters" => parsed.is_object() || parsed.is_array(),
-                "splits" | "split_durations" => parsed.is_array(),
-                _ => false,
-            };
-            if !valid {
-                return Err(fault(format!("Invalid stored value for {field_name:?}")));
+            ) {
+                let parsed: Value = serde_json::from_str(&value)
+                    .map_err(|_| fault(format!("Invalid stored value for {field_name:?}")))?;
+                let valid = match leaf_name {
+                    "tracking_settings" => parsed.is_object(),
+                    "filters" => parsed.is_object() || parsed.is_array(),
+                    "splits" | "split_durations" => parsed.is_array(),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(fault(format!("Invalid stored value for {field_name:?}")));
+                }
+                Ok(parsed)
+            } else {
+                Ok(serde_json::from_str(&value).unwrap_or(Value::String(value)))
             }
-            Ok(parsed)
+        }
+        (Some(FieldType::Serializable(_)), SqlValue::Integer(value)) => Ok(json!(value)),
+        (Some(FieldType::Serializable(_)), SqlValue::Real(value)) if value.is_finite() => {
+            Ok(json!(value))
+        }
+        (Some(FieldType::Footage(_)), SqlValue::Text(value)) => Ok(json!(value)),
+        (Some(FieldType::Footage(_)), SqlValue::Integer(value)) => Ok(json!(value)),
+        (Some(FieldType::Footage(_)), SqlValue::Real(value)) if value.is_finite() => {
+            Ok(json!(value))
         }
         (Some(FieldType::Timecode(_)), SqlValue::Text(value)) => {
             Ok(json!(value.parse::<i64>().map_err(|_| fault(format!(
@@ -3097,7 +3167,9 @@ fn decode_scalar_value(
                 | FieldType::DateTime(_)
                 | FieldType::Color(_)
                 | FieldType::EntityType(_)
-                | FieldType::Image(_),
+                | FieldType::Image(_)
+                | FieldType::Uuid(_)
+                | FieldType::SystemTaskType(_),
             ),
             SqlValue::Text(value),
         ) => Ok(json!(value)),
@@ -3376,6 +3448,40 @@ pub(super) fn read_in_transaction(
                         id_index,
                     });
                 }
+                Some(FieldType::Password(_)) => {
+                    let column_index = select_columns.len();
+                    select_columns.push(dotted::scalar_through(
+                        &dotted.hops,
+                        "t",
+                        "id",
+                        has_retired_table,
+                    )?);
+                    fields.push(Projection::Dotted {
+                        name: field_name,
+                        target,
+                        leaf,
+                        column_index,
+                    });
+                }
+                Some(FieldType::PivotColumn(_)) => {
+                    fields.push(Projection::PivotColumn { name: field_name });
+                }
+                Some(FieldType::Summary(_) | FieldType::Calculated(_)) => {
+                    let target_id_index = select_columns.len();
+                    select_columns.push(dotted::scalar_through(
+                        &dotted.hops,
+                        "t",
+                        "id",
+                        has_retired_table,
+                    )?);
+                    fields.push(Projection::DottedComputed {
+                        name: field_name,
+                        target_name: dotted.owner,
+                        target,
+                        leaf,
+                        target_id_index,
+                    });
+                }
                 data_type => {
                     if matches!(data_type, Some(FieldType::Timecode(_))) {
                         return Err(fault("Dotted timecode values are not implemented"));
@@ -3429,6 +3535,24 @@ pub(super) fn read_in_transaction(
                         field: target_field,
                     });
                 }
+                FieldType::Password(_) => {
+                    fields.push(Projection::Password { name: field_name });
+                }
+                FieldType::PivotColumn(_) => {
+                    fields.push(Projection::PivotColumn { name: field_name });
+                }
+                FieldType::Summary(metadata) => {
+                    fields.push(Projection::Summary {
+                        name: field_name,
+                        metadata,
+                    });
+                }
+                FieldType::Calculated(metadata) => {
+                    fields.push(Projection::Calculated {
+                        name: field_name,
+                        metadata,
+                    });
+                }
                 _ if super::user_state::kind(name, field_name).is_some() => {
                     let column_index = select_columns.len();
                     select_columns.push(SqlExpr::raw(
@@ -3479,32 +3603,8 @@ pub(super) fn read_in_transaction(
     } else {
         SqlExpr::raw("1")
     };
-    let archived = if !request.include_archived_projects {
-        let project = schema
-            .entities
-            .get("Project")
-            .ok_or_else(|| fault("Project schema is missing"))?;
-        let archived_column = schema::quote(scalar_column(project, "archived")?);
-        if name == "Project" {
-            SqlExpr::raw(format!("t.{archived_column} IS NOT 1"))
-        } else if let Some(link) = entity.fields.get("project") {
-            if !matches!(link.data_type, FieldType::Entity(_)) {
-                return Err(fault("Project field is not an entity reference"));
-            }
-            let (kind, id) = entity_columns(link)?;
-            SqlExpr::raw(format!(
-                "(t.{} IS NULL OR (t.{} IS 'Project' AND EXISTS (SELECT 1 FROM {} p WHERE p.id = t.{} AND p.{archived_column} IS NOT 1)))",
-                schema::quote(kind),
-                schema::quote(kind),
-                schema::quote("Project"),
-                schema::quote(id)
-            ))
-        } else {
-            SqlExpr::raw("1")
-        }
-    } else {
-        SqlExpr::raw("1")
-    };
+    let archived =
+        archived_project_predicate(schema, name, entity, request.include_archived_projects)?;
     let mut predicate = SqlExpr::raw("(");
     predicate.push_expr(expression);
     predicate.push_sql(") AND (");
@@ -3555,8 +3655,20 @@ pub(super) fn read_in_transaction(
         |row| row.get(0),
     )?;
 
+    let mut has_calculated_sort = false;
     let mut order = Vec::new();
     for sort in &request.sorts {
+        if sort.field_name != "id" {
+            match &field(entity, sort.field_name)?.data_type {
+                // Shotgun silently ignores ordering on summary fields.
+                FieldType::Summary(_) => continue,
+                FieldType::Calculated(_) => {
+                    has_calculated_sort = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
         let column = schema::quote(scalar_column(entity, sort.field_name)?);
         let column = if sort.field_name != "id"
             && matches!(
@@ -3580,12 +3692,16 @@ pub(super) fn read_in_transaction(
     select_query.push_expr(SqlExpr::join(select_columns, ", "));
     select_query.push_sql(&format!(" FROM {table} t WHERE "));
     select_query.push_expr(predicate);
-    select_query.push_sql(&format!(" ORDER BY {} LIMIT ", order.join(", ")));
-    select_query.push_param(SqlValue::Integer(size));
-    select_query.push_sql(" OFFSET ");
-    select_query.push_param(SqlValue::Integer(offset));
+    select_query.push_sql(&format!(" ORDER BY {}", order.join(", ")));
+    if !has_calculated_sort {
+        select_query.push_sql(" LIMIT ");
+        select_query.push_param(SqlValue::Integer(size));
+        select_query.push_sql(" OFFSET ");
+        select_query.push_param(SqlValue::Integer(offset));
+    }
 
     let mut entities = Vec::new();
+    let mut sort_keys: Vec<(i64, Vec<Value>)> = Vec::new();
     {
         let mut statement = transaction.prepare(&select_query.sql)?;
         let mut rows = statement.query(params_from_iter(&select_query.params))?;
@@ -3699,10 +3815,160 @@ pub(super) fn read_in_transaction(
                             )?,
                         );
                     }
+                    Projection::Password { name: field_name } => {
+                        record.insert((*field_name).into(), Value::String("*******".to_owned()));
+                    }
+                    Projection::PivotColumn { name: field_name } => {
+                        record.insert((*field_name).into(), Value::Null);
+                    }
+                    Projection::Summary {
+                        name: field_name,
+                        metadata,
+                    } => {
+                        record.insert(
+                            (*field_name).into(),
+                            super::computed::evaluate_summary(
+                                schema,
+                                transaction,
+                                name,
+                                record_id,
+                                metadata,
+                                &clock,
+                                has_retired_table,
+                                request.include_archived_projects,
+                            )?,
+                        );
+                    }
+                    Projection::Calculated {
+                        name: field_name,
+                        metadata,
+                    } => {
+                        record.insert(
+                            (*field_name).into(),
+                            super::computed::evaluate_calculated(
+                                schema,
+                                transaction,
+                                name,
+                                entity,
+                                record_id,
+                                field_name,
+                                metadata,
+                                &clock,
+                                has_retired_table,
+                                request.include_archived_projects,
+                            )?,
+                        );
+                    }
+                    Projection::DottedComputed {
+                        name: field_name,
+                        target_name,
+                        target,
+                        leaf,
+                        target_id_index,
+                    } => {
+                        let target_id: Option<i64> = row.get(*target_id_index)?;
+                        let value = match target_id {
+                            None => Value::Null,
+                            Some(target_id) => match &field(target, leaf)?.data_type {
+                                FieldType::Summary(metadata) => super::computed::evaluate_summary(
+                                    schema,
+                                    transaction,
+                                    target_name,
+                                    target_id,
+                                    metadata,
+                                    &clock,
+                                    has_retired_table,
+                                    request.include_archived_projects,
+                                )?,
+                                FieldType::Calculated(metadata) => {
+                                    super::computed::evaluate_calculated(
+                                        schema,
+                                        transaction,
+                                        target_name,
+                                        target,
+                                        target_id,
+                                        leaf,
+                                        metadata,
+                                        &clock,
+                                        has_retired_table,
+                                        request.include_archived_projects,
+                                    )?
+                                }
+                                _ => Value::Null,
+                            },
+                        };
+                        record.insert((*field_name).into(), value);
+                    }
                 }
+            }
+            if has_calculated_sort {
+                let mut keys = Vec::with_capacity(request.sorts.len());
+                for sort in &request.sorts {
+                    if sort.field_name == "id" {
+                        keys.push(json!(record_id));
+                    } else {
+                        match &field(entity, sort.field_name)?.data_type {
+                            FieldType::Summary(_) => keys.push(Value::Null),
+                            FieldType::Calculated(metadata) => {
+                                keys.push(super::computed::evaluate_calculated(
+                                    schema,
+                                    transaction,
+                                    name,
+                                    entity,
+                                    record_id,
+                                    sort.field_name,
+                                    metadata,
+                                    &clock,
+                                    has_retired_table,
+                                    request.include_archived_projects,
+                                )?);
+                            }
+                            _ => {
+                                let col = schema::quote(scalar_column(entity, sort.field_name)?);
+                                let raw: SqlValue = transaction.query_row(
+                                    &format!("SELECT {col} FROM {table} WHERE id = ?1"),
+                                    [record_id],
+                                    |r| r.get(0),
+                                )?;
+                                keys.push(decode_scalar_value(
+                                    schema,
+                                    transaction,
+                                    sort.field_name,
+                                    Some(&field(entity, sort.field_name)?.data_type),
+                                    raw,
+                                )?);
+                            }
+                        }
+                    }
+                }
+                sort_keys.push((record_id, keys));
             }
             entities.push(Value::Object(record));
         }
+    }
+    if has_calculated_sort {
+        let mut indices: Vec<usize> = (0..entities.len()).collect();
+        indices.sort_by(|&a, &b| {
+            for (idx, sort) in request.sorts.iter().enumerate() {
+                let ord =
+                    compare_sort_values(&sort_keys[a].1[idx], &sort_keys[b].1[idx], sort.direction);
+                if ord.is_ne() {
+                    return ord;
+                }
+            }
+            sort_keys[a].0.cmp(&sort_keys[b].0)
+        });
+        let start = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(indices.len());
+        let end = start
+            .saturating_add(usize::try_from(size).unwrap_or(0))
+            .min(indices.len());
+        let mut slots: Vec<Option<Value>> = entities.into_iter().map(Some).collect();
+        entities = indices[start..end]
+            .iter()
+            .filter_map(|&idx| slots[idx].take())
+            .collect();
     }
     Ok(json!({
         "entities": entities,
@@ -3713,6 +3979,41 @@ pub(super) fn read_in_transaction(
             "has_next_page": offset.checked_add(size).is_some_and(|end| count > end)
         }
     }))
+}
+
+/// Compare two JSON sort values using Shotgun's null ordering (nulls last in ASC, first in DESC).
+fn compare_sort_values(
+    left: &Value,
+    right: &Value,
+    direction: SortDirection,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (left, right) {
+        (Value::Null, Value::Null) => Ordering::Equal,
+        (Value::Null, _) => match direction {
+            SortDirection::Asc => Ordering::Greater,
+            SortDirection::Desc => Ordering::Less,
+        },
+        (_, Value::Null) => match direction {
+            SortDirection::Asc => Ordering::Less,
+            SortDirection::Desc => Ordering::Greater,
+        },
+        _ => {
+            let base = match (left, right) {
+                (Value::Number(a), Value::Number(b)) => a
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    .total_cmp(&b.as_f64().unwrap_or(0.0)),
+                (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+                (Value::String(a), Value::String(b)) => a.cmp(b),
+                _ => left.to_string().cmp(&right.to_string()),
+            };
+            match direction {
+                SortDirection::Asc => base,
+                SortDirection::Desc => base.reverse(),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

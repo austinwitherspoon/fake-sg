@@ -4,21 +4,6 @@ Changes needed before `fake-sg` behaves exactly like a real Shotgun server. Each
 item matches a difference listed in [COMPATIBILITY.md](COMPATIBILITY.md). When an
 item is finished, remove it here and update that file.
 
-## Reading fields
-
-- [ ] Return values for field types that `find` currently rejects:
-  - `summary` (e.g. `Asset.open_notes_count`)
-  - `pivot_column` (e.g. `Asset.step_0`)
-  - `calculated` (e.g. `Task.workload`)
-  - `password`, which Shotgun returns as `"*******"`
-  - `uuid` (e.g. `EventLogEntry.session_uuid`)
-  - `footage` and `system_task_type`
-  - every `serializable` field, not just `tracking_settings`, `filters`,
-    `splits`, and `split_durations` (e.g. `EventLogEntry.meta`)
-- [ ] Decide how clones capture values for computed fields (`summary`,
-  `pivot_column`, `calculated`). These fields are metadata-only today, so they
-  have to be stored at clone time or recomputed on read.
-
 ## Fault text
 
 - [ ] Use Shotgun's fault for filters on types it can't filter (`url`,

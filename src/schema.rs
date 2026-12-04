@@ -154,13 +154,13 @@ pub(crate) fn scalar_type(data_type: &FieldType) -> Option<&'static str> {
         | FieldType::Uuid(_)
         | FieldType::Password(_)
         | FieldType::Jsonb(_)
-        | FieldType::Timecode(_) => Some("TEXT"),
+        | FieldType::Timecode(_)
+        | FieldType::Footage(_)
+        | FieldType::SystemTaskType(_) => Some("TEXT"),
         FieldType::Entity(_)
         | FieldType::MultiEntity(_)
         | FieldType::Addressing(_)
         | FieldType::TagList(_)
-        | FieldType::Footage(_)
-        | FieldType::SystemTaskType(_)
         | FieldType::Calculated(_)
         | FieldType::Summary(_)
         | FieldType::PivotColumn(_)
