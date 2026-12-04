@@ -79,8 +79,9 @@ Milestone tasks keep their dates synchronized, their duration at zero, and
 clear existing splits.
 Asset, Shot, Version, Task, Sequence, Episode, Playlist, Level, Cut, CutItem,
 PublishedFile, Composition, Performer, MocapPass, MocapSetup, MocapTake,
-MocapTakeRange, and Routine identifiers receive source-style defaults when
-omitted; those types and Note require a project. Project, Group, Tag, and TaskTemplate
+MocapTakeRange, Routine, and FilesystemLocation identifiers receive source-style
+defaults when omitted; those types and Note require a project. Project, Group, Tag, TaskTemplate,
+and PipelineConfiguration
 also receive generated identifiers. These generated identifiers keep their
 display names synchronized.
 Active Tag names must be unique under Unicode lowercase comparison; retired

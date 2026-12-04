@@ -2117,6 +2117,7 @@ GENERATED_CODE_LABELS = {
     "MocapPass": "Mocap Pass", "MocapSetup": "Mocap Setup",
     "MocapTake": "Mocap Take", "MocapTakeRange": "Mocap Take Range",
     "Routine": "Mocap Routine",
+    "FilesystemLocation": "FilesystemLocation", "PipelineConfiguration": "Pipeline Configuration",
 }
 
 
@@ -2361,7 +2362,7 @@ def test_explicit_empty_identifiers_are_rejected(client, snapshot, kind):
         client.delete(kind, record["id"])
 
 
-@pytest.mark.parametrize("kind", GENERATED_CODE_LABELS)
+@pytest.mark.parametrize("kind", [kind for kind in GENERATED_CODE_LABELS if kind != "PipelineConfiguration"])
 def test_project_scoped_mutations_require_a_project(client, snapshot, kind):
     """Reject missing and removed projects without changing existing entities."""
     for data, expected in [
@@ -2383,6 +2384,17 @@ def test_project_scoped_mutations_require_a_project(client, snapshot, kind):
         assert client.find_one(kind, [["id", "is", record["id"]]], ["project"])["project"]["id"] == snapshot["seed"]["project"]["id"]
     finally:
         client.delete(kind, record["id"])
+
+
+def test_pipeline_configuration_project_is_optional(client, snapshot):
+    """Allow PipelineConfigurations to be created and updated without a project."""
+    record = client.create("PipelineConfiguration", {"code": "projectless"}, return_fields=["project"])
+    try:
+        assert record["project"] is None
+        client.update("PipelineConfiguration", record["id"], {"project": snapshot["seed"]["project"]})
+        assert client.update("PipelineConfiguration", record["id"], {"project": None})["project"] is None
+    finally:
+        client.delete("PipelineConfiguration", record["id"])
 
 
 def test_booking_reference_mutations(client, snapshot):

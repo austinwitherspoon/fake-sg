@@ -27,11 +27,11 @@ fn illegal_link(owner: &str, field_name: &str) -> ReadError {
 fn generated_identifier(entity_type: &str) -> Option<(&'static str, &str)> {
     match entity_type {
         "Asset" | "Shot" | "Version" | "Sequence" | "Episode" | "Playlist" | "Level" | "Cut"
-        | "Performer" | "Composition" | "Group" | "TaskTemplate" | "Department" => {
-            Some(("code", entity_type))
-        }
+        | "Performer" | "Composition" | "Group" | "TaskTemplate" | "Department"
+        | "FilesystemLocation" => Some(("code", entity_type)),
         "Project" | "Tag" => Some(("name", entity_type)),
         "PublishedFile" => Some(("code", "Published File")),
+        "PipelineConfiguration" => Some(("code", "Pipeline Configuration")),
         "CutItem" => Some(("code", "Cut Item")),
         "MocapPass" => Some(("code", "Mocap Pass")),
         "MocapSetup" => Some(("code", "Mocap Setup")),
@@ -67,6 +67,7 @@ fn requires_project(entity_type: &str) -> bool {
             | "Task"
             | "Note"
             | "TimeLog"
+            | "FilesystemLocation"
     )
 }
 
