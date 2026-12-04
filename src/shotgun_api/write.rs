@@ -2556,6 +2556,8 @@ fn retire(
             retire_dependents(schema, transaction, name, id, method == "delete")?;
         } else if name == "Note" {
             retire_note_replies(schema, transaction, id, method == "delete")?;
+        } else if name == "HumanUser" {
+            retire_user_contracts(schema, transaction, id, method == "delete")?;
         } else if name == "Project" {
             retire_project_entities(schema, transaction, id, method == "delete", retired_at)?;
         } else if name == "WorkDayRule" {
@@ -2859,6 +2861,50 @@ fn retire_project_entities(
                     retire_note_replies(schema, transaction, id, deleting)?;
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Retire or restore a user's Contracts and their dependent Notes.
+fn retire_user_contracts(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    user_id: i64,
+    deleting: bool,
+) -> Result<(), ReadError> {
+    let Some(contract) = schema.entities.get("Contract") else {
+        return Ok(());
+    };
+    let Some((type_column, id_column)) = contract
+        .fields
+        .get("user")
+        .and_then(|field| field.storage.entity_columns())
+    else {
+        return Ok(());
+    };
+    let mut statement = transaction.prepare(&format!(
+        "SELECT id FROM {} WHERE {} = 'HumanUser' AND {} = ?1",
+        schema::quote("Contract"),
+        schema::quote(type_column),
+        schema::quote(id_column),
+    ))?;
+    let ids = statement
+        .query_map([user_id], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    for id in ids {
+        let changed = if deleting {
+            mark_automatic_retirement(transaction, "Contract", id, "HumanUser", user_id)?
+        } else {
+            restore_automatic_retirement(transaction, "Contract", id, Some(("HumanUser", user_id)))?
+        };
+        if changed {
+            if !deleting {
+                validate_contract_revival(contract, transaction, id)?;
+            }
+            touch_updated_at(contract, transaction, "Contract", id)?;
+            retire_dependents(schema, transaction, "Contract", id, deleting)?;
         }
     }
     Ok(())

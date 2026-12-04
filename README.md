@@ -93,7 +93,8 @@ Sequence, Playlist, and Department, also retire Notes with no remaining links; a
 Task link still prevents this cascade. Retiring a Note retires its Replies.
 Revival restores these automatically retired records. Contract revival requires
 an active linked user, and Contract writes enforce observed date-order and
-per-user overlap rules. Deleting a Project
+per-user overlap rules. Retiring a HumanUser also retires their active
+Contracts and restores those automatic retirements on revival. Deleting a Project
 retires several observed project-owned entity types. Project revival also
 restores records retired in the
 same second as the Project, including independently retired records.

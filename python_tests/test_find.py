@@ -1700,6 +1700,34 @@ def test_contract_date_validation_and_overlap_are_atomic(client):
             client.delete(kind, row["id"])
 
 
+def test_user_retirement_restores_only_automatic_contracts(client, snapshot):
+    """Cascade through a user's Contracts without reviving an independent retirement."""
+    project = snapshot["seed"]["project"]
+    user = client.create("HumanUser", {"firstname": "Contract", "lastname": "Owner"})
+    active = client.create("Contract", {
+        "code": "active", "user": user, "start_date": "2031-02-01", "end_date": "2031-02-10",
+    })
+    manual = client.create("Contract", {
+        "code": "manual", "user": user, "start_date": "2031-03-01", "end_date": "2031-03-10",
+    })
+    note = client.create("Note", {"project": project, "subject": "contract", "note_links": [active]})
+    reply = client.create("Reply", {"entity": note, "content": "contract"})
+    try:
+        assert client.delete("Contract", manual["id"])
+        assert client.delete("HumanUser", user["id"])
+        for kind, row in [("Contract", active), ("Contract", manual), ("Note", note), ("Reply", reply)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]], retired_only=True)
+        assert client.revive("HumanUser", user["id"])
+        for kind, row in [("Contract", active), ("Note", note), ("Reply", reply)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]])
+        assert client.find_one("Contract", [["id", "is", manual["id"]]], retired_only=True)
+    finally:
+        client.revive("HumanUser", user["id"])
+        for kind, row in [("Reply", reply), ("Note", note), ("Contract", active),
+                          ("Contract", manual), ("HumanUser", user)]:
+            client.delete(kind, row["id"])
+
+
 def test_human_user_name_creation_and_updates(client):
     """Derive and synchronize names using source-observed precedence and defaults."""
     user = client.create(
