@@ -112,7 +112,7 @@ fn scoped_rules(
     transaction: &Transaction<'_>,
     owner_column: &str,
     other_column: &str,
-    owner_id: i64,
+    owners: (i64, Option<i64>),
     scope: i64,
     rules: &mut Vec<Rule>,
 ) -> Result<(), ReadError> {
@@ -139,29 +139,15 @@ fn scoped_rules(
     else {
         return Err(fault("WorkDayRule calendar storage is unavailable"));
     };
-    let ambiguous: bool = transaction.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM \"WorkDayRule\" w WHERE w.{} = ?1 AND w.{} IS NOT NULL \
-             AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'WorkDayRule' AND r.entity_id = w.id))",
-            schema::quote(owner_column), schema::quote(other_column),
-        ),
-        [owner_id],
-        |row| row.get(0),
-    )?;
-    if ambiguous {
-        return Err(fault(
-            "Workday rule with both project and user is not implemented",
-        ));
-    }
     let mut statement = transaction.prepare(&format!(
-        "SELECT w.{}, w.{}, w.{}, w.{}, w.{} FROM \"WorkDayRule\" w \
-         WHERE w.{} = ?1 AND w.{} IS NULL \
+        "SELECT w.{}, w.{}, w.{}, w.{}, w.{}, w.{} IS NOT NULL FROM \"WorkDayRule\" w \
+         WHERE w.{} = ?1 AND (w.{} IS NULL OR w.{} = ?2) \
          AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'WorkDayRule' AND r.entity_id = w.id) ORDER BY w.id",
         schema::quote(weekday), schema::quote(working), schema::quote(start),
-        schema::quote(end), schema::quote(precedence), schema::quote(owner_column),
-        schema::quote(other_column)
+        schema::quote(end), schema::quote(precedence), schema::quote(other_column),
+        schema::quote(owner_column), schema::quote(other_column), schema::quote(other_column)
     ))?;
-    let mut rows = statement.query([owner_id])?;
+    let mut rows = statement.query(params![owners.0, owners.1])?;
     while let Some(row) = rows.next()? {
         let start: Option<String> = row.get(2)?;
         let end: Option<String> = row.get(3)?;
@@ -177,8 +163,8 @@ fn scoped_rules(
                 .map(|date| day_number(transaction, date))
                 .transpose()?,
             precedence: row.get(4)?,
-            scope,
-            user_id: (scope == 2).then_some(owner_id),
+            scope: if row.get::<_, bool>(5)? { 3 } else { scope },
+            user_id: (scope == 2).then_some(owners.0),
         });
     }
     Ok(())
@@ -280,6 +266,14 @@ impl Calendar {
             .get("project")
             .and_then(|field| field.storage.entity_columns())
             .ok_or_else(|| fault("Task project storage is unavailable"))?;
+        let project_id: Option<i64> = transaction.query_row(
+            &format!(
+                "SELECT {} FROM \"Task\" WHERE id = ?1",
+                schema::quote(task_project)
+            ),
+            [task_id],
+            |row| row.get(0),
+        )?;
         let has_project_rules: bool = transaction.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM \"WorkDayRule\" w JOIN \"Task\" t ON t.id = ?1 \
@@ -291,20 +285,15 @@ impl Calendar {
             |row| row.get(0),
         )?;
         if has_project_rules {
-            let project_id: i64 = transaction.query_row(
-                &format!(
-                    "SELECT {} FROM \"Task\" WHERE id = ?1",
-                    schema::quote(task_project)
-                ),
-                [task_id],
-                |row| row.get(0),
-            )?;
             scoped_rules(
                 rule_entity,
                 transaction,
                 project,
                 user,
-                project_id,
+                (
+                    project_id.ok_or_else(|| fault("Task project is unavailable"))?,
+                    None,
+                ),
                 1,
                 &mut rules,
             )?;
@@ -334,7 +323,7 @@ impl Calendar {
                     transaction,
                     user,
                     project,
-                    *user_id,
+                    (*user_id, project_id),
                     2,
                     &mut rules,
                 )?;
@@ -484,11 +473,6 @@ pub(super) fn recalculate_rule(
             ))
         },
     )?;
-    if project_id.is_some() && user_id.is_some() {
-        return Err(fault(
-            "Workday rule with both project and user is not implemented",
-        ));
-    }
     if project_id.is_none() && user_id.is_none() {
         return Err(fault("Mutating site-wide workday rules is not implemented"));
     }
@@ -503,9 +487,7 @@ pub(super) fn recalculate_rule(
         .get("project")
         .and_then(|field| field.storage.entity_columns())
         .ok_or_else(|| fault("Task project storage is unavailable"))?;
-    let owner_filter = if project_id.is_some() {
-        format!("t.{} = ?1", schema::quote(task_project))
-    } else {
+    let assignee_filter = if user_id.is_some() {
         let field = task
             .fields
             .get("task_assignees")
@@ -513,7 +495,7 @@ pub(super) fn recalculate_rule(
         let route = super::read::multi_route(schema, "Task", "task_assignees", field)?;
         format!(
             "EXISTS (SELECT 1 FROM {} c WHERE c.{} = 'Task' AND c.{} = t.id \
-             AND c.{} = 'HumanUser' AND c.{} = ?1 AND NOT EXISTS \
+             AND c.{} = 'HumanUser' AND c.{} = ?2 AND NOT EXISTS \
              (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = '{}' AND r.entity_id = c.id))",
             super::read::route_source(&route),
             schema::quote(route.source_type),
@@ -522,10 +504,9 @@ pub(super) fn recalculate_rule(
             schema::quote(route.target_id),
             route.join.replace('\'', "''"),
         )
+    } else {
+        "?2 IS NULL".to_owned()
     };
-    let owner = project_id
-        .or(user_id)
-        .ok_or_else(|| fault("Missing rule owner"))?;
     let rule_start = rule_start
         .as_deref()
         .map(|date| day_number(transaction, date))
@@ -535,14 +516,14 @@ pub(super) fn recalculate_rule(
         .map(|date| day_number(transaction, date))
         .transpose()?;
     let mut statement = transaction.prepare(&format!(
-        "SELECT t.id FROM \"Task\" t WHERE {owner_filter} \
+        "SELECT t.id FROM \"Task\" t WHERE (?1 IS NULL OR t.{} = ?1) AND {assignee_filter} \
          AND t.{} IS NOT NULL AND t.{} IS NOT NULL AND t.{} IS NOT 1 \
          AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'Task' AND r.entity_id = t.id) \
          ORDER BY t.id",
-        schema::quote(start), schema::quote(duration), schema::quote(milestone)
+        schema::quote(task_project), schema::quote(start), schema::quote(duration), schema::quote(milestone)
     ))?;
     let tasks = statement
-        .query_map([owner], |row| row.get::<_, i64>(0))?
+        .query_map(params![project_id, user_id], |row| row.get::<_, i64>(0))?
         .collect::<Result<Vec<i64>, _>>()?;
     let mut changed = Vec::new();
     for id in tasks {

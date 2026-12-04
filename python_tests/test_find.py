@@ -2006,31 +2006,51 @@ def test_workday_rule_creation_defaults(client, snapshot):
             client.create("WorkDayRule", {"project": project, field: None})
 
 
-def test_task_schedule_rejects_unimplemented_scoped_rules(client, snapshot):
-    """Reject ambiguous rule ownership and roll back a failed assignment."""
+def test_task_schedule_combined_project_user_rule(client, snapshot):
+    """Apply combined rules only to matching assignments, including lifecycle and precedence."""
     project = snapshot["seed"]["project"]
-    user = snapshot["seed"]["entities"]["recipient"]
-    path = client._fake_sg_test_database
-    task = client.create("Task", {
-        "project": project, "content": "calendar rollback",
-        "start_date": "2026-12-07", "duration": 480,
-    })
-    with sqlite3.connect(path) as database:
-        database.execute(
-            "INSERT INTO WorkDayRule (id, project__type, project__id, user__type, user__id) "
-            "VALUES (-100, 'Project', ?, 'HumanUser', ?)",
-            (project["id"], user["id"]),
-        )
+    other_project = snapshot["seed"]["entities"]["secondary_project"]
+    user, other_user = [snapshot["seed"]["entities"][key] for key in ("recipient", "second_recipient")]
+    tasks = []
+    rules = []
     try:
-        with pytest.raises(Fault, match="both project and user"):
-            client.update("Task", task["id"], {"task_assignees": [user]})
-        saved = client.find_one("Task", [["id", "is", task["id"]]], ["task_assignees", "due_date"])
-        assert saved["task_assignees"] == []
-        assert saved["due_date"] == "2026-12-07"
+        for owner, assignees in ((project, [user]), (project, [other_user]),
+                                 (other_project, [user]), (project, [])):
+            tasks.append(client.create("Task", {
+                "project": owner, "content": "combined calendar rule",
+                "task_assignees": assignees, "start_date": "2026-12-07", "duration": 1440,
+            }))
+
+        def due_dates():
+            """Read the tasks' current end dates after a rule mutation."""
+            return [client.find_one("Task", [["id", "is", task["id"]]], ["due_date"])["due_date"]
+                    for task in tasks]
+
+        assert due_dates() == ["2026-12-09"] * 4
+        combined = client.create("WorkDayRule", {
+            "project": project, "user": user, "day_of_week": 3, "working": False, "precedence": 1,
+        })
+        rules.append(combined)
+        assert due_dates() == ["2026-12-10", "2026-12-09", "2026-12-09", "2026-12-09"]
+        assert client.delete("WorkDayRule", combined["id"])
+        assert due_dates() == ["2026-12-09"] * 4
+        assert client.revive("WorkDayRule", combined["id"])
+        assert due_dates()[0] == "2026-12-10"
+        other = client.create("WorkDayRule", {
+            "user": user, "day_of_week": 3, "working": True, "precedence": 1,
+        })
+        rules.append(other)
+        assert due_dates()[0] == "2026-12-10"
+        stronger = client.create("WorkDayRule", {
+            "user": user, "day_of_week": 3, "working": True, "precedence": 2,
+        })
+        rules.append(stronger)
+        assert due_dates()[0] == "2026-12-09"
     finally:
-        with sqlite3.connect(path) as database:
-            database.execute("DELETE FROM WorkDayRule WHERE id = -100")
-        client.delete("Task", task["id"])
+        for task in tasks:
+            client.delete("Task", task["id"])
+        for rule in reversed(rules):
+            client.delete("WorkDayRule", rule["id"])
 
 
 def test_local_url_attachment_reference_mutations(client, snapshot):

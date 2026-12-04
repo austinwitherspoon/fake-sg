@@ -48,8 +48,8 @@ Entity-type fields accept source schema entity names; invalid-type faults do not
 yet include the source server's ordered list of valid types.
 Project tracking settings support JSON objects; SavedFilter filters support JSON
 objects and arrays. Task dates and durations use the cloned site-wide workday
-calendar, project and assigned-user rules (including recurring and date-bounded
-rules), and workday length. A day is working if any assigned user can work.
+calendar, project and assigned-user rules (including combined project-user,
+recurring, and date-bounded rules), and workday length. A day is working if any assigned user can work.
 Calculations require a full-data clone. Creating, retiring, or reviving scoped
 workday rules reschedules affected tasks, including splits; mutations of
 site-wide rules return faults. Explicit
