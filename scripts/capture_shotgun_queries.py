@@ -2596,6 +2596,354 @@ def _capture_entity_mutations(client: Shotgun, private_values: list[str | None])
                 client.delete(record["type"], record["id"])
 
 
+DEPENDENCY_TASK_FIELDS = [
+    "start_date", "due_date", "duration", "milestone", "pinned", "dependency_violation", "splits",
+]
+DEPENDENCY_TYPES = ("finish-to-start-next-day", "start-to-start", "finish-to-finish", "start-to-finish-next-day")
+
+
+def capture_task_dependency_mutations(
+    client: Shotgun, private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture TaskDependency loop faults and dependency-driven Task scheduling.
+
+    This covers loop checks, dependency type validation, how each dependency
+    type and offset places a dependent Task, pinning and violations, chains,
+    several upstream Tasks, splits, calendars, retirement, and the key order
+    of Task update results. Everything runs on a disposable project and user.
+    """
+    previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
+    shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
+    try:
+        return _capture_task_dependency_mutations(client, private_values)
+    finally:
+        shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
+
+
+def _capture_task_dependency_mutations(
+    client: Shotgun, private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Run the dependency capture steps with client entity trimming already disabled."""
+    recorder = NoteMutationRecorder(client)
+    run = recorder.run
+    project = recorder.create("Project", {"name": f"fake-sg dependency capture {uuid4().hex}"})
+    user = recorder.create("HumanUser", {
+        "login": f"fake_sg_dependency_{uuid4().hex}", "firstname": "Dependency", "lastname": "Calendar",
+        "sg_status_list": "dis",
+    })
+    first = {"start_date": "2026-12-07", "due_date": "2026-12-08"}
+    later = {"start_date": "2026-12-14", "due_date": "2026-12-15"}
+    splits = [{"start": "2026-12-14", "end": "2026-12-15"}, {"start": "2026-12-17", "end": "2026-12-18"}]
+
+    def task(name: str, **data: Any) -> dict[str, Any]:
+        """Create a disposable Task in the capture project."""
+        return recorder.create("Task", {"project": project, "content": name, **data})
+
+    def state(label: str, *tasks: dict[str, Any]) -> None:
+        """Record the scheduling fields of several Tasks."""
+        run(label, lambda: [
+            client.find_one("Task", [["id", "is", item["id"]]], DEPENDENCY_TASK_FIELDS) for item in tasks
+        ])
+
+    def depend(label: str, downstream: dict[str, Any], upstream: dict[str, Any], **data: Any) -> Any:
+        """Make one Task depend on another and record the new dependency."""
+        return run(label, lambda: client.create(
+            "TaskDependency", {"task": downstream, "dependent_task": upstream, **data},
+            ["dependency_type", "offset_days", "cached_display_name"],
+        ), creates=True)
+
+    def update(label: str, record: dict[str, Any], data: dict[str, Any], **kwargs: Any) -> Any:
+        """Update a record and record its result fields in their returned order."""
+        return run(label, lambda: [
+            (key, value) for key, value in client.update(record["type"], record["id"], data, **kwargs).items()
+            if key != "id"
+        ])
+
+    try:
+        # Loops through TaskDependency records and Task link fields.
+        a, b, c = task("loop a"), task("loop b"), task("loop c")
+        ab = depend("loop_first", b, a)
+        depend("loop_reverse", a, b)
+        depend("loop_self", a, a)
+        depend("loop_chain", c, b)
+        depend("loop_three", a, c)
+        update("loop_upstream_field", a, {"upstream_tasks": [c]})
+        update("loop_downstream_field", c, {"downstream_tasks": [a]})
+        update("loop_self_upstream", a, {"upstream_tasks": [a]})
+        update("loop_add_mode", a, {"upstream_tasks": [c]}, multi_entity_update_modes={"upstream_tasks": "add"})
+        if ab:
+            update("loop_update_upstream", ab, {"dependent_task": c})
+            update("loop_update_task", ab, {"task": a})
+        depend("loop_duplicate", b, a)
+        run("loop_create_both", lambda: client.create("Task", {
+            "project": project, "content": "loop both", "upstream_tasks": [a], "downstream_tasks": [a],
+        }))
+        run("loop_create_closing", lambda: client.create("Task", {
+            "project": project, "content": "loop closing", "upstream_tasks": [c], "downstream_tasks": [a],
+        }))
+        run("loop_batch", lambda: client.batch([{
+            "request_type": "create", "entity_type": "TaskDependency", "data": {"task": a, "dependent_task": c},
+        }]))
+        state("loop_state", a, b, c)
+        d, e = task("retired loop d"), task("retired loop e")
+        de = depend("retired_first", e, d)
+        if de:
+            run("retired_delete", lambda: client.delete("TaskDependency", de["id"]))
+            depend("retired_reverse", d, e)
+            run("retired_revive", lambda: client.revive("TaskDependency", de["id"]))
+
+        # Dependency type validation and defaults.
+        a, b = task("type a", **first), task("type b", **later)
+        for kind in ("bogus", "start-to-finish", "finish-to-start", "", None):
+            depend(f"type_invalid_{kind}", b, a, dependency_type=kind)
+        typed = depend("type_default", b, a)
+        if typed:
+            update("type_update_invalid", typed, {"dependency_type": "bogus"})
+            update("type_update_none", typed, {"dependency_type": None})
+            update("type_update_shift_ratio", typed, {"shift_ratio": 2.0})
+        linked = task("type link", upstream_tasks=[a])
+        run("type_link_default", lambda: [
+            (record["dependency_type"], record["cached_display_name"])
+            for record in client.find("TaskDependency", [["task", "is", linked]], [
+                "dependency_type", "cached_display_name",
+            ])
+        ])
+
+        # Each dependency type with no, positive, and negative offsets.
+        for kind in DEPENDENCY_TYPES:
+            for offset in (None, 2, -2):
+                label = f"{kind}_{offset}"
+                a, b = task(f"{label} a", **first), task(f"{label} b", **later)
+                depend(f"{label}_create", b, a, dependency_type=kind, offset_days=offset)
+                state(f"{label}_placed", a, b)
+                update(f"{label}_move_start", a, {"start_date": "2026-12-09"})
+                state(f"{label}_moved_start", a, b)
+                update(f"{label}_move_due", a, {"due_date": "2026-12-14"})
+                state(f"{label}_moved_due", a, b)
+
+        # Upstream and downstream Tasks with partial dates, milestones, and weekends.
+        for label, upstream, downstream in (
+            ("dates_downstream_none", first, {}),
+            ("dates_downstream_duration", first, {"duration": 960}),
+            ("dates_downstream_due", first, {"due_date": "2026-12-18"}),
+            ("dates_downstream_start", first, {"start_date": "2026-12-14"}),
+            ("dates_upstream_none", {}, later),
+            ("dates_upstream_start", {"start_date": "2026-12-07"}, later),
+            ("dates_upstream_due", {"due_date": "2026-12-08"}, later),
+            ("dates_upstream_weekend", {"start_date": "2026-12-11", "due_date": "2026-12-12"}, later),
+            ("dates_upstream_zero", {"start_date": "2026-12-08", "duration": 0}, later),
+            ("dates_upstream_milestone", {"milestone": True, "start_date": "2026-12-08"}, later),
+            ("dates_downstream_milestone", first, {"milestone": True, "start_date": "2026-12-14"}),
+        ):
+            for kind in DEPENDENCY_TYPES:
+                a, b = task(f"{label} a", **upstream), task(f"{label} b", **downstream)
+                depend(f"{label}_{kind}", b, a, dependency_type=kind)
+                state(f"{label}_{kind}_state", a, b)
+        a, b = task("dates later a"), task("dates later b", **later)
+        depend("dates_upstream_later_create", b, a)
+        update("dates_upstream_later_set", a, first)
+        state("dates_upstream_later_state", a, b)
+        update("dates_upstream_clear_start", a, {"start_date": None})
+        state("dates_upstream_clear_start_state", a, b)
+
+        # Chains and several upstream Tasks.
+        a, b, c = task("chain a", **first), task("chain b", **later), task("chain c")
+        depend("chain_ab", b, a)
+        depend("chain_bc", c, b)
+        update("chain_move", a, {"due_date": "2026-12-10"})
+        state("chain_moved", a, b, c)
+        update("chain_pin_middle", b, {"pinned": True})
+        update("chain_move_pinned", a, {"due_date": "2026-12-14"})
+        state("chain_pinned", a, b, c)
+        a1, a2, b = task("many a1", **first), task("many a2", start_date="2026-12-07", due_date="2026-12-10"), task("many b", **later)
+        depend("many_first", b, a1)
+        many = depend("many_second", b, a2)
+        state("many_placed", b)
+        update("many_shorten", a2, {"due_date": "2026-12-08"})
+        state("many_shortened", b)
+        update("many_lengthen", a2, {"due_date": "2026-12-10"})
+        if many:
+            run("many_delete_latest", lambda: client.delete("TaskDependency", many["id"]))
+            state("many_deleted", b)
+            run("many_revive_latest", lambda: client.revive("TaskDependency", many["id"]))
+            state("many_revived", b)
+        update("many_set_first", b, {"upstream_tasks": [a1]})
+        state("many_set_state", b)
+        update("many_set_both", b, {"upstream_tasks": [a1, a2]})
+        state("many_set_both_state", b)
+
+        # Pinning and dependency violations.
+        a, b = task("pin a", **first), task("pin b", **later)
+        depend("pin_create", b, a)
+        for label, data in (
+            ("pin_duration", {"duration": 1440}),
+            ("pin_same_start", {"start_date": "2026-12-09"}),
+            ("pin_due_only", {"due_date": "2026-12-18"}),
+            ("pin_due_before_start", {"due_date": "2026-12-07"}),
+            ("pin_milestone", {"milestone": True}),
+            ("pin_milestone_off", {"milestone": False, "duration": 960}),
+            ("pin_later", {"start_date": "2026-12-16"}),
+            ("pin_unpin", {"pinned": False}),
+            ("pin_earlier_unpin", {"start_date": "2026-12-01", "pinned": False}),
+            ("pin_again", {"pinned": True}),
+        ):
+            update(label, b, data)
+            state(f"{label}_state", a, b)
+        for label, data in (
+            ("pin_upstream_later", {"due_date": "2026-12-14"}),
+            ("pin_upstream_earlier", {"due_date": "2026-12-07"}),
+        ):
+            update(label, a, data)
+            state(f"{label}_state", a, b)
+        update("pin_unpin_snaps", b, {"pinned": False})
+        state("pin_unpin_snaps_state", a, b)
+        update("pin_start_none", b, {"start_date": None})
+        state("pin_start_none_state", a, b)
+        a, b = task("finish pin a", **first), task("finish pin b", **later)
+        depend("finish_pin_create", b, a, dependency_type="finish-to-finish")
+        for label, data in (
+            ("finish_pin_due_later", {"due_date": "2026-12-10"}),
+            ("finish_pin_due_earlier", {"due_date": "2026-12-07"}),
+            ("finish_pin_same_start", {"start_date": "2026-12-07"}),
+            ("finish_pin_start_target", {"start_date": "2026-12-08"}),
+        ):
+            update(label, b, data)
+            state(f"{label}_state", a, b)
+        for kind in DEPENDENCY_TYPES:
+            a, b = task("violation a", **first), task("violation b", pinned=True, start_date="2026-12-01", due_date="2026-12-02")
+            depend(f"violation_{kind}", b, a, dependency_type=kind)
+            state(f"violation_{kind}_state", a, b)
+            update(f"violation_{kind}_late", b, {"start_date": "2026-12-21"})
+            state(f"violation_{kind}_late_state", a, b)
+        a = task("violation link a", **first)
+        b = task("violation link b", upstream_tasks=[a], start_date="2026-12-01", due_date="2026-12-02")
+        state("violation_link_state", b)
+        update("violation_link_remove", b, {"upstream_tasks": []})
+        state("violation_link_removed", b)
+
+        # New Tasks created with dependency links.
+        a = task("create a", **first)
+        for label, data in (
+            ("create_dates", later),
+            ("create_none", {}),
+            ("create_duration", {"duration": 960}),
+            ("create_due", {"due_date": "2026-12-18"}),
+            ("create_target", {"start_date": "2026-12-09"}),
+            ("create_milestone", {"milestone": True}),
+            ("create_pinned", {"pinned": True}),
+            ("create_unpinned_start", {"pinned": False, "start_date": "2026-12-01"}),
+        ):
+            created = run(label, lambda data=data: client.create("Task", {
+                "project": project, "content": label, "upstream_tasks": [a], **data,
+            }, ["pinned"]), creates=True)
+            if created:
+                state(f"{label}_state", created)
+        created = run("create_downstream", lambda: client.create("Task", {
+            "project": project, "content": "create downstream", "downstream_tasks": [a],
+            "start_date": "2026-12-01", "due_date": "2026-12-01",
+        }), creates=True)
+        if created:
+            state("create_downstream_state", created, a)
+
+        # Editing, deleting, and reviving dependencies and Tasks.
+        a, b = task("edit a", **first), task("edit b", **later)
+        edited = depend("edit_create", b, a)
+        if edited:
+            update("edit_offset", edited, {"offset_days": 3})
+            state("edit_offset_state", b)
+            update("edit_type", edited, {"dependency_type": "start-to-start"})
+            state("edit_type_state", b)
+            other = task("edit other", **later)
+            update("edit_upstream", edited, {"dependent_task": other})
+            state("edit_upstream_state", b)
+            run("edit_delete", lambda: client.delete("TaskDependency", edited["id"]))
+            update("edit_move_after_delete", other, {"due_date": "2026-12-18"})
+            state("edit_deleted_state", b)
+            run("edit_revive", lambda: client.revive("TaskDependency", edited["id"]))
+            state("edit_revived_state", b)
+        a, b = task("retire a", **first), task("retire b", **later)
+        depend("retire_create", b, a)
+        update("retire_pin", b, {"start_date": "2026-12-01"})
+        state("retire_pinned", b)
+        run("retire_upstream", lambda: client.delete("Task", a["id"]))
+        state("retire_upstream_state", b)
+        update("retire_unpin", b, {"pinned": False, "start_date": "2026-12-21"})
+        state("retire_unpinned_state", b)
+        run("retire_revive", lambda: client.revive("Task", a["id"]))
+        state("retire_revived_state", b)
+
+        # Split Tasks moved by dependencies and by hand.
+        for kind in DEPENDENCY_TYPES:
+            a, b = task(f"split {kind} a", **first), task(f"split {kind} b", splits=splits)
+            depend(f"split_{kind}", b, a, dependency_type=kind)
+            state(f"split_{kind}_state", a, b)
+            update(f"split_{kind}_move", a, {"due_date": "2026-12-10"})
+            state(f"split_{kind}_moved", a, b)
+        a = task("split upstream a", splits=[
+            {"start": "2026-12-07", "end": "2026-12-08"}, {"start": "2026-12-10", "end": "2026-12-11"},
+        ])
+        b = task("split upstream b", **later)
+        depend("split_upstream", b, a)
+        state("split_upstream_state", a, b)
+        for label, start, segments in (
+            ("split_move_thursday", "2026-12-09", splits),
+            ("split_move_friday", "2026-12-10", splits),
+            ("split_move_monday", "2026-12-11", splits),
+            ("split_move_saturday", "2026-12-12", splits),
+            ("split_move_wide_gap", "2026-12-08", [
+                {"start": "2026-12-14", "end": "2026-12-15"}, {"start": "2026-12-18", "end": "2026-12-21"},
+            ]),
+            ("split_move_three", "2026-12-10", [
+                {"start": "2026-12-14", "end": "2026-12-14"}, {"start": "2026-12-16", "end": "2026-12-16"},
+                {"start": "2026-12-18", "end": "2026-12-18"},
+            ]),
+        ):
+            split = task(label, splits=segments)
+            update(label, split, {"start_date": start})
+            state(f"{label}_state", split)
+
+        # Calendars: the dependent Task's own working days place it.
+        run("calendar_user_day_off", lambda: client.work_schedule_update(
+            "2026-12-09", False, description="synthetic dependency day off", user=user,
+            recalculate_field="due_date",
+        ))
+        for label, upstream, downstream, data in (
+            ("calendar_downstream_user", first, {"task_assignees": [user]}, {}),
+            ("calendar_upstream_user", {**first, "task_assignees": [user]}, {}, {"offset_days": 1}),
+            ("calendar_offset_user", first, {"task_assignees": [user]},
+             {"dependency_type": "start-to-start", "offset_days": 2}),
+        ):
+            a = task(f"{label} a", **upstream)
+            b = task(f"{label} b", start_date="2026-12-14", duration=960, **downstream)
+            depend(label, b, a, **data)
+            state(f"{label}_state", a, b)
+        a, b = task("calendar assign a", start_date="2026-12-08", duration=960), task("calendar assign b", **later)
+        depend("calendar_assign_create", b, a)
+        update("calendar_assign", a, {"task_assignees": [user]})
+        state("calendar_assign_state", a, b)
+
+        # Task update result key order.
+        for label, data in (
+            ("order_pinned_start", {"start_date": "2026-12-01", "pinned": False}),
+            ("order_dates", {"due_date": "2026-12-20", "content": "ordered", "start_date": "2026-12-03"}),
+            ("order_duration", {"duration": 960, "due_date": "2026-12-20", "start_date": "2026-12-03"}),
+            ("order_milestone", {"milestone": False, "content": "ordered", "start_date": "2026-12-03"}),
+            ("order_splits", {"duration": 960, "splits": None, "start_date": "2026-12-03"}),
+            ("order_split_content", {"content": "ordered", "splits": splits, "pinned": False}),
+        ):
+            update(label, task(label), data)
+        update("order_existing_split", task("order existing split", splits=splits), {
+            "duration": 1920, "start_date": "2026-12-09",
+        })
+        check_public_data(recorder.steps, private_values)
+        return recorder.steps
+    finally:
+        try:
+            client.delete("Project", project["id"])
+        finally:
+            client.delete("HumanUser", user["id"])
+
+
 def capture_mutation_defaults(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -2982,16 +3330,47 @@ def print_query_results(query_results: dict[str, Any]) -> None:
         print(f"  Results: {result} | Time: {query['elapsed_seconds']:.6f} s")
 
 
+# Captures that create their own records, so they can be refreshed on their own.
+STANDALONE_SECTIONS = {
+    "note_mutations": capture_note_mutations,
+    "entity_mutations": capture_entity_mutations,
+    "task_dependency_mutations": capture_task_dependency_mutations,
+}
+
+
+def refresh_sections(
+    client: Shotgun, private_values: list[str | None], path: Path, sections: list[str],
+) -> None:
+    """Recapture only the named standalone sections and keep the rest of the fixture."""
+    with path.open("rb") as stream:
+        query_results = pickle.load(stream)
+    for section in sections:
+        query_results[section] = STANDALONE_SECTIONS[section](client, private_values)
+        print(f"Captured {len(query_results[section])} {section} steps")
+    check_public_data(query_results, private_values)
+    save_query_results(path, query_results)
+
+
 def main() -> None:
     """Seed a developer-provided server and save its query results as a fixture."""
     parser = argparse.ArgumentParser(description=__doc__)
     add_server_arguments(parser)
     parser.add_argument("--project-name")
     parser.add_argument("--output", type=Path, default=DEFAULT_QUERY_FILE)
+    parser.add_argument(
+        "--section", action="append", choices=sorted(STANDALONE_SECTIONS),
+        help="Recapture only this standalone section of an existing fixture (repeatable)",
+    )
     args = parser.parse_args()
     server, settings = shotgun_settings(args)
     private_values = private_connection_values(server, settings)
     client = Shotgun(server, **settings)
+    if args.section:
+        try:
+            refresh_sections(client, private_values, args.output, args.section)
+        finally:
+            client.close()
+        return
     try:
         shotgun_data_snapshot = seed_project(client, args.project_name)
         check_public_data(shotgun_data_snapshot, private_values)
@@ -3003,6 +3382,9 @@ def main() -> None:
         )
         query_results["note_mutations"] = capture_note_mutations(client, private_values)
         query_results["entity_mutations"] = capture_entity_mutations(client, private_values)
+        query_results["task_dependency_mutations"] = capture_task_dependency_mutations(
+            client, private_values,
+        )
         query_results["actor_mutations"] = capture_actor_mutations(
             client, query_results["seed"], settings, private_values,
         )

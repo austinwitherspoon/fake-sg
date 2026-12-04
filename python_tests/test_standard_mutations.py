@@ -3,8 +3,8 @@
 The schema comes from ``test_data/standard_schema.json``, a filtered export of
 standard (non-custom) fields for common entity types made with
 ``scripts/export_test_schema.py``. The expected results come from
-``capture_note_mutations`` and ``capture_entity_mutations`` in the trusted
-reference snapshot.
+``capture_note_mutations``, ``capture_entity_mutations``, and
+``capture_task_dependency_mutations`` in the trusted reference snapshot.
 """
 
 import json
@@ -17,6 +17,7 @@ from shotgun_api3 import Shotgun
 
 from scripts.capture_shotgun_queries import (
     NoteMutationRecorder, capture_entity_mutations, capture_note_mutations,
+    capture_task_dependency_mutations,
 )
 
 TEST_DATA = Path(__file__).parent / "test_data"
@@ -139,6 +140,15 @@ def test_entity_mutation_reference_cases(client, snapshot):
     """Match captured smart cut, publish status, per-user, lock, display-name, and Connection rules."""
     expected = snapshot["entity_mutations"]
     actual = capture_entity_mutations(client, [])
+    assert [step["label"] for step in actual] == [step["label"] for step in expected]
+    for observed, reference in zip(actual, expected):
+        assert observed == reference, reference["label"]
+
+
+def test_task_dependency_reference_cases(client, snapshot):
+    """Match captured dependency loops, types, placement, pins, violations, splits, and key order."""
+    expected = snapshot["task_dependency_mutations"]
+    actual = capture_task_dependency_mutations(client, [])
     assert [step["label"] for step in actual] == [step["label"] for step in expected]
     for observed, reference in zip(actual, expected):
         assert observed == reference, reference["label"]

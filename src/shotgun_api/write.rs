@@ -1867,6 +1867,19 @@ fn create_with_schedule_mode(
     {
         defaults.push((column, SqlValue::Text("pipeline_step".to_owned())));
     }
+    if name == "TaskDependency"
+        && !supplied.contains("dependency_type")
+        && let Some(column) = entity
+            .fields
+            .get("dependency_type")
+            .and_then(|field| field.storage.scalar_column())
+        && !defaults.iter().any(|(existing, _)| *existing == column)
+    {
+        defaults.push((
+            column,
+            SqlValue::Text(super::dependency::DEFAULT_TYPE.to_owned()),
+        ));
+    }
     if name == "TimeLog"
         && !supplied.contains("date")
         && let Some(field) = entity.fields.get("date")
@@ -2087,6 +2100,7 @@ fn recalculate_rule_tasks_with_mode(
         super::schedule::recalculate_rule_with_mode(schema, transaction, rule_id, active, mode)?
     {
         touch_updated_at(task, transaction, "Task", task_id)?;
+        super::dependency::cascade(schema, transaction, task_id)?;
     }
     Ok(())
 }
@@ -2232,6 +2246,37 @@ fn update(
     params: &Value,
     creating: bool,
 ) -> Result<Value, ReadError> {
+    update_with(schema, transaction, params, creating, false)
+}
+
+/// Move a Task to the start date its dependencies give it, without pinning it.
+///
+/// This uses the ordinary update so split, milestone, duration, and timestamp
+/// rules apply, and so the Task's own dependent Tasks follow it.
+pub(super) fn reschedule_task(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    id: i64,
+    start: &str,
+) -> Result<(), ReadError> {
+    update_with(
+        schema,
+        transaction,
+        &json!({"type": "Task", "id": id, "fields": [{"field_name": "start_date", "value": start}]}),
+        false,
+        true,
+    )
+    .map(|_| ())
+}
+
+/// Apply a create or update; `scheduled` marks moves made by Task dependencies.
+fn update_with(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    params: &Value,
+    creating: bool,
+    scheduled: bool,
+) -> Result<Value, ReadError> {
     let method = if creating { "create" } else { "update" };
     let (name, entity) = request_entity(schema, method, params)?;
     let id = request_id(method, params)?;
@@ -2305,6 +2350,43 @@ fn update(
     } else {
         None
     };
+    let has_field = |wanted: &str| {
+        fields
+            .iter()
+            .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some(wanted))
+    };
+    // Dependency rules compare a Task's schedule and dependents before and after the write.
+    let dates_before = if name == "Task" {
+        super::dependency::task_dates(entity, transaction, id)?
+    } else {
+        None
+    };
+    let downstream_before = if name == "Task" && has_field("downstream_tasks") {
+        super::dependency::downstream_ids(schema, transaction, id, false)?
+    } else {
+        Vec::new()
+    };
+    let split_before = name == "Task"
+        && match entity
+            .fields
+            .get("splits")
+            .and_then(|field| field.storage.scalar_column())
+        {
+            Some(column) => transaction.query_row(
+                &format!(
+                    "SELECT {} IS NOT NULL FROM \"Task\" WHERE id = ?1",
+                    schema::quote(column)
+                ),
+                [id],
+                |row| row.get::<_, bool>(0),
+            )?,
+            None => false,
+        };
+    let dependency_task_before = if name == "TaskDependency" && !creating {
+        super::dependency::dependency_task(schema, transaction, id)?
+    } else {
+        None
+    };
     let split_overrides_schedule = name == "Task"
         && fields.iter().any(|entry| {
             entry.get("field_name").and_then(Value::as_str) == Some("splits")
@@ -2370,6 +2452,9 @@ fn update(
         {
             return Err(fault(format!("WorkDayRule.{field_name} cannot be null")));
         }
+        if name == "TaskDependency" && field_name == "dependency_type" {
+            super::dependency::validate_type(creating, value)?;
+        }
         // A locked Playlist only accepts lock changes and per-user fields, in field order.
         if let Some((locked, code)) = playlist_lock.as_mut() {
             if field_name == "locked" {
@@ -2421,6 +2506,16 @@ fn update(
             let field_changed = update_multi(schema, transaction, name, id, field, entry, method)?;
             changed |= field_changed;
             recalculate_assignees |= name == "Task" && field_name == "task_assignees";
+            if name == "Task"
+                && matches!(field_name, "upstream_tasks" | "downstream_tasks")
+                && field_changed
+                && super::dependency::causes_loop(schema, transaction, id)?
+            {
+                return Err(fault(format!(
+                    "API update() CRUD ERROR #5: Update failed for [Task.{field_name}]: {}",
+                    super::dependency::LOOP
+                )));
+            }
         } else if matches!(field.data_type, FieldType::Entity(_)) {
             if creating
                 && name == "Attachment"
@@ -2825,6 +2920,31 @@ fn update(
             )?;
         }
     }
+    let mut task_pinned = false;
+    if name == "Task" {
+        task_pinned = apply_task_dependencies(
+            schema,
+            entity,
+            transaction,
+            id,
+            fields,
+            creating,
+            scheduled,
+            dates_before.as_ref(),
+            &downstream_before,
+        )?;
+        changed |= task_pinned;
+    }
+    if name == "TaskDependency" {
+        apply_dependency_write(
+            schema,
+            transaction,
+            id,
+            fields,
+            creating,
+            dependency_task_before,
+        )?;
+    }
     if changed && !creating {
         touch_updated_at(entity, transaction, name, id)?;
     }
@@ -2837,6 +2957,20 @@ fn update(
         (name, id), |row| row.get::<_, bool>(0),
     )?;
     let mut result = project(schema, transaction, name, id, return_fields, retired)?;
+    // An update that pins a Task by moving it still echoes the requested pin state.
+    if !creating
+        && task_pinned
+        && let (Some(value), Some(input)) = (
+            result.get_mut("pinned"),
+            fields.iter().find_map(|entry| {
+                (entry.get("field_name").and_then(Value::as_str) == Some("pinned"))
+                    .then(|| entry.get("value"))
+                    .flatten()
+            }),
+        )
+    {
+        *value = input.clone();
+    }
     if !creating {
         for entry in fields {
             let Some(field_name) = entry.get("field_name").and_then(Value::as_str) else {
@@ -2881,8 +3015,184 @@ fn update(
                 *value = Value::String(format!("{} {} UTC", &datetime[..10], &datetime[11..19]));
             }
         }
+        if name == "Task" {
+            order_task_schedule_fields(&mut result, fields, split_before);
+        }
     }
     Ok(result)
+}
+
+/// Order a Task update result like Shotgun, which lists schedule fields last.
+///
+/// When `splits` is written, or the Task was already split, `splits` comes
+/// first among them, followed by the other schedule fields in request order.
+/// Otherwise they follow in the fixed order `milestone`, `start_date`,
+/// `due_date`, `duration`.
+fn order_task_schedule_fields(result: &mut Value, fields: &[Value], split_before: bool) {
+    const SCHEDULE: [&str; 5] = ["milestone", "start_date", "due_date", "duration", "splits"];
+    let Some(object) = result.as_object_mut() else {
+        return;
+    };
+    let requested: Vec<&str> = fields
+        .iter()
+        .filter_map(|entry| entry.get("field_name").and_then(Value::as_str))
+        .filter(|name| SCHEDULE.contains(name))
+        .collect();
+    let order: Vec<&str> = if split_before || requested.contains(&"splits") {
+        std::iter::once("splits")
+            .chain(requested.iter().copied().filter(|name| *name != "splits"))
+            .collect()
+    } else {
+        SCHEDULE[..4]
+            .iter()
+            .copied()
+            .filter(|name| requested.contains(name))
+            .collect()
+    };
+    for name in order {
+        if let Some(value) = object.shift_remove(name) {
+            object.insert(name.to_owned(), value);
+        }
+    }
+}
+
+/// Apply Shotgun's dependency rules after a Task write and move its dependent Tasks.
+///
+/// A start date changed by hand pins a Task that has dependencies. A new Task
+/// keeps a supplied start only when it differs from its dependency position,
+/// and is pinned there. Unpinned Tasks follow their dependencies when those
+/// change or when they are unpinned; Tasks that depend on this one follow it
+/// whenever its schedule changes. `scheduled` marks a move made by these
+/// rules, which never pins. Returns whether the Task was pinned.
+#[allow(clippy::too_many_arguments)]
+fn apply_task_dependencies(
+    schema: &Schema,
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+    fields: &[Value],
+    creating: bool,
+    scheduled: bool,
+    before: Option<&super::dependency::TaskDates>,
+    downstream_before: &[i64],
+) -> Result<bool, ReadError> {
+    use super::dependency::{self, Snap};
+    let Some(after) = dependency::task_dates(entity, transaction, id)? else {
+        return Ok(false);
+    };
+    let has_field = |wanted: &str| {
+        fields
+            .iter()
+            .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some(wanted))
+    };
+    let start = fields.iter().find_map(|entry| {
+        (entry.get("field_name").and_then(Value::as_str) == Some("start_date"))
+            .then(|| entry.get("value"))
+            .flatten()
+    });
+    let mut pinned = false;
+    if !scheduled {
+        pinned = if creating {
+            start.is_some_and(|value| !value.is_null())
+                && dependency::has_upstream(schema, transaction, id)?
+                && dependency::target_start(schema, transaction, id)?
+                    .is_some_and(|target| after.start.as_ref() != Some(&target))
+        } else {
+            start.is_some()
+                && before.is_some_and(|before| before.start != after.start)
+                && dependency::has_upstream(schema, transaction, id)?
+        };
+        if pinned {
+            dependency::pin(entity, transaction, id)?;
+        }
+        let snap = if creating && start.is_none_or(Value::is_null) {
+            Snap::Always
+        } else if creating || has_field("upstream_tasks") || has_field("pinned") {
+            Snap::Unpinned
+        } else {
+            Snap::No
+        };
+        if creating
+            || [
+                "start_date",
+                "due_date",
+                "duration",
+                "splits",
+                "milestone",
+                "task_assignees",
+                "upstream_tasks",
+                "pinned",
+            ]
+            .iter()
+            .any(|name| has_field(name))
+        {
+            dependency::refresh(schema, transaction, id, snap)?;
+        }
+    }
+    let after = dependency::task_dates(entity, transaction, id)?
+        .ok_or_else(|| fault("Task schedule storage is unavailable"))?;
+    let moved = creating || before.is_some_and(|before| !before.same_schedule(&after));
+    if moved || has_field("downstream_tasks") {
+        let mut dependents: std::collections::BTreeSet<i64> =
+            downstream_before.iter().copied().collect();
+        dependents.extend(dependency::downstream_ids(schema, transaction, id, false)?);
+        for dependent in dependents {
+            dependency::refresh(schema, transaction, dependent, Snap::Unpinned)?;
+        }
+    }
+    Ok(pinned)
+}
+
+/// Check a written `TaskDependency` for loops and move the Tasks it affects.
+fn apply_dependency_write(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    id: i64,
+    fields: &[Value],
+    creating: bool,
+    task_before: Option<i64>,
+) -> Result<(), ReadError> {
+    use super::dependency::{self, Snap};
+    let task = dependency::dependency_task(schema, transaction, id)?;
+    if creating {
+        dependency::name_dependency(schema, transaction, id)?;
+    }
+    if let Some(task) = task
+        && dependency::causes_loop(schema, transaction, task)?
+    {
+        return Err(fault(if creating {
+            format!(
+                "API create() CRUD ERROR #6: Create failed for [TaskDependency]: {}",
+                dependency::LOOP
+            )
+        } else {
+            let field = fields
+                .iter()
+                .filter_map(|entry| entry.get("field_name").and_then(Value::as_str))
+                .find(|name| matches!(*name, "task" | "dependent_task"))
+                .unwrap_or("dependent_task");
+            format!(
+                "API update() CRUD ERROR #5: Update failed for [TaskDependency.{field}]: {}",
+                dependency::LOOP
+            )
+        }));
+    }
+    let relevant = creating
+        || fields.iter().any(|entry| {
+            matches!(
+                entry.get("field_name").and_then(Value::as_str),
+                Some("task" | "dependent_task" | "dependency_type" | "offset_days")
+            )
+        });
+    if relevant {
+        if let Some(task) = task {
+            dependency::refresh(schema, transaction, task, Snap::Unpinned)?;
+        }
+        if let Some(previous) = task_before.filter(|previous| Some(*previous) != task) {
+            dependency::refresh(schema, transaction, previous, Snap::Unpinned)?;
+        }
+    }
+    Ok(())
 }
 
 /// Keep milestone dates synchronized and its duration zero without workday calculations.
@@ -3509,6 +3819,9 @@ fn update_multi(
                     &format!("INSERT INTO {table} (id, {source_type}, {source_id}, {target_type}, {target_id}) VALUES (?1, ?2, ?3, ?4, ?5)"),
                     rusqlite::params![connection_id, owner, owner_id, kind, id],
                 )?;
+                if route.join == "TaskDependency" {
+                    super::dependency::initialize_connection(schema, transaction, connection_id)?;
+                }
             }
             changed = true;
         }
@@ -3900,6 +4213,39 @@ fn retire(
             retire_note_replies(schema, transaction, id, method == "delete")?;
         } else if name == "Task" {
             retire_task_dependencies(schema, transaction, id, method == "delete")?;
+            // Tasks that depended on this one follow their remaining dependencies.
+            for dependent in super::dependency::downstream_ids(schema, transaction, id, true)? {
+                super::dependency::refresh(
+                    schema,
+                    transaction,
+                    dependent,
+                    super::dependency::Snap::Unpinned,
+                )?;
+            }
+            if method == "revive" {
+                super::dependency::refresh(
+                    schema,
+                    transaction,
+                    id,
+                    super::dependency::Snap::Unpinned,
+                )?;
+            }
+        } else if name == "TaskDependency" {
+            if let Some(task) = super::dependency::dependency_task(schema, transaction, id)? {
+                if method == "revive" && super::dependency::causes_loop(schema, transaction, task)?
+                {
+                    return Err(fault(format!(
+                        "API revive() CRUD ERROR #10: Revive failed for [TaskDependency with id={id}]: {}",
+                        super::dependency::LOOP
+                    )));
+                }
+                super::dependency::refresh(
+                    schema,
+                    transaction,
+                    task,
+                    super::dependency::Snap::Unpinned,
+                )?;
+            }
         } else if name == "TaskTemplate" {
             retire_task_template_tasks(schema, transaction, id, method == "delete")?;
         } else if name == "HumanUser" {
@@ -3908,6 +4254,7 @@ fn retire(
             if let Some(task) = schema.entities.get("Task") {
                 for task_id in tasks {
                     touch_updated_at(task, transaction, "Task", task_id)?;
+                    super::dependency::cascade(schema, transaction, task_id)?;
                 }
             }
         } else if name == "Project" {

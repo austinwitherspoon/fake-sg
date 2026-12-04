@@ -198,6 +198,14 @@ uv sync
 uv run pytest python_tests
 ```
 
+To recapture only some standalone sections (`note_mutations`,
+`entity_mutations`, or `task_dependency_mutations`), keeping the rest of the
+existing fixture, pass `--section` once for each:
+
+```sh
+uv run --script scripts/capture_shotgun_queries.py --section task_dependency_mutations
+```
+
 - **Use a disposable test site only:** The script creates new test projects and
   adds custom fields to your site's schema.
 - **Do not load untrusted pickle files:** Python pickles can execute arbitrary

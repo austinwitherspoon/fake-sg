@@ -284,65 +284,22 @@ impl fmt::Display for ApiFault {
 impl Error for ApiFault {}
 
 impl Source {
-    /// Fetch only site-wide calendar settings, including them even in schema-only clones.
-    fn global_workday_rules(&self) -> schema::Result<Vec<GlobalWorkdayRule>> {
-        let mut rules = Vec::new();
+    /// Read every page of an API `read` request whose `paging` this adds.
+    fn read_all(&self, request: &Value, what: &str) -> schema::Result<Vec<Value>> {
+        let mut records = Vec::new();
         let mut page = 1u64;
         loop {
-            let result = self.rpc("read", Some(&json!({
-                "type": "WorkDayRule",
-                "return_fields": ["day_of_week", "working", "start_date", "end_date", "precedence", "description"],
-                "filters": {"logical_operator": "and", "conditions": [
-                    {"path": "project", "relation": "is", "values": [null]},
-                    {"path": "user", "relation": "is", "values": [null]}
-                ]},
-                "return_only": "active",
-                "paging": {"entities_per_page": 500, "current_page": page},
-                "return_paging_info": true
-            })))?;
+            let mut params = request.clone();
+            params["paging"] = json!({"entities_per_page": 500, "current_page": page});
+            params["return_paging_info"] = json!(true);
+            let result = self.rpc("read", Some(&params))?;
             let entities = result
                 .get("entities")
                 .and_then(Value::as_array)
-                .ok_or_else(|| io::Error::other("WorkDayRule read is missing entities"))?;
-            for rule in entities {
-                let day = rule
-                    .get("day_of_week")
-                    .and_then(Value::as_i64)
-                    .filter(|day| (0..=6).contains(day))
-                    .ok_or_else(|| io::Error::other("WorkDayRule has invalid day_of_week"))?;
-                let working = rule
-                    .get("working")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| io::Error::other("WorkDayRule has invalid working value"))?;
-                let parse_date = |name| -> schema::Result<Option<String>> {
-                    match rule.get(name) {
-                        Some(Value::Null) => Ok(None),
-                        Some(Value::String(value)) => Ok(Some(value.clone())),
-                        _ => {
-                            Err(io::Error::other(format!("WorkDayRule has invalid {name}")).into())
-                        }
-                    }
-                };
-                let description = match rule.get("description") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(value)) => Some(value.clone()),
-                    _ => return Err(io::Error::other("WorkDayRule has invalid description").into()),
-                };
-                let precedence = rule
-                    .get("precedence")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| io::Error::other("WorkDayRule has invalid precedence"))?;
-                rules.push((
-                    day,
-                    working,
-                    parse_date("start_date")?,
-                    parse_date("end_date")?,
-                    precedence,
-                    description,
-                ));
-            }
+                .ok_or_else(|| io::Error::other(format!("{what} read is missing entities")))?;
+            records.extend(entities.iter().cloned());
             let paging = result.get("paging_info").ok_or_else(|| {
-                io::Error::other("WorkDayRule read is missing paging information")
+                io::Error::other(format!("{what} read is missing paging information"))
             })?;
             let current = paging.get("current_page").and_then(Value::as_u64);
             let count = paging.get("page_count").and_then(Value::as_u64);
@@ -350,13 +307,156 @@ impl Source {
                 break;
             }
             let count = count.filter(|_| current == Some(page)).ok_or_else(|| {
-                io::Error::other("WorkDayRule read has invalid paging information")
+                io::Error::other(format!("{what} read has invalid paging information"))
             })?;
             if page >= count {
                 break;
             }
             page += 1;
         }
+        Ok(records)
+    }
+
+    /// Find site-wide-looking rules whose event log shows a project or user owner.
+    ///
+    /// A rule owned by a retired record reads with a null owner. Its change
+    /// events still name the owner it was given, so the latest owner event
+    /// decides. Returns the IDs of owned rules and of rules with any change
+    /// events; rules without events may predate the retained event log.
+    fn workday_rule_owners(&self, ids: &[i64]) -> schema::Result<(BTreeSet<i64>, BTreeSet<i64>)> {
+        let wanted: BTreeSet<i64> = ids.iter().copied().collect();
+        let mut latest: BTreeMap<i64, (i64, bool)> = BTreeMap::new();
+        let mut logged = BTreeSet::new();
+        for chunk in ids.chunks(100) {
+            let links: Vec<Value> = chunk
+                .iter()
+                .map(|id| json!({"type": "WorkDayRule", "id": id}))
+                .collect();
+            let events = self.read_all(
+                &json!({
+                    "type": "EventLogEntry",
+                    "return_fields": ["entity", "attribute_name", "meta"],
+                    "filters": {"logical_operator": "and", "conditions": [
+                        {"path": "event_type", "relation": "is", "values": ["Shotgun_WorkDayRule_Change"]},
+                        {"path": "entity", "relation": "in", "values": links}
+                    ]},
+                    "return_only": "active"
+                }),
+                "EventLogEntry",
+            )?;
+            for event in events {
+                let (Some(event_id), Some(rule)) = (
+                    event.get("id").and_then(Value::as_i64),
+                    event
+                        .get("entity")
+                        .filter(|entity| {
+                            entity.get("type").and_then(Value::as_str) == Some("WorkDayRule")
+                        })
+                        .and_then(|entity| entity.get("id"))
+                        .and_then(Value::as_i64),
+                ) else {
+                    continue;
+                };
+                if !wanted.contains(&rule) {
+                    continue;
+                }
+                logged.insert(rule);
+                if !matches!(
+                    event.get("attribute_name").and_then(Value::as_str),
+                    Some("project" | "user")
+                ) {
+                    continue;
+                }
+                let owned = event
+                    .get("meta")
+                    .and_then(|meta| meta.get("new_value"))
+                    .is_some_and(|value| !value.is_null());
+                if latest.get(&rule).is_none_or(|(seen, _)| *seen < event_id) {
+                    latest.insert(rule, (event_id, owned));
+                }
+            }
+        }
+        let owned = latest
+            .into_iter()
+            .filter_map(|(rule, (_, owned))| owned.then_some(rule))
+            .collect();
+        Ok((owned, logged))
+    }
+
+    /// Fetch only site-wide calendar settings, including them even in schema-only clones.
+    fn global_workday_rules(&self) -> schema::Result<Vec<GlobalWorkdayRule>> {
+        let mut rules = Vec::new();
+        let mut ids = Vec::new();
+        let records = self.read_all(
+            &json!({
+                "type": "WorkDayRule",
+                "return_fields": ["day_of_week", "working", "start_date", "end_date", "precedence", "description"],
+                "filters": {"logical_operator": "and", "conditions": [
+                    {"path": "project", "relation": "is", "values": [null]},
+                    {"path": "user", "relation": "is", "values": [null]}
+                ]},
+                "return_only": "active"
+            }),
+            "WorkDayRule",
+        )?;
+        for rule in &records {
+            let day = rule
+                .get("day_of_week")
+                .and_then(Value::as_i64)
+                .filter(|day| (0..=6).contains(day))
+                .ok_or_else(|| io::Error::other("WorkDayRule has invalid day_of_week"))?;
+            let working = rule
+                .get("working")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| io::Error::other("WorkDayRule has invalid working value"))?;
+            let parse_date = |name| -> schema::Result<Option<String>> {
+                match rule.get(name) {
+                    Some(Value::Null) => Ok(None),
+                    Some(Value::String(value)) => Ok(Some(value.clone())),
+                    _ => Err(io::Error::other(format!("WorkDayRule has invalid {name}")).into()),
+                }
+            };
+            let description = match rule.get("description") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                _ => return Err(io::Error::other("WorkDayRule has invalid description").into()),
+            };
+            let precedence = rule
+                .get("precedence")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| io::Error::other("WorkDayRule has invalid precedence"))?;
+            rules.push((
+                day,
+                working,
+                parse_date("start_date")?,
+                parse_date("end_date")?,
+                precedence,
+                description,
+            ));
+            ids.push(rule.get("id").and_then(Value::as_i64));
+        }
+        // The event log shows which null-owner rules belong to retired owners. Rules
+        // it confirms as site-wide skip the source-calendar check below.
+        let known: Vec<i64> = ids.iter().flatten().copied().collect();
+        let (owned, logged) = match self.workday_rule_owners(&known) {
+            Ok(found) => found,
+            Err(error) => {
+                eprintln!(
+                    "Warning: could not read WorkDayRule events ({error}); checking site rules against the source calendar only"
+                );
+                (BTreeSet::new(), BTreeSet::new())
+            }
+        };
+        let mut confirmed = Vec::new();
+        let mut unconfirmed = Vec::new();
+        for (rule, id) in rules.into_iter().zip(ids) {
+            match id {
+                Some(id) if owned.contains(&id) => {}
+                Some(id) if logged.contains(&id) => confirmed.push(rule),
+                _ => unconfirmed.push(rule),
+            }
+        }
+        let mut rules = unconfirmed;
         // A retired owner can read as null, making its scoped rule look site-wide.
         let recurring_dates = rules
             .iter()
@@ -438,7 +538,8 @@ impl Source {
                 keep.then_some(rule)
             })
             .collect();
-        Ok(rules)
+        confirmed.extend(rules);
+        Ok(confirmed)
     }
 
     /// Validate the URL and prepare a client without exposing credentials in errors.

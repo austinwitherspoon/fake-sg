@@ -32,6 +32,8 @@ Basic scalar, single-entity, routed multi-entity, symmetric, and unambiguous
 single-entity reverse create/update are implemented, as are delete/revive
 retirement and Shotgun's retirement cascades.
 Batch create/update/delete uses one transaction and supports the same mutation fields.
+TaskDependency loop checks and live dependency rescheduling, including pinning
+and `dependency_violation`, follow the real server (`src/shotgun_api/dependency.rs`).
 Authentication and other server-side data updates are not implemented. Do not describe
 planned features as already implemented.
 

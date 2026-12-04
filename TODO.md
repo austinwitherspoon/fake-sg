@@ -294,15 +294,6 @@ These preferences had no API effect in the tests:
   field only), and `cut_item_rate_source` (CutItem values are stored exactly as
   written, even when the Cut and Version frame rates differ)
 
-## Task dependencies and scheduling
-
-- [ ] Reject `TaskDependency` writes that would create a loop, with Shotgun's fault.
-- [ ] Reschedule dependent Tasks when a Task's dates change, following the
-  site's dependency settings.
-- [ ] Support moving a split Task's `start_date` when it has no `duration`.
-- [ ] Remove the clone-time ambiguity for precedence-1 site exceptions whose
-  retired owners read as `None`.
-
 ## Reviving records retired before cloning
 
 - [ ] Find out whether the event log or another API source shows which records

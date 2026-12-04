@@ -477,6 +477,63 @@ impl Calendar {
     }
 }
 
+/// One Task's effective working-day calendar, used to place it after its dependencies.
+pub(super) struct TaskCalendar(Calendar);
+
+impl TaskCalendar {
+    /// Load the site, project, and assignee calendar that applies to a Task.
+    pub(super) fn load(
+        schema: &Schema,
+        transaction: &Transaction<'_>,
+        task_id: i64,
+    ) -> Result<Self, ReadError> {
+        Calendar::load(schema, transaction, task_id).map(Self)
+    }
+
+    /// Move to the `steps`-th working day after (or, when negative, before) `day`.
+    ///
+    /// Zero steps return `day` when it is a working day, and otherwise the
+    /// next working day.
+    pub(super) fn step(&self, day: i64, steps: i64) -> Result<i64, ReadError> {
+        if steps == 0 {
+            return if self.0.working(day)? {
+                Ok(day)
+            } else {
+                self.step(day, 1)
+            };
+        }
+        let direction = steps.signum();
+        let mut day = day;
+        for _ in 0..steps.unsigned_abs() {
+            loop {
+                day += direction;
+                if !(1_721_426..=5_373_484).contains(&day) {
+                    return Err(fault("Task schedule is outside the supported date range"));
+                }
+                if self.0.working(day)? {
+                    break;
+                }
+            }
+        }
+        Ok(day)
+    }
+
+    /// Find the start day that ends a Task of `duration` minutes on `due`.
+    pub(super) fn start_for_due(&self, due: i64, duration: i64) -> Result<i64, ReadError> {
+        self.0.shift(due, duration, -1)
+    }
+}
+
+/// Convert an ISO date to a whole day number for dependency calculations.
+pub(super) fn date_day(connection: &Connection, date: &str) -> Result<i64, ReadError> {
+    day_number(connection, date)
+}
+
+/// Convert a whole day number back to an ISO date for dependency calculations.
+pub(super) fn day_date(connection: &Connection, day: i64) -> Result<String, ReadError> {
+    day_text(connection, day)
+}
+
 /// Load calendar data only when a mutation actually needs date calculations.
 fn calendar<'a>(
     cached: &'a mut Option<Calendar>,
@@ -1414,9 +1471,16 @@ fn edit_splits(
         let start = value
             .as_str()
             .ok_or_else(|| fault("Invalid Task start date"))?;
-        let duration = original
-            .duration
-            .ok_or_else(|| fault("Moving splits without a duration is not implemented"))?;
+        // A split without a stored duration still moves its stored working-day segments.
+        let duration = match original.duration {
+            Some(duration) => duration,
+            None => values
+                .iter()
+                .step_by(2)
+                .try_fold(0i64, |total, days| total.checked_add(*days))
+                .and_then(|days| days.checked_mul(calendar.minutes_per_day))
+                .ok_or_else(|| fault("Task duration is too large"))?,
+        };
         (start, duration, None)
     } else {
         let start = original
@@ -1475,11 +1539,16 @@ fn edit_splits(
             }
         }
         if let Some(gap) = values.get(index * 2 + 1) {
-            let gap_minutes = gap
-                .checked_add(1)
-                .and_then(|days| days.checked_mul(calendar.minutes_per_day))
-                .ok_or_else(|| fault("Task duration is too large"))?;
-            segment_start = calendar.shift(end + 1, gap_minutes, 1)?;
+            segment_start = if *gap > 0 {
+                // The next segment starts the calendar day after the gap's last
+                // working day, even when that day is not a working day.
+                let gap_minutes = gap
+                    .checked_mul(calendar.minutes_per_day)
+                    .ok_or_else(|| fault("Task duration is too large"))?;
+                calendar.shift(end + 1, gap_minutes, 1)? + 1
+            } else {
+                calendar.shift(end + 1, calendar.minutes_per_day, 1)?
+            };
         }
     }
     let changed = set_splits(

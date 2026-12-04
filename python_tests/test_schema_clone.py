@@ -297,6 +297,83 @@ def test_clone_excludes_single_day_rules_from_retired_owners(shotgun_site, tmp_p
     assert {call["start_date"] for call in calls} == {"2026-12-10", "2026-12-11"}
 
 
+def test_clone_uses_event_log_owners_for_null_owner_rules(shotgun_site, tmp_path):
+    """Drop rules whose events name a retired owner and keep logged site rules unchecked."""
+    import fake_sg
+
+    server, requests, state = shotgun_site
+    state["official"]["Task"].update({
+        "start_date": api_field("date"), "due_date": api_field("date"),
+        "duration": api_field("duration"),
+    })
+    state["official"]["WorkDayRule"] = {
+        "day_of_week": api_field("number"), "working": api_field("checkbox"),
+        "start_date": api_field("date"), "end_date": api_field("date"),
+        "precedence": api_field("number"), "project": api_field("entity"),
+        "user": api_field("entity"),
+    }
+    state["records"][("WorkDayRule", "active")] = [
+        {"type": "WorkDayRule", "id": 1, "day_of_week": 1, "working": True,
+         "start_date": None, "end_date": None, "precedence": 0},
+        {"type": "WorkDayRule", "id": 2, "day_of_week": 5, "working": False,
+         "start_date": "2026-12-11", "end_date": "2026-12-11", "precedence": 1},
+        {"type": "WorkDayRule", "id": 3, "day_of_week": 5, "working": True,
+         "start_date": "2026-12-11", "end_date": "2026-12-11", "precedence": 1},
+        {"type": "WorkDayRule", "id": 4, "day_of_week": 4, "working": True,
+         "start_date": "2026-12-10", "end_date": "2026-12-10", "precedence": 1},
+        {"type": "WorkDayRule", "id": 5, "day_of_week": 3, "working": False,
+         "start_date": "2026-12-09", "end_date": "2026-12-09", "precedence": 1},
+    ]
+
+    def event(event_id, rule, attribute, new_value):
+        """Build one WorkDayRule change event as the event log returns it."""
+        return {
+            "type": "EventLogEntry", "id": event_id, "attribute_name": attribute,
+            "entity": {"type": "WorkDayRule", "id": rule, "name": "rule"},
+            "meta": {"type": "attribute_change", "attribute_name": attribute, "new_value": new_value},
+        }
+
+    retired_user = {"type": "HumanUser", "id": 77, "name": "Retired"}
+    state["records"][("EventLogEntry", "active")] = [
+        # Rule 2 is a logged site exception; rule 3 was created for a now-retired user.
+        event(10, 2, "description", "Studio Holiday"),
+        event(11, 3, "user", retired_user),
+        # Rule 4 had its user cleared later, so it is site-wide again.
+        event(12, 4, "user", retired_user),
+        event(13, 4, "user", None),
+        # Events for rules outside the read are ignored.
+        event(14, 99, "user", retired_user),
+    ]
+    # The source calendar can't classify 2026-12-09, so rule 5 keeps the ambiguous fallback.
+    state["work_schedule"] = {"2026-12-09": {"reason": 0, "working": False}}
+    output = tmp_path / "calendar.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret")
+    with sqlite3.connect(output) as database:
+        assert database.execute(
+            "SELECT day_of_week, working, start_date, end_date, precedence "
+            "FROM _fake_sg_global_workday_rules ORDER BY day_of_week"
+        ).fetchall() == [
+            (1, 1, None, None, 0), (3, 0, "2026-12-09", "2026-12-09", 1),
+            (4, 1, "2026-12-10", "2026-12-10", 1), (5, 0, "2026-12-11", "2026-12-11", 1),
+        ]
+    event_reads = [
+        body["params"][1] for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "read"
+        and body["params"][1]["type"] == "EventLogEntry"
+    ]
+    assert len(event_reads) == 1
+    conditions = event_reads[0]["filters"]["conditions"]
+    assert conditions[0] == {
+        "path": "event_type", "relation": "is", "values": ["Shotgun_WorkDayRule_Change"],
+    }
+    assert conditions[1]["values"] == [{"type": "WorkDayRule", "id": index} for index in range(1, 6)]
+    calls = [
+        body["params"][1]["start_date"] for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "work_schedule_read"
+    ]
+    assert calls == ["2026-12-09"]
+
+
 def test_clone_rejects_missing_effective_calendar_date(shotgun_site, tmp_path):
     """Do not publish a clone when the source omits an exception's effective date."""
     import fake_sg

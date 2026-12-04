@@ -4856,9 +4856,10 @@ def test_task_and_task_template_retirement_cascades(client, snapshot):
     t1 = client.create("Task", {"project": project, "entity": asset, "content": "t1"})
     t2 = client.create("Task", {"project": project, "entity": asset, "content": "t2"})
     t3 = client.create("Task", {"project": project, "entity": asset, "content": "t3"})
+    t4 = client.create("Task", {"project": project, "entity": asset, "content": "t4"})
     td_down = client.create("TaskDependency", {"task": t1, "dependent_task": t2})
     td_up = client.create("TaskDependency", {"task": t3, "dependent_task": t1})
-    td_manual = client.create("TaskDependency", {"task": t1, "dependent_task": t3})
+    td_manual = client.create("TaskDependency", {"task": t1, "dependent_task": t4})
     template = client.create("TaskTemplate", {"code": "cascade template"})
     t_template = client.create("Task", {"task_template": template, "content": "from template"})
     t_entity = client.create("Task", {"project": project, "entity": template, "content": "entity template"})
@@ -4897,6 +4898,7 @@ def test_task_and_task_template_retirement_cascades(client, snapshot):
             ("Task", t1),
             ("Task", t2),
             ("Task", t3),
+            ("Task", t4),
             ("Asset", asset),
         ):
             client.delete(kind, record["id"])

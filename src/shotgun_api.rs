@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use crate::schema::Schema;
 
 mod decimal;
+mod dependency;
 mod identity;
 mod read;
 mod ruby;

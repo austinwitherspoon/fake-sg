@@ -30,7 +30,7 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `create`, `update` | Partial | Site permission rules, `TaskDependency` loop checks, and dependency-driven rescheduling are not emulated. Some field types can't be written. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
+| `create`, `update` | Partial | Site permission rules are not emulated. Some field types can't be written. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
 | `delete`, `revive` | Partial | Site permission rules are not emulated. `revive()` can't restore cascades for records that were already retired when the site was cloned. See [Deleting and reviving](#deleting-and-reviving). |
 | `batch` | Partial | Batching itself matches Shotgun: requests run in order in one transaction, any fault rolls back the whole batch, and faults use Shotgun's text. Each request has the same differences as a standalone `create`, `update`, or `delete`. |
 
@@ -138,8 +138,6 @@ Booking and Contract date rules, and `url` writes that create linked Attachments
   field's schema editability. For example, Shotgun refuses `EventLogEntry`
   creation by human users and retiring an already retired Project (with a fault
   naming the site's rule), but `fake-sg` allows both.
-- **Task dependencies:** `TaskDependency` loop checks are not implemented. Changing
-  a Task doesn't reschedule the Tasks that depend on it.
 - **Fields that can't be written:** Writing a value other than `None` to these
   returns a fault. Shotgun accepts the writes where the field is editable.
   - `password` fields
@@ -150,8 +148,6 @@ Booking and Contract date rules, and `url` writes that create linked Attachments
   - `timecode` values that are not integers
 - **Entity-type fault text:** Faults for invalid `entity_type` values leave out
   Shotgun's list of valid types.
-- **Task schedules:** Moving a split Task's `start_date` when it has no `duration`
-  returns a fault.
 
 ### Deleting and reviving
 
@@ -218,14 +214,30 @@ It does not support these preference-dependent behaviors (details in
 `work_schedule_read`, `work_schedule_update`, automatic Task date and duration
 calculation, splits, milestones, and `WorkDayRule` rescheduling match Shotgun.
 
-**Requirement:** Writing Task dates, durations, or splits, and creating or
-changing `WorkDayRule` records, needs a full-data clone (`--all-data` /
+`TaskDependency` behavior also matches Shotgun:
+
+- Writes that would create a loop are rejected with Shotgun's faults. This covers
+  creating or reviving a dependency, editing its `task` or `dependent_task`, and
+  editing `upstream_tasks` or `downstream_tasks`.
+- `dependency_type` is checked, and it defaults to `finish-to-start-next-day`.
+- Shotgun always schedules dependencies live, and so does `fake-sg`.
+  - An unpinned Task moves to follow its upstream Tasks, using its own working
+    calendar and each dependency's `offset_days`.
+  - Moves cascade down the dependency chain after date, calendar, assignee,
+    dependency, and retirement changes.
+  - Setting a dependent Task's `start_date` pins it.
+  - `dependency_violation` is updated the same way Shotgun does it.
+
+**Requirement:** Writing Task dates, durations, splits, or dependencies, and
+creating or changing `WorkDayRule` records, needs a full-data clone (`--all-data` /
 `all_data=True`) so that the site calendar is complete. Without one, these
 writes return a fault. Studio-wide `work_schedule_read` works on any clone.
 
-**Clone edge case:** Precedence-1 site exceptions are matched against the source
-calendar during cloning. Rules whose retired owners read as `None` may still
-affect site-wide precedence when the source calendar can't tell them apart.
+**Clone edge case:** A precedence-1 exception whose owner has been retired
+reads as having no owner. Cloning uses the site's `WorkDayRule` event log to
+recover the owner, and leaves out rules that belong to a user or project. A
+rule with no retained events is still matched against the source calendar.
+Such a rule may affect site-wide precedence if the calendar can't tell it apart.
 
 ---
 
