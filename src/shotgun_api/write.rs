@@ -2950,7 +2950,10 @@ fn retire_dependents(
     parent_id: i64,
     deleting: bool,
 ) -> Result<(), ReadError> {
-    if matches!(parent, "Asset" | "Shot") {
+    if matches!(
+        parent,
+        "Asset" | "Shot" | "Sequence" | "Level" | "MocapSetup" | "MocapTake" | "MocapTakeRange"
+    ) {
         for kind in ["Task", "Version"] {
             let Some(entity) = schema.entities.get(kind) else {
                 continue;

@@ -86,7 +86,8 @@ reverse links can also be updated. Newly allocated record and Connection IDs are
 the server removes a Connection row or rolls back a failed mutation. `delete` and `revive` retire and restore records without removing their data;
 retired Connection endpoints hide their relationships until revival, but other
 retirement side effects are only partially implemented. Retiring an Asset or
-Shot also retires linked Tasks and Versions and Notes with no remaining active
+Shot, Sequence, Level, or observed mocap entities also retires linked Tasks and
+Versions and Notes with no remaining active
 links; revival restores records retired automatically by this server, not
 records retired independently. Several other observed types, including Version,
 Sequence, Playlist, and Department, also retire Notes with no remaining links; a retired

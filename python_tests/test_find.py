@@ -283,7 +283,7 @@ def client(snapshot, tmp_path_factory):
                         "fake_sg_source_field":"source","fake_sg_target_field":"target"}'
                 WHERE entity_type = 'Asset' AND name = 'tags';
             UPDATE _fake_sg_display_columns
-                SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot"]}}}'
+                SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot","Sequence"]}}}'
                 WHERE entity_type = 'Task' AND name = 'entity';
             UPDATE _fake_sg_display_columns
                 SET official_schema = '{"editable":{"value":true},"mandatory":{"value":true}}'
@@ -1604,6 +1604,31 @@ def test_sequence_note_retirement_respects_other_links(client, snapshot):
         client.revive("Sequence", sequence["id"])
         client.revive("Asset", asset["id"])
         for kind, row in [("Reply", reply), ("Note", note), ("Sequence", sequence), ("Asset", asset)]:
+            client.delete(kind, row["id"])
+
+
+def test_sequence_retirement_cascades_through_task_and_version(client, snapshot):
+    """Restore Sequence dependents without reviving an independently retired Task."""
+    project = snapshot["seed"]["project"]
+    sequence = client.create("Sequence", {"project": project, "code": "sequence cascade"})
+    task = client.create("Task", {"project": project, "content": "active", "entity": sequence})
+    manual = client.create("Task", {"project": project, "content": "manual", "entity": sequence})
+    version = client.create("Version", {"project": project, "code": "version", "entity": sequence})
+    note = client.create("Note", {"project": project, "subject": "version", "note_links": [version]})
+    reply = client.create("Reply", {"entity": note, "content": "version"})
+    try:
+        assert client.delete("Task", manual["id"])
+        assert client.delete("Sequence", sequence["id"])
+        for kind, row in [("Task", task), ("Version", version), ("Note", note), ("Reply", reply)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]], retired_only=True)
+        assert client.revive("Sequence", sequence["id"])
+        for kind, row in [("Task", task), ("Version", version), ("Note", note), ("Reply", reply)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]])
+        assert client.find_one("Task", [["id", "is", manual["id"]]], retired_only=True)
+    finally:
+        client.revive("Sequence", sequence["id"])
+        for kind, row in [("Reply", reply), ("Note", note), ("Version", version),
+                          ("Task", task), ("Task", manual), ("Sequence", sequence)]:
             client.delete(kind, row["id"])
 
 
