@@ -3281,6 +3281,10 @@ fn has_note_retirement_cascade(kind: &str) -> bool {
             | "Group"
             | "HumanUser"
             | "Tag"
+            | "TimeLog"
+            | "Attachment"
+            | "FilesystemLocation"
+            | "PipelineConfiguration"
             | "TaskTemplate"
             | "Booking"
             | "Contract"
@@ -3318,6 +3322,11 @@ fn retire_dependents(
             | "Group"
             | "HumanUser"
             | "Tag"
+            | "Booking"
+            | "TimeLog"
+            | "Attachment"
+            | "FilesystemLocation"
+            | "PipelineConfiguration"
             | "Sequence"
             | "Episode"
             | "Playlist"
@@ -3346,6 +3355,9 @@ fn retire_dependents(
                         | "Group"
                         | "HumanUser"
                         | "Tag"
+                        | "Booking"
+                        | "TimeLog"
+                        | "Attachment"
                 )
             {
                 continue;

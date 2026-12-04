@@ -480,7 +480,9 @@ def client(snapshot, tmp_path_factory):
                 "VALUES (?, 'code', 'text', 'code', NULL, NULL), "
                 "(?, 'project', 'entity', NULL, 'project__type', 'project__id')", (kind, kind),
             )
-            if kind in GENERATED_CODE_LABELS or kind in ("Booking", "Contract"):
+            if kind in GENERATED_CODE_LABELS or kind in (
+                "Booking", "Contract", "TimeLog", "Attachment", "FilesystemLocation", "PipelineConfiguration",
+            ):
                 database.execute(f'ALTER TABLE "{kind}" ADD COLUMN cached_display_name TEXT')
                 database.execute(
                     "INSERT INTO _fake_sg_display_columns "
@@ -1704,11 +1706,14 @@ def test_sequence_retirement_cascades_through_task_and_version(client, snapshot)
     ("Episode", True), ("Playlist", False), ("Cut", False),
     ("MocapPass", True), ("Routine", True), ("Performer", True),
     ("PublishedFile", True), ("Composition", False), ("CutItem", False),
+    ("Booking", False), ("TimeLog", False), ("Attachment", False),
+    ("FilesystemLocation", True), ("PipelineConfiguration", True),
 ])
 def test_additional_parent_retirement_cascades(client, snapshot, parent_kind, retire_version):
     """Apply observed Task, Version, and Note retirement rules and restore dependents."""
     project = snapshot["seed"]["project"]
-    parent = client.create(parent_kind, {"project": project, "code": "cascade parent"})
+    extra = {"start_date": "2031-02-04", "end_date": "2031-02-06"} if parent_kind == "Booking" else {}
+    parent = client.create(parent_kind, {"project": project, "code": "cascade parent", **extra})
     task = client.create("Task", {"project": project, "content": "cascade", "entity": parent})
     version = client.create("Version", {"project": project, "code": "cascade", "entity": parent})
     note = client.create("Note", {"project": project, "subject": "cascade", "note_links": [parent]})
