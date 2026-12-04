@@ -27,7 +27,8 @@ fn illegal_link(owner: &str, field_name: &str) -> ReadError {
 fn generated_identifier(entity_type: &str) -> Option<(&'static str, &str)> {
     match entity_type {
         "Asset" | "Shot" | "Version" | "Sequence" | "Episode" | "Playlist" | "Level" | "Cut"
-        | "Performer" | "Composition" => Some(("code", entity_type)),
+        | "Performer" | "Composition" | "Group" | "TaskTemplate" => Some(("code", entity_type)),
+        "Project" => Some(("name", entity_type)),
         "PublishedFile" => Some(("code", "Published File")),
         "CutItem" => Some(("code", "Cut Item")),
         "MocapPass" => Some(("code", "Mocap Pass")),
@@ -42,7 +43,29 @@ fn generated_identifier(entity_type: &str) -> Option<(&'static str, &str)> {
 
 /// Identify the common project-scoped entities verified against the source server.
 fn requires_project(entity_type: &str) -> bool {
-    generated_identifier(entity_type).is_some() || matches!(entity_type, "Note" | "TimeLog")
+    matches!(
+        entity_type,
+        "Asset"
+            | "Shot"
+            | "Version"
+            | "Sequence"
+            | "Episode"
+            | "Playlist"
+            | "Level"
+            | "Cut"
+            | "CutItem"
+            | "Performer"
+            | "Composition"
+            | "PublishedFile"
+            | "MocapPass"
+            | "MocapSetup"
+            | "MocapTake"
+            | "MocapTakeRange"
+            | "Routine"
+            | "Task"
+            | "Note"
+            | "TimeLog"
+    )
 }
 
 /// Record the current maximum before a connection can be removed or an ID allocated.
@@ -1277,8 +1300,8 @@ fn update(
                 "API update() CRUD ERROR #31: Update failed for [{name}.project]. Project entities must belong to a project."
             )));
         }
-        if field_name == "code"
-            && generated_identifier(name).is_some_and(|(identifier, _)| identifier == "code")
+        if name != "Task"
+            && generated_identifier(name).is_some_and(|(identifier, _)| identifier == field_name)
             && (value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty()))
         {
             let (method, code) = if creating {
@@ -1289,7 +1312,11 @@ fn update(
             return Err(fault(format!(
                 "API {method}() CRUD ERROR #{code}: {} failed for [{name}{}]: Cannot set identifier field to empty. ({name})",
                 if creating { "Create" } else { "Update" },
-                if creating { "" } else { ".code" },
+                if creating {
+                    String::new()
+                } else {
+                    format!(".{field_name}")
+                },
             )));
         }
         let field = entity.fields.get(field_name).ok_or_else(|| {
@@ -1425,6 +1452,12 @@ fn update(
                 )));
             }
             validate_scalar_input(method, name, field_name, &field.data_type, value)?;
+            if matches!(name, "Project" | "Group" | "TaskTemplate")
+                && field_name == "cached_display_name"
+            {
+                return_fields.push(field_name.to_owned());
+                continue;
+            }
             if !creating
                 && name == "Booking"
                 && matches!(field_name, "start_date" | "end_date")
@@ -1613,7 +1646,7 @@ fn update(
                 values.push(SqlValue::Null);
             }
             let display_source = match name {
-                "Asset" | "Shot" => Some("code"),
+                "Asset" | "Shot" | "Group" | "TaskTemplate" => Some("code"),
                 "Project" | "Tag" => Some("name"),
                 "Task" => Some("content"),
                 "Note" => Some("subject"),

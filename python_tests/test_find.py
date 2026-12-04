@@ -121,8 +121,9 @@ def client(snapshot, tmp_path_factory):
                 id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
                 target__type TEXT, target__id INTEGER
             );
-            CREATE TABLE GroupEntity (id INTEGER PRIMARY KEY, cached_display_name TEXT);
+            CREATE TABLE GroupEntity (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT);
             ALTER TABLE GroupEntity RENAME TO "Group";
+            CREATE TABLE TaskTemplate (id INTEGER PRIMARY KEY, code TEXT, description TEXT, cached_display_name TEXT);
             CREATE TABLE HumanUser (
                 id INTEGER PRIMARY KEY, cached_display_name TEXT,
                 name TEXT, firstname TEXT, lastname TEXT, updated_at TEXT
@@ -151,7 +152,7 @@ def client(snapshot, tmp_path_factory):
                 VALUES ('Note', '{}'), ('NoteLink', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Reply', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
-                VALUES ('Group', '{}'), ('HumanUser', '{}'), ('NoteAddressing', NULL);
+                VALUES ('Group', '{}'), ('TaskTemplate', '{}'), ('HumanUser', '{}'), ('NoteAddressing', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Tag', '{}'), ('Tagging', NULL);
             INSERT INTO _fake_sg_display_columns
@@ -251,7 +252,11 @@ def client(snapshot, tmp_path_factory):
                        ('Reply', 'entity', 'entity', NULL, 'entity__type', 'entity__id');
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
-                VALUES ('Group', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
+                VALUES ('Group', 'code', 'text', 'code', NULL, NULL),
+                       ('Group', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
+                       ('TaskTemplate', 'code', 'text', 'code', NULL, NULL),
+                       ('TaskTemplate', 'description', 'text', 'description', NULL, NULL),
+                       ('TaskTemplate', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
                        ('HumanUser', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
                        ('HumanUser', 'name', 'text', 'name', NULL, NULL),
                        ('HumanUser', 'firstname', 'text', 'firstname', NULL, NULL),
@@ -323,6 +328,7 @@ def client(snapshot, tmp_path_factory):
         database.execute("ALTER TABLE Task ADD COLUMN color TEXT")
         database.execute("ALTER TABLE Project ADD COLUMN color TEXT")
         database.execute("ALTER TABLE Project ADD COLUMN name TEXT")
+        database.execute("ALTER TABLE Project ADD COLUMN sg_description TEXT")
         database.execute("ALTER TABLE Project ADD COLUMN tracking_settings TEXT")
         for kind, field in (
             ("Project", "is_template"), ("Asset", "sg_keep"), ("Task", "pinned"),
@@ -348,6 +354,7 @@ def client(snapshot, tmp_path_factory):
             "('ActionMenuItem', 'title', 'text', 'title'), "
             "('ActionMenuItem', 'entity_type', 'entity_type', 'entity_type'), "
             "('Project', 'name', 'text', 'name'), "
+            "('Project', 'sg_description', 'text', 'sg_description'), "
             "('Project', 'tracking_settings', 'serializable', 'tracking_settings'), "
             "('SavedFilter', 'code', 'text', 'code'), ('SavedFilter', 'entity_type', 'text', 'entity_type'), "
             "('SavedFilter', 'filters', 'serializable', 'filters')"
@@ -408,7 +415,7 @@ def client(snapshot, tmp_path_factory):
                         ("Note", operation["id"], target["type"], target["id"]),
                     )
             elif operation.get("entity_type") == "Group" and operation.get("key") == "group":
-                database.execute('INSERT INTO "Group" VALUES (?, ?)', (operation["id"], data["code"]))
+                database.execute('INSERT INTO "Group" VALUES (?, ?, ?)', (operation["id"], data["code"], data["code"]))
             elif operation.get("entity_type") == "HumanUser" and operation.get("key") in {"recipient", "second_recipient"}:
                 database.execute(
                     "INSERT INTO HumanUser (id, cached_display_name) VALUES (?, ?)",
@@ -2042,6 +2049,40 @@ def test_omitted_identifiers_receive_source_style_defaults(client, snapshot, kin
         assert client.find_one(kind, [["id", "is", result["id"]]], [identifier])[identifier] == result[identifier]
     finally:
         client.delete(kind, result["id"])
+
+
+@pytest.mark.parametrize("kind,identifier,other", [
+    ("Project", "name", "sg_description"),
+    ("Group", "code", "cached_display_name"),
+    ("TaskTemplate", "code", "description"),
+])
+def test_sitewide_identifier_defaults_and_validation(client, kind, identifier, other):
+    """Generate site-wide identifiers and keep their display names synchronized."""
+    record = client.create(kind, {other: "synthetic input"}, return_fields=[identifier, "cached_display_name"])
+    try:
+        expected = f"New {kind} {record['id']}"
+        assert record[identifier] == expected
+        assert record["cached_display_name"] == expected
+        for value in (None, "", "   "):
+            with pytest.raises(Fault) as error:
+                client.create(kind, {other: "synthetic input", identifier: value})
+            assert str(error.value) == (
+                f"API create() CRUD ERROR #6: Create failed for [{kind}]: "
+                f"Cannot set identifier field to empty. ({kind})"
+            )
+            with pytest.raises(Fault) as error:
+                client.update(kind, record["id"], {identifier: value})
+            assert str(error.value) == (
+                f"API update() CRUD ERROR #5: Update failed for [{kind}.{identifier}]: "
+                f"Cannot set identifier field to empty. ({kind})"
+            )
+        client.update(kind, record["id"], {identifier: "renamed", "cached_display_name": "ignored"})
+        values = client.find_one(kind, [["id", "is", record["id"]]], [identifier, "cached_display_name"])
+        assert values[identifier] == values["cached_display_name"] == "renamed"
+        client.update(kind, record["id"], {"cached_display_name": "ignored again"})
+        assert client.find_one(kind, [["id", "is", record["id"]]], ["cached_display_name"])["cached_display_name"] == "renamed"
+    finally:
+        client.delete(kind, record["id"])
 
 
 @pytest.mark.parametrize("kind", GENERATED_CODE_LABELS)
