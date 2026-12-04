@@ -2171,6 +2171,68 @@ def test_thumbnail_uploads_through_create_and_update(client, snapshot, tmp_path)
         client.delete("Asset", asset["id"])
 
 
+def test_share_thumbnails_and_filmstrips(client, snapshot, tmp_path):
+    """Share stored images atomically and retain original IDs through repeated shares."""
+    project = snapshot["seed"]["project"]
+    path = tmp_path / "synthetic.png"
+    contents = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    path.write_bytes(contents)
+    assets = []
+    try:
+        for code in ("share source", "share target", "share second target"):
+            assets.append(client.create("Asset", {"project": project, "code": code}))
+        source, target, second = assets
+        image_id = client.upload_thumbnail("Asset", source["id"], str(path))
+        film_id = client.upload_filmstrip_thumbnail("Asset", source["id"], str(path))
+        with pytest.raises(ShotgunError):
+            client.share_thumbnail(
+                [target, {"type": "Asset", "id": 2_000_000_000}], source_entity=source,
+            )
+        target_before = client.find_one("Asset", [["id", "is", target["id"]]], ["image"])
+        shared_image = client.share_thumbnail([target], source_entity=source)
+        shared_film = client.share_thumbnail([target], source_entity=source, filmstrip_thumbnail=True)
+        source_row = client.find_one("Asset", [["id", "is", source["id"]]], ["image", "filmstrip_image"])
+        target_row = client.find_one("Asset", [["id", "is", target["id"]]], ["image", "filmstrip_image"])
+        with urlopen(target_row["filmstrip_image"]) as response:
+            assert response.read() == contents
+        chained_film = client.share_thumbnail([second], source_entity=target, filmstrip_thumbnail=True)
+        client.update("Asset", source["id"], {"image": None})
+        empty_result = client.share_thumbnail([target], source_entity=source)
+        cleared = client.find_one("Asset", [["id", "is", target["id"]]], ["image", "filmstrip_image"])
+        assert {
+            "invalid_is_atomic": target_before["image"] is None,
+            "image_id_matches": shared_image == image_id,
+            "film_id_matches": shared_film == film_id,
+            "image_url_matches": target_row["image"] == source_row["image"],
+            "film_url_targets_entity": target_row["filmstrip_image"].endswith(f"/Asset/{target['id']}"),
+            "chained_film_id_matches": chained_film == film_id,
+            "empty_clears_only_image": empty_result is None and cleared["image"] is None
+            and cleared["filmstrip_image"] == target_row["filmstrip_image"],
+        } == snapshot["thumbnail_sharing"]
+        upload_id = client.share_thumbnail([target, second], thumbnail_path=str(path))
+        shared = [
+            client.find_one("Asset", [["id", "is", asset["id"]]], ["image"])["image"]
+            for asset in (target, second)
+        ]
+        assert shared[0] == shared[1]
+        assert shared[0].endswith(f"/{upload_id}")
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute(
+                "UPDATE Asset SET filmstrip_image = ? WHERE id = ?",
+                ("https://example.invalid/filmstrip", source["id"]),
+            )
+        with pytest.raises(ShotgunError, match="Source filmstrip bytes are unavailable"):
+            client.share_thumbnail([target], source_entity=source, filmstrip_thumbnail=True)
+        assert client.find_one("Asset", [["id", "is", target["id"]]], ["filmstrip_image"])[
+            "filmstrip_image"
+        ] == target_row["filmstrip_image"]
+    finally:
+        for asset in reversed(assets):
+            client.delete("Asset", asset["id"])
+
+
 def test_local_url_attachment_reference_mutations(client, snapshot):
     """Replay local URL path mapping and linked Attachment results from the source."""
     project = snapshot["seed"]["project"]

@@ -363,6 +363,153 @@ pub(super) fn upload_thumbnail(
     Ok(id)
 }
 
+/// Find the image column for an active thumbnail owner.
+fn thumbnail_owner<'a>(
+    schema: &'a Schema,
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+    filmstrip: bool,
+) -> Result<(&'a schema::Entity, &'a str), ReadError> {
+    let entity = schema
+        .entities
+        .get(entity_type)
+        .filter(|entity| entity.official_schema.is_some())
+        .ok_or_else(|| fault("Unknown thumbnail entity type"))?;
+    let name = if filmstrip {
+        "filmstrip_image"
+    } else {
+        "image"
+    };
+    let column = entity
+        .fields
+        .get(name)
+        .filter(|field| matches!(field.data_type, FieldType::Image(_)))
+        .and_then(|field| field.storage.scalar_column())
+        .ok_or_else(|| fault("Thumbnail field is unavailable"))?;
+    let exists: bool = transaction.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {} e WHERE e.id = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?2 AND r.entity_id = e.id))",
+            schema::quote(entity_type)
+        ),
+        (id, entity_type),
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(fault("Thumbnail owner does not exist or is retired"));
+    }
+    Ok((entity, column))
+}
+
+/// Share a thumbnail atomically, retaining filmstrip bytes and the original thumbnail ID.
+pub(super) fn share_thumbnail(
+    schema: &Schema,
+    path: &Path,
+    source: (String, i64),
+    targets: Vec<(String, i64)>,
+    filmstrip: bool,
+) -> Result<Option<i64>, ReadError> {
+    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    database.busy_timeout(Duration::from_secs(5))?;
+    let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)?;
+    let (_, source_column) = thumbnail_owner(schema, &transaction, &source.0, source.1, filmstrip)?;
+    let source_url: Option<String> = transaction.query_row(
+        &format!(
+            "SELECT {} FROM {} WHERE id = ?1",
+            schema::quote(source_column),
+            schema::quote(&source.0)
+        ),
+        [source.1],
+        |row| row.get(0),
+    )?;
+    for (entity_type, id) in &targets {
+        thumbnail_owner(schema, &transaction, entity_type, *id, filmstrip)?;
+    }
+    let mut film = None;
+    let thumbnail_id = if source_url.is_none() {
+        None
+    } else if filmstrip {
+        if source_url.as_deref()
+            != Some(super::upload::stored_thumbnail_url(0, &source.0, source.1, true).as_str())
+        {
+            return Err(fault("Source filmstrip bytes are unavailable"));
+        }
+        let stored: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_fake_sg_thumbnails')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !stored {
+            return Err(fault("Source filmstrip bytes are unavailable"));
+        }
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS _fake_sg_shared_filmstrip_origins (
+                thumbnail_id INTEGER PRIMARY KEY, source_thumbnail_id INTEGER NOT NULL
+            )",
+        )?;
+        let value: Option<(i64, String, Vec<u8>)> = transaction
+            .query_row(
+                "SELECT COALESCE(o.source_thumbnail_id, t.id), t.content_type, t.contents \
+                 FROM _fake_sg_thumbnails t LEFT JOIN _fake_sg_shared_filmstrip_origins o ON o.thumbnail_id = t.id \
+                 WHERE t.entity_type = ?1 AND t.entity_id = ?2 AND t.filmstrip = 1 ORDER BY t.id DESC LIMIT 1",
+                (&source.0, source.1),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let (id, content_type, bytes) =
+            value.ok_or_else(|| fault("Source filmstrip bytes are unavailable"))?;
+        film = Some((content_type, bytes));
+        Some(id)
+    } else {
+        let url = source_url
+            .as_deref()
+            .ok_or_else(|| fault("Source thumbnail is unavailable"))?;
+        let id = url
+            .split('?')
+            .next()
+            .and_then(|url| url.rsplit('/').next())
+            .and_then(|id| id.parse::<i64>().ok())
+            .filter(|id| *id > 0)
+            .ok_or_else(|| fault("Source thumbnail ID is unavailable"))?;
+        Some(id)
+    };
+    for (entity_type, id) in &targets {
+        let (entity, column) = thumbnail_owner(schema, &transaction, entity_type, *id, filmstrip)?;
+        let target_url = if let Some((content_type, bytes)) = &film {
+            transaction.execute(
+                "INSERT INTO _fake_sg_thumbnails (entity_type, entity_id, filmstrip, content_type, contents) VALUES (?1, ?2, 1, ?3, ?4)",
+                (entity_type, id, content_type, bytes),
+            )?;
+            let stored_id = transaction.last_insert_rowid();
+            transaction.execute(
+                "INSERT INTO _fake_sg_shared_filmstrip_origins (thumbnail_id, source_thumbnail_id) VALUES (?1, ?2)",
+                (stored_id, thumbnail_id),
+            )?;
+            Some(super::upload::stored_thumbnail_url(
+                stored_id,
+                entity_type,
+                *id,
+                true,
+            ))
+        } else {
+            source_url.clone()
+        };
+        transaction.execute(
+            &format!(
+                "UPDATE {} SET {} = ?1 WHERE id = ?2",
+                schema::quote(entity_type),
+                schema::quote(column)
+            ),
+            (&target_url, id),
+        )?;
+        touch_updated_at(entity, &transaction, entity_type, *id)?;
+    }
+    transaction.commit()?;
+    Ok(thumbnail_id)
+}
+
 /// Find or create the active, case-insensitive tags named in an upload form.
 fn upload_tags(
     schema: &Schema,

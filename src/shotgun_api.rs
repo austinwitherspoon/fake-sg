@@ -30,7 +30,7 @@ mod write;
 pub fn routes() -> Router {
     Router::new()
         .route("/api3/json", post(json_rpc))
-        .route("/upload/share_thumbnail", post(share_thumbnail))
+        .route("/upload/share_thumbnail", post(upload::share_thumbnail))
         .route("/upload/api_link_file", post(link_file))
         .route(
             "/upload/publish_thumbnail",
@@ -247,15 +247,6 @@ async fn prefixed_json_rpc(
     } else {
         StatusCode::NOT_FOUND.into_response()
     }
-}
-
-/// Share an existing or newly uploaded thumbnail between entities.
-///
-/// Used by `Shotgun.share_thumbnail`, including filmstrip thumbnails. If a
-/// source file is supplied, that method first uses the upload routes.
-async fn share_thumbnail() -> (StatusCode, &'static str) {
-    // TODO: Link the source thumbnail to the requested entities.
-    not_implemented()
 }
 
 /// Link a completed cloud upload to an Attachment and its target entity.

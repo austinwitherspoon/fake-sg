@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 use axum::{
     Extension,
     body::Body,
-    extract::{Multipart, Path},
+    extract::{Form, Multipart, Path},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -276,6 +276,53 @@ pub(super) async fn publish_thumbnail(
         }
         Err(error) => {
             eprintln!("Shotgun thumbnail task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Share an existing thumbnail using the form submitted by `Shotgun.share_thumbnail`.
+pub(super) async fn share_thumbnail(
+    Extension(schema): Extension<Arc<Schema>>,
+    Extension(database): Extension<PathBuf>,
+    Form(form): Form<BTreeMap<String, String>>,
+) -> Response {
+    let parse_entity = |value: &str| {
+        let (entity_type, id) = value.rsplit_once('_')?;
+        let id = id.parse::<i64>().ok().filter(|id| *id > 0)?;
+        (!entity_type.is_empty()).then(|| (entity_type.to_owned(), id))
+    };
+    let Some(source) = form
+        .get("source_entity")
+        .and_then(|value| parse_entity(value))
+    else {
+        return "0:Invalid source entity".into_response();
+    };
+    let Some(targets) = form.get("entities").and_then(|value| {
+        value
+            .split(',')
+            .map(parse_entity)
+            .collect::<Option<Vec<_>>>()
+    }) else {
+        return "0:Invalid target entities".into_response();
+    };
+    let filmstrip = form
+        .get("filmstrip_thumbnail")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1");
+    match tokio::task::spawn_blocking(move || {
+        write::share_thumbnail(&schema, &database, source, targets, filmstrip)
+    })
+    .await
+    {
+        Ok(Ok(Some(id))) => format!("1:{id}").into_response(),
+        Ok(Ok(None)) => "1:".into_response(),
+        Ok(Err(ReadError::Fault(message))) => format!("0:{message}").into_response(),
+        Ok(Err(ReadError::Internal(error))) => {
+            eprintln!("Shotgun thumbnail sharing internal error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(error) => {
+            eprintln!("Shotgun thumbnail sharing task failed: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }

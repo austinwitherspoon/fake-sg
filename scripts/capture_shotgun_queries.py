@@ -1677,6 +1677,59 @@ def capture_thumbnail_mutations(
             client.delete("Project", project["id"])
 
 
+def capture_thumbnail_sharing(
+    client: Shotgun, private_values: list[str | None],
+) -> dict[str, Any]:
+    """Capture shared thumbnail IDs, atomic failures, and clearing semantics."""
+    project = None
+    assets = []
+    try:
+        project = client.create("Project", {"name": f"synthetic sharing {uuid4().hex}"})
+        for code in ("source", "target", "second target"):
+            assets.append(client.create("Asset", {"project": project, "code": code}))
+        source, target, second = assets
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "synthetic.png"
+            path.write_bytes(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            ))
+            image_id = client.upload_thumbnail("Asset", source["id"], str(path))
+            film_id = client.upload_filmstrip_thumbnail("Asset", source["id"], str(path))
+        invalid_fault = False
+        try:
+            client.share_thumbnail([target, {"type": "Asset", "id": 2_000_000_000}], source_entity=source)
+        except AuthenticationFault:
+            raise
+        except ShotgunError:
+            invalid_fault = True
+        target_before = client.find_one("Asset", [["id", "is", target["id"]]], ["image"])
+        shared_image = client.share_thumbnail([target], source_entity=source)
+        shared_film = client.share_thumbnail([target], source_entity=source, filmstrip_thumbnail=True)
+        source_row = client.find_one("Asset", [["id", "is", source["id"]]], ["image", "filmstrip_image"])
+        target_row = client.find_one("Asset", [["id", "is", target["id"]]], ["image", "filmstrip_image"])
+        chained_film = client.share_thumbnail([second], source_entity=target, filmstrip_thumbnail=True)
+        client.update("Asset", source["id"], {"image": None})
+        empty_result = client.share_thumbnail([target], source_entity=source)
+        cleared = client.find_one("Asset", [["id", "is", target["id"]]], ["image", "filmstrip_image"])
+        result = {
+            "invalid_is_atomic": invalid_fault and target_before["image"] is None,
+            "image_id_matches": shared_image == image_id,
+            "film_id_matches": shared_film == film_id,
+            "image_url_matches": target_row["image"] == source_row["image"],
+            "film_url_targets_entity": urlsplit(target_row["filmstrip_image"]).path.endswith(f"/Asset/{target['id']}"),
+            "chained_film_id_matches": chained_film == film_id,
+            "empty_clears_only_image": empty_result is None and cleared["image"] is None
+            and cleared["filmstrip_image"] == target_row["filmstrip_image"],
+        }
+        check_public_data(result, private_values)
+        return result
+    finally:
+        for asset in reversed(assets):
+            client.delete("Asset", asset["id"])
+        if project is not None:
+            client.delete("Project", project["id"])
+
+
 def capture_uploaded_attachment(
     client: Shotgun, private_values: list[str | None],
 ) -> dict[str, Any]:
@@ -2091,6 +2144,7 @@ def main() -> None:
         )
         query_results["uploaded_attachment"] = capture_uploaded_attachment(client, private_values)
         query_results["thumbnail_mutations"] = capture_thumbnail_mutations(client, private_values)
+        query_results["thumbnail_sharing"] = capture_thumbnail_sharing(client, private_values)
         check_public_data(query_results, private_values)
     finally:
         client.close()
