@@ -2114,6 +2114,7 @@ def test_note_display_name_tracks_optional_subject(client, snapshot):
     ("Project", "name", "sg_description"),
     ("Group", "code", "cached_display_name"),
     ("TaskTemplate", "code", "description"),
+    ("Tag", "name", "cached_display_name"),
 ])
 def test_sitewide_identifier_defaults_and_validation(client, kind, identifier, other):
     """Generate site-wide identifiers and keep their display names synchronized."""

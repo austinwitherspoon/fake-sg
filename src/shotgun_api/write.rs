@@ -30,7 +30,7 @@ fn generated_identifier(entity_type: &str) -> Option<(&'static str, &str)> {
         | "Performer" | "Composition" | "Group" | "TaskTemplate" | "Department" => {
             Some(("code", entity_type))
         }
-        "Project" => Some(("name", entity_type)),
+        "Project" | "Tag" => Some(("name", entity_type)),
         "PublishedFile" => Some(("code", "Published File")),
         "CutItem" => Some(("code", "Cut Item")),
         "MocapPass" => Some(("code", "Mocap Pass")),

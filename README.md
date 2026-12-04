@@ -79,7 +79,7 @@ clear existing splits.
 Asset, Shot, Version, Task, Sequence, Episode, Playlist, Level, Cut, CutItem,
 PublishedFile, Composition, Performer, MocapPass, MocapSetup, MocapTake,
 MocapTakeRange, and Routine identifiers receive source-style defaults when
-omitted; those types and Note require a project. Project, Group, and TaskTemplate
+omitted; those types and Note require a project. Project, Group, Tag, and TaskTemplate
 also receive generated identifiers. These generated identifiers keep their
 display names synchronized.
 Empty Task content uses `-` as its display name; a Note without a subject uses
