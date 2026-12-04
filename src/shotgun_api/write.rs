@@ -1397,7 +1397,10 @@ fn update(
                 .and_then(Value::as_bool)
                 == Some(false)
         {
-            return Err(fault(format!("Field {name}.{field_name} is not editable")));
+            return Err(fault(format!(
+                "API {method}() {name}.{field_name} is read only:\n{}",
+                super::read::ruby_value(entry)
+            )));
         }
         if name == "Task" && field_name == "splits" {
             return_fields.push(field_name.to_owned());

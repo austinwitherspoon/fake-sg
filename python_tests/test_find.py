@@ -457,6 +457,12 @@ def client(snapshot, tmp_path_factory):
             "WHERE entity_type = 'Asset' AND name IN ('sg_fake_sg_float', 'sg_fake_sg_currency')",
             (json.dumps({"field_type": "dynamic"}),),
         )
+        database.execute(
+            "UPDATE _fake_sg_display_columns SET official_schema = ? "
+            "WHERE (entity_type = 'Asset' AND name = 'id') OR "
+            "(entity_type = 'Task' AND name = 'split_durations')",
+            (json.dumps({"editable": {"value": False}}),),
+        )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
         database.execute("INSERT INTO _fake_sg_retired_entities VALUES ('Asset', ?)", (retired,))
         for kind in ("Asset", "Task"):
@@ -2605,6 +2611,31 @@ def test_scalar_mutation_type_validation(client, snapshot):
         assert client.update("Asset", asset["id"], {"sg_fake_sg_duration": -1.9})["sg_fake_sg_duration"] == -1
     finally:
         client.delete("Asset", asset["id"])
+
+
+@pytest.mark.parametrize(("kind", "field", "value", "ruby_value"), [
+    ("Asset", "id", 5, "5"),
+    ("Task", "split_durations", [1, 2], "[1, 2]"),
+])
+def test_read_only_field_mutations_match_source_faults(client, snapshot, kind, field, value, ruby_value):
+    """Reject read-only fields with the source's create and update fault shapes."""
+    project = snapshot["seed"]["project"]
+    data = {"project": project, "content" if kind == "Task" else "code": "read-only test"}
+    record = client.create(kind, data)
+    try:
+        for operation in ("create", "update"):
+            with pytest.raises(Fault) as error:
+                if operation == "create":
+                    client.create(kind, {**data, field: value})
+                else:
+                    client.update(kind, record["id"], {field: value})
+            assert str(error.value) == (
+                f"API {operation}() {kind}.{field} is read only:\n"
+                f'{{"field_name" => "{field}", "value" => {ruby_value}}}'
+            )
+        assert client.find_one(kind, [["id", "is", record["id"]]])
+    finally:
+        client.delete(kind, record["id"])
 
 
 @pytest.mark.parametrize("field, valid", [("sg_fake_sg_list", "Alpha"), ("sg_status_list", "ip")])
