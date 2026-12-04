@@ -1176,11 +1176,22 @@ fn human_user_names(
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let normalized = |value: &Value| {
-        value
-            .as_str()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
+        value.as_str().and_then(normalized_text).map(|value| {
+            value
+                .chars()
+                .map(|character| {
+                    if character.is_alphabetic()
+                        || unicode_general_category::get_general_category(character)
+                            == unicode_general_category::GeneralCategory::DecimalNumber
+                        || matches!(character, ' ' | '.' | '\'' | '@' | '-')
+                    {
+                        character
+                    } else {
+                        '-'
+                    }
+                })
+                .collect::<String>()
+        })
     };
     let (name, first, last) = if let Some(value) = provided_name {
         let Some(name) = normalized(value) else {

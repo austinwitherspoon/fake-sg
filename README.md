@@ -92,7 +92,8 @@ follows the name rather than the generated code.
 Stored checkbox
 fields without a schema default start as false, and Task colors default to
 `pipeline_step`. HumanUser names are derived from first and last names or split
-from an explicit name, with source-style defaults for omitted components. Routed
+from an explicit name, with source-style defaults for omitted components.
+Unsupported name characters are replaced with hyphens. Routed
 multi-entity `set`, `add`, and `remove` updates preserve
 unchanged Connection rows, including symmetric links. Unambiguous single-entity
 reverse links can also be updated. Newly allocated record and Connection IDs are not reused after

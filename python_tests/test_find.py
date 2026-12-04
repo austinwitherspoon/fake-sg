@@ -1914,6 +1914,24 @@ def test_human_user_name_creation_and_updates(client):
         client.delete("HumanUser", fallback["id"])
 
 
+def test_human_user_name_sanitization(client):
+    """Sanitize name components while preserving source-supported Unicode characters."""
+    user = client.create(
+        "HumanUser", {"name": " Zo\u00eb_\u6771\u4eac \U0001f600 "},
+        return_fields=["firstname", "lastname"],
+    )
+    try:
+        assert (user["name"], user["firstname"], user["lastname"]) == ("Zo\u00eb-\u6771\u4eac -", "Zo\u00eb-\u6771\u4eac", "-")
+        client.update("HumanUser", user["id"], {"firstname": " A\u2003B ", "lastname": "O'Neil"})
+        row = client.find_one("HumanUser", [["id", "is", user["id"]]], ["name", "firstname", "lastname"])
+        assert (row["name"], row["firstname"], row["lastname"]) == ("A-B O'Neil", "A-B", "O'Neil")
+        client.update("HumanUser", user["id"], {"name": "\u00a0A\u0661\u00b2\u0345\u00a0"})
+        row = client.find_one("HumanUser", [["id", "is", user["id"]]], ["name", "firstname", "lastname"])
+        assert (row["name"], row["firstname"], row["lastname"]) == ("-A\u0661-\u0345-", "-A\u0661-\u0345-", None)
+    finally:
+        client.delete("HumanUser", user["id"])
+
+
 def test_batch_atomicity(client, snapshot):
     """Apply ordered writes together and roll back all writes after a fault."""
     entity_id = snapshot["seed"]["entities"]["asset_beta"]["id"]
