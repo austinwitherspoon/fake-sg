@@ -477,7 +477,7 @@ def client(snapshot, tmp_path_factory):
                 "VALUES (?, 'code', 'text', 'code', NULL, NULL), "
                 "(?, 'project', 'entity', NULL, 'project__type', 'project__id')", (kind, kind),
             )
-            if kind in ("Sequence", "Booking", "Contract"):
+            if kind in GENERATED_CODE_LABELS or kind in ("Booking", "Contract"):
                 database.execute(f'ALTER TABLE "{kind}" ADD COLUMN cached_display_name TEXT')
                 database.execute(
                     "INSERT INTO _fake_sg_display_columns "
@@ -2050,6 +2050,26 @@ def test_omitted_identifiers_receive_source_style_defaults(client, snapshot, kin
         assert client.find_one(kind, [["id", "is", result["id"]]], [identifier])[identifier] == result[identifier]
     finally:
         client.delete(kind, result["id"])
+
+
+@pytest.mark.parametrize("kind,identifier", [
+    *((kind, "code") for kind in GENERATED_CODE_LABELS),
+    ("Task", "content"),
+])
+def test_generated_identifier_display_names_follow_writes(client, snapshot, kind, identifier):
+    """Keep identifier display names synchronized and ignore direct overrides."""
+    project = snapshot["seed"]["project"]
+    record = client.create(kind, {"project": project, identifier: "  synthetic  "},
+                           return_fields=["cached_display_name"])
+    try:
+        assert record[identifier] == record["cached_display_name"] == "synthetic"
+        client.update(kind, record["id"], {identifier: "renamed", "cached_display_name": "ignored"})
+        values = client.find_one(kind, [["id", "is", record["id"]]], [identifier, "cached_display_name"])
+        assert values[identifier] == values["cached_display_name"] == "renamed"
+        client.update(kind, record["id"], {"cached_display_name": "ignored again"})
+        assert client.find_one(kind, [["id", "is", record["id"]]], ["cached_display_name"])["cached_display_name"] == "renamed"
+    finally:
+        client.delete(kind, record["id"])
 
 
 @pytest.mark.parametrize("kind,identifier,other", [

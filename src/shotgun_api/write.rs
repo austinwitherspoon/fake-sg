@@ -1476,7 +1476,7 @@ fn update(
                 )));
             }
             validate_scalar_input(method, name, field_name, &field.data_type, value)?;
-            if matches!(name, "Project" | "Group" | "TaskTemplate" | "Department")
+            if (generated_identifier(name).is_some() || name == "Department")
                 && field_name == "cached_display_name"
             {
                 return_fields.push(field_name.to_owned());
@@ -1670,12 +1670,10 @@ fn update(
                 values.push(SqlValue::Null);
             }
             let display_source = match name {
-                "Asset" | "Shot" | "Group" | "TaskTemplate" => Some("code"),
-                "Project" | "Tag" | "Department" => Some("name"),
-                "Task" => Some("content"),
+                "Tag" | "Department" => Some("name"),
                 "Note" => Some("subject"),
                 "LocalStorage" => Some("code"),
-                _ => None,
+                _ => generated_identifier(name).map(|(field, _)| field),
             };
             if display_source == Some(field_name)
                 && let Some(display) = entity
