@@ -849,6 +849,22 @@ fn edit_combined_splits(
         )?;
         apply(schema, entity, transaction, id, &one, before)?;
     }
+    if !due_supplied && let Some(value) = duration_value {
+        let value = if value.is_null() {
+            SqlValue::Null
+        } else {
+            SqlValue::Integer(
+                value
+                    .as_i64()
+                    .or_else(|| value.as_f64().map(|number| number as i64))
+                    .ok_or_else(|| fault("Invalid Task duration"))?,
+            )
+        };
+        transaction.execute(
+            &format!("UPDATE \"Task\" SET {duration} = ?1 WHERE id = ?2"),
+            params![value, id],
+        )?;
+    }
     Ok(true)
 }
 
@@ -865,10 +881,13 @@ pub(super) fn apply(
     else {
         return Ok(false);
     };
-    if schedule.duration.is_none()
-        && !fields
+    let has_field = |name| {
+        fields
             .iter()
-            .any(|field| field.get("field_name").and_then(Value::as_str) == Some("duration"))
+            .any(|field| field.get("field_name").and_then(Value::as_str) == Some(name))
+    };
+    if (has_field("start_date") || has_field("splits"))
+        && (!has_field("duration") || (has_field("start_date") && has_field("due_date")))
         && let Some(column) = entity
             .fields
             .get("splits")
