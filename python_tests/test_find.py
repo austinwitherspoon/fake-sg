@@ -2145,6 +2145,51 @@ def test_sitewide_identifier_defaults_and_validation(client, kind, identifier, o
         client.delete(kind, record["id"])
 
 
+def test_tag_names_are_unique_among_active_records(client):
+    """Enforce case-insensitive uniqueness while allowing retired names to be reused."""
+    first = client.create("Tag", {"name": "synthetic tag \u00c9"})
+    other = client.create("Tag", {"name": "other synthetic tag"})
+    replacement = None
+    try:
+        for value in ("synthetic tag \u00e9", " SYNTHETIC TAG \u00c9 "):
+            with pytest.raises(Fault) as error:
+                client.create("Tag", {"name": value})
+            assert str(error.value) == (
+                "API create() CRUD ERROR #61: Create failed for [Tag]: "
+                "The value for the Tag Name field is required to be unique. <br> "
+            )
+        with pytest.raises(Fault) as error:
+            client.update("Tag", other["id"], {"name": "SYNTHETIC TAG \u00c9"})
+        assert str(error.value) == (
+            "API update() CRUD ERROR #51: Update failed for [Tag.name]: "
+            "The value for the Tag Name field is required to be unique. <br> "
+        )
+        assert client.find_one("Tag", [["id", "is", other["id"]]], ["name"])["name"] == "other synthetic tag"
+        with pytest.raises(Fault):
+            client.batch([
+                {"request_type": "update", "entity_type": "Tag", "entity_id": other["id"],
+                 "data": {"name": "temporary tag"}},
+                {"request_type": "create", "entity_type": "Tag", "data": {"name": "SYNTHETIC TAG \u00c9"}},
+            ])
+        assert client.find_one("Tag", [["id", "is", other["id"]]], ["name"])["name"] == "other synthetic tag"
+        client.delete("Tag", first["id"])
+        replacement = client.create("Tag", {"name": "synthetic tag \u00e9"})
+        with pytest.raises(Fault, match="Revive failed"):
+            client.revive("Tag", first["id"])
+        assert client.find_one("Tag", [["id", "is", first["id"]]], retired_only=True)
+        client.delete("Tag", other["id"])
+        client.update("Tag", other["id"], {"name": "synthetic tag \u00e9"})
+        with pytest.raises(Fault, match="Revive failed"):
+            client.revive("Tag", other["id"])
+        client.delete("Tag", replacement["id"])
+        assert client.revive("Tag", first["id"])
+    finally:
+        if replacement is not None:
+            client.delete("Tag", replacement["id"])
+        client.delete("Tag", first["id"])
+        client.delete("Tag", other["id"])
+
+
 def test_department_name_and_code_validation(client):
     """Require a Department name, generate its code, and derive its display name."""
     with pytest.raises(Fault, match="Cannot set identifier field to empty"):

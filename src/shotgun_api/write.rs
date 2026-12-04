@@ -1739,6 +1739,19 @@ fn update(
     if let Some(before) = booking_dates {
         changed |= apply_booking_date_updates(entity, transaction, id, fields, before)?;
     }
+    if name == "Tag"
+        && (creating
+            || fields
+                .iter()
+                .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some("name")))
+    {
+        validate_tag_uniqueness(
+            entity,
+            transaction,
+            id,
+            if creating { "create" } else { "update" },
+        )?;
+    }
     if name == "Task" {
         if !fields
             .iter()
@@ -2657,6 +2670,9 @@ fn retire(
         if method == "revive" && name == "Contract" {
             validate_contract_revival(entity, transaction, id)?;
         }
+        if method == "revive" && name == "Tag" {
+            validate_tag_uniqueness(entity, transaction, id, "revive")?;
+        }
         if method == "delete" {
             record_retirement_time(transaction, name, id)?;
         }
@@ -2699,6 +2715,53 @@ fn retire(
         }
     }
     Ok(json!(changed != 0))
+}
+
+/// Reject duplicate active Tag names using case-insensitive Unicode lowercase comparison.
+fn validate_tag_uniqueness(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+    method: &str,
+) -> Result<(), ReadError> {
+    let column = entity
+        .fields
+        .get("name")
+        .and_then(|field| field.storage.scalar_column())
+        .map(schema::quote)
+        .ok_or_else(|| fault("Tag name storage is unavailable"))?;
+    let retired: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = 'Tag' AND entity_id = ?1)",
+        [id],
+        |row| row.get(0),
+    )?;
+    if retired {
+        return Ok(());
+    }
+    let name: Option<String> = transaction.query_row(
+        &format!("SELECT {column} FROM \"Tag\" WHERE id = ?1"),
+        [id],
+        |row| row.get(0),
+    )?;
+    let name = name
+        .ok_or_else(|| fault("Tag name is missing"))?
+        .to_lowercase();
+    let mut statement = transaction.prepare(&format!(
+        "SELECT t.{column} FROM \"Tag\" t WHERE t.id != ?1 AND t.{column} IS NOT NULL AND NOT EXISTS \
+         (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'Tag' AND r.entity_id = t.id)"
+    ))?;
+    let names = statement.query_map([id], |row| row.get::<_, String>(0))?;
+    for existing in names {
+        if existing?.to_lowercase() == name {
+            return Err(fault(match method {
+                "create" => "API create() CRUD ERROR #61: Create failed for [Tag]: The value for the Tag Name field is required to be unique. <br> ".to_owned(),
+                "update" => "API update() CRUD ERROR #51: Update failed for [Tag.name]: The value for the Tag Name field is required to be unique. <br> ".to_owned(),
+                "revive" => format!("API revive() CRUD ERROR #10: Revive failed for [Tag with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'Tag'"),
+                _ => return Err(fault("Invalid Tag uniqueness operation")),
+            }));
+        }
+    }
+    Ok(())
 }
 
 /// Read Booking date columns and their current values for ordered update handling.
