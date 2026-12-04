@@ -74,13 +74,15 @@ Query options (`fields`, `order`, `limit`, `page`, `retired_only`,
 `include_archived_projects`, and the `LATEST` / `CUT_SHOT_VERSIONS` filter
 presets), result layout, and filtering match Shotgun for these field types:
 `id`, `text`, `list`, `status_list`, `checkbox`, `number`, `float`, `currency`,
-`duration`, `percent`, integer `timecode`, `date`, `date_time`, `entity_type`,
+`duration`, `percent`, `timecode`, `footage`, `date`, `date_time`, `entity_type`,
 `jsonb`, `image`, `color`, single-entity, and multi-entity (including tags,
 addressings, and reverse links). `url`, `password` (returned as `"*******"`),
-`uuid`, `footage`, `system_task_type`, all `serializable` fields, and computed
+`uuid`, `system_task_type`, all `serializable` fields, and computed
 `summary`, `pivot_column`, and `calculated` fields can be returned (including
 across single-entity dotted paths). Computed fields remain metadata-only in
-cloned databases and are evaluated dynamically on read.
+cloned databases and are evaluated dynamically on read. Filters on `url`,
+`serializable`, `password`, `calculated`, and `summary` fields, including dotted
+paths, return Shotgun's `cannot be used in a filter` fault.
 
 Dotted paths (such as `entity.Shot.sg_sequence.Sequence.code`) match Shotgun:
 
@@ -100,11 +102,8 @@ Dotted paths (such as `entity.Shot.sg_sequence.Sequence.code`) match Shotgun:
 
 ### Differences
 
-- **Fault text:** Shotgun can't filter `url`, `serializable`, `calculated`, or
-  `summary` fields, and `fake-sg` rejects them too. Its faults use its own
-  messages (for example, `Filtering field "sg_uploaded_movie" is not implemented`
-  instead of Shotgun's `... 'url' data type cannot be used in a filter`).
-- **Timecode values:** `timecode` values that are not integers return a fault.
+- **UUID filters:** Filters on `uuid` fields (for example, `Icon.uuid`) return a
+  fault. Shotgun allows `is`, `is_not`, `in`, and `not_in` with string values.
 - **Date range limits:** Relative date ranges longer than 1,000 years (or the
   same span in smaller units) and calendar-week offsets over 52,000 return a fault.
 - **Symmetric links:** Self-referencing multi-entity links are read in both
@@ -117,7 +116,12 @@ Dotted paths (such as `entity.Shot.sg_sequence.Sequence.code`) match Shotgun:
 ### Matches Shotgun
 
 Field validation and order, faults (including Ruby `pp` value echoes), results,
-display names, IDs, and defaults match Shotgun. This includes multi-entity
+display names, IDs, and defaults match Shotgun. This includes footage values in
+every format Shotgun accepts (and its Ruby `to_i` fallback for anything else),
+integer-only timecodes, color validation on every color field, serializable
+fields such as `RvLicense.meta`, the create-only `Note.meta` JSONB field with
+PostgreSQL's key order and number format, and password rules (3 to 40
+characters, not blank, and an empty password on update keeps the old one). This includes multi-entity
 `set`/`add`/`remove` modes, Connection entities, Shot smart cut fields, per-user
 fields such as `read_by_current_user` and `current_user_favorite`, Note and Reply
 publishing and read state, locked Playlists, unique Tag and Project names,
@@ -129,14 +133,14 @@ Booking and Contract date rules, and `url` writes that create linked Attachments
   field's schema editability. For example, Shotgun refuses `EventLogEntry`
   creation by human users and retiring an already retired Project (with a fault
   naming the site's rule), but `fake-sg` allows both.
-- **Fields that can't be written:** Writing a value other than `None` to these
-  returns a fault. Shotgun accepts the writes where the field is editable.
-  - `password` fields
-  - `jsonb`, `footage`, and `uuid` fields
-  - `serializable` fields other than `Project.tracking_settings`,
-    `SavedFilter.filters`, and `Task.splits`
-  - `color` fields other than `Task`, `Project`, `Department`, and `Step` `color`
-  - `timecode` values that are not integers
+- **Passwords:** Passwords are stored as written so authentication can check
+  them later, but `fake-sg` doesn't check them yet (see
+  [Authentication](#authentication-sessions-and-user-attribution)). Cloned users
+  have no password, because Shotgun only returns `"*******"`.
+- **Status codes:** Shotgun limits `Status.code` to six characters and requires
+  it to be unique among active and retired Statuses. `fake-sg` checks neither.
+- **`HumanUser.oxygen_user_id`:** Shotgun accepts writes to this field even
+  though its schema says it isn't editable. `fake-sg` returns a `read only` fault.
 - **Entity-type fault text:** Faults for invalid `entity_type` values leave out
   Shotgun's list of valid types.
 
@@ -180,6 +184,8 @@ It does not support these preference-dependent behaviors (details in
 
 - The `api_max_entities_per_page` page-size maximum (5000 by default).
 - Footage values formatted with `format_footage_fields` and `frames_per_foot`.
+  `fake-sg` uses the defaults (`10-05` and 16 frames per foot), and cloning a
+  footage field fails if the site returns values in another format.
 - The `tag_list` alias for `tags` (`enable_tag_list_translation`).
 - `enable_strong_and_multi_entity_filtering`, which requires sibling dotted
   conditions on one multi-entity field to match the same linked record.

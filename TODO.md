@@ -4,26 +4,26 @@ Changes needed before `fake-sg` behaves exactly like a real Shotgun server. Each
 item matches a difference listed in [COMPATIBILITY.md](COMPATIBILITY.md). When an
 item is finished, remove it here and update that file.
 
+## Reading fields
+
+- [ ] Filter `uuid` fields with `is`, `is_not`, `in`, and `not_in`. Shotgun
+  rejects other relations and `None` values (`expected [String] data type(s)`).
+
 ## Fault text
 
-- [ ] Use Shotgun's fault for filters on types it can't filter (`url`,
-  `serializable`, `calculated`, `summary`), including dotted paths:
-  `API read() <Entity>.<field>'s '<type>' data type cannot be used in a filter:`
-  followed by the Ruby `pp` condition.
 - [ ] List the valid entity types in faults for invalid `entity_type` field values.
 - [ ] Check the remaining `... is not implemented` faults against Shotgun and use
   its text wherever Shotgun also rejects the request.
 
 ## Writing fields
 
-- [ ] Allow writes to `password`, `jsonb`, `footage`, and `uuid` fields where the
-  schema marks them editable.
-- [ ] Allow writes to every editable `serializable` field, not just
-  `Project.tracking_settings`, `SavedFilter.filters`, and `Task.splits`.
-- [ ] Allow writes to `color` fields on entities other than `Task`, `Project`,
-  `Department`, and `Step`, with Shotgun's validation (e.g. `Status.bg_color`).
-- [ ] Accept and store `timecode` values that are not integers, for both reads
-  and writes, including dotted timecode values.
+- [ ] Limit `Status.code` to six characters (`PG::StringDataRightTruncation:
+  ERROR:  value too long for type character varying(6)`) and reject codes used
+  by an active or retired Status (`Validation failed: The Short Code is already
+  in use by an active or retired Status.`). Check other text columns for length
+  limits too.
+- [ ] Accept writes to `HumanUser.oxygen_user_id`, which Shotgun allows even
+  though the schema marks it read-only. Look for other fields like it.
 
 ## Site permission rules
 
@@ -188,10 +188,10 @@ change API results on a real site. Clone them (through `preferences_read` or
   of the paging hash. `fake-sg` has no maximum today.
 - [ ] `format_footage_fields` and `frames_per_foot`: footage fields store a
   frame count. Reads return it formatted with the preference (`"10-05"`,
-  `"10+5"`, `10'5"`, `"10.3125"`, or the integer frame count for `165`). Writes
-  accept any of those forms and convert them with the current `frames_per_foot`.
-  Filters compare frame counts (an integer matches, a formatted string does
-  not). This is part of the existing "return and write `footage` fields" items.
+  `"10+5"`, `10'5"`, `"10.3125"`, or the integer frame count for `165`).
+  `fake-sg` always uses the defaults (`10-05` and 16 frames per foot), and
+  cloning fails on footage values in another format. `frames_per_foot` isn't
+  returned by `preferences_read`, so cloning it needs `/preferences/get_prefs`.
 - [ ] `enable_tag_list_translation` (default `yes`): `tag_list` is accepted as an
   alias of `tags` in return fields and filters, and the result key is
   `tag_list` (requesting both returns only `tag_list`). With the preference off,

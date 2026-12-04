@@ -1,6 +1,6 @@
 //! Read supported Shotgun fields from a cloned SQLite database.
 
-use std::{collections::BTreeSet, fmt, path::Path, str::FromStr};
+use std::{fmt, path::Path, str::FromStr};
 
 use bigdecimal::BigDecimal;
 use rusqlite::{
@@ -311,7 +311,8 @@ impl NumericRelation {
 enum NumericKind {
     Integer,
     Real,
-    Timecode,
+    /// Footage frame counts, which accept any value Ruby's `to_i` converts.
+    Footage,
 }
 
 /// Relations supported by text fields.
@@ -652,20 +653,6 @@ impl<'a> FilterNode<'a> {
             values: values.as_slice(),
         })
     }
-
-    /// Collect all leaf filter paths in this tree.
-    fn collect_paths(&self, names: &mut BTreeSet<&'a str>) {
-        match self {
-            Self::Group { conditions, .. } => {
-                for child in conditions {
-                    child.collect_paths(names);
-                }
-            }
-            Self::Condition { path, .. } => {
-                names.insert(path);
-            }
-        }
-    }
 }
 
 /// One validated sort specification.
@@ -965,6 +952,9 @@ fn filter(
                     ruby_condition(name, relation.as_str(), values)
                 )));
             }
+            if let Some(error) = unfilterable(schema, entity_name, name, relation, values) {
+                return Err(error);
+            }
             if name.contains('.') {
                 return dotted::filter(
                     schema,
@@ -1018,7 +1008,17 @@ fn filter(
                     entity,
                     name,
                     target_field.data_type.as_str(),
-                    NumericKind::Timecode,
+                    NumericKind::Integer,
+                    relation,
+                    values,
+                    None,
+                ),
+                FieldType::Footage(_) => number_filter(
+                    entity_name,
+                    entity,
+                    name,
+                    target_field.data_type.as_str(),
+                    NumericKind::Footage,
                     relation,
                     values,
                     None,
@@ -1120,7 +1120,6 @@ fn filter(
                 | FieldType::Password(_)
                 | FieldType::Addressing(_)
                 | FieldType::TagList(_)
-                | FieldType::Footage(_)
                 | FieldType::SystemTaskType(_)
                 | FieldType::Calculated(_)
                 | FieldType::Summary(_)
@@ -1230,7 +1229,17 @@ fn scalar_filter(
             entity,
             path,
             data_type,
-            NumericKind::Timecode,
+            NumericKind::Integer,
+            relation,
+            values,
+            column,
+        ),
+        FieldType::Footage(_) => number_filter(
+            entity_name,
+            entity,
+            path,
+            data_type,
+            NumericKind::Footage,
             relation,
             values,
             column,
@@ -1300,7 +1309,6 @@ fn scalar_filter(
         | FieldType::MultiEntity(_)
         | FieldType::Addressing(_)
         | FieldType::TagList(_)
-        | FieldType::Footage(_)
         | FieldType::SystemTaskType(_)
         | FieldType::Calculated(_)
         | FieldType::Summary(_)
@@ -1374,7 +1382,7 @@ fn color_filter(
         let text = match value {
             Value::Null => continue,
             Value::String(text) => text,
-            _ => return Err(invalid_value(entity_name, path, "String", value)),
+            _ => return Err(invalid_value(entity_name, path, "String, NilClass", value)),
         };
         if entity_name == "Task" {
             continue;
@@ -1839,6 +1847,42 @@ fn unsupported_relation(
     ))
 }
 
+/// Report Shotgun's fault for a filter on a field type that it can't filter.
+///
+/// Dotted paths name the entity type and field at the end of the path, while
+/// the echoed condition keeps the full path. Returns `None` for other fields.
+fn unfilterable(
+    schema: &Schema,
+    entity_name: &str,
+    path: &str,
+    relation: ParsedRelation<'_>,
+    values: &[Value],
+) -> Option<ReadError> {
+    let parts: Vec<_> = path.split('.').collect();
+    let (owner, name) = match parts.as_slice() {
+        [name] => (entity_name, *name),
+        [.., owner, name] if parts.len() % 2 == 1 => (*owner, *name),
+        _ => return None,
+    };
+    let data_type = &schema.entities.get(owner)?.fields.get(name)?.data_type;
+    if !matches!(
+        data_type,
+        FieldType::Url(_)
+            | FieldType::Serializable(_)
+            | FieldType::Password(_)
+            | FieldType::Calculated(_)
+            | FieldType::Summary(_)
+    ) {
+        return None;
+    }
+    Some(fault(format!(
+        "API read() {owner}.{name}'s '{}' data type cannot be used in a filter:
+{}",
+        data_type.as_str(),
+        ruby_condition(path, relation.as_str(), values)
+    )))
+}
+
 /// Describe an invalid filter value using the source's Ruby type names.
 fn invalid_value(entity: &str, name: &str, expected: &str, value: &Value) -> ReadError {
     let kind = match value {
@@ -1852,7 +1896,8 @@ fn invalid_value(entity: &str, name: &str, expected: &str, value: &Value) -> Rea
         Value::Object(_) => "Hash",
     };
     fault(format!(
-        "API read() {entity}.{} expected [{expected}, NilClass] data type(s) but got {kind}:\n{}",
+        "API read() {entity}.{} expected [{expected}] data type(s) but got {kind}:
+{}",
         leaf_name(name),
         ruby_value(value)
     ))
@@ -1896,7 +1941,7 @@ fn validate_entity_values(
             }
             EntityRelation::TypeIs | EntityRelation::TypeIsNot => {
                 if !value.is_null() && !value.is_string() {
-                    return Err(invalid_value(owner, path, "String", value));
+                    return Err(invalid_value(owner, path, "String, NilClass", value));
                 }
             }
             EntityRelation::NameIs
@@ -2659,7 +2704,7 @@ fn text_filter(
         operands.push(match value {
             Value::Null => String::new(),
             Value::String(value) => value.clone(),
-            _ => return Err(invalid_value(entity_name, name, "String", value)),
+            _ => return Err(invalid_value(entity_name, name, "String, NilClass", value)),
         });
     }
     match text_relation {
@@ -2784,27 +2829,45 @@ fn number_filter(
         Some(column) => column,
         None => SqlExpr::raw(schema::quote(scalar_column(entity, name)?)),
     };
-    let column = match kind {
-        NumericKind::Timecode => SqlExpr::wrap("CAST(", raw_column, " AS INTEGER)"),
-        NumericKind::Integer | NumericKind::Real => raw_column,
-    };
+    let column = raw_column;
     let mut sql_values = Vec::with_capacity(values.len());
     for value in values {
         sql_values.push(match (kind, value) {
             (_, Value::Null) => SqlValue::Null,
+            (NumericKind::Footage, _) => match super::footage::filter_frames(value) {
+                Some(super::footage::Frames::Count(frames)) => SqlValue::Integer(frames),
+                Some(super::footage::Frames::Overflow) | Some(super::footage::Frames::Blank) => {
+                    return Err(fault(format!(
+                        "API read() CRUD ERROR #10: Read failed for entity type [{entity_name}]"
+                    )));
+                }
+                None => {
+                    return Err(invalid_value(
+                        entity_name,
+                        name,
+                        "Integer, NilClass, String, Float, BigDecimal",
+                        value,
+                    ));
+                }
+            },
             (NumericKind::Real, Value::Number(value)) if value.is_f64() => {
                 SqlValue::Real(super::decimal::round(value, data_type)?)
             }
-            (NumericKind::Integer | NumericKind::Timecode, Value::Number(value)) => {
+            (NumericKind::Integer, Value::Number(value)) => {
                 SqlValue::Integer(value.as_i64().ok_or_else(|| {
-                    invalid_value(entity_name, name, "Integer", &Value::Number(value.clone()))
+                    invalid_value(
+                        entity_name,
+                        name,
+                        "Integer, NilClass",
+                        &Value::Number(value.clone()),
+                    )
                 })?)
             }
             (NumericKind::Real, _) => {
-                return Err(invalid_value(entity_name, name, "Float", value));
+                return Err(invalid_value(entity_name, name, "Float, NilClass", value));
             }
-            (NumericKind::Integer | NumericKind::Timecode, _) => {
-                return Err(invalid_value(entity_name, name, "Integer", value));
+            (NumericKind::Integer, _) => {
+                return Err(invalid_value(entity_name, name, "Integer, NilClass", value));
             }
         });
     }
@@ -2885,40 +2948,6 @@ fn number_filter(
             ))
         }
     }
-}
-
-/// Reject non-integer stored timecodes instead of silently casting them to zero.
-fn validate_timecodes(
-    database: &Connection,
-    entity: &Entity,
-    table: &str,
-    request: &ReadRequest<'_>,
-) -> ReadResult<()> {
-    let mut names = BTreeSet::new();
-    names.extend(request.return_fields.iter().copied());
-    names.extend(request.sorts.iter().map(|sort| sort.field_name));
-    request.filters.collect_paths(&mut names);
-    for name in names {
-        if name == "id" || name.contains('.') {
-            continue;
-        }
-        let field = field(entity, name)?;
-        if !matches!(field.data_type, FieldType::Timecode(_)) {
-            continue;
-        }
-        let column = schema::quote(scalar_column(entity, name)?);
-        let invalid: bool = database.query_row(
-            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} IS NOT NULL AND CAST(CAST({column} AS INTEGER) AS TEXT) != {column})"),
-            [],
-            |row| row.get(0),
-        )?;
-        if invalid {
-            return Err(fault(format!(
-                "Non-integer timecode values in {name:?} are not implemented"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// A requested output field bound to its exact column index(es) in the `SELECT` row.
@@ -3094,8 +3123,12 @@ pub(super) fn decode_scalar_value(
     }
     match (data_type, value) {
         (None, SqlValue::Integer(value)) => Ok(json!(value)),
-        (Some(FieldType::Number(_) | FieldType::Duration(_)), SqlValue::Integer(value)) => {
-            Ok(json!(value))
+        (
+            Some(FieldType::Number(_) | FieldType::Duration(_) | FieldType::Timecode(_)),
+            SqlValue::Integer(value),
+        ) => Ok(json!(value)),
+        (Some(FieldType::Footage(_)), SqlValue::Integer(value)) => {
+            Ok(json!(super::footage::format(value)))
         }
         (Some(FieldType::Float(_) | FieldType::Currency(_)), SqlValue::Real(value))
             if value.is_finite() =>
@@ -3148,19 +3181,10 @@ pub(super) fn decode_scalar_value(
         (Some(FieldType::Serializable(_)), SqlValue::Real(value)) if value.is_finite() => {
             Ok(json!(value))
         }
-        (Some(FieldType::Footage(_)), SqlValue::Text(value)) => Ok(json!(value)),
-        (Some(FieldType::Footage(_)), SqlValue::Integer(value)) => Ok(json!(value)),
-        (Some(FieldType::Footage(_)), SqlValue::Real(value)) if value.is_finite() => {
-            Ok(json!(value))
-        }
-        (Some(FieldType::Timecode(_)), SqlValue::Text(value)) => {
-            Ok(json!(value.parse::<i64>().map_err(|_| fault(format!(
-                "Invalid stored value for {field_name:?}"
-            )))?))
-        }
         (
             Some(
                 FieldType::Text(_)
+                | FieldType::Uuid(_)
                 | FieldType::List(_)
                 | FieldType::StatusList(_)
                 | FieldType::Date(_)
@@ -3168,7 +3192,6 @@ pub(super) fn decode_scalar_value(
                 | FieldType::Color(_)
                 | FieldType::EntityType(_)
                 | FieldType::Image(_)
-                | FieldType::Uuid(_)
                 | FieldType::SystemTaskType(_),
             ),
             SqlValue::Text(value),
@@ -3482,10 +3505,7 @@ pub(super) fn read_in_transaction(
                         target_id_index,
                     });
                 }
-                data_type => {
-                    if matches!(data_type, Some(FieldType::Timecode(_))) {
-                        return Err(fault("Dotted timecode values are not implemented"));
-                    }
+                _ => {
                     let column = if leaf == "id" {
                         "id"
                     } else {
@@ -3587,7 +3607,6 @@ pub(super) fn read_in_transaction(
         &clock,
         has_retired_table,
     )?;
-    validate_timecodes(transaction, entity, &table, &request)?;
     let retired = request.return_only == ReturnOnly::Retired;
     let retirement = if has_retired_table {
         let mut expr = SqlExpr::raw(if retired {
@@ -3670,15 +3689,6 @@ pub(super) fn read_in_transaction(
             }
         }
         let column = schema::quote(scalar_column(entity, sort.field_name)?);
-        let column = if sort.field_name != "id"
-            && matches!(
-                field(entity, sort.field_name)?.data_type,
-                FieldType::Timecode(_)
-            ) {
-            format!("CAST({column} AS INTEGER)")
-        } else {
-            column
-        };
         order.push(format!("{column} {}", sort.direction.as_sql()));
     }
     if order.is_empty() {

@@ -23,6 +23,7 @@ use crate::schema::Schema;
 mod computed;
 mod decimal;
 mod dependency;
+pub(crate) mod footage;
 mod identity;
 mod read;
 mod ruby;

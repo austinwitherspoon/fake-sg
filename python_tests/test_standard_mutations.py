@@ -4,8 +4,10 @@ The schema comes from ``test_data/standard_schema.json``, a filtered export of
 standard (non-custom) fields for common entity types made with
 ``scripts/export_test_schema.py``. The expected results come from
 ``capture_note_mutations``, ``capture_entity_mutations``,
-``capture_task_dependency_mutations``, and ``capture_dotted_queries`` in the
-trusted reference snapshot.
+``capture_task_dependency_mutations``, ``capture_dotted_queries``, and
+``capture_field_type_mutations`` in the trusted reference snapshot. The last
+one also needs the synthetic Asset footage and timecode fields, which are added
+here because the fixture leaves out custom fields.
 """
 
 import json
@@ -17,14 +19,15 @@ import pytest
 from shotgun_api3 import Shotgun
 
 from scripts.capture_shotgun_queries import (
-    NoteMutationRecorder, capture_dotted_queries, capture_entity_mutations, capture_note_mutations,
+    FOOTAGE_FIELD, TIMECODE_FIELD, NoteMutationRecorder, capture_dotted_queries,
+    capture_entity_mutations, capture_field_type_mutations, capture_note_mutations,
     capture_task_dependency_mutations,
 )
 
 TEST_DATA = Path(__file__).parent / "test_data"
 CALLER_LOGIN = "synthetic-note-author"
 
-INTEGER_TYPES = {"checkbox", "number", "duration"}
+INTEGER_TYPES = {"checkbox", "number", "duration", "timecode", "footage"}
 REAL_TYPES = {"float", "currency", "percent"}
 
 
@@ -33,9 +36,27 @@ def metadata(value):
     return None if value is None else json.dumps(value)
 
 
+def custom_field(name: str, kind: str) -> dict:
+    """Describe one editable synthetic Asset field the way the schema fixture does."""
+    return {
+        "name": name, "data_type": kind, "value_column": name,
+        "entity_type_column": None, "entity_id_column": None,
+        "official_schema": {
+            "data_type": {"value": kind, "editable": False}, "editable": {"value": True, "editable": False},
+            "entity_type": {"value": "Asset", "editable": False}, "name": {"value": name, "editable": True},
+            "properties": {"default_value": {"value": None, "editable": False}},
+        },
+        "javascript_schema": {"data_type": kind, "entity_type": "Asset", "field_type": "dynamic", "name": name},
+        "inferred_schema": None,
+    }
+
+
 def build_database(path: Path) -> None:
     """Create an empty schema database from the exported standard-field subset."""
     schema = json.loads((TEST_DATA / "standard_schema.json").read_text(encoding="utf-8"))
+    schema["Asset"]["fields"] += [
+        custom_field(FOOTAGE_FIELD, "footage"), custom_field(TIMECODE_FIELD, "timecode"),
+    ]
     with sqlite3.connect(path) as database:
         database.executescript("""
             CREATE TABLE _fake_sg_entities (
@@ -98,6 +119,8 @@ def build_database(path: Path) -> None:
             "INSERT INTO _fake_sg_id_sequences VALUES (?, ?)",
             [(name, 10000 * (index + 1)) for index, name in enumerate(sorted(schema))],
         )
+        # The field type capture links new Status records to the stock "Active" icon.
+        database.execute("INSERT INTO \"Icon\" (id, name, cached_display_name) VALUES (1, 'Active', 'Active')")
         database.execute(
             'INSERT INTO "HumanUser" (id, login, name, firstname, lastname, cached_display_name, sg_status_list) '
             "VALUES (900001, ?, 'Synthetic Author', 'Synthetic', 'Author', 'Synthetic Author', 'act')",
@@ -150,6 +173,15 @@ def test_task_dependency_reference_cases(client, snapshot):
     """Match captured dependency loops, types, placement, pins, violations, splits, and key order."""
     expected = snapshot["task_dependency_mutations"]
     actual = capture_task_dependency_mutations(client, [])
+    assert [step["label"] for step in actual] == [step["label"] for step in expected]
+    for observed, reference in zip(actual, expected):
+        assert observed == reference, reference["label"]
+
+
+def test_field_type_mutation_reference_cases(client, snapshot):
+    """Match captured footage, timecode, color, serializable, JSONB, and password behavior."""
+    expected = snapshot["field_type_mutations"]
+    actual = capture_field_type_mutations(client, [], create_fields=False)
     assert [step["label"] for step in actual] == [step["label"] for step in expected]
     for observed, reference in zip(actual, expected):
         assert observed == reference, reference["label"]

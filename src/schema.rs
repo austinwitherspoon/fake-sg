@@ -139,7 +139,11 @@ pub(crate) fn quote(name: &str) -> String {
 /// Choose the existing SQLite storage affinity for a stored scalar field.
 pub(crate) fn scalar_type(data_type: &FieldType) -> Option<&'static str> {
     match data_type {
-        FieldType::Number(_) | FieldType::Checkbox(_) | FieldType::Duration(_) => Some("INTEGER"),
+        FieldType::Number(_)
+        | FieldType::Checkbox(_)
+        | FieldType::Duration(_)
+        | FieldType::Timecode(_)
+        | FieldType::Footage(_) => Some("INTEGER"),
         FieldType::Float(_) | FieldType::Percent(_) | FieldType::Currency(_) => Some("REAL"),
         FieldType::Text(_)
         | FieldType::Date(_)
@@ -154,8 +158,6 @@ pub(crate) fn scalar_type(data_type: &FieldType) -> Option<&'static str> {
         | FieldType::Uuid(_)
         | FieldType::Password(_)
         | FieldType::Jsonb(_)
-        | FieldType::Timecode(_)
-        | FieldType::Footage(_)
         | FieldType::SystemTaskType(_) => Some("TEXT"),
         FieldType::Entity(_)
         | FieldType::MultiEntity(_)

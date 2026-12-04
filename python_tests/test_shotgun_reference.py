@@ -538,6 +538,7 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
     monkeypatch.setattr(capture_shotgun_queries, "capture_mutation_defaults", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_note_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_entity_mutations", lambda *_args: [])
+    monkeypatch.setattr(capture_shotgun_queries, "capture_field_type_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_actor_mutations", lambda *_args: {})
     monkeypatch.setattr(capture_shotgun_queries, "capture_relationship_mutations", lambda *_args: {})
     monkeypatch.setattr(capture_shotgun_queries, "capture_booking_mutations", lambda *_args: [])
@@ -572,3 +573,27 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
     seed.assert_called_once_with(client, "test project")
     client.close.assert_called_once_with()
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_section_recaptures_only_named_sections(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Replace only the named standalone section and keep every other captured result."""
+    path = tmp_path / "queries.pkl"
+    with path.open("wb") as stream:
+        pickle.dump({"queries": ["kept"], "field_type_mutations": ["old"]}, stream)
+    client = MagicMock()
+    step = MagicMock(return_value=[{"label": "new", "outcome": "result", "result": 1}])
+    monkeypatch.setitem(capture_shotgun_queries.STANDALONE_SECTIONS, "field_type_mutations", step)
+    monkeypatch.setattr(sys, "argv", [
+        "capture_shotgun_queries", "--output", str(path), "--section", "field_type_mutations",
+    ])
+    monkeypatch.setattr(
+        capture_shotgun_queries, "shotgun_settings",
+        lambda _args: ("https://example.invalid", {}),
+    )
+    monkeypatch.setattr(capture_shotgun_queries, "Shotgun", lambda *_args, **_kwargs: client)
+    capture_shotgun_queries.main()
+    with path.open("rb") as stream:
+        saved = pickle.load(stream)
+    assert saved == {"queries": ["kept"], "field_type_mutations": step.return_value}
+    step.assert_called_once_with(client, ["https://example.invalid", "example.invalid", None, None])
+    client.close.assert_called_once_with()

@@ -104,7 +104,7 @@ def _create_database(path):
                 cached_display_name TEXT,
                 project__type TEXT,
                 project__id INTEGER,
-                sg_footage TEXT
+                sg_footage INTEGER
             );
             CREATE TABLE Note (
                 id INTEGER PRIMARY KEY,
@@ -534,7 +534,7 @@ def _create_database(path):
         db.execute("INSERT INTO EventLogEntry VALUES (2, 'ev2', NULL, NULL)")
         db.execute("INSERT INTO EventLogEntry VALUES (3, 'ev3', 'abc-123', 'plain-text-meta')")
 
-        db.execute("INSERT INTO Shot VALUES (100, 'SH010', 'SH010', 'Project', 1, '10-05')")
+        db.execute("INSERT INTO Shot VALUES (100, 'SH010', 'SH010', 'Project', 1, 165)")
         db.execute("INSERT INTO Shot VALUES (101, 'SH020', 'SH020', 'Project', 1, NULL)")
 
         # Notes for Shot 100: 2 open ('opn', 'ip'), 1 closed ('clsd'), 1 draft ('opn'), 1 retired ('rdy')

@@ -150,11 +150,14 @@ fn validate_fields(
                 super::read::ruby_value(entry)
             ))
         })?;
+        // `Note.meta` is create-only on the source even though its metadata
+        // only says it isn't editable.
         let create_only = field
             .javascript_schema()
             .and_then(|schema| schema.get("create_only"))
             .and_then(Value::as_bool)
-            == Some(true);
+            == Some(true)
+            || (name, field_name) == ("Note", "meta");
         if create_only && !creating {
             return Err(fault(format!(
                 "API update() {name}.{field_name} is editable on create only:\n{}",
@@ -683,6 +686,7 @@ fn generated_identifier(entity_type: &str) -> Option<(&'static str, &str)> {
         "MocapTakeRange" => Some(("code", "Mocap Take Range")),
         "Routine" => Some(("code", "Mocap Routine")),
         "SavedFilter" => Some(("code", entity_type)),
+        "RvLicense" => Some(("code", "Rv License")),
         "PublishedFileType" => Some(("code", "Published File Type")),
         "Task" => Some(("content", entity_type)),
         _ => None,
@@ -2741,20 +2745,20 @@ fn update_with(
                 } else {
                     SqlValue::Text(url.to_string())
                 }
-            } else if matches!(field.data_type, FieldType::Serializable(_))
-                && matches!(
-                    (name, field_name),
-                    ("Project", "tracking_settings") | ("SavedFilter", "filters")
-                )
-            {
-                serializable_value(method, name, field_name, value)?
-            } else if matches!(field.data_type, FieldType::Color(_))
-                && matches!(
-                    (name, field_name),
-                    ("Task" | "Project" | "Department" | "Step", "color")
-                )
-            {
-                color_value(method, name, value)?
+            } else if matches!(field.data_type, FieldType::Serializable(_)) {
+                serializable_value(name, field_name, value)?
+            } else if matches!(field.data_type, FieldType::Color(_)) {
+                color_value(method, name, field_name, value)?
+            } else if matches!(field.data_type, FieldType::Jsonb(_)) {
+                jsonb_value(creating, name, field_name, value)?
+            } else if matches!(field.data_type, FieldType::Footage(_)) {
+                footage_value(creating, name, field_name, value)?
+            } else if matches!(field.data_type, FieldType::Password(_)) {
+                let Some(password) = password_value(creating, name, field_name, value)? else {
+                    return_fields.push(field_name.to_owned());
+                    continue;
+                };
+                password
             } else {
                 scalar_value(&field.data_type, value)?
             };
@@ -3287,6 +3291,23 @@ fn validate_scalar_input(
     Ok(())
 }
 
+/// Ruby classes listed in faults for values a `serializable` field can't store.
+const SERIALIZABLE_CLASSES: &str = "Hash,
+ ActiveSupport::HashWithIndifferentAccess,
+ ActionDispatch::Http::Parameters,
+ ActionDispatch::Http::ParamsHashWithIndifferentAccess,
+ Array,
+ NilClass";
+
+/// Ruby classes listed in faults for values a `jsonb` field can't store.
+const JSONB_CLASSES: &str = "Hash,
+ ActiveSupport::HashWithIndifferentAccess,
+ ActionDispatch::Http::Parameters,
+ ActionDispatch::Http::ParamsHashWithIndifferentAccess,
+ Array,
+ String,
+ NilClass";
+
 /// Reject scalar values whose JSON class the source does not accept for the field type.
 fn scalar_class(
     method: &str,
@@ -3295,12 +3316,22 @@ fn scalar_class(
     kind: &FieldType,
     value: &Value,
 ) -> Result<(), ReadError> {
-    if value.is_null() {
+    // Passwords are the one scalar type that can't be cleared.
+    if value.is_null() && !matches!(kind, FieldType::Password(_)) {
         return Ok(());
     }
     let expected = match kind {
         FieldType::Number(_) | FieldType::Percent(_) | FieldType::Timecode(_) => {
             (!json_integer(value)).then_some("Integer, NilClass")
+        }
+        FieldType::Password(_) => (!value.is_string()).then_some("String"),
+        FieldType::Footage(_) => (!value.is_number() && !value.is_string())
+            .then_some("Integer, NilClass, String, Float, BigDecimal"),
+        FieldType::Jsonb(_) => {
+            (!value.is_object() && !value.is_array() && !value.is_string()).then_some(JSONB_CLASSES)
+        }
+        FieldType::Serializable(_) => {
+            (!value.is_object() && !value.is_array()).then_some(SERIALIZABLE_CLASSES)
         }
         FieldType::Duration(_) => (!value.is_number()).then_some("Integer, NilClass, Float"),
         FieldType::Float(_) | FieldType::Currency(_) => {
@@ -3353,31 +3384,210 @@ fn validate_integer_storage_range(
         number < i64::MIN as f64 || number >= -(i64::MIN as f64)
     };
     if exceeds_i64 {
-        let detail = "            Provided value outside of the range of a signed 64bit integer.\n";
-        return Err(fault(if creating {
-            format!("API create() CRUD ERROR #6: Create failed for [{entity}]: {detail}")
-        } else {
-            format!(
-                "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: {detail}\n            PostgreSQL will treat the column type in question as a numeric.\n            This may result in a slow sequential scan due to a comparison\n            being performed between an integer or bigint value and a numeric value.\n\n            To allow for this potentially unwanted behavior, set\n            ActiveRecord::Base.raise_int_wider_than_64bit to false.\n"
-            )
-        }));
+        return Err(integer_range_fault(creating, entity, field, true));
     }
     let number = value
         .as_f64()
         .ok_or_else(|| fault(format!("Invalid value for {} field", kind.as_str())))?
         .trunc();
     if number < f64::from(i32::MIN) || number > f64::from(i32::MAX) {
-        return Err(fault(if creating {
-            format!(
-                "API create() CRUD ERROR #6: Create failed for [{entity}]: PG::NumericValueOutOfRange: ERROR:  integer out of range\n"
-            )
-        } else {
-            format!(
-                "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: Invalid statement."
-            )
-        }));
+        return Err(integer_range_fault(creating, entity, field, false));
     }
     Ok(())
+}
+
+/// Build the source's fault for an integer that doesn't fit its 32-bit column.
+///
+/// Values outside the signed 64-bit range get Rails' bignum message; other
+/// values get PostgreSQL's out-of-range error on create or a generic
+/// statement error on update.
+fn integer_range_fault(creating: bool, entity: &str, field: &str, exceeds_i64: bool) -> ReadError {
+    if exceeds_i64 {
+        let detail = "            Provided value outside of the range of a signed 64bit integer.\n";
+        return fault(if creating {
+            format!("API create() CRUD ERROR #6: Create failed for [{entity}]: {detail}")
+        } else {
+            format!(
+                "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: {detail}\n            PostgreSQL will treat the column type in question as a numeric.\n            This may result in a slow sequential scan due to a comparison\n            being performed between an integer or bigint value and a numeric value.\n\n            To allow for this potentially unwanted behavior, set\n            ActiveRecord::Base.raise_int_wider_than_64bit to false.\n"
+            )
+        });
+    }
+    fault(if creating {
+        format!(
+            "API create() CRUD ERROR #6: Create failed for [{entity}]: PG::NumericValueOutOfRange: ERROR:  integer out of range\n"
+        )
+    } else {
+        format!(
+            "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: Invalid statement."
+        )
+    })
+}
+
+/// Convert a footage write value into a stored frame count.
+///
+/// Feet-and-frames text with too many frames gets the source's format fault,
+/// and frame counts must fit the source's 32-bit column.
+fn footage_value(
+    creating: bool,
+    entity: &str,
+    field: &str,
+    value: &Value,
+) -> Result<SqlValue, ReadError> {
+    use super::footage::{FRAMES_PER_FOOT, Frames};
+    match super::footage::parse_write(value) {
+        Ok(Frames::Blank) => Ok(SqlValue::Null),
+        Ok(Frames::Overflow) => Err(integer_range_fault(creating, entity, field, true)),
+        Ok(Frames::Count(frames)) => i32::try_from(frames)
+            .map(|frames| SqlValue::Integer(i64::from(frames)))
+            .map_err(|_| integer_range_fault(creating, entity, field, false)),
+        Err(_) => Err(invalid_choice(
+            creating,
+            entity,
+            field,
+            &format!(
+                "'{}' is not a valid format.  Valid formats are: 10-05, 10-5, 10+05, 10+5, 10'5\", 10.3125, 165 with max frames of {FRAMES_PER_FOOT}.",
+                value.as_str().unwrap_or_default()
+            ),
+        )),
+    }
+}
+
+/// Validate a new password, returning `None` when an update leaves it unchanged.
+///
+/// Like the source, an empty password on update keeps the old one, while other
+/// passwords must not be blank and must have 3 to 40 characters. Create faults
+/// join the messages with commas and update faults with newlines. The text is
+/// stored as written so authentication can check it later.
+fn password_value(
+    creating: bool,
+    entity: &str,
+    field: &str,
+    value: &Value,
+) -> Result<Option<SqlValue>, ReadError> {
+    let text = value
+        .as_str()
+        .ok_or_else(|| fault("Password values must be strings"))?;
+    if text.is_empty() && !creating {
+        return Ok(None);
+    }
+    let length = text.chars().count();
+    let mut problems = Vec::new();
+    if text.chars().all(char::is_whitespace) {
+        problems.push("Password can't be blank");
+    }
+    if length < 3 {
+        problems.push("Password is too short (minimum is 3 characters)");
+    }
+    if length > 40 {
+        problems.push("Password is too long (maximum is 40 characters)");
+    }
+    if problems.is_empty() {
+        return Ok(Some(SqlValue::Text(text.to_owned())));
+    }
+    Err(fault(if creating {
+        format!(
+            "API create() CRUD ERROR #6: Create failed for [{entity}]: Validation failed: {}",
+            problems.join(", ")
+        )
+    } else {
+        format!(
+            "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: {}",
+            problems.join("\n")
+        )
+    }))
+}
+
+/// Store a `jsonb` value the way PostgreSQL normalizes it.
+///
+/// Object keys are sorted by length and then bytes, numbers are rewritten in
+/// PostgreSQL's `numeric` form (`1e+20` becomes `100000000000000000000`), and
+/// strings can't contain NUL characters.
+fn jsonb_value(
+    creating: bool,
+    entity: &str,
+    field: &str,
+    value: &Value,
+) -> Result<SqlValue, ReadError> {
+    if value.is_null() {
+        return Ok(SqlValue::Null);
+    }
+    let normalized = jsonb_normalize(value).ok_or_else(|| {
+        let detail = "PG::UntranslatableCharacter: ERROR:  unsupported Unicode escape sequence\n";
+        fault(if creating {
+            format!("API create() CRUD ERROR #6: Create failed for [{entity}]: {detail}")
+        } else {
+            format!("API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: {detail}")
+        })
+    })?;
+    Ok(SqlValue::Text(normalized.to_string()))
+}
+
+/// Rebuild one JSON value in PostgreSQL `jsonb` order, or `None` if it contains NUL.
+fn jsonb_normalize(value: &Value) -> Option<Value> {
+    Some(match value {
+        Value::String(text) if text.contains('\0') => return None,
+        Value::Number(number) => {
+            serde_json::from_str(&jsonb_number(&number.to_string())).unwrap_or(value.clone())
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(jsonb_normalize)
+                .collect::<Option<Vec<_>>>()?,
+        ),
+        Value::Object(object) => {
+            let mut entries = object.iter().collect::<Vec<_>>();
+            entries.sort_by(|(left, _), (right, _)| {
+                left.len()
+                    .cmp(&right.len())
+                    .then_with(|| left.as_bytes().cmp(right.as_bytes()))
+            });
+            let mut normalized = serde_json::Map::new();
+            for (key, item) in entries {
+                if key.contains('\0') {
+                    return None;
+                }
+                normalized.insert(key.clone(), jsonb_normalize(item)?);
+            }
+            Value::Object(normalized)
+        }
+        _ => value.clone(),
+    })
+}
+
+/// Rewrite a JSON number literal in PostgreSQL's `numeric` output form.
+///
+/// The number keeps the decimal places written after the point minus the
+/// exponent, so `1.0` stays `1.0` and `1.5e-07` becomes `0.00000015`.
+fn jsonb_number(literal: &str) -> String {
+    let (negative, unsigned) = match literal.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, literal),
+    };
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().unwrap_or(0)),
+        None => (unsigned, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = format!("{whole}{fraction}");
+    let shift = exponent - fraction.len() as i64;
+    let scale = usize::try_from(-shift).unwrap_or(0);
+    if shift > 0 {
+        digits.push_str(&"0".repeat(usize::try_from(shift).unwrap_or(0)));
+    }
+    if digits.len() <= scale {
+        digits.insert_str(0, &"0".repeat(scale + 1 - digits.len()));
+    }
+    let (integer, decimals) = digits.split_at(digits.len() - scale);
+    let integer = integer.trim_start_matches('0');
+    let integer = if integer.is_empty() { "0" } else { integer };
+    let zero = integer == "0" && decimals.bytes().all(|byte| byte == b'0');
+    let sign = if negative && !zero { "-" } else { "" };
+    if scale == 0 {
+        format!("{sign}{integer}")
+    } else {
+        format!("{sign}{integer}.{decimals}")
+    }
 }
 
 /// Distinguish JSON integer tokens from floating-point tokens, including oversized integers.
@@ -3502,25 +3712,17 @@ fn touch_updated_at(
     Ok(())
 }
 
-/// Store supported serializable fields as JSON using their observed API rules.
-fn serializable_value(
-    method: &str,
-    entity: &str,
-    field: &str,
-    value: &Value,
-) -> Result<SqlValue, ReadError> {
+/// Store a serializable value as JSON text, keeping its keys and numbers as sent.
+///
+/// The validation pass already rejected values that aren't hashes, arrays, or
+/// `None`. `Project.tracking_settings` also rejects arrays when it reads them.
+fn serializable_value(entity: &str, field: &str, value: &Value) -> Result<SqlValue, ReadError> {
     match value {
         Value::Null => Ok(SqlValue::Null),
-        Value::Object(_) => Ok(SqlValue::Text(value.to_string())),
-        Value::Array(_) if entity == "SavedFilter" => Ok(SqlValue::Text(value.to_string())),
-        Value::Array(_) => Err(fault(
+        Value::Array(_) if (entity, field) == ("Project", "tracking_settings") => Err(fault(
             "API update() CRUD ERROR #5: Update failed for [Project.tracking_settings]: no implicit conversion of String into Integer",
         )),
-        _ => Err(fault(format!(
-            "API {method}() {entity}.{field} expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n Array,\n NilClass] data type(s) but got {}:\n{}",
-            ruby_class(value),
-            super::read::ruby_value(value)
-        ))),
+        _ => Ok(SqlValue::Text(value.to_string())),
     }
 }
 
@@ -3567,8 +3769,17 @@ pub(super) fn ruby_class(value: &Value) -> &'static str {
 }
 
 /// Validate observed color formats and preserve Task-specific normalization.
-fn color_value(method: &str, entity: &str, value: &Value) -> Result<SqlValue, ReadError> {
-    if entity != "Task" && value.is_null() {
+///
+/// `Task.color` has its own named colors and messages. Every other color field
+/// accepts only `r,g,b` text exactly as written, or `None`.
+fn color_value(
+    method: &str,
+    entity: &str,
+    field: &str,
+    value: &Value,
+) -> Result<SqlValue, ReadError> {
+    let task = (entity, field) == ("Task", "color");
+    if !task && value.is_null() {
         return Ok(SqlValue::Null);
     }
     let task_help = "Unsupported format for Task color field. The Task color can not be nil, the expected format is r,g,b where the values of r,g and b are in the range 0-255. The value of the color can also be set using the legacy color strings which are; Blue, Orange, Pink, Red, Green, Purple, Grey and Black. The value can also be set to the value pipeline_step to indicate that the Gantt bar should render using the color of the Task's Pipeline Step.";
@@ -3579,13 +3790,13 @@ fn color_value(method: &str, entity: &str, value: &Value) -> Result<SqlValue, Re
     }
     let text = value.as_str().ok_or_else(|| {
         fault(format!(
-            "API {method}() {entity}.color expected [String, NilClass] data type(s) but got {}:\n{}",
+            "API {method}() {entity}.{field} expected [String, NilClass] data type(s) but got {}:\n{}",
             ruby_class(value),
             super::read::ruby_value(value)
         ))
     })?;
-    let input = if entity == "Task" { text.trim() } else { text };
-    if entity == "Task" {
+    let input = if task { text.trim() } else { text };
+    if task {
         let named = match input.to_ascii_lowercase().as_str() {
             "blue" => Some("2,149,216"),
             "orange" => Some("253,141,3"),
@@ -3615,7 +3826,7 @@ fn color_value(method: &str, entity: &str, value: &Value) -> Result<SqlValue, Re
         None
     };
     if let Some(numbers) = numbers {
-        return Ok(SqlValue::Text(if entity == "Task" {
+        return Ok(SqlValue::Text(if task {
             numbers
                 .iter()
                 .map(u8::to_string)
@@ -3625,7 +3836,7 @@ fn color_value(method: &str, entity: &str, value: &Value) -> Result<SqlValue, Re
             text.to_owned()
         }));
     }
-    if entity != "Task" {
+    if !task {
         let category = if is_format { "range in" } else { "format for" };
         return Err(fault(format!(
             "API {method}() invalid {category} color value:\n{}\nCorrect format is '127,127,127' with values from 0 to 255 inclusive.",
@@ -3929,9 +4140,7 @@ fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, ReadError> 
             .as_str()
             .filter(|value| super::read::valid_datetime(value))
             .map(|value| SqlValue::Text(value.to_owned())),
-        FieldType::Timecode(_) => value
-            .as_i64()
-            .map(|value| SqlValue::Text(value.to_string())),
+        FieldType::Timecode(_) => value.as_i64().map(SqlValue::Integer),
         FieldType::Url(_) => return web_url_value(value, None),
         _ => {
             return Err(fault(format!(

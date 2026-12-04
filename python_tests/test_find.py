@@ -66,7 +66,7 @@ def client(snapshot, tmp_path_factory):
                 sg_fake_sg_currency REAL,
                 sg_fake_sg_duration INTEGER,
                 sg_fake_sg_percent REAL,
-                sg_fake_sg_timecode TEXT,
+                sg_fake_sg_timecode INTEGER,
                 sg_fake_sg_list TEXT,
                 sg_status_list TEXT,
                 image TEXT,
@@ -861,28 +861,31 @@ def test_timecode_reference_queries(client, snapshot):
             assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
 
 
-def test_timecode_numeric_sort_and_invalid_storage(client, snapshot):
-    """Sort integer timecodes numerically and reject unsupported stored representations."""
+def test_timecode_numeric_sort_and_dotted_values(client, snapshot):
+    """Sort integer timecodes numerically and return them through dotted fields."""
     project = snapshot["seed"]["project"]
     alpha = snapshot["seed"]["entities"]["asset_alpha"]["id"]
     beta = snapshot["seed"]["entities"]["asset_beta"]["id"]
+    task = None
     try:
-        with sqlite3.connect(client._fake_sg_test_database) as database:
-            database.execute("UPDATE Asset SET sg_fake_sg_timecode = '2' WHERE id = ?", (alpha,))
-            database.execute("UPDATE Asset SET sg_fake_sg_timecode = '10' WHERE id = ?", (beta,))
+        client.update("Asset", alpha, {"sg_fake_sg_timecode": 10})
+        client.update("Asset", beta, {"sg_fake_sg_timecode": 2})
         rows = client.find(
             "Asset", [["id", "in", [alpha, beta]]], ["sg_fake_sg_timecode"],
             order=[{"field_name": "sg_fake_sg_timecode", "direction": "asc"}],
         )
         assert [row["sg_fake_sg_timecode"] for row in rows] == [2, 10]
-        with sqlite3.connect(client._fake_sg_test_database) as database:
-            database.execute("UPDATE Asset SET sg_fake_sg_timecode = '01:00:00:00' WHERE id = ?", (alpha,))
-        with pytest.raises(Fault, match="Non-integer timecode"):
-            client.find("Asset", [["project", "is", project]], ["sg_fake_sg_timecode"])
+        task = client.create("Task", {"project": project, "content": "timecode", "entity": {"type": "Asset", "id": alpha}})
+        dotted = client.find_one(
+            "Task", [["id", "is", task["id"]], ["entity.Asset.sg_fake_sg_timecode", "is", 10]],
+            ["entity.Asset.sg_fake_sg_timecode"],
+        )
+        assert dotted["entity.Asset.sg_fake_sg_timecode"] == 10
     finally:
-        with sqlite3.connect(client._fake_sg_test_database) as database:
-            database.execute("UPDATE Asset SET sg_fake_sg_timecode = '-10' WHERE id = ?", (alpha,))
-            database.execute("UPDATE Asset SET sg_fake_sg_timecode = '0' WHERE id = ?", (beta,))
+        if task:
+            client.delete("Task", task["id"])
+        client.update("Asset", alpha, {"sg_fake_sg_timecode": -10})
+        client.update("Asset", beta, {"sg_fake_sg_timecode": 0})
 
 
 def test_list_reference_queries(client, snapshot):

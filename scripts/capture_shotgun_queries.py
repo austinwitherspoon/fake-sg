@@ -3144,6 +3144,250 @@ def _capture_dotted_queries(client: Shotgun, private_values: list[str | None]) -
         client.delete("Project", project["id"])
 
 
+FOOTAGE_FIELD = "sg_fake_sg_footage"
+TIMECODE_FIELD = "sg_fake_sg_timecode"
+
+# Footage writes accept several formats and fall back to Ruby's `to_i`.
+FOOTAGE_WRITES: tuple[Any, ...] = (
+    10, -3, 0, 10.5, 10.0, 10.97, -0.5, -10.5, 1e15, 1.5e16, 1e-05, -1e-05, 3e-05, 0.0001,
+    123456789.12345679, 134217727.0, 134217728.0, 1e14,
+    "10", " 10 ", "-10", "10-05", "10-5", "10+05", "10+5", "10'5\"", "10'05\"", "010-005",
+    "10.3125", "165", "10.5", "0.3", "-1-13", "-10.5", "-10.5\n1.5", "10-5-3", "10 - 5",
+    "10-5 ", "10-5\n", "x\n10-5", "10-5\r\n", "\n10.5", "ab\n10.5", "5\n10.5",
+    "10.5e3\n1.5", "1_0.5\n2.5", "10_5", "1__0", "_10", "0d10", "0x10", "1e2", "+5", "-_5",
+    "\u00a010", "abc", "10'5", "10'5\"\n10-20", "3.9999999999999999999", "1e400", "",
+    "  ", "\t", None, "10-15", "10-16", "10+16", "10'16\"", "a\n10-20", "10-20\n10-5",
+    2147483647, -2147483648, 2147483648, -2147483649, 2**40, "2147483648",
+    "99999999999999999999999.5", True, [], {},
+)
+FOOTAGE_FILTERS: tuple[list[Any], ...] = (
+    ["is", 165], ["is", "165"], ["is", "10-05"], ["is", 165.0], ["is", 165.5], ["is", True],
+    ["greater_than", "10-00"], ["greater_than", "abc"], ["less_than", 200], ["in", ["165"]],
+    ["in", [165.0]], ["between", ["1", "200"]], ["not_in", [1]], ["is_not", "x"],
+    ["is_not", 165], ["is", None], ["contains", "10"], ["not_between", [1, 2]],
+)
+COLOR_WRITES: tuple[Any, ...] = (
+    "255,0,0", "001,002,003", " 1,2,3 ", "1, 2, 3", "256,0,0", "1,2", "1,2,3,4", "-1,0,0",
+    "a,b,c", "1,,3", "red", "pipeline_step", "#ff0000", "", 5, [1, 2, 3], None,
+)
+SERIALIZABLE_WRITES: tuple[Any, ...] = (
+    {"a": [1, 2], "b": {"c": None}}, [1, 2], {"bb": 1, "a": 2}, {"f": 1.0, "g": 1e20, "h": 1.5e-07},
+    {"a": "\u0000"}, {"big": 2**70}, {}, [], None, "text", 5, 1.5, True,
+)
+JSONB_CREATES: tuple[Any, ...] = (
+    {"bb": 1, "a": 2, "ab": {"z": 1, "y": 2}},
+    {"f": 1.0, "g": 1e20, "h": 1.5e-07, "i": 12345678901234567890, "j": -0.0, "k": 1.5e1},
+    {"b": 1, "a": [3, {"d": 1, "c": 2}]}, [1, 2], "str", '{"a": 1}', {}, [], None,
+    {"a": "\u0000"}, 5, 1.5, True,
+)
+PASSWORD_UPDATES: tuple[Any, ...] = (
+    "another-pass", "", "ab", "abc", "  ab", "a" * 40, "a" * 41, "\u00e9" * 40, "\u00e9" * 41,
+    "   ", " " * 41, "\t", "\u00a0", "a\u00a0", None, 5, True, [],
+)
+PASSWORD_CREATES: tuple[Any, ...] = ("", "ab", "   ", "\t", "a" * 41, " " * 41, None, 5)
+
+
+def ensure_asset_field(client: Shotgun, name: str, kind: str) -> None:
+    """Create a synthetic Asset field of one type when the site doesn't have it yet."""
+    schema = client.schema_field_read("Asset")
+    if name not in schema:
+        created = client.schema_field_create("Asset", kind, f"Fake SG {kind}")
+        if created != name:
+            raise ValueError(f"Unexpected synthetic field name: {created}")
+        schema = client.schema_field_read("Asset", name)
+    if schema[name]["data_type"]["value"] != kind:
+        raise ValueError(f"Existing synthetic field {name} has the wrong data type")
+
+
+def capture_field_type_mutations(
+    client: Shotgun, private_values: list[str | None], create_fields: bool = True,
+) -> list[dict[str, Any]]:
+    """Capture writes, reads, and filters for less common field types.
+
+    This covers footage, timecode, color fields other than ``Task.color``,
+    serializable fields such as ``RvLicense.meta``, the create-only
+    ``Note.meta`` JSONB field, and ``HumanUser`` passwords, plus the faults for
+    filters on types that can't be filtered. Unless ``create_fields`` is off,
+    as it is for replays on servers without schema methods, it first creates the
+    synthetic Asset footage and timecode fields if they are missing.
+    """
+    if create_fields:
+        ensure_asset_field(client, FOOTAGE_FIELD, "footage")
+        ensure_asset_field(client, TIMECODE_FIELD, "timecode")
+    previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
+    shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
+    try:
+        return _capture_field_type_mutations(client, private_values)
+    finally:
+        shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
+
+
+def _capture_field_type_mutations(
+    client: Shotgun, private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Run the field type capture steps with client entity trimming already disabled."""
+    steps: list[dict[str, Any]] = []
+
+    def section(*records: dict[str, Any]) -> NoteMutationRecorder:
+        """Start placeholders for one group of steps, sharing the step list.
+
+        Each group only replaces the IDs of its own records, so a small site ID
+        can't hide a number in another group's messages, such as a password
+        length limit.
+        """
+        part = NoteMutationRecorder(client)
+        part.steps = steps
+        for record in records:
+            part.remember(record)
+        return part
+
+    recorder = section()
+    run = recorder.run
+    site_records: list[dict[str, Any]] = []
+    project = recorder.create("Project", {"name": f"fake-sg field type capture {uuid4().hex}"})
+    try:
+        asset = recorder.create("Asset", {"project": project, "code": "field types"})
+        task = recorder.create("Task", {"project": project, "content": "field types", "entity": asset})
+
+        def find_asset(filters: list[Any], fields: list[str]) -> Any:
+            """Read the capture Asset with extra filters."""
+            return client.find("Asset", [["id", "is", asset["id"]], *filters], fields)
+
+        for index, value in enumerate(FOOTAGE_WRITES):
+            run(f"footage_{index}", lambda value=value: client.update("Asset", asset["id"], {FOOTAGE_FIELD: value}))
+        run("footage_read", lambda: find_asset([], [FOOTAGE_FIELD]))
+        for label, value in (("string", "x"), ("invalid", "10-20"), ("int32", 2**31), ("int64", 2**70), ("class", True)):
+            run(f"footage_create_{label}", lambda value=value: recorder.create(
+                "Asset", {"project": project, "code": "footage create", FOOTAGE_FIELD: value},
+            ))
+        client.update("Asset", asset["id"], {FOOTAGE_FIELD: 165})
+        for index, condition in enumerate(FOOTAGE_FILTERS):
+            run(f"footage_filter_{index}", lambda condition=condition: find_asset(
+                [[FOOTAGE_FIELD, *condition]], [FOOTAGE_FIELD],
+            ))
+        run("footage_order", lambda: client.find(
+            "Asset", [["project", "is", project]], [FOOTAGE_FIELD],
+            order=[{"field_name": FOOTAGE_FIELD, "direction": "desc"}],
+        ))
+        for label, value in (("integer", 10), ("float", 10.5), ("string", "10"), ("int32", 2**31), ("none", None), ("negative", -7)):
+            run(f"timecode_{label}", lambda value=value: client.update("Asset", asset["id"], {TIMECODE_FIELD: value}))
+        run("timecode_create_float", lambda: client.create(
+            "Asset", {"project": project, "code": "timecode create", TIMECODE_FIELD: 2.5},
+        ))
+        run("dotted_values", lambda: client.find(
+            "Task", [["id", "is", task["id"]]], [f"entity.Asset.{TIMECODE_FIELD}", f"entity.Asset.{FOOTAGE_FIELD}"],
+        ))
+        for label, condition in (
+            ("timecode", [f"entity.Asset.{TIMECODE_FIELD}", "is", -7]),
+            ("footage", [f"entity.Asset.{FOOTAGE_FIELD}", "is", 165]),
+            ("footage_text", [f"entity.Asset.{FOOTAGE_FIELD}", "is", "10-05"]),
+        ):
+            run(f"dotted_filter_{label}", lambda condition=condition: client.find(
+                "Task", [["id", "is", task["id"]], condition], ["content"],
+            ))
+
+        # Status codes are unique, even among retired ones, and limited to six
+        # characters, so each run uses a random code and records a placeholder.
+        icon = client.find_one("Icon", [["name", "is", "Active"]], ["name"])
+        recorder = section(icon, project)
+        run = recorder.run
+        status = None
+
+        def create_status() -> dict[str, Any]:
+            """Create the capture Status and hide its random code in the result."""
+            nonlocal status
+            status = recorder.create("Status", {
+                "code": uuid4().hex[:6], "name": "fake-sg color", "icon": icon, "bg_color": "1,2,3",
+            }, ["bg_color"])
+            return dict(status, code="<code>")
+
+        run("status_create", create_status)
+        if status:
+            site_records.append(status)
+            for index, value in enumerate(COLOR_WRITES):
+                run(f"status_color_{index}", lambda value=value: client.update("Status", status["id"], {"bg_color": value}))
+            run("status_color_read", lambda: client.find_one("Status", [["id", "is", status["id"]]], ["bg_color"]))
+        run("status_create_invalid", lambda: recorder.create(
+            "Status", {"code": uuid4().hex[:6], "name": "fake-sg bad color", "icon": icon, "bg_color": "red"},
+        ))
+        for value in ("001,002,003", " 1,2,3 "):
+            run(f"project_color_{value.strip()}", lambda value=value: client.update("Project", project["id"], {"color": value}))
+
+        recorder = section()
+        run = recorder.run
+        license = run("serializable_create", lambda: recorder.create("RvLicense", {"meta": {"a": 1}}, ["meta"]))
+        if license:
+            site_records.append(license)
+            for index, value in enumerate(SERIALIZABLE_WRITES):
+                run(f"serializable_{index}", lambda value=value: client.update("RvLicense", license["id"], {"meta": value}))
+            run("serializable_read", lambda: client.find_one("RvLicense", [["id", "is", license["id"]]], ["meta"]))
+            run("serializable_filter", lambda: client.find("RvLicense", [["meta", "is", None]], ["meta"]))
+        run("serializable_create_list", lambda: site_records.append(
+            recorder.create("RvLicense", {"meta": [1]}, ["meta"])) or site_records[-1],
+        )
+
+        recorder = section(project)
+        run = recorder.run
+        note = None
+        for index, value in enumerate(JSONB_CREATES):
+            created = run(f"jsonb_create_{index}", lambda value=value: recorder.create(
+                "Note", {"project": project, "subject": "jsonb", "meta": value}, ["meta"],
+            ))
+            note = note or created
+        if note:
+            run("jsonb_read", lambda: client.find_one("Note", [["id", "is", note["id"]]], ["meta"]))
+            run("jsonb_update", lambda: client.update("Note", note["id"], {"meta": {"a": 1}}))
+
+        recorder = section(project)
+        run = recorder.run
+        user = recorder.create("HumanUser", {
+            "login": f"fake-sg-{uuid4().hex}", "name": "Fake Password", "email": f"{uuid4().hex}@example.com",
+            "password_proxy": "first-pass",
+        }, ["password_proxy"])
+        site_records.append(user)
+        run("password_read", lambda: client.find_one("HumanUser", [["id", "is", user["id"]]], ["password_proxy"]))
+        for index, value in enumerate(PASSWORD_UPDATES):
+            run(f"password_{index}", lambda value=value: client.update("HumanUser", user["id"], {"password_proxy": value}))
+        for index, value in enumerate(PASSWORD_CREATES):
+            run(f"password_create_{index}", lambda value=value: site_records.append(recorder.create("HumanUser", {
+                "login": f"fake-sg-{uuid4().hex}", "name": "Fake Password", "email": f"{uuid4().hex}@example.com",
+                "password_proxy": value,
+            }, ["password_proxy"])) or site_records[-1])
+        unset = recorder.create("HumanUser", {
+            "login": f"fake-sg-{uuid4().hex}", "name": "Fake No Password", "email": f"{uuid4().hex}@example.com",
+        }, ["password_proxy"])
+        site_records.append(unset)
+        run("password_unset", lambda: client.find_one("HumanUser", [["id", "is", unset["id"]]], ["password_proxy"]))
+        password_note = recorder.create("Note", {"project": project, "subject": "password", "user": user})
+        run("password_dotted", lambda: client.find_one(
+            "Note", [["id", "is", password_note["id"]]], ["user.HumanUser.password_proxy"],
+        ))
+        run("password_batch", lambda: client.batch([{
+            "request_type": "update", "entity_type": "HumanUser", "entity_id": user["id"],
+            "data": {"password_proxy": "ab"},
+        }]))
+
+        for label, entity_type, path in (
+            ("password", "HumanUser", "password_proxy"),
+            ("password_dotted", "Note", "user.HumanUser.password_proxy"),
+            ("serializable", "Project", "tracking_settings"),
+            ("url", "Version", "sg_uploaded_movie"),
+            ("summary", "Asset", "open_notes_count"),
+            ("calculated", "Task", "workload"),
+        ):
+            run(f"unfilterable_{label}", lambda entity_type=entity_type, path=path: client.find(
+                entity_type, [[path, "is", None]], ["id"], limit=1,
+            ))
+        check_public_data(steps, private_values)
+        return steps
+    finally:
+        try:
+            client.delete("Project", project["id"])
+        finally:
+            for record in site_records:
+                client.delete(record["type"], record["id"])
+
+
 def capture_mutation_defaults(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -3536,6 +3780,7 @@ STANDALONE_SECTIONS = {
     "entity_mutations": capture_entity_mutations,
     "task_dependency_mutations": capture_task_dependency_mutations,
     "dotted_queries": capture_dotted_queries,
+    "field_type_mutations": capture_field_type_mutations,
 }
 
 
@@ -3587,6 +3832,7 @@ def main() -> None:
             client, private_values,
         )
         query_results["dotted_queries"] = capture_dotted_queries(client, private_values)
+        query_results["field_type_mutations"] = capture_field_type_mutations(client, private_values)
         query_results["actor_mutations"] = capture_actor_mutations(
             client, query_results["seed"], settings, private_values,
         )

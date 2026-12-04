@@ -948,10 +948,24 @@ fn insert_record(
         match &field.storage {
             FieldStorage::None => {}
             FieldStorage::Scalar(column) => {
-                let stored = if matches!(field.data_type, FieldType::Jsonb(_)) && !value.is_null() {
-                    SqlValue::Text(serde_json::to_string(value)?)
-                } else {
-                    scalar(value)?
+                let stored = match &field.data_type {
+                    _ if value.is_null() => SqlValue::Null,
+                    FieldType::Jsonb(_) | FieldType::Serializable(_) => {
+                        SqlValue::Text(serde_json::to_string(value)?)
+                    }
+                    // The API only returns a mask, so cloned users have no password.
+                    FieldType::Password(_) => SqlValue::Null,
+                    FieldType::Footage(_) => SqlValue::Integer(
+                        value
+                            .as_str()
+                            .and_then(crate::shotgun_api::footage::parse_formatted)
+                            .ok_or_else(|| {
+                                io::Error::other(format!(
+                                    "read {entity_name}: footage field {name} has unsupported value {value}; only the default `10-05` format with 16 frames per foot is supported"
+                                ))
+                            })?,
+                    ),
+                    _ => scalar(value)?,
                 };
                 columns.insert(column.clone(), stored);
             }
@@ -1174,5 +1188,55 @@ mod tests {
                 .unwrap();
             assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), value);
         }
+    }
+
+    /// Store cloned footage as frames, serializable values as JSON, and no password.
+    #[test]
+    fn clone_converts_footage_serializable_and_password_values() {
+        let field = |kind: &str, column: &str| Field {
+            display_column_id: None,
+            data_type: FieldType::new(kind, Metadata::new(Some(json!({})), None, None)).unwrap(),
+            display_name: None,
+            description: None,
+            storage: FieldStorage::Scalar(column.into()),
+        };
+        let entity = Entity {
+            fields: BTreeMap::from([
+                ("length".into(), field("footage", "length")),
+                ("meta".into(), field("serializable", "meta")),
+                ("password_proxy".into(), field("password", "password_proxy")),
+            ]),
+            ..Entity::default()
+        };
+        let mut database = Connection::open_in_memory().unwrap();
+        database
+            .execute(
+                "CREATE TABLE Asset (id INTEGER PRIMARY KEY, length INTEGER, meta TEXT, password_proxy TEXT)",
+                [],
+            )
+            .unwrap();
+        let transaction = database.transaction().unwrap();
+        let fields = ["length", "meta", "password_proxy"];
+        let row = json!({
+            "id": 1, "type": "Asset", "length": "-1-13", "meta": "text", "password_proxy": "*******",
+        });
+        let record = validate_record("Asset", &row, &fields).unwrap();
+        insert_record(&transaction, "Asset", &entity, &record, false, &fields).unwrap();
+        let stored: (i64, String, Option<String>) = transaction
+            .query_row(
+                "SELECT length, meta, password_proxy FROM Asset WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, (-3, "\"text\"".to_owned(), None));
+        let other = json!({"id": 2, "type": "Asset", "length": "10+05", "meta": null, "password_proxy": null});
+        let record = validate_record("Asset", &other, &fields).unwrap();
+        let error =
+            insert_record(&transaction, "Asset", &entity, &record, false, &fields).unwrap_err();
+        assert!(
+            error.to_string().contains("default `10-05` format"),
+            "{error}"
+        );
     }
 }
