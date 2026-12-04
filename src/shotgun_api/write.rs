@@ -23,18 +23,24 @@ fn illegal_link(owner: &str, field_name: &str) -> ReadError {
     ))
 }
 
-/// Return identifier fields for which the source generates an ID-based default.
-fn generated_identifier(entity_type: &str) -> Option<&'static str> {
+/// Return the identifier field and label used by source-generated ID-based defaults.
+fn generated_identifier(entity_type: &str) -> Option<(&'static str, &str)> {
     match entity_type {
-        "Asset" | "Shot" | "Version" => Some("code"),
-        "Task" => Some("content"),
+        "Asset" | "Shot" | "Version" | "Sequence" | "Episode" | "Playlist" | "Level" | "Cut"
+        | "Performer" => Some(("code", entity_type)),
+        "MocapPass" => Some(("code", "Mocap Pass")),
+        "MocapSetup" => Some(("code", "Mocap Setup")),
+        "MocapTake" => Some(("code", "Mocap Take")),
+        "MocapTakeRange" => Some(("code", "Mocap Take Range")),
+        "Routine" => Some(("code", "Mocap Routine")),
+        "Task" => Some(("content", entity_type)),
         _ => None,
     }
 }
 
 /// Identify the common project-scoped entities verified against the source server.
 fn requires_project(entity_type: &str) -> bool {
-    matches!(entity_type, "Asset" | "Shot" | "Version" | "Task" | "Note")
+    generated_identifier(entity_type).is_some() || entity_type == "Note"
 }
 
 /// Record the current maximum before a connection can be removed or an ID allocated.
@@ -890,7 +896,8 @@ fn create(
             && mandatory
             && default.is_none()
             && !supplied.contains(field_name.as_str())
-            && generated_identifier(name) != Some(field_name.as_str())
+            && generated_identifier(name).map(|(identifier, _)| identifier)
+                != Some(field_name.as_str())
             && !(name == "HumanUser" && field_name == "name")
         {
             return Err(fault(format!(
@@ -909,13 +916,13 @@ fn create(
     }
     let table = schema::quote(name);
     let id = next_id(transaction, name)?;
-    if let Some(identifier) = generated_identifier(name)
+    if let Some((identifier, label)) = generated_identifier(name)
         && !supplied.contains(identifier)
         && let Some(field) = entity.fields.get(identifier)
         && let Some(column) = field.storage.scalar_column()
         && !defaults.iter().any(|(existing, _)| *existing == column)
     {
-        let value = SqlValue::Text(format!("New {name} {id}"));
+        let value = SqlValue::Text(format!("New {label} {id}"));
         defaults.push((column, value.clone()));
         if let Some(display) = entity
             .fields
@@ -1253,7 +1260,7 @@ fn update(
             )));
         }
         if field_name == "code"
-            && matches!(name, "Asset" | "Shot" | "Version")
+            && generated_identifier(name).is_some_and(|(identifier, _)| identifier == "code")
             && (value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty()))
         {
             let (method, code) = if creating {

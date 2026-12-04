@@ -1961,20 +1961,31 @@ def test_create_scalar_entity(client, snapshot):
     assert client.delete("Asset", result["id"])
 
 
-@pytest.mark.parametrize("kind,identifier", [
-    ("Asset", "code"), ("Shot", "code"), ("Version", "code"), ("Task", "content"),
+GENERATED_CODE_LABELS = {
+    "Asset": "Asset", "Shot": "Shot", "Version": "Version",
+    "Sequence": "Sequence", "Episode": "Episode", "Playlist": "Playlist",
+    "Level": "Level", "Cut": "Cut", "Performer": "Performer",
+    "MocapPass": "Mocap Pass", "MocapSetup": "Mocap Setup",
+    "MocapTake": "Mocap Take", "MocapTakeRange": "Mocap Take Range",
+    "Routine": "Mocap Routine",
+}
+
+
+@pytest.mark.parametrize("kind,identifier,label", [
+    *((kind, "code", label) for kind, label in GENERATED_CODE_LABELS.items()),
+    ("Task", "content", "Task"),
 ])
-def test_omitted_identifiers_receive_source_style_defaults(client, snapshot, kind, identifier):
+def test_omitted_identifiers_receive_source_style_defaults(client, snapshot, kind, identifier, label):
     """Generate an ID-based identifier when the source would supply one."""
     result = client.create(kind, {"project": snapshot["seed"]["project"]}, return_fields=[identifier])
     try:
-        assert result[identifier] == f"New {kind} {result['id']}"
+        assert result[identifier] == f"New {label} {result['id']}"
         assert client.find_one(kind, [["id", "is", result["id"]]], [identifier])[identifier] == result[identifier]
     finally:
         client.delete(kind, result["id"])
 
 
-@pytest.mark.parametrize("kind", ["Asset", "Shot", "Version"])
+@pytest.mark.parametrize("kind", GENERATED_CODE_LABELS)
 def test_explicit_empty_identifiers_are_rejected(client, snapshot, kind):
     """Reject explicit empty identifiers while keeping prior records unchanged."""
     project = snapshot["seed"]["project"]
@@ -1998,7 +2009,8 @@ def test_explicit_empty_identifiers_are_rejected(client, snapshot, kind):
         client.delete(kind, record["id"])
 
 
-def test_project_scoped_mutations_require_a_project(client, snapshot):
+@pytest.mark.parametrize("kind", GENERATED_CODE_LABELS)
+def test_project_scoped_mutations_require_a_project(client, snapshot, kind):
     """Reject missing and removed projects without changing existing entities."""
     for data, expected in [
         ({"code": "probe"}, '[{"field_name" => "code", "value" => "probe"}]'),
@@ -2006,19 +2018,19 @@ def test_project_scoped_mutations_require_a_project(client, snapshot):
          '[{"field_name" => "code", "value" => "probe"},\n {"field_name" => "project", "value" => nil}]'),
     ]:
         with pytest.raises(Fault) as error:
-            client.create("Asset", data)
+            client.create(kind, data)
         assert str(error.value) == f"API create() missing 'project' attribute:\n{expected}"
-    record = client.create("Asset", {"project": snapshot["seed"]["project"], "code": "project check"})
+    record = client.create(kind, {"project": snapshot["seed"]["project"], "code": "project check"})
     try:
         with pytest.raises(Fault) as error:
-            client.update("Asset", record["id"], {"project": None})
+            client.update(kind, record["id"], {"project": None})
         assert str(error.value) == (
-            "API update() CRUD ERROR #31: Update failed for [Asset.project]. "
+            f"API update() CRUD ERROR #31: Update failed for [{kind}.project]. "
             "Project entities must belong to a project."
         )
-        assert client.find_one("Asset", [["id", "is", record["id"]]], ["project"])["project"]["id"] == snapshot["seed"]["project"]["id"]
+        assert client.find_one(kind, [["id", "is", record["id"]]], ["project"])["project"]["id"] == snapshot["seed"]["project"]["id"]
     finally:
-        client.delete("Asset", record["id"])
+        client.delete(kind, record["id"])
 
 
 def test_update_scalars(client, snapshot):

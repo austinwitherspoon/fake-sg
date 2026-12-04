@@ -75,8 +75,9 @@ take precedence over simultaneous scheduling changes; existing milestone Tasks
 ignore them.
 Milestone tasks keep their dates synchronized, their duration at zero, and
 clear existing splits.
-Asset, Shot, Version, and Task identifiers receive source-style
-defaults when omitted; those types and Note require a project. Stored checkbox
+Asset, Shot, Version, Task, Sequence, Episode, Playlist, Level, Cut, Performer,
+MocapPass, MocapSetup, MocapTake, MocapTakeRange, and Routine identifiers receive
+source-style defaults when omitted; those types and Note require a project. Stored checkbox
 fields without a schema default start as false, and Task colors default to
 `pipeline_step`. HumanUser names are derived from first and last names or split
 from an explicit name, with source-style defaults for omitted components. Routed
