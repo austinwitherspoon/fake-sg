@@ -19,7 +19,7 @@ use crate::{
     schema::{self, Entity, Field, FieldType, Schema},
 };
 
-mod dotted;
+pub(super) mod dotted;
 
 /// Distinct error categories for Shotgun `read` execution.
 #[derive(Debug)]
@@ -822,7 +822,7 @@ impl<'a> ReadRequest<'a> {
 }
 
 /// Resolve a requested field against the loaded schema instead of trusting SQL identifiers.
-fn field<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a Field> {
+pub(super) fn field<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a Field> {
     entity
         .fields
         .get(name)
@@ -2437,7 +2437,7 @@ fn validate_entity_values(
 }
 
 /// Return the physical type and ID columns of a single-entity reference.
-fn entity_columns(field: &Field) -> ReadResult<(&str, &str)> {
+pub(super) fn entity_columns(field: &Field) -> ReadResult<(&str, &str)> {
     field
         .storage
         .entity_columns()
@@ -2445,7 +2445,7 @@ fn entity_columns(field: &Field) -> ReadResult<(&str, &str)> {
 }
 
 /// Return a target entity's cached display-name column or report missing metadata.
-fn display_column<'a>(schema: &'a Schema, kind: &str) -> ReadResult<&'a str> {
+pub(super) fn display_column<'a>(schema: &'a Schema, kind: &str) -> ReadResult<&'a str> {
     let target = schema
         .entities
         .get(kind)
@@ -3483,7 +3483,7 @@ enum Projection<'a> {
 }
 
 /// Look up an entity's cached display name, returning `None` if the referenced row is missing.
-fn lookup_display_name(
+pub(super) fn lookup_display_name(
     schema: &Schema,
     database: &Connection,
     kind: &str,
@@ -3528,7 +3528,7 @@ fn template_task_id(schema: &Schema, database: &Connection, id: i64) -> ReadResu
 }
 
 /// Read connection endpoints and their display names for one multi-entity value.
-fn multi_values(
+pub(super) fn multi_values(
     schema: &Schema,
     database: &Connection,
     owner: &str,
@@ -3837,12 +3837,8 @@ pub(super) fn read(
     Ok(result)
 }
 
-/// Read using an existing transaction so writes can project their uncommitted results.
-pub(super) fn read_in_transaction(
-    schema: &Schema,
-    transaction: &Connection,
-    params: Option<&Value>,
-) -> ReadResult<Value> {
+/// Register custom SQLite scalar functions required by Shotgun filter and read queries.
+pub(super) fn register_read_functions(transaction: &Connection) -> ReadResult<()> {
     transaction.create_scalar_function(
         "fake_sg_lower",
         1,
@@ -3885,6 +3881,38 @@ pub(super) fn read_in_transaction(
             },
         )?;
     }
+    Ok(())
+}
+
+/// Check whether the database has the `_fake_sg_retired_entities` tracking table.
+pub(super) fn has_retired_table(transaction: &Connection) -> ReadResult<bool> {
+    let exists: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(exists)
+}
+
+/// Return the sorted list of enabled, API-visible entity type names for fault messages.
+pub(super) fn valid_entity_types(schema: &Schema, prefs: &SitePreferences) -> Vec<Value> {
+    schema
+        .entities
+        .iter()
+        .filter(|(etype, entity)| {
+            entity.official_schema.is_some() && prefs.is_entity_enabled(etype)
+        })
+        .map(|(etype, _)| Value::String(etype.clone()))
+        .collect()
+}
+
+/// Read using an existing transaction so writes can project their uncommitted results.
+pub(super) fn read_in_transaction(
+    schema: &Schema,
+    transaction: &Connection,
+    params: Option<&Value>,
+) -> ReadResult<Value> {
+    register_read_functions(transaction)?;
     let prefs = SitePreferences::load(transaction);
     let mut request = ReadRequest::parse(params)?;
     let name = request.entity_type;
@@ -3894,14 +3922,7 @@ pub(super) fn read_in_transaction(
         .filter(|entity| entity.official_schema.is_some())
         .ok_or_else(|| fault(format!("Unknown entity type {name:?}")))?;
     if !prefs.is_entity_enabled(name) {
-        let valid_types: Vec<Value> = schema
-            .entities
-            .iter()
-            .filter(|(etype, entity)| {
-                entity.official_schema.is_some() && prefs.is_entity_enabled(etype)
-            })
-            .map(|(etype, _)| Value::String(etype.clone()))
-            .collect();
+        let valid_types = valid_entity_types(schema, &prefs);
         return Err(fault(format!(
             "API read() invalid/missing string entity 'type':\n{}\nValid entity types:\n{}",
             ruby_value(params.unwrap_or(&Value::Null)),

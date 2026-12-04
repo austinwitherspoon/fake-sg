@@ -91,7 +91,7 @@ planned features as already implemented.
 - `python_tests/test_data/standard_schema.json`: standard-field schema subset for
   common entity types, used by `python_tests/test_standard_mutations.py` to replay
   the snapshot's `note_mutations`, `entity_mutations`, `task_dependency_mutations`,
-  `dotted_queries`, and `field_type_mutations`. Recapture these standalone
+  `dotted_queries`, `field_type_mutations`, `summarize_queries`, and `text_search_queries`. Recapture these standalone
   sections with `uv run --script scripts/capture_shotgun_queries.py --section <name>`.
 - `UNOFFICIAL_APIS.md`: observed web-app-only endpoints (permissions, site
   preferences) that `shotgun_api3` does not expose; none are implemented yet.

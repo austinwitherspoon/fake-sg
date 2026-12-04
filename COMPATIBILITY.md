@@ -21,8 +21,8 @@ differences.
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
 | `find`, `find_one` | Partial | Some field types can't be filtered. See [Finding and filtering records](#finding-and-filtering-records). |
-| `summarize` | Not supported | Returns `501`. |
-| `text_search` | Not supported | Returns `501`. |
+| `summarize` | Supported | Supports all summary types (`record_count`, `count`, `sum`, `minimum`, `maximum`, `average`, `earliest`, `latest`, `checked`, `unchecked`, `status_list`, `status_percentage`, `status_percentage_as_float`, `percentage`), nested grouping, multi-entity and dotted-field grouping/summaries, archived-project toggle, and Shotgun fault text. |
+| `text_search` | Supported | Searches display names and linked entity names (and `HumanUser` logins), applies per-entity filters, `project_ids`, archived-project exclusion, retired/draft filtering, ranking, `limit`, HTML term escaping, and Shotgun fault text. |
 | `note_thread_read` | Not supported | Returns `501`. |
 | `activity_stream_read` | Not supported | Returns `501`. |
 

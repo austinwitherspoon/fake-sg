@@ -2286,6 +2286,8 @@ class NoteMutationRecorder:
             }
             if (value.get("type"), value.get("id")) in self.tokens:
                 normalized["id"] = self.tokens[(value["type"], value["id"])]
+            if ("Project", value.get("project_id")) in self.tokens:
+                normalized["project_id"] = self.tokens[("Project", value["project_id"])]
             return normalized
         if isinstance(value, list):
             return [self.normalize(item) for item in value]
@@ -3774,6 +3776,409 @@ def print_query_results(query_results: dict[str, Any]) -> None:
         print(f"  Results: {result} | Time: {query['elapsed_seconds']:.6f} s")
 
 
+def capture_summarize_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture summarize() aggregations, groupings, nested groupings, dotted fields, and faults."""
+    previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
+    shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
+    try:
+        return _capture_summarize_queries(client, private_values)
+    finally:
+        shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
+
+
+def _capture_summarize_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Run summarize() capture steps with client entity trimming disabled."""
+    recorder = NoteMutationRecorder(client)
+    run = recorder.run
+
+    def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create a setup record and return only its type and ID."""
+        return entity_link(recorder.create(entity_type, data))
+
+    prefix = f"fsgsum{uuid4().hex}"
+    project = create("Project", {"name": f"{prefix}_proj"})
+    archived_project = create("Project", {"name": f"{prefix}_arch", "archived": True})
+    scope = [["project", "is", project]]
+    created_extra: list[dict[str, Any]] = []
+    try:
+        seq_b = create("Sequence", {"project": project, "code": f"{prefix}_seqB"})
+        seq_a = create("Sequence", {"project": project, "code": f"{prefix}_seqA"})
+        tag1 = create("Tag", {"name": f"{prefix}_tag1"})
+        tag2 = create("Tag", {"name": f"{prefix}_tag2"})
+        created_extra.extend([tag1, tag2])
+
+        shot1 = create("Shot", {
+            "project": project, "code": f"{prefix}_B_sh010", "sg_sequence": seq_b,
+            "sg_status_list": "ip", "sg_cut_duration": 15, "description": "alpha",
+            "tags": [tag1, tag2],
+        })
+        shot2 = create("Shot", {
+            "project": project, "code": f"{prefix}_A_sh020", "sg_sequence": seq_b,
+            "sg_status_list": "fin", "sg_cut_duration": 25, "description": "beta",
+            "tags": [tag1],
+        })
+        shot3 = create("Shot", {
+            "project": project, "code": f"{prefix}_a_sh030", "sg_sequence": seq_a,
+            "sg_status_list": "wtg", "sg_cut_duration": 105, "description": None,
+            "tags": [],
+        })
+        shot4 = create("Shot", {
+            "project": project, "code": f"{prefix}_1_sh040", "sg_sequence": None,
+            "sg_status_list": None, "sg_cut_duration": None, "description": None,
+        })
+        shot_retired = create("Shot", {
+            "project": project, "code": f"{prefix}_retired", "sg_status_list": "ip",
+            "sg_cut_duration": 999,
+        })
+        client.delete("Shot", shot_retired["id"])
+        create("Shot", {
+            "project": archived_project, "code": f"{prefix}_arch_shot",
+            "sg_status_list": "ip", "sg_cut_duration": 500,
+        })
+
+        asset1 = create("Asset", {
+            "project": project, "code": f"{prefix}_a1",
+            "sg_asset_type": "Character", "sg_status_list": "fin",
+        })
+        create("Asset", {
+            "project": project, "code": f"{prefix}_a2",
+            "sg_asset_type": "Prop", "sg_status_list": "fin",
+        })
+        create("Asset", {
+            "project": project, "code": f"{prefix}_a3",
+            "sg_asset_type": None, "sg_status_list": None,
+        })
+
+        create("Task", {
+            "project": project, "content": f"{prefix}_t1", "entity": shot1,
+            "sg_status_list": "ip", "est_in_mins": 480, "start_date": "2026-01-05",
+            "due_date": "2026-01-05", "milestone": True,
+        })
+        create("Task", {
+            "project": project, "content": f"{prefix}_t2", "entity": shot1,
+            "sg_status_list": "fin", "est_in_mins": 240, "start_date": "2026-01-06",
+            "due_date": "2026-01-06", "milestone": False,
+        })
+        create("Task", {
+            "project": project, "content": f"{prefix}_t3", "entity": asset1,
+            "sg_status_list": "wtg", "est_in_mins": 2400, "start_date": "2026-02-15",
+            "due_date": "2026-02-15", "milestone": True,
+        })
+        create("Task", {
+            "project": project, "content": f"{prefix}_t4", "entity": None,
+            "sg_status_list": None, "est_in_mins": 5000, "start_date": "2026-04-20",
+            "due_date": "2026-04-20", "milestone": False,
+        })
+        create("Task", {
+            "project": project, "content": f"{prefix}_t5", "entity": shot2,
+            "sg_status_list": "ip", "est_in_mins": None, "start_date": None,
+            "due_date": None, "milestone": False,
+        })
+
+        create("Version", {
+            "project": project, "code": f"{prefix}_v1", "entity": shot1,
+            "sg_frames_aspect_ratio": 1.333333,
+        })
+        create("Version", {
+            "project": project, "code": f"{prefix}_v2", "entity": shot1,
+            "sg_frames_aspect_ratio": 2.35,
+        })
+        create("Version", {
+            "project": project, "code": f"{prefix}_v3", "entity": shot1,
+            "sg_frames_aspect_ratio": None,
+        })
+
+        # Scalar and numeric summaries
+        for stype in ("record_count", "count", "sum", "minimum", "maximum", "average"):
+            run(f"sum/shot_num/{stype}", lambda st=stype: client.summarize(
+                "Shot", scope, [{"field": "sg_cut_duration", "type": st}],
+            ))
+        for stype in ("record_count", "count", "sum", "minimum", "maximum", "average"):
+            run(f"sum/ver_float/{stype}", lambda st=stype: client.summarize(
+                "Version", scope, [{"field": "sg_frames_aspect_ratio", "type": st}],
+            ))
+        for stype in ("record_count", "count", "sum", "minimum", "maximum", "average"):
+            run(f"sum/task_dur/{stype}", lambda st=stype: client.summarize(
+                "Task", scope, [{"field": "est_in_mins", "type": st}],
+            ))
+
+        # Date, checkbox, text, status_list, and list summaries
+        for stype in ("record_count", "count", "earliest", "latest"):
+            run(f"sum/task_date/{stype}", lambda st=stype: client.summarize(
+                "Task", scope, [{"field": "due_date", "type": st}],
+            ))
+        for stype in ("record_count", "checked", "unchecked"):
+            run(f"sum/task_chk/{stype}", lambda st=stype: client.summarize(
+                "Task", scope, [{"field": "milestone", "type": st}],
+            ))
+        for stype in ("record_count", "count"):
+            run(f"sum/shot_text/{stype}", lambda st=stype: client.summarize(
+                "Shot", scope, [{"field": "description", "type": st}],
+            ))
+        run("sum/shot_status_list_mixed", lambda: client.summarize(
+            "Shot", scope, [{"field": "sg_status_list", "type": "status_list"}],
+        ))
+        run("sum/asset_status_list_all_fin", lambda: client.summarize(
+            "Asset", scope, [{"field": "sg_status_list", "type": "status_list"}],
+        ))
+        run("sum/shot_status_pct_ip", lambda: client.summarize(
+            "Shot", scope, [{"field": "sg_status_list", "type": "status_percentage", "value": "ip"}],
+        ))
+        run("sum/shot_status_pctf_ip", lambda: client.summarize(
+            "Shot", scope, [{"field": "sg_status_list", "type": "status_percentage_as_float", "value": "ip"}],
+        ))
+        run("sum/asset_list_pct", lambda: client.summarize(
+            "Asset", scope, [{"field": "sg_asset_type", "type": "percentage", "value": "Character"}],
+        ))
+        run("sum/multi_fields", lambda: client.summarize(
+            "Task", scope, [
+                {"field": "id", "type": "record_count"},
+                {"field": "est_in_mins", "type": "sum"},
+                {"field": "due_date", "type": "latest"},
+                {"field": "milestone", "type": "checked"},
+            ],
+        ))
+        run("sum/empty_summaries", lambda: client.summarize("Shot", scope, []))
+
+        # Empty result set behavior
+        empty_scope = scope + [["code", "is", "no_match_ever"]]
+        for etype, field_name, stype, extra in (
+            ("Shot", "id", "record_count", {}),
+            ("Shot", "sg_cut_duration", "sum", {}),
+            ("Shot", "sg_cut_duration", "average", {}),
+            ("Shot", "sg_cut_duration", "minimum", {}),
+            ("Shot", "sg_cut_duration", "maximum", {}),
+            ("Shot", "sg_status_list", "status_list", {}),
+            ("Shot", "sg_status_list", "status_percentage", {"value": "ip"}),
+            ("Shot", "sg_status_list", "status_percentage_as_float", {"value": "ip"}),
+            ("Version", "sg_frames_aspect_ratio", "sum", {}),
+            ("Version", "sg_frames_aspect_ratio", "average", {}),
+            ("Task", "due_date", "earliest", {}),
+            ("Task", "milestone", "checked", {}),
+            ("Task", "milestone", "unchecked", {}),
+        ):
+            spec = {"field": field_name, "type": stype, **extra}
+            run(f"sum/empty/{etype}/{field_name}/{stype}", lambda e=etype, s=spec: client.summarize(
+                e, empty_scope, [s],
+            ))
+
+        # Archived project toggle
+        prefix_filter = [["code", "starts_with", prefix]]
+        run("sum/archived/include", lambda: client.summarize(
+            "Shot", prefix_filter, [{"field": "id", "type": "record_count"}],
+            include_archived_projects=True,
+        ))
+        run("sum/archived/exclude", lambda: client.summarize(
+            "Shot", prefix_filter, [{"field": "id", "type": "record_count"}],
+            include_archived_projects=False,
+        ))
+
+        # Grouping across field types, buckets, directions, multi-entity, nested, dotted
+        for label, etype, summaries, grouping in (
+            ("text_exact_asc", "Shot", [{"field": "id", "type": "record_count"}], [{"field": "code", "type": "exact", "direction": "asc"}]),
+            ("text_exact_desc", "Shot", [{"field": "id", "type": "record_count"}], [{"field": "code", "type": "exact", "direction": "desc"}]),
+            ("text_firstletter", "Shot", [{"field": "id", "type": "record_count"}], [{"field": "code", "type": "firstletter", "direction": "asc"}]),
+            ("num_exact_asc", "Shot", [{"field": "id", "type": "record_count"}], [{"field": "sg_cut_duration", "type": "exact", "direction": "asc"}]),
+            ("num_exact_desc", "Shot", [{"field": "id", "type": "record_count"}], [{"field": "sg_cut_duration", "type": "exact", "direction": "desc"}]),
+            ("num_tens", "Shot", [{"field": "id", "type": "record_count"}], [{"field": "sg_cut_duration", "type": "tens", "direction": "asc"}]),
+            ("num_hundreds", "Shot", [{"field": "id", "type": "record_count"}], [{"field": "sg_cut_duration", "type": "hundreds", "direction": "asc"}]),
+            ("float_exact", "Version", [{"field": "id", "type": "record_count"}], [{"field": "sg_frames_aspect_ratio", "type": "exact", "direction": "asc"}]),
+            ("status_exact_asc", "Shot", [{"field": "id", "type": "record_count"}], [{"field": "sg_status_list", "type": "exact", "direction": "asc"}]),
+            ("status_exact_desc", "Shot", [{"field": "id", "type": "record_count"}], [{"field": "sg_status_list", "type": "exact", "direction": "desc"}]),
+            ("chk_asc", "Task", [{"field": "id", "type": "record_count"}], [{"field": "milestone", "type": "exact", "direction": "asc"}]),
+            ("chk_desc", "Task", [{"field": "id", "type": "record_count"}], [{"field": "milestone", "type": "exact", "direction": "desc"}]),
+            ("dur_exact", "Task", [{"field": "id", "type": "record_count"}], [{"field": "est_in_mins", "type": "exact", "direction": "asc"}]),
+            ("dur_oneday", "Task", [{"field": "id", "type": "record_count"}], [{"field": "est_in_mins", "type": "oneday", "direction": "asc"}]),
+            ("dur_fivedays", "Task", [{"field": "id", "type": "record_count"}], [{"field": "est_in_mins", "type": "fivedays", "direction": "asc"}]),
+            ("date_exact_asc", "Task", [{"field": "id", "type": "record_count"}], [{"field": "due_date", "type": "exact", "direction": "asc"}]),
+            ("date_exact_desc", "Task", [{"field": "id", "type": "record_count"}], [{"field": "due_date", "type": "exact", "direction": "desc"}]),
+            ("date_day", "Task", [{"field": "id", "type": "record_count"}], [{"field": "due_date", "type": "day", "direction": "asc"}]),
+            ("date_week", "Task", [{"field": "id", "type": "record_count"}], [{"field": "due_date", "type": "week", "direction": "asc"}]),
+            ("date_month", "Task", [{"field": "id", "type": "record_count"}], [{"field": "due_date", "type": "month", "direction": "asc"}]),
+            ("date_quarter", "Task", [{"field": "id", "type": "record_count"}], [{"field": "due_date", "type": "quarter", "direction": "asc"}]),
+            ("date_year", "Task", [{"field": "id", "type": "record_count"}], [{"field": "due_date", "type": "year", "direction": "asc"}]),
+            ("entity_exact", "Task", [{"field": "id", "type": "record_count"}], [{"field": "entity", "type": "exact", "direction": "asc"}]),
+            ("entity_entitytype", "Task", [{"field": "id", "type": "record_count"}], [{"field": "entity", "type": "entitytype", "direction": "asc"}]),
+            ("entity_firstletter", "Task", [{"field": "id", "type": "record_count"}], [{"field": "entity", "type": "firstletter", "direction": "asc"}]),
+            ("multi_entity_tags", "Shot", [{"field": "id", "type": "record_count"}], [{"field": "tags", "type": "exact", "direction": "asc"}]),
+            ("nested_2", "Task", [{"field": "id", "type": "record_count"}, {"field": "est_in_mins", "type": "sum"}], [
+                {"field": "entity", "type": "entitytype", "direction": "asc"},
+                {"field": "entity", "type": "exact", "direction": "asc"},
+            ]),
+            ("dotted_group", "Task", [{"field": "id", "type": "record_count"}], [{"field": "entity.Shot.sg_sequence", "type": "exact", "direction": "asc"}]),
+        ):
+            run(f"grp/{label}", lambda e=etype, s=summaries, g=grouping: client.summarize(
+                e, scope, s, grouping=g,
+            ))
+        run("sum/dotted_field", lambda: client.summarize(
+            "Task", scope, [{"field": "entity.Shot.sg_cut_duration", "type": "sum"}],
+        ))
+
+        # Validation faults
+        run("fault/unknown_entity", lambda: client.summarize(
+            "NoSuchEntity", [], [{"field": "id", "type": "record_count"}],
+        ))
+        run("fault/unknown_sum_field", lambda: client.summarize(
+            "Shot", scope, [{"field": "no_such_field", "type": "record_count"}],
+        ))
+        run("fault/dup_sum_field", lambda: client.summarize(
+            "Shot", scope, [{"field": "id", "type": "record_count"}, {"field": "id", "type": "sum"}],
+        ))
+        run("fault/invalid_sum_type_num", lambda: client.summarize(
+            "Shot", scope, [{"field": "sg_cut_duration", "type": "bogus"}],
+        ))
+        run("fault/invalid_sum_type_status", lambda: client.summarize(
+            "Shot", scope, [{"field": "sg_status_list", "type": "count"}],
+        ))
+        run("fault/missing_pct_value", lambda: client.summarize(
+            "Shot", scope, [{"field": "sg_status_list", "type": "status_percentage"}],
+        ))
+        run("fault/entity_count", lambda: client.summarize(
+            "Shot", scope, [{"field": "sg_sequence", "type": "count"}],
+        ))
+        run("fault/unknown_grp_field", lambda: client.summarize(
+            "Shot", scope, [{"field": "id", "type": "record_count"}],
+            grouping=[{"field": "no_such_field", "type": "exact", "direction": "asc"}],
+        ))
+        run("fault/invalid_grp_type", lambda: client.summarize(
+            "Shot", scope, [{"field": "id", "type": "record_count"}],
+            grouping=[{"field": "sg_cut_duration", "type": "bogus", "direction": "asc"}],
+        ))
+        run("fault/invalid_grp_dir", lambda: client.summarize(
+            "Shot", scope, [{"field": "id", "type": "record_count"}],
+            grouping=[{"field": "code", "type": "exact", "direction": "sideways"}],
+        ))
+        run("fault/missing_grp_dir", lambda: client.summarize(
+            "Shot", scope, [{"field": "id", "type": "record_count"}],
+            grouping=[{"field": "code", "type": "exact"}],
+        ))
+        check_public_data(recorder.steps, private_values)
+        return recorder.steps
+    finally:
+        for item in created_extra:
+            client.delete(item["type"], item["id"])
+        client.delete("Project", archived_project["id"])
+        client.delete("Project", project["id"])
+
+
+def capture_text_search_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture text_search() matching, links, filtering, project scoping, limits, and faults."""
+    previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
+    shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
+    try:
+        return _capture_text_search_queries(client, private_values)
+    finally:
+        shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
+
+
+def _capture_text_search_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Run text_search() capture steps with client entity trimming disabled."""
+    recorder = NoteMutationRecorder(client)
+    run = recorder.run
+
+    def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create a setup record and return only its type and ID."""
+        return entity_link(recorder.create(entity_type, data))
+
+    prefix = f"fsgtxt{uuid4().hex}"
+    proj1 = create("Project", {"name": f"{prefix}_ProjAlpha"})
+    proj2 = create("Project", {"name": f"{prefix}_ProjBeta"})
+    proj_arch = create("Project", {"name": f"{prefix}_ProjArch", "archived": True})
+    created_extra: list[dict[str, Any]] = []
+    try:
+        seq1 = create("Sequence", {"project": proj1, "code": f"{prefix}_SeqOne", "sg_status_list": "ip"})
+        sh1 = create("Shot", {
+            "project": proj1, "code": f"{prefix}_ShotBunny", "sg_sequence": seq1,
+            "sg_status_list": "ip", "description": f"{prefix}_desc_only",
+        })
+        create("Shot", {"project": proj2, "code": f"{prefix}_ShotFox", "sg_status_list": "fin"})
+        create("Shot", {"project": proj_arch, "code": f"{prefix}_ShotArch", "sg_status_list": "ip"})
+        sh_ret = create("Shot", {"project": proj1, "code": f"{prefix}_ShotRetired", "sg_status_list": "ip"})
+        client.delete("Shot", sh_ret["id"])
+
+        asset1 = create("Asset", {
+            "project": proj1, "code": f"{prefix}_AssetBunny",
+            "sg_asset_type": "Character", "sg_status_list": "ip",
+        })
+        create("Asset", {
+            "project": proj1, "code": f"{prefix}_AssetProp",
+            "sg_asset_type": "Prop", "sg_status_list": "wtg",
+        })
+        create("Task", {"project": proj1, "content": f"{prefix}_TaskAnim", "entity": sh1, "sg_status_list": "ip"})
+        create("Task", {"project": proj1, "content": f"{prefix}_TaskModel", "entity": asset1, "sg_status_list": "fin"})
+        create("Task", {"project": proj1, "content": f"{prefix}_TaskOrphan", "sg_status_list": "wtg"})
+        create("Version", {"project": proj1, "code": f"{prefix}_Ver001", "entity": sh1, "sg_status_list": "rev"})
+        create("Note", {"project": proj1, "subject": f"{prefix}_NotePub", "note_links": [sh1], "sg_status_list": "opn"})
+        create("Note", {
+            "project": proj1, "subject": f"{prefix}_NoteDraft",
+            "publish_status": "draft", "note_links": [sh1],
+        })
+        tag1 = create("Tag", {"name": f"{prefix}_TagOne"})
+        created_extra.append(tag1)
+
+        all_types = {
+            "Project": [], "Sequence": [], "Shot": [], "Asset": [],
+            "Task": [], "Version": [], "Note": [], "Tag": [],
+        }
+
+        def sort_matches(result: dict[str, Any]) -> dict[str, Any]:
+            """Sort matches deterministically by (type, name, id) for cross-server comparison."""
+            return {
+                "terms": result["terms"],
+                "matches": sorted(
+                    result["matches"],
+                    key=lambda m: (m["type"], m["name"], m["id"]),
+                ),
+            }
+
+        run("ts/all_by_prefix", lambda: sort_matches(client.text_search(prefix, all_types)))
+        run("ts/case_upper", lambda: sort_matches(client.text_search(prefix.upper(), all_types)))
+        run("ts/multi_word", lambda: sort_matches(client.text_search(f"{prefix} bunny", all_types)))
+        run("ts/linked_entity", lambda: sort_matches(
+            client.text_search(f"{prefix}_ShotBunny", {"Task": [], "Version": [], "Note": []}),
+        ))
+        run("ts/desc_only_none", lambda: client.text_search(f"{prefix}_desc_only", {"Shot": []}))
+        run("ts/proj1_only", lambda: sort_matches(
+            client.text_search(prefix, all_types, project_ids=[proj1["id"]]),
+        ))
+        run("ts/proj2_only", lambda: sort_matches(
+            client.text_search(prefix, all_types, project_ids=[proj2["id"]]),
+        ))
+        run("ts/proj_arch_explicit", lambda: sort_matches(
+            client.text_search(prefix, {"Shot": [], "Project": []}, project_ids=[proj_arch["id"]]),
+        ))
+        run("ts/with_filters", lambda: sort_matches(client.text_search(
+            prefix,
+            {
+                "Asset": [["sg_asset_type", "is", "Character"]],
+                "Shot": [["sg_status_list", "is", "fin"]],
+            },
+        )))
+        run("ts/limit_0", lambda: client.text_search(prefix, all_types, limit=0))
+        run("ts/limit_2_count", lambda: {
+            "terms": (r := client.text_search(prefix, all_types, limit=2))["terms"],
+            "count": len(r["matches"]),
+        })
+        run("ts/html_escape", lambda: client.text_search(f'{prefix} "q"&<x>', {"Shot": []}))
+        run("ts/fault_short_empty", lambda: client.text_search("", {"Shot": []}))
+        run("ts/fault_short_two", lambda: client.text_search("ab", {"Shot": []}))
+        run("ts/fault_unknown_entity", lambda: client.text_search(prefix, {"NoSuchEntity": []}))
+        run("ts/fault_missing_text", lambda: client._call_rpc("query_display_name_cache", {
+            "text": None,
+            "entity_types": {"Shot": {"logical_operator": "and", "conditions": []}},
+            "project_ids": [],
+            "max_results": None,
+        }))
+        check_public_data(recorder.steps, private_values)
+        return recorder.steps
+    finally:
+        for item in created_extra:
+            client.delete(item["type"], item["id"])
+        client.delete("Project", proj_arch["id"])
+        client.delete("Project", proj2["id"])
+        client.delete("Project", proj1["id"])
+
+
 # Captures that create their own records, so they can be refreshed on their own.
 STANDALONE_SECTIONS = {
     "note_mutations": capture_note_mutations,
@@ -3781,6 +4186,8 @@ STANDALONE_SECTIONS = {
     "task_dependency_mutations": capture_task_dependency_mutations,
     "dotted_queries": capture_dotted_queries,
     "field_type_mutations": capture_field_type_mutations,
+    "summarize_queries": capture_summarize_queries,
+    "text_search_queries": capture_text_search_queries,
 }
 
 
@@ -3833,6 +4240,8 @@ def main() -> None:
         )
         query_results["dotted_queries"] = capture_dotted_queries(client, private_values)
         query_results["field_type_mutations"] = capture_field_type_mutations(client, private_values)
+        query_results["summarize_queries"] = capture_summarize_queries(client, private_values)
+        query_results["text_search_queries"] = capture_text_search_queries(client, private_values)
         query_results["actor_mutations"] = capture_actor_mutations(
             client, query_results["seed"], settings, private_values,
         )

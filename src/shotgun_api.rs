@@ -31,6 +31,8 @@ mod ruby;
 mod schedule;
 mod schema_ops;
 mod smart_cut;
+mod summarize;
+mod text_search;
 mod upload;
 mod url;
 mod user_state;
@@ -103,6 +105,8 @@ enum RpcMethod {
     SchemaFieldCreate,
     SchemaFieldUpdate,
     SchemaFieldDelete,
+    Summarize,
+    QueryDisplayNameCache,
 }
 
 impl RpcMethod {
@@ -126,6 +130,8 @@ impl RpcMethod {
             "schema_field_create" => Some(Self::SchemaFieldCreate),
             "schema_field_update" => Some(Self::SchemaFieldUpdate),
             "schema_field_delete" => Some(Self::SchemaFieldDelete),
+            "summarize" => Some(Self::Summarize),
+            "query_display_name_cache" => Some(Self::QueryDisplayNameCache),
             _ => None,
         }
     }
@@ -453,6 +459,67 @@ async fn json_rpc(
                 }
                 Err(error) => {
                     eprintln!("Shotgun {method_name} task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(RpcMethod::Summarize) => {
+            let claim = match request_claim(&sessions, &payload) {
+                Ok(claim) => claim,
+                Err(message) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+                }
+            };
+            let params = read_params(&payload).cloned();
+            let result = tokio::task::spawn_blocking(move || {
+                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+                summarize::summarize(&schema, &database, params.as_ref(), claim.as_ref())
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 104, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun summarize internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun summarize task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(RpcMethod::QueryDisplayNameCache) => {
+            let claim = match request_claim(&sessions, &payload) {
+                Ok(claim) => claim,
+                Err(message) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+                }
+            };
+            let params = read_params(&payload).cloned();
+            let result = tokio::task::spawn_blocking(move || {
+                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+                text_search::text_search(&schema, &database, params.as_ref(), claim.as_ref())
+            })
+            .await;
+            match result {
+                Ok(Ok(mut value)) => match upload::expand_urls(&mut value, origin.as_deref()) {
+                    Ok(()) => Json(json!({"results": value})).into_response(),
+                    Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+                },
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 104, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun query_display_name_cache internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun query_display_name_cache task failed: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
             }

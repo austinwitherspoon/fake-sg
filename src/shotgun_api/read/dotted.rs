@@ -22,7 +22,7 @@ use rusqlite::types::Value as SqlValue;
 use serde_json::Value;
 
 /// One link step of a dotted path.
-pub(super) enum Hop<'a> {
+pub(in crate::shotgun_api) enum Hop<'a> {
     /// A single-entity link stored in a type and ID column pair.
     Single {
         kind_column: &'a str,
@@ -40,19 +40,19 @@ pub(super) enum Hop<'a> {
 }
 
 /// A dotted path checked against the schema.
-pub(super) struct DottedPath<'a> {
+pub(in crate::shotgun_api) struct DottedPath<'a> {
     /// Link steps from the queried entity to the leaf entity.
-    pub(super) hops: Vec<Hop<'a>>,
+    pub(in crate::shotgun_api) hops: Vec<Hop<'a>>,
     /// Entity type name that owns the final field.
-    pub(super) owner: &'a str,
+    pub(in crate::shotgun_api) owner: &'a str,
     /// Schema of the entity type that owns the final field.
-    pub(super) entity: &'a Entity,
+    pub(in crate::shotgun_api) entity: &'a Entity,
     /// Final field name, which may be `id`.
-    pub(super) leaf: &'a str,
+    pub(in crate::shotgun_api) leaf: &'a str,
 }
 
 /// Why a dotted path cannot be used, matching Shotgun's two fault kinds.
-pub(super) enum PathError {
+pub(in crate::shotgun_api) enum PathError {
     /// An entity type or field does not exist, or a middle field is not a link.
     Missing,
     /// The path is incomplete, or a multi-entity link names a type it does not allow.
@@ -64,7 +64,7 @@ impl<'a> DottedPath<'a> {
     ///
     /// Returns `Ok(Err(..))` for paths Shotgun rejects, and `Err` only for
     /// unexpected schema problems such as missing connection routing.
-    pub(super) fn resolve(
+    pub(in crate::shotgun_api) fn resolve(
         schema: &'a Schema,
         root: &'a str,
         root_entity: &'a Entity,
@@ -133,19 +133,19 @@ impl<'a> DottedPath<'a> {
     }
 
     /// Whether any hop goes through a multi-entity link.
-    pub(super) fn has_multi_hop(&self) -> bool {
+    pub(in crate::shotgun_api) fn has_multi_hop(&self) -> bool {
         self.hops.iter().any(|hop| matches!(hop, Hop::Multi { .. }))
     }
 
     /// Whether every single-entity hop names a type its field allows.
-    pub(super) fn all_allowed(&self) -> bool {
+    pub(in crate::shotgun_api) fn all_allowed(&self) -> bool {
         self.hops
             .iter()
             .all(|hop| !matches!(hop, Hop::Single { allowed: false, .. }))
     }
 
     /// The final field's type, or `None` for `id`.
-    pub(super) fn leaf_type(&self) -> ReadResult<Option<&'a FieldType>> {
+    pub(in crate::shotgun_api) fn leaf_type(&self) -> ReadResult<Option<&'a FieldType>> {
         if self.leaf == "id" {
             return Ok(None);
         }
@@ -157,7 +157,7 @@ impl<'a> DottedPath<'a> {
 ///
 /// The value is `NULL` when a link is empty, points at another type, or
 /// points at a retired record. Callers must only pass single-entity hops.
-pub(super) fn scalar_through(
+pub(in crate::shotgun_api) fn scalar_through(
     hops: &[Hop<'_>],
     alias: &str,
     column: &str,

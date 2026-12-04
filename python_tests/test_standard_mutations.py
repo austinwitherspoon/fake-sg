@@ -21,7 +21,8 @@ from shotgun_api3 import Shotgun
 from scripts.capture_shotgun_queries import (
     FOOTAGE_FIELD, TIMECODE_FIELD, NoteMutationRecorder, capture_dotted_queries,
     capture_entity_mutations, capture_field_type_mutations, capture_note_mutations,
-    capture_task_dependency_mutations,
+    capture_summarize_queries, capture_task_dependency_mutations,
+    capture_text_search_queries,
 )
 
 TEST_DATA = Path(__file__).parent / "test_data"
@@ -197,6 +198,24 @@ def test_dotted_query_reference_cases(client, snapshot):
     assert [step["label"] for step in actual] == [step["label"] for step in expected]
     mismatches = [reference["label"] for observed, reference in zip(actual, expected) if observed != reference]
     assert not mismatches, mismatches
+    for observed, reference in zip(actual, expected):
+        assert observed == reference, reference["label"]
+
+
+def test_summarize_reference_cases(client, snapshot):
+    """Match captured summarize() aggregations, groupings, nested groupings, dotted fields, and faults."""
+    expected = snapshot["summarize_queries"]
+    actual = capture_summarize_queries(client, [])
+    assert [step["label"] for step in actual] == [step["label"] for step in expected]
+    for observed, reference in zip(actual, expected):
+        assert observed == reference, reference["label"]
+
+
+def test_text_search_reference_cases(client, snapshot):
+    """Match captured text_search() matches, links, project scoping, filters, limits, and faults."""
+    expected = snapshot["text_search_queries"]
+    actual = capture_text_search_queries(client, [])
+    assert [step["label"] for step in actual] == [step["label"] for step in expected]
     for observed, reference in zip(actual, expected):
         assert observed == reference, reference["label"]
 

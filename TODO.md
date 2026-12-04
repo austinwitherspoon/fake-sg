@@ -237,7 +237,6 @@ These preferences had no API effect in the tests:
 
 Each of these returns `501` today.
 
-- [ ] Aggregation and search: `summarize`, `text_search`.
 - [ ] Notes and activity: `note_thread_read`, `activity_stream_read`. These need
   event log and activity records generated on writes.
 - [ ] Following and subscriptions: `follow`, `unfollow`, `followers`, `following`,
