@@ -1728,6 +1728,60 @@ def test_user_retirement_restores_only_automatic_contracts(client, snapshot):
             client.delete(kind, row["id"])
 
 
+def test_user_retirement_recalculates_assigned_task_calendar(client, snapshot):
+    """Recalculate a Task when an assignee's calendar disappears and returns."""
+    project = snapshot["seed"]["project"]
+    user = client.create("HumanUser", {"firstname": "Calendar", "lastname": "Owner"})
+    rule = client.create("WorkDayRule", {
+        "user": user, "day_of_week": 3, "working": False, "precedence": 1,
+    })
+    task = client.create("Task", {
+        "project": project, "content": "assignee retirement",
+        "start_date": "2031-02-03", "duration": 1440, "task_assignees": [user],
+    }, return_fields=["due_date"])
+    split = client.create("Task", {
+        "project": project, "content": "split assignee retirement", "task_assignees": [user],
+    })
+    client.update("Task", split["id"], {"splits": [
+        {"start": "2031-02-03", "end": "2031-02-06"},
+        {"start": "2031-02-10", "end": "2031-02-11"},
+    ]})
+    try:
+        assert task["due_date"] == "2031-02-06"
+        with pytest.raises(Fault):
+            client.batch([
+                {"request_type": "delete", "entity_type": "HumanUser", "entity_id": user["id"]},
+                {"request_type": "delete", "entity_type": "Task", "entity_id": 2_000_000_000},
+            ])
+        assert client.find_one("HumanUser", [["id", "is", user["id"]]])
+        assert client.find_one("Task", [["id", "is", task["id"]]], ["due_date"])["due_date"] == "2031-02-06"
+        assert client.delete("HumanUser", user["id"])
+        row = client.find_one("Task", [["id", "is", task["id"]]], ["due_date", "task_assignees"])
+        assert row["due_date"] == "2031-02-05" and row["task_assignees"] == []
+        split_row = client.find_one("Task", [["id", "is", split["id"]]], ["splits", "split_durations"])
+        assert split_row["splits"] == [
+            {"start": "2031-02-03", "end": "2031-02-05"},
+            {"start": "2031-02-07", "end": "2031-02-10"},
+        ]
+        assert split_row["split_durations"] == [3, 1, 2]
+        assert client.revive("HumanUser", user["id"])
+        row = client.find_one("Task", [["id", "is", task["id"]]], ["due_date", "task_assignees"])
+        assert row["due_date"] == "2031-02-06"
+        assert [assignee["id"] for assignee in row["task_assignees"]] == [user["id"]]
+        split_row = client.find_one("Task", [["id", "is", split["id"]]], ["splits", "split_durations"])
+        assert split_row["splits"] == [
+            {"start": "2031-02-03", "end": "2031-02-06"},
+            {"start": "2031-02-08", "end": "2031-02-11"},
+        ]
+        assert split_row["split_durations"] == [3, 1, 2]
+    finally:
+        client.revive("HumanUser", user["id"])
+        client.delete("Task", split["id"])
+        client.delete("Task", task["id"])
+        client.delete("WorkDayRule", rule["id"])
+        client.delete("HumanUser", user["id"])
+
+
 def test_human_user_name_creation_and_updates(client):
     """Derive and synchronize names using source-observed precedence and defaults."""
     user = client.create(

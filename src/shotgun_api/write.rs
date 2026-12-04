@@ -2558,6 +2558,12 @@ fn retire(
             retire_note_replies(schema, transaction, id, method == "delete")?;
         } else if name == "HumanUser" {
             retire_user_contracts(schema, transaction, id, method == "delete")?;
+            let tasks = super::schedule::recalculate_user(schema, transaction, id)?;
+            if let Some(task) = schema.entities.get("Task") {
+                for task_id in tasks {
+                    touch_updated_at(task, transaction, "Task", task_id)?;
+                }
+            }
         } else if name == "Project" {
             retire_project_entities(schema, transaction, id, method == "delete", retired_at)?;
         } else if name == "WorkDayRule" {

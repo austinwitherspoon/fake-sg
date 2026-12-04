@@ -583,30 +583,86 @@ pub(super) fn recalculate_rule(
         if !relevant {
             continue;
         }
-        let split_column = task
-            .fields
-            .get("splits")
-            .and_then(|field| field.storage.scalar_column())
-            .ok_or_else(|| fault("Task split storage is unavailable"))?;
-        let split: bool = transaction.query_row(
-            &format!(
-                "SELECT {} IS NOT NULL FROM \"Task\" WHERE id = ?1",
-                schema::quote(split_column)
-            ),
-            [id],
-            |row| row.get(0),
-        )?;
-        let updated = if split {
-            let current = Calendar::load(schema, transaction, id)?;
-            reflow_rule_splits(schema, task, transaction, id, &before, &current)?
-        } else {
-            apply(schema, task, transaction, id, &fields, before, true)?
-        };
-        if updated {
+        if recalculate_assigned_task(schema, task, transaction, id, before)? {
             changed.push(id);
         }
     }
     Ok(changed)
+}
+
+/// Recalculate active Tasks linked to an assignee after their retirement state changes.
+pub(super) fn recalculate_user(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    user_id: i64,
+) -> Result<Vec<i64>, ReadError> {
+    let Some(task) = schema.entities.get("Task") else {
+        return Ok(Vec::new());
+    };
+    let Some(field) = task.fields.get("task_assignees") else {
+        return Ok(Vec::new());
+    };
+    let route = super::read::multi_route(schema, "Task", "task_assignees", field)?;
+    let mut statement = transaction.prepare(&format!(
+        "SELECT DISTINCT t.id FROM \"Task\" t JOIN {} c
+         ON c.{} = 'Task' AND c.{} = t.id
+         WHERE c.{} = 'HumanUser' AND c.{} = ?1
+         AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r
+             WHERE (r.entity_type = 'Task' AND r.entity_id = t.id)
+                OR (r.entity_type = ?2 AND r.entity_id = c.id))",
+        super::read::route_source(&route),
+        schema::quote(route.source_type),
+        schema::quote(route.source_id),
+        schema::quote(route.target_type),
+        schema::quote(route.target_id),
+    ))?;
+    let ids = statement
+        .query_map(params![user_id, route.join], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let mut changed = Vec::new();
+    for id in ids {
+        let fields = [json!({"field_name": "task_assignees"})];
+        let before = snapshot(task, transaction, id, &fields)?
+            .ok_or_else(|| fault("Task schedule storage is unavailable"))?;
+        if before.start.is_none() || before.duration.is_none() || before.milestone == Some(true) {
+            continue;
+        }
+        if recalculate_assigned_task(schema, task, transaction, id, before)? {
+            changed.push(id);
+        }
+    }
+    Ok(changed)
+}
+
+/// Reflow one scheduled Task after its effective assignee calendar changes.
+fn recalculate_assigned_task(
+    schema: &Schema,
+    task: &Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+    before: Snapshot,
+) -> Result<bool, ReadError> {
+    let split_column = task
+        .fields
+        .get("splits")
+        .and_then(|field| field.storage.scalar_column())
+        .ok_or_else(|| fault("Task split storage is unavailable"))?;
+    let split: bool = transaction.query_row(
+        &format!(
+            "SELECT {} IS NOT NULL FROM \"Task\" WHERE id = ?1",
+            schema::quote(split_column)
+        ),
+        [id],
+        |row| row.get(0),
+    )?;
+    if split {
+        let current = Calendar::load(schema, transaction, id)?;
+        reflow_rule_splits(schema, task, transaction, id, &before, &current)
+    } else {
+        let fields = [json!({"field_name": "task_assignees"})];
+        apply(schema, task, transaction, id, &fields, before, true)
+    }
 }
 
 /// Rebuild split dates from their working-day counts after a calendar change.
