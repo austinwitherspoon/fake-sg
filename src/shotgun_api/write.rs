@@ -1218,6 +1218,11 @@ fn update(
     } else {
         None
     };
+    let contract_before = if name == "Contract" {
+        Some(contract_values(entity, transaction, id)?)
+    } else {
+        None
+    };
     let task_schedule = if name == "Task" {
         super::schedule::snapshot(entity, transaction, id, fields)?
     } else {
@@ -1623,6 +1628,9 @@ fn update(
             ),
             params_from_iter(&values),
         )? != 0;
+    }
+    if let Some(before) = contract_before {
+        validate_contract_write(entity, transaction, id, fields, &before, creating)?;
     }
     if name == "Task" {
         if !fields
@@ -2563,41 +2571,177 @@ fn retire(
     Ok(json!(changed != 0))
 }
 
+/// Stored values needed to validate a Contract's owner and date range.
+#[derive(PartialEq, Eq)]
+struct ContractValues {
+    owner: Option<(String, i64)>,
+    start: Option<String>,
+    end: Option<String>,
+}
+
+/// Read the underlying Contract values, including links hidden by retirement.
+fn contract_values(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<ContractValues, ReadError> {
+    let (type_column, id_column) = entity
+        .fields
+        .get("user")
+        .and_then(|field| field.storage.entity_columns())
+        .ok_or_else(|| fault("Contract user storage is unavailable"))?;
+    let column = |field: &str| {
+        entity
+            .fields
+            .get(field)
+            .and_then(|field| field.storage.scalar_column())
+            .map(schema::quote)
+            .ok_or_else(|| fault(format!("Contract {field} storage is unavailable")))
+    };
+    let (kind, owner_id, start, end): (
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ) = transaction.query_row(
+        &format!(
+            "SELECT {}, {}, {}, {} FROM {} WHERE id = ?1",
+            schema::quote(type_column),
+            schema::quote(id_column),
+            column("start_date")?,
+            column("end_date")?,
+            schema::quote("Contract")
+        ),
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let owner = match (kind, owner_id) {
+        (Some(kind), Some(id)) => Some((kind, id)),
+        (None, None) => None,
+        _ => return Err(fault("Contract user reference is incomplete")),
+    };
+    Ok(ContractValues { owner, start, end })
+}
+
+/// Check the source's inclusive date ranges and active-user overlap constraints.
+fn contract_validation_error(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+    values: &ContractValues,
+) -> Result<Option<&'static str>, ReadError> {
+    if values.owner.is_some() && values.start.is_none() && values.end.is_none() {
+        return Ok(Some(
+            "Either a Start Date or End Date is required in order to create a contract.",
+        ));
+    }
+    if values
+        .start
+        .as_ref()
+        .zip(values.end.as_ref())
+        .is_some_and(|(start, end)| start > end)
+    {
+        return Ok(Some("Start date must be before End date."));
+    }
+    let Some((kind, owner_id)) = &values.owner else {
+        return Ok(None);
+    };
+    let (type_column, id_column) = entity.fields["user"]
+        .storage
+        .entity_columns()
+        .ok_or_else(|| fault("Contract user storage is unavailable"))?;
+    let start_column = entity.fields["start_date"]
+        .storage
+        .scalar_column()
+        .ok_or_else(|| fault("Contract start_date storage is unavailable"))?;
+    let end_column = entity.fields["end_date"]
+        .storage
+        .scalar_column()
+        .ok_or_else(|| fault("Contract end_date storage is unavailable"))?;
+    let overlap: bool = transaction.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {} c
+             WHERE c.id != ?1 AND c.{} = ?2 AND c.{} = ?3
+             AND (?4 IS NULL OR c.{} IS NULL OR c.{} <= ?4)
+             AND (?5 IS NULL OR c.{} IS NULL OR c.{} >= ?5)
+             AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r
+                 WHERE r.entity_type = 'Contract' AND r.entity_id = c.id))",
+            schema::quote("Contract"),
+            schema::quote(type_column),
+            schema::quote(id_column),
+            schema::quote(start_column),
+            schema::quote(start_column),
+            schema::quote(end_column),
+            schema::quote(end_column),
+        ),
+        rusqlite::params![id, kind, owner_id, values.end, values.start],
+        |row| row.get(0),
+    )?;
+    Ok(overlap.then_some("User has another contract with overlapping dates."))
+}
+
+/// Validate a Contract write atomically and return the source-style fault.
+fn validate_contract_write(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+    fields: &[Value],
+    before: &ContractValues,
+    creating: bool,
+) -> Result<(), ReadError> {
+    let after = contract_values(entity, transaction, id)?;
+    let Some(message) = contract_validation_error(entity, transaction, id, &after)? else {
+        return Ok(());
+    };
+    if creating {
+        return Err(fault(format!(
+            "API create() CRUD ERROR #6: Create failed for [Contract]: Validation failed: {message}"
+        )));
+    }
+    let field = fields
+        .iter()
+        .rev()
+        .filter_map(|entry| entry.get("field_name").and_then(Value::as_str))
+        .find(|name| match *name {
+            "user" => before.owner != after.owner,
+            "start_date" => before.start != after.start,
+            "end_date" => before.end != after.end,
+            _ => false,
+        })
+        .or_else(|| {
+            fields
+                .last()
+                .and_then(|entry| entry.get("field_name"))
+                .and_then(Value::as_str)
+        })
+        .ok_or_else(|| fault("Contract validation failed without an updated field"))?;
+    Err(fault(format!(
+        "API update() CRUD ERROR #5: Update failed for [Contract.{field}]: {message}"
+    )))
+}
+
 /// Match the source's Contract revival checks before restoring dependent records.
 fn validate_contract_revival(
     entity: &schema::Entity,
     transaction: &Transaction<'_>,
     id: i64,
 ) -> Result<(), ReadError> {
-    let (type_column, id_column) = entity
-        .fields
-        .get("user")
-        .and_then(|field| field.storage.entity_columns())
-        .ok_or_else(|| fault("Contract user storage is unavailable"))?;
-    let owner: Option<(String, i64)> = transaction.query_row(
-        &format!(
-            "SELECT {}, {} FROM {} WHERE id = ?1",
-            schema::quote(type_column),
-            schema::quote(id_column),
-            schema::quote("Contract")
-        ),
-        [id],
-        |row| {
-            let kind: Option<String> = row.get(0)?;
-            let id: Option<i64> = row.get(1)?;
-            Ok(kind.zip(id))
-        },
-    )?;
-    let message = if let Some((kind, owner_id)) = owner {
+    let values = contract_values(entity, transaction, id)?;
+    let message = if let Some((kind, owner_id)) = &values.owner {
         let retired: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2)",
             (kind, owner_id),
             |row| row.get(0),
         )?;
         if !retired {
-            return Ok(());
+            if let Some(message) = contract_validation_error(entity, transaction, id, &values)? {
+                message
+            } else {
+                return Ok(());
+            }
+        } else {
+            "Revive the user from the trash prior to reviving the contract."
         }
-        "Revive the user from the trash prior to reviving the contract."
     } else {
         "undefined method 'retired?' for nil"
     };

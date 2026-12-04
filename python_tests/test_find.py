@@ -480,6 +480,7 @@ def client(snapshot, tmp_path_factory):
                 database.execute('ALTER TABLE "Contract" ADD COLUMN user__type TEXT')
                 database.execute('ALTER TABLE "Contract" ADD COLUMN user__id INTEGER')
                 database.execute('ALTER TABLE "Contract" ADD COLUMN start_date TEXT')
+                database.execute('ALTER TABLE "Contract" ADD COLUMN end_date TEXT')
                 database.execute(
                     "INSERT INTO _fake_sg_display_columns "
                     "(entity_type, name, data_type, entity_type_column, entity_id_column) "
@@ -488,7 +489,8 @@ def client(snapshot, tmp_path_factory):
                 database.execute(
                     "INSERT INTO _fake_sg_display_columns "
                     "(entity_type, name, data_type, value_column) "
-                    "VALUES ('Contract', 'start_date', 'date', 'start_date')"
+                    "VALUES ('Contract', 'start_date', 'date', 'start_date'), "
+                    "('Contract', 'end_date', 'date', 'end_date')"
                 )
             if kind == "WorkDayRule":
                 database.execute('ALTER TABLE "WorkDayRule" ADD COLUMN user__type TEXT')
@@ -1655,6 +1657,46 @@ def test_contract_revival_requires_active_user_and_restores_notes(client, snapsh
         client.revive("HumanUser", user["id"])
         for kind, row in [("Reply", reply), ("Note", note), ("Contract", contract),
                           ("Contract", orphan), ("HumanUser", user)]:
+            client.delete(kind, row["id"])
+
+
+def test_contract_date_validation_and_overlap_are_atomic(client):
+    """Match source date boundaries, overlap checks, and failed revival rollback."""
+    user = client.create("HumanUser", {"firstname": "Contract", "lastname": "Owner"})
+    other = client.create("HumanUser", {"firstname": "Other", "lastname": "Owner"})
+    contract = client.create("Contract", {
+        "code": "baseline", "user": user, "start_date": "2031-02-10", "end_date": "2031-02-20",
+    })
+    other_contract = client.create("Contract", {
+        "code": "other", "user": other, "start_date": "2031-02-15", "end_date": "2031-02-25",
+    })
+    before = client.create("Contract", {"code": "before", "user": user, "end_date": "2031-02-09"})
+    after = client.create("Contract", {"code": "after", "user": user, "start_date": "2031-02-21"})
+    replacement = None
+    try:
+        with pytest.raises(Fault, match="Either a Start Date or End Date is required"):
+            client.create("Contract", {"code": "missing dates", "user": user})
+        with pytest.raises(Fault, match="Start date must be before End date"):
+            client.create("Contract", {"code": "reversed", "start_date": "2031-03-02", "end_date": "2031-03-01"})
+        with pytest.raises(Fault, match="User has another contract with overlapping dates"):
+            client.create("Contract", {
+                "code": "boundary", "user": user, "start_date": "2031-02-20", "end_date": "2031-03-01",
+            })
+        with pytest.raises(Fault, match=r"Contract.end_date.*Start date must be before End date"):
+            client.update("Contract", contract["id"], {"code": "changed", "end_date": "2031-02-01"})
+        assert client.find_one("Contract", [["id", "is", contract["id"]]], ["code"])["code"] == "baseline"
+        assert client.delete("Contract", contract["id"])
+        replacement = client.create("Contract", {
+            "code": "replacement", "user": user, "start_date": "2031-02-10", "end_date": "2031-02-20",
+        })
+        with pytest.raises(Fault, match="User has another contract with overlapping dates"):
+            client.revive("Contract", contract["id"])
+        assert client.find_one("Contract", [["id", "is", contract["id"]]], retired_only=True)
+    finally:
+        if replacement is not None:
+            client.delete("Contract", replacement["id"])
+        for kind, row in [("Contract", contract), ("Contract", other_contract), ("Contract", before), ("Contract", after),
+                          ("HumanUser", user), ("HumanUser", other)]:
             client.delete(kind, row["id"])
 
 
