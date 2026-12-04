@@ -82,7 +82,8 @@ MocapTakeRange, and Routine identifiers receive source-style defaults when
 omitted; those types and Note require a project. Project, Group, and TaskTemplate
 also receive generated identifiers. These generated identifiers keep their
 display names synchronized.
-Empty Task content uses `-` as its display name.
+Empty Task content uses `-` as its display name; a Note without a subject uses
+an empty display name.
 Departments require a name and generate a code when omitted; their display name
 follows the name rather than the generated code.
 Stored checkbox

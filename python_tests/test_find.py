@@ -293,6 +293,9 @@ def client(snapshot, tmp_path_factory):
             UPDATE _fake_sg_display_columns
                 SET official_schema = '{"editable":{"value":true},"mandatory":{"value":true}}'
                 WHERE entity_type = 'HumanUser' AND name = 'name';
+            UPDATE _fake_sg_display_columns
+                SET official_schema = '{"editable":{"value":true},"mandatory":{"value":true}}'
+                WHERE entity_type = 'Note' AND name = 'subject';
         """)
         for operation in snapshot["seed"]["operations"]:
             if operation["method"] != "create" or operation.get("entity_type") != "Asset":
@@ -2086,6 +2089,25 @@ def test_empty_task_content_uses_placeholder_display(client, snapshot):
             assert saved["content"] is None and saved["cached_display_name"] == "-"
     finally:
         client.delete("Task", task["id"])
+
+
+def test_note_display_name_tracks_optional_subject(client, snapshot):
+    """Keep the Note display name empty without a subject and synchronized otherwise."""
+    project = snapshot["seed"]["project"]
+    note = client.create("Note", {"project": project}, return_fields=["subject", "cached_display_name"])
+    try:
+        assert note["subject"] is None and note["cached_display_name"] == ""
+        client.update("Note", note["id"], {"subject": "  named  ", "cached_display_name": "ignored"})
+        saved = client.find_one("Note", [["id", "is", note["id"]]], ["subject", "cached_display_name"])
+        assert saved["subject"] == saved["cached_display_name"] == "named"
+        for value in (None, "", "   "):
+            client.update("Note", note["id"], {"subject": value})
+            saved = client.find_one("Note", [["id", "is", note["id"]]], ["subject", "cached_display_name"])
+            assert saved["subject"] is None and saved["cached_display_name"] == ""
+        client.update("Note", note["id"], {"cached_display_name": "ignored"})
+        assert client.find_one("Note", [["id", "is", note["id"]]], ["cached_display_name"])["cached_display_name"] == ""
+    finally:
+        client.delete("Note", note["id"])
 
 
 @pytest.mark.parametrize("kind,identifier,other", [

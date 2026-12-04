@@ -931,6 +931,7 @@ fn create(
             && generated_identifier(name).map(|(identifier, _)| identifier)
                 != Some(field_name.as_str())
             && !(name == "HumanUser" && field_name == "name")
+            && !(name == "Note" && field_name == "subject")
         {
             return Err(fault(format!(
                 "Required field {name}.{field_name} is missing"
@@ -974,6 +975,15 @@ fn create(
         && !defaults.iter().any(|(existing, _)| *existing == column)
     {
         defaults.push((column, SqlValue::Integer(0)));
+    }
+    if name == "Note"
+        && let Some(column) = entity
+            .fields
+            .get("cached_display_name")
+            .and_then(|field| field.storage.scalar_column())
+        && !defaults.iter().any(|(existing, _)| *existing == column)
+    {
+        defaults.push((column, SqlValue::Text(String::new())));
     }
     if name == "Task"
         && !supplied.contains("color")
@@ -1476,7 +1486,7 @@ fn update(
                 )));
             }
             validate_scalar_input(method, name, field_name, &field.data_type, value)?;
-            if (generated_identifier(name).is_some() || name == "Department")
+            if (generated_identifier(name).is_some() || matches!(name, "Department" | "Note"))
                 && field_name == "cached_display_name"
             {
                 return_fields.push(field_name.to_owned());
@@ -1684,10 +1694,10 @@ fn update(
                 assignments.push(format!("{} = ?", schema::quote(display)));
                 changed_columns.push(schema::quote(display));
                 let display_value = scalar_value(&field.data_type, value)?;
-                values.push(if name == "Task" && display_value == SqlValue::Null {
-                    SqlValue::Text("-".to_owned())
-                } else {
-                    display_value
+                values.push(match (name, display_value) {
+                    ("Task", SqlValue::Null) => SqlValue::Text("-".to_owned()),
+                    ("Note", SqlValue::Null) => SqlValue::Text(String::new()),
+                    (_, value) => value,
                 });
             }
         }
