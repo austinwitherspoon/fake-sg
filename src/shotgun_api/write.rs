@@ -2690,6 +2690,9 @@ fn retire(
         )?
     };
     if changed != 0 {
+        if method == "delete" && name == "Reply" {
+            validate_reply_deletion(schema, entity, transaction, id)?;
+        }
         if method == "revive" && name == "Contract" {
             validate_contract_revival(entity, transaction, id)?;
         }
@@ -2739,6 +2742,53 @@ fn retire(
         }
     }
     Ok(json!(changed != 0))
+}
+
+/// Reject deleting a Reply when its linked parent is absent or retired.
+fn validate_reply_deletion(
+    schema: &Schema,
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<(), ReadError> {
+    let (type_column, id_column) = entity
+        .fields
+        .get("entity")
+        .and_then(|field| field.storage.entity_columns())
+        .ok_or_else(|| fault("Reply.entity storage is unavailable"))?;
+    let (parent_type, parent_id): (Option<String>, Option<i64>) = transaction.query_row(
+        &format!(
+            "SELECT {}, {} FROM {} WHERE id = ?1",
+            schema::quote(type_column),
+            schema::quote(id_column),
+            schema::quote("Reply")
+        ),
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let active = if let (Some(kind), Some(parent_id)) = (parent_type, parent_id) {
+        if schema.entities.contains_key(&kind) {
+            transaction.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM {} WHERE id = ?1) AND NOT EXISTS \
+                     (SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?2 AND entity_id = ?1)",
+                    schema::quote(&kind)
+                ),
+                (parent_id, kind),
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !active {
+        return Err(fault(format!(
+            "API delete() CRUD ERROR #10: Delete failed for [Reply with id={id}]: undefined method 'reflect_on_association' for class NilClass"
+        )));
+    }
+    Ok(())
 }
 
 /// Reject duplicate active Project names and case-insensitive Tag names.

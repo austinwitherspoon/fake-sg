@@ -113,6 +113,8 @@ links; revival restores records retired automatically by this server, not
 records retired independently. Several other observed types, including Version,
 Sequence, Playlist, and Department, also retire Notes with no remaining links; a retired
 Task link still prevents this cascade. Retiring a Note retires its Replies.
+Deleting an active Reply whose parent is missing or retired returns the
+source-observed fault; reviving such a Reply is allowed.
 Revival restores these automatically retired records. Contract revival requires
 an active linked user, and Contract writes enforce observed date-order and
 per-user overlap rules. New Bookings require start and end dates in order and

@@ -1614,6 +1614,47 @@ def test_note_reply_retirement_rolls_back_with_batch(client, snapshot):
             client.delete(kind, row["id"])
 
 
+def test_reply_deletion_requires_active_parent(client, snapshot):
+    """Match delete faults for orphaned Replies while allowing revival and repeated delete."""
+    project = snapshot["seed"]["project"]
+    note = client.create("Note", {"project": project, "subject": "reply parent"})
+    reply = client.create("Reply", {"content": "orphan"})
+    message = (
+        f"API delete() CRUD ERROR #10: Delete failed for [Reply with id={reply['id']}]: "
+        "undefined method 'reflect_on_association' for class NilClass"
+    )
+    try:
+        with pytest.raises(Fault) as error:
+            client.delete("Reply", reply["id"])
+        assert str(error.value) == message
+        assert client.find_one("Reply", [["id", "is", reply["id"]]])
+        with pytest.raises(Fault):
+            client.batch([
+                {"request_type": "update", "entity_type": "Note", "entity_id": note["id"],
+                 "data": {"subject": "rolled back"}},
+                {"request_type": "delete", "entity_type": "Reply", "entity_id": reply["id"]},
+            ])
+        assert client.find_one("Note", [["id", "is", note["id"]]], ["subject"])["subject"] == "reply parent"
+        client.update("Reply", reply["id"], {"entity": note})
+        assert client.delete("Reply", reply["id"])
+        client.update("Reply", reply["id"], {"entity": None})
+        assert client.delete("Reply", reply["id"]) is False
+        assert client.revive("Reply", reply["id"])
+        client.update("Reply", reply["id"], {"entity": note})
+        assert client.delete("Note", note["id"])
+        assert client.revive("Reply", reply["id"])
+        with pytest.raises(Fault) as error:
+            client.delete("Reply", reply["id"])
+        assert str(error.value) == message
+        assert client.revive("Note", note["id"])
+        assert client.delete("Reply", reply["id"])
+    finally:
+        client.revive("Note", note["id"])
+        client.update("Reply", reply["id"], {"entity": note})
+        client.delete("Reply", reply["id"])
+        client.delete("Note", note["id"])
+
+
 @pytest.mark.parametrize("parent_kind", ["Asset", "Project"])
 def test_nested_retirement_cascades_through_version_and_note(client, parent_kind):
     """Cascade an Asset or Project lifecycle through a Version, Note, and Reply."""
