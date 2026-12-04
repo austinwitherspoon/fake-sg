@@ -83,7 +83,8 @@ omitted; those types and Note require a project. Project, Group, Tag, and TaskTe
 also receive generated identifiers. These generated identifiers keep their
 display names synchronized.
 Active Tag names must be unique under Unicode lowercase comparison; retired
-names can be reused, but conflicting Tags cannot be revived.
+names can be reused, but conflicting Tags cannot be revived. Active Project
+names are also unique, using a case-sensitive comparison.
 Empty Task content uses `-` as its display name; a Note without a subject uses
 an empty display name.
 Departments require a name and generate a code when omitted; their display name

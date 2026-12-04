@@ -1739,15 +1739,16 @@ fn update(
     if let Some(before) = booking_dates {
         changed |= apply_booking_date_updates(entity, transaction, id, fields, before)?;
     }
-    if name == "Tag"
+    if matches!(name, "Tag" | "Project")
         && (creating
             || fields
                 .iter()
                 .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some("name")))
     {
-        validate_tag_uniqueness(
+        validate_unique_name(
             entity,
             transaction,
+            name,
             id,
             if creating { "create" } else { "update" },
         )?;
@@ -2670,8 +2671,8 @@ fn retire(
         if method == "revive" && name == "Contract" {
             validate_contract_revival(entity, transaction, id)?;
         }
-        if method == "revive" && name == "Tag" {
-            validate_tag_uniqueness(entity, transaction, id, "revive")?;
+        if method == "revive" && matches!(name, "Tag" | "Project") {
+            validate_unique_name(entity, transaction, name, id, "revive")?;
         }
         if method == "delete" {
             record_retirement_time(transaction, name, id)?;
@@ -2717,10 +2718,11 @@ fn retire(
     Ok(json!(changed != 0))
 }
 
-/// Reject duplicate active Tag names using case-insensitive Unicode lowercase comparison.
-fn validate_tag_uniqueness(
+/// Reject duplicate active Project names and case-insensitive Tag names.
+fn validate_unique_name(
     entity: &schema::Entity,
     transaction: &Transaction<'_>,
+    kind: &str,
     id: i64,
     method: &str,
 ) -> Result<(), ReadError> {
@@ -2729,35 +2731,48 @@ fn validate_tag_uniqueness(
         .get("name")
         .and_then(|field| field.storage.scalar_column())
         .map(schema::quote)
-        .ok_or_else(|| fault("Tag name storage is unavailable"))?;
+        .ok_or_else(|| fault(format!("{kind} name storage is unavailable")))?;
     let retired: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = 'Tag' AND entity_id = ?1)",
-        [id],
+        "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2)",
+        (kind, id),
         |row| row.get(0),
     )?;
     if retired {
         return Ok(());
     }
     let name: Option<String> = transaction.query_row(
-        &format!("SELECT {column} FROM \"Tag\" WHERE id = ?1"),
+        &format!("SELECT {column} FROM {} WHERE id = ?1", schema::quote(kind)),
         [id],
         |row| row.get(0),
     )?;
-    let name = name
-        .ok_or_else(|| fault("Tag name is missing"))?
-        .to_lowercase();
+    let name = name.ok_or_else(|| fault(format!("{kind} name is missing")))?;
     let mut statement = transaction.prepare(&format!(
-        "SELECT t.{column} FROM \"Tag\" t WHERE t.id != ?1 AND t.{column} IS NOT NULL AND NOT EXISTS \
-         (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'Tag' AND r.entity_id = t.id)"
+        "SELECT t.{column} FROM {} t WHERE t.id != ?1 AND t.{column} IS NOT NULL AND NOT EXISTS \
+         (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?2 AND r.entity_id = t.id)",
+        schema::quote(kind)
     ))?;
-    let names = statement.query_map([id], |row| row.get::<_, String>(0))?;
+    let names = statement.query_map((id, kind), |row| row.get::<_, String>(0))?;
     for existing in names {
-        if existing?.to_lowercase() == name {
-            return Err(fault(match method {
-                "create" => "API create() CRUD ERROR #61: Create failed for [Tag]: The value for the Tag Name field is required to be unique. <br> ".to_owned(),
-                "update" => "API update() CRUD ERROR #51: Update failed for [Tag.name]: The value for the Tag Name field is required to be unique. <br> ".to_owned(),
-                "revive" => format!("API revive() CRUD ERROR #10: Revive failed for [Tag with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'Tag'"),
-                _ => return Err(fault("Invalid Tag uniqueness operation")),
+        let existing = existing?;
+        if if kind == "Tag" {
+            existing.to_lowercase() == name.to_lowercase()
+        } else {
+            existing == name
+        } {
+            return Err(fault(match (kind, method) {
+                (_, "create") => format!(
+                    "API create() CRUD ERROR #61: Create failed for [{kind}]: The value for the {kind} Name field is required to be unique. <br> "
+                ),
+                (_, "update") => format!(
+                    "API update() CRUD ERROR #51: Update failed for [{kind}.name]: The value for the {kind} Name field is required to be unique. <br> "
+                ),
+                ("Tag", "revive") => format!(
+                    "API revive() CRUD ERROR #10: Revive failed for [Tag with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'Tag'"
+                ),
+                ("Project", "revive") => format!(
+                    "API revive() CRUD ERROR #10: Revive failed for [Project with id={id}]: Can't revive the Project because the column 'Project Name' (name) has a non-unique value '{name}'."
+                ),
+                _ => return Err(fault("Invalid unique-name operation")),
             }));
         }
     }

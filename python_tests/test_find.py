@@ -388,8 +388,8 @@ def client(snapshot, tmp_path_factory):
                 )
             elif operation.get("entity_type") == "Project":
                 database.execute(
-                    "INSERT INTO Project (id, code, cached_display_name, archived) VALUES (?, ?, ?, ?)",
-                    (operation["id"], data["code"], data["name"], 0),
+                    "INSERT INTO Project (id, code, name, cached_display_name, archived) VALUES (?, ?, ?, ?, ?)",
+                    (operation["id"], data["code"], data["name"], data["name"], 0),
                 )
             elif operation.get("entity_type") == "Task" and operation.get("key") in {"task_0", "task_1", "task_2"}:
                 target = data["entity"]
@@ -2188,6 +2188,47 @@ def test_tag_names_are_unique_among_active_records(client):
             client.delete("Tag", replacement["id"])
         client.delete("Tag", first["id"])
         client.delete("Tag", other["id"])
+
+
+def test_project_names_are_unique_among_active_records(client):
+    """Keep Project names case-sensitive and reject conflicting revivals atomically."""
+    project = client.create("Project", {"name": "synthetic unique project"})
+    alternate = client.create("Project", {"name": "SYNTHETIC UNIQUE PROJECT"})
+    task = client.create("Task", {"project": project, "content": "project uniqueness"})
+    replacement = None
+    try:
+        with pytest.raises(Fault) as error:
+            client.create("Project", {"name": " synthetic unique project "})
+        assert str(error.value) == (
+            "API create() CRUD ERROR #61: Create failed for [Project]: "
+            "The value for the Project Name field is required to be unique. <br> "
+        )
+        with pytest.raises(Fault) as error:
+            client.update("Project", alternate["id"], {"name": "synthetic unique project"})
+        assert str(error.value) == (
+            "API update() CRUD ERROR #51: Update failed for [Project.name]: "
+            "The value for the Project Name field is required to be unique. <br> "
+        )
+        assert client.find_one("Project", [["id", "is", alternate["id"]]], ["name"])["name"] == "SYNTHETIC UNIQUE PROJECT"
+        client.delete("Project", project["id"])
+        replacement = client.create("Project", {"name": "synthetic unique project"})
+        with pytest.raises(Fault) as error:
+            client.revive("Project", project["id"])
+        assert str(error.value) == (
+            f"API revive() CRUD ERROR #10: Revive failed for [Project with id={project['id']}]: "
+            "Can't revive the Project because the column 'Project Name' (name) has a non-unique value 'synthetic unique project'."
+        )
+        assert client.find_one("Project", [["id", "is", project["id"]]], retired_only=True)
+        assert client.find_one("Task", [["id", "is", task["id"]]], retired_only=True)
+        client.delete("Project", replacement["id"])
+        assert client.revive("Project", project["id"])
+        assert client.find_one("Task", [["id", "is", task["id"]]])
+    finally:
+        client.delete("Task", task["id"])
+        if replacement is not None:
+            client.delete("Project", replacement["id"])
+        client.delete("Project", project["id"])
+        client.delete("Project", alternate["id"])
 
 
 def test_department_name_and_code_validation(client):
