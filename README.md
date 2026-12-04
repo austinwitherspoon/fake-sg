@@ -80,6 +80,8 @@ PublishedFile, Composition, Performer, MocapPass, MocapSetup, MocapTake,
 MocapTakeRange, and Routine identifiers receive source-style defaults when
 omitted; those types and Note require a project. Project, Group, and TaskTemplate
 also receive generated identifiers and keep their display names synchronized.
+Departments require a name and generate a code when omitted; their display name
+follows the name rather than the generated code.
 Stored checkbox
 fields without a schema default start as false, and Task colors default to
 `pipeline_step`. HumanUser names are derived from first and last names or split

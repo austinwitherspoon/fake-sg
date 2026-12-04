@@ -27,7 +27,9 @@ fn illegal_link(owner: &str, field_name: &str) -> ReadError {
 fn generated_identifier(entity_type: &str) -> Option<(&'static str, &str)> {
     match entity_type {
         "Asset" | "Shot" | "Version" | "Sequence" | "Episode" | "Playlist" | "Level" | "Cut"
-        | "Performer" | "Composition" | "Group" | "TaskTemplate" => Some(("code", entity_type)),
+        | "Performer" | "Composition" | "Group" | "TaskTemplate" | "Department" => {
+            Some(("code", entity_type))
+        }
         "Project" => Some(("name", entity_type)),
         "PublishedFile" => Some(("code", "Published File")),
         "CutItem" => Some(("code", "Cut Item")),
@@ -874,6 +876,11 @@ fn create(
             return_fields.push(field.to_owned());
         }
     }
+    if name == "Department" && !supplied.contains("name") {
+        return Err(fault(
+            "API create() CRUD ERROR #6: Create failed for [Department]: Cannot set identifier field to empty. (Department)",
+        ));
+    }
     if requires_project(name)
         && !fields.iter().any(|entry| {
             entry.get("field_name").and_then(Value::as_str) == Some("project")
@@ -949,10 +956,11 @@ fn create(
     {
         let value = SqlValue::Text(format!("New {label} {id}"));
         defaults.push((column, value.clone()));
-        if let Some(display) = entity
-            .fields
-            .get("cached_display_name")
-            .and_then(|field| field.storage.scalar_column())
+        if name != "Department"
+            && let Some(display) = entity
+                .fields
+                .get("cached_display_name")
+                .and_then(|field| field.storage.scalar_column())
         {
             defaults.push((display, value));
         }
@@ -1300,8 +1308,9 @@ fn update(
                 "API update() CRUD ERROR #31: Update failed for [{name}.project]. Project entities must belong to a project."
             )));
         }
-        if name != "Task"
+        if (name != "Task"
             && generated_identifier(name).is_some_and(|(identifier, _)| identifier == field_name)
+            || name == "Department" && field_name == "name")
             && (value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty()))
         {
             let (method, code) = if creating {
@@ -1452,7 +1461,7 @@ fn update(
                 )));
             }
             validate_scalar_input(method, name, field_name, &field.data_type, value)?;
-            if matches!(name, "Project" | "Group" | "TaskTemplate")
+            if matches!(name, "Project" | "Group" | "TaskTemplate" | "Department")
                 && field_name == "cached_display_name"
             {
                 return_fields.push(field_name.to_owned());
@@ -1647,7 +1656,7 @@ fn update(
             }
             let display_source = match name {
                 "Asset" | "Shot" | "Group" | "TaskTemplate" => Some("code"),
-                "Project" | "Tag" => Some("name"),
+                "Project" | "Tag" | "Department" => Some("name"),
                 "Task" => Some("content"),
                 "Note" => Some("subject"),
                 "LocalStorage" => Some("code"),

@@ -86,7 +86,7 @@ def client(snapshot, tmp_path_factory):
                 target__type TEXT, target__id INTEGER
             );
             CREATE TABLE Project (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT, archived INTEGER);
-            CREATE TABLE Department (id INTEGER PRIMARY KEY, color TEXT, name TEXT, cached_display_name TEXT);
+            CREATE TABLE Department (id INTEGER PRIMARY KEY, color TEXT, name TEXT, code TEXT, cached_display_name TEXT);
             CREATE TABLE Step (id INTEGER PRIMARY KEY, color TEXT);
             CREATE TABLE ActionMenuItem (id INTEGER PRIMARY KEY, title TEXT, entity_type TEXT);
             CREATE TABLE SavedFilter (id INTEGER PRIMARY KEY, code TEXT, entity_type TEXT, filters TEXT);
@@ -350,6 +350,7 @@ def client(snapshot, tmp_path_factory):
             "('Task', 'color', 'color', 'color'), ('Project', 'color', 'color', 'color'), "
             "('Department', 'color', 'color', 'color'), ('Step', 'color', 'color', 'color'), "
             "('Department', 'name', 'text', 'name'), "
+            "('Department', 'code', 'text', 'code'), "
             "('Department', 'cached_display_name', 'text', 'cached_display_name'), "
             "('ActionMenuItem', 'title', 'text', 'title'), "
             "('ActionMenuItem', 'entity_type', 'entity_type', 'entity_type'), "
@@ -2083,6 +2084,33 @@ def test_sitewide_identifier_defaults_and_validation(client, kind, identifier, o
         assert client.find_one(kind, [["id", "is", record["id"]]], ["cached_display_name"])["cached_display_name"] == "renamed"
     finally:
         client.delete(kind, record["id"])
+
+
+def test_department_name_and_code_validation(client):
+    """Require a Department name, generate its code, and derive its display name."""
+    with pytest.raises(Fault, match="Cannot set identifier field to empty"):
+        client.create("Department", {"code": "name is required"})
+    record = client.create("Department", {"name": "synthetic department"}, return_fields=["code", "cached_display_name"])
+    try:
+        assert record["code"] == f"New Department {record['id']}"
+        assert record["cached_display_name"] == "synthetic department"
+        for field in ("name", "code"):
+            for value in (None, "", "   "):
+                with pytest.raises(Fault) as error:
+                    client.update("Department", record["id"], {field: value})
+                assert str(error.value) == (
+                    f"API update() CRUD ERROR #5: Update failed for [Department.{field}]: "
+                    "Cannot set identifier field to empty. (Department)"
+                )
+                data = {"name": "synthetic department", field: value}
+                with pytest.raises(Fault, match="Cannot set identifier field to empty"):
+                    client.create("Department", data)
+        client.update("Department", record["id"], {"name": "renamed", "cached_display_name": "ignored"})
+        values = client.find_one("Department", [["id", "is", record["id"]]], ["name", "code", "cached_display_name"])
+        assert values["name"] == values["cached_display_name"] == "renamed"
+        assert values["code"] == record["code"]
+    finally:
+        client.delete("Department", record["id"])
 
 
 @pytest.mark.parametrize("kind", GENERATED_CODE_LABELS)
