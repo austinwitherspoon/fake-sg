@@ -2161,6 +2161,13 @@ def test_project_scoped_mutations_require_a_project(client, snapshot, kind):
         client.delete(kind, record["id"])
 
 
+def test_booking_reference_mutations(client, snapshot):
+    """Replay Booking creation, validation faults, and updates captured from the source."""
+    from scripts.capture_shotgun_queries import capture_booking_mutations
+
+    assert capture_booking_mutations(client, snapshot["seed"], []) == snapshot["booking_mutations"]
+
+
 def test_booking_create_and_update_validation(client, snapshot):
     """Enforce observed Booking creation rules without rejecting valid updates."""
     project = snapshot["seed"]["project"]

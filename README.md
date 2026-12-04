@@ -102,7 +102,8 @@ Revival restores these automatically retired records. Contract revival requires
 an active linked user, and Contract writes enforce observed date-order and
 per-user overlap rules. New Bookings require start and end dates in order and
 either a project or a vacation flag, but not both; existing Booking dates
-cannot be cleared. Retiring a HumanUser also retires their active
+cannot be cleared and adjust the opposite date when their range reverses.
+Retiring a HumanUser also retires their active
 Contracts and recalculates assigned Task schedules; revival restores those
 automatic retirements and calendar effects. Deleting a Project
 retires several observed project-owned entity types. Project revival also

@@ -1279,6 +1279,18 @@ fn update(
     } else {
         None
     };
+    let booking_dates = if name == "Booking"
+        && !creating
+        && fields.iter().any(|entry| {
+            matches!(
+                entry.get("field_name").and_then(Value::as_str),
+                Some("start_date" | "end_date")
+            )
+        }) {
+        Some(booking_date_values(entity, transaction, id)?)
+    } else {
+        None
+    };
     let task_schedule = if name == "Task" {
         super::schedule::snapshot(entity, transaction, id, fields)?
     } else {
@@ -1708,6 +1720,9 @@ fn update(
     if let Some(before) = contract_before {
         validate_contract_write(entity, transaction, id, fields, &before, creating)?;
     }
+    if let Some(before) = booking_dates {
+        changed |= apply_booking_date_updates(entity, transaction, id, fields, before)?;
+    }
     if name == "Task" {
         if !fields
             .iter()
@@ -1744,6 +1759,12 @@ fn update(
             let Some(field_name) = entry.get("field_name").and_then(Value::as_str) else {
                 continue;
             };
+            if name == "Booking"
+                && matches!(field_name, "start_date" | "end_date")
+                && let (Some(value), Some(input)) = (result.get_mut(field_name), entry.get("value"))
+            {
+                *value = input.clone();
+            }
             if entity
                 .fields
                 .get(field_name)
@@ -2653,6 +2674,81 @@ fn retire(
         }
     }
     Ok(json!(changed != 0))
+}
+
+/// Read Booking date columns and their current values for ordered update handling.
+fn booking_date_values(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<(Option<String>, Option<String>), ReadError> {
+    let column = |name: &str| {
+        entity
+            .fields
+            .get(name)
+            .and_then(|field| field.storage.scalar_column())
+            .map(schema::quote)
+            .ok_or_else(|| fault(format!("Booking {name} storage is unavailable")))
+    };
+    Ok(transaction.query_row(
+        &format!(
+            "SELECT {}, {} FROM {} WHERE id = ?1",
+            column("start_date")?,
+            column("end_date")?,
+            schema::quote("Booking")
+        ),
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+/// Apply Booking date changes in input order, adjusting the opposite bound when needed.
+fn apply_booking_date_updates(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+    fields: &[Value],
+    mut dates: (Option<String>, Option<String>),
+) -> Result<bool, ReadError> {
+    for entry in fields {
+        let name = entry.get("field_name").and_then(Value::as_str);
+        if !matches!(name, Some("start_date" | "end_date")) {
+            continue;
+        }
+        let date = entry
+            .get("value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fault("Booking date update is invalid"))?
+            .to_owned();
+        if name == Some("start_date") {
+            if dates.1.as_ref().is_some_and(|end| date > *end) {
+                dates.1 = Some(date.clone());
+            }
+            dates.0 = Some(date);
+        } else {
+            if dates.0.as_ref().is_some_and(|start| date < *start) {
+                dates.0 = Some(date.clone());
+            }
+            dates.1 = Some(date);
+        }
+    }
+    let column = |name: &str| {
+        entity
+            .fields
+            .get(name)
+            .and_then(|field| field.storage.scalar_column())
+            .map(schema::quote)
+            .ok_or_else(|| fault(format!("Booking {name} storage is unavailable")))
+    };
+    let start = column("start_date")?;
+    let end = column("end_date")?;
+    Ok(transaction.execute(
+        &format!(
+            "UPDATE {} SET {start} = ?1, {end} = ?2 WHERE id = ?3 AND ({start} IS NOT ?1 OR {end} IS NOT ?2)",
+            schema::quote("Booking")
+        ),
+        rusqlite::params![dates.0, dates.1, id],
+    )? != 0)
 }
 
 /// Validate a new Booking's vacation/project combination and inclusive date range.

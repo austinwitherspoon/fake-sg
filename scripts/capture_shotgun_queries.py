@@ -1062,6 +1062,65 @@ def capture_queries(
     return query_results
 
 
+def capture_booking_mutations(
+    client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture Booking creation and update rules using disposable synthetic records."""
+    project = seed["entities"]["secondary_project"]
+    dates = {"start_date": "2031-02-04", "end_date": "2031-02-06"}
+    fields = ["start_date", "end_date", "vacation"]
+    cases = []
+    for label, data in (
+        ("missing_project", {"vacation": False, **dates}),
+        ("vacation_with_project", {"project": project, "vacation": True, **dates}),
+        ("missing_start", {"project": project}),
+        ("missing_end", {"project": project, "start_date": dates["start_date"]}),
+        ("reversed_dates", {"project": project, "start_date": dates["end_date"], "end_date": dates["start_date"]}),
+        ("equal_dates", {"project": project, "start_date": dates["start_date"], "end_date": dates["start_date"]}),
+        ("vacation_without_project", {"vacation": True, **dates}),
+    ):
+        try:
+            booking = client.create("Booking", data, return_fields=fields)
+        except AuthenticationFault:
+            raise
+        except Fault as error:
+            cases.append({"label": label, "error": str(error)})
+        else:
+            try:
+                cases.append({"label": label, "values": {field: booking[field] for field in fields}})
+            finally:
+                client.delete("Booking", booking["id"])
+    booking = client.create("Booking", {"project": project, **dates})
+    try:
+        for label, data in (
+            ("clear_start", {"start_date": None}),
+            ("clear_end", {"end_date": None}),
+            ("update_reversed", {"start_date": "2031-02-07"}),
+            ("clear_project", {"project": None}),
+            ("reset_dates", dates),
+            ("reversed_start_first", {"start_date": "2031-02-07", "end_date": "2031-02-03"}),
+            ("reversed_end_first", {"end_date": "2031-02-03", "start_date": "2031-02-07"}),
+        ):
+            try:
+                response = client.update("Booking", booking["id"], data)
+            except AuthenticationFault:
+                raise
+            except Fault as error:
+                cases.append({"label": label, "error": str(error)})
+            else:
+                result = client.find_one("Booking", [["id", "is", booking["id"]]], fields)
+                if result is None:
+                    raise RuntimeError("Synthetic Booking disappeared")
+                cases.append({
+                    "label": label, "values": {field: result[field] for field in fields},
+                    "response": {field: response[field] for field in data},
+                })
+    finally:
+        client.delete("Booking", booking["id"])
+    check_public_data(cases, private_values)
+    return cases
+
+
 def capture_task_schedule_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -2292,6 +2351,9 @@ def main() -> None:
             client, query_results["seed"], settings, private_values,
         )
         query_results["relationship_mutations"] = capture_relationship_mutations(
+            client, query_results["seed"], private_values,
+        )
+        query_results["booking_mutations"] = capture_booking_mutations(
             client, query_results["seed"], private_values,
         )
         query_results["task_schedule_mutations"] = capture_task_schedule_mutations(
