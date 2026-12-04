@@ -24,12 +24,13 @@ ranges have a 1,000-year equivalent limit; calendar week offsets are limited to
 relative arithmetic uses SQLite floor behavior, not yet verified at source
 month-end boundaries.
 Dotted filters support single-entity traversal and one routed multi-entity hop;
-dotted returned fields support single-entity traversal. Reverse lookups and
-symmetric multi-entity links are not supported.
+dotted returned fields support single-entity traversal. Unambiguous
+single-entity reverse lookups and symmetric multi-entity links can be read and
+filtered; symmetric links are not yet verified against a real site that has one.
 Unsupported reads return faults.
-Basic scalar, single-entity, and routed multi-entity create/update and
-delete/revive retirement are implemented. Symmetric and single-entity reverse
-writes and retirement side effects are not.
+Basic scalar, single-entity, routed multi-entity, symmetric, and unambiguous
+single-entity reverse create/update are implemented, as are delete/revive
+retirement and Shotgun's retirement cascades.
 Batch create/update/delete uses one transaction and supports the same mutation fields.
 Authentication and other server-side data updates are not implemented. Do not describe
 planned features as already implemented.
@@ -105,8 +106,8 @@ are merged by endpoint roles, with negative IDs for synthetic records. Warnings
 identify unreadable fields; nonempty relationships with unresolved routing
 abort cloning instead of losing links.
 Clones can contain sensitive site data and must not be committed. Single-entity
-reverse lookups do not use connection tables. The server can read routed
-multi-entity links but does not yet maintain these relationships.
+reverse lookups do not use connection tables. The server reads and maintains
+routed multi-entity links through their Connection rows.
 `FieldType` has a distinct metadata variant for every known field type; typed
 accessors read from the original JSON without modifying it. Preserve all three
 metadata sources and unfamiliar properties or types across SQLite round trips.
