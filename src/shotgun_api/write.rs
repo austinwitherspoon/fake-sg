@@ -910,7 +910,19 @@ fn create(
         transaction,
         &json!({"type":name, "id":id, "fields":fields}),
         true,
-    )?;
+    )
+    .map_err(|error| match error {
+        ReadError::Fault(message) => {
+            if let Some(detail) = message.strip_prefix("API update() CRUD ERROR #5: ") {
+                fault(format!(
+                    "API create() CRUD ERROR #6: Invalid field value, update failed [5 - {detail}]"
+                ))
+            } else {
+                ReadError::Fault(message)
+            }
+        }
+        other => other,
+    })?;
     if name == "WorkDayRule" {
         recalculate_rule_tasks(schema, transaction, id, true)?;
     }

@@ -1865,6 +1865,10 @@ def capture_mutations(
             ("create_invalid_number", {"sg_fake_sg_number": "bad"}),
             ("create_invalid_text", {"sg_fake_sg_text": 123}),
             ("create_unknown_field", {"sg_does_not_exist": 1}),
+            ("create_invalid_list", {"sg_fake_sg_list": "not-valid"}),
+            ("create_invalid_status", {"sg_status_list": "not-valid"}),
+            ("create_invalid_link", {"sg_fake_sg_entity": {"type": "Asset", "id": -1}}),
+            ("create_invalid_multi_link", {"shots": [{"type": "Shot", "id": -1}]}),
             ("create_null_multi", {"shots": None}),
             ("create_integer_multi", {"shots": 1}),
             ("create_string_multi", {"shots": "text"}),
@@ -1880,6 +1884,8 @@ def capture_mutations(
             ("create_invalid_entity_type", "ActionMenuItem", {"title": "invalid create", "entity_type": 1}),
             ("create_invalid_color", "Project", {"name": "invalid create", "color": 1}),
             ("create_invalid_serializable", "Project", {"name": "invalid create", "tracking_settings": 1}),
+            ("create_invalid_serializable_array", "Project", {"name": "invalid create", "tracking_settings": []}),
+            ("create_invalid_task_color", "Task", {"project": project, "content": "invalid create", "color": "bad"}),
         ):
             unexpected = run(label, "create", {"entity_type": kind, "data": data})
             if unexpected is not None:
@@ -1944,6 +1950,15 @@ def capture_mutations(
             batch_update({"sg_fake_sg_list": "invalid synthetic value"}),
         ]})
         run("batch_after_failure", "find_one", {
+            "entity_type": "Asset", "filters": [["id", "is", entity_id]],
+            "fields": ["sg_fake_sg_text"],
+        })
+        run("batch_create_failure", "batch", {"requests": [
+            batch_update({"sg_fake_sg_text": "create batch rolled back"}),
+            {"request_type": "create", "entity_type": "Asset",
+             "data": {"project": project, "code": "invalid batch create", "sg_fake_sg_list": "not-valid"}},
+        ]})
+        run("batch_after_create_failure", "find_one", {
             "entity_type": "Asset", "filters": [["id", "is", entity_id]],
             "fields": ["sg_fake_sg_text"],
         })

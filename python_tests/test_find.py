@@ -892,7 +892,7 @@ def test_mutation_reference_cases(client, snapshot):
                     if request.get("entity_id") == source_id else request
                     for request in kwargs["requests"]
                 ]
-            if step["label"] == "batch_after_failure":
+            if step["label"] in ("batch_after_failure", "batch_after_create_failure"):
                 kwargs["filters"] = [["id", "is", entity_id]]
             if step["outcome"] == "error":
                 with pytest.raises(Fault) as error:
