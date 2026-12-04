@@ -517,13 +517,26 @@ pub(super) fn copy(
     Ok(())
 }
 
+/// Return whether Shotgun enforces an active unique index on this connection table.
+pub(crate) fn has_unique_connection_constraint(join: &str) -> bool {
+    !matches!(
+        join,
+        "AssetEpisodeConnection"
+            | "AssetLevelConnection"
+            | "ProjectTaskTemplateConnection"
+            | "PipelineConfigurationUserConnection"
+            | "PublishedFileDependency"
+            | "ApiUserProjectConnection"
+    )
+}
+
 /// Install active-connection uniqueness guards, upgrading earlier clone databases atomically.
 pub(crate) fn ensure_connection_constraints(
     schema: &Schema,
     database: &Transaction<'_>,
 ) -> schema::Result<()> {
     let installed: bool = database.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_connection_constraints_v2')",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_connection_constraints_v3')",
         [],
         |row| row.get(0),
     )?;
@@ -534,7 +547,24 @@ pub(crate) fn ensure_connection_constraints(
     let routes = routes(schema)?;
     let layouts = layouts(&routes);
     let mut statement = database.prepare(
-        "SELECT name FROM sqlite_master WHERE type='index' AND name GLOB '_fake_sg_connection_unique_*'",
+        "SELECT name FROM sqlite_master WHERE type='trigger' AND (
+            name GLOB '_fake_sg_connection_insert_*'
+            OR name GLOB '_fake_sg_connection_update_*'
+            OR name GLOB '_fake_sg_connection_revive_*'
+        )",
+    )?;
+    let old_triggers = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    for name in old_triggers {
+        database.execute_batch(&format!("DROP TRIGGER {}", schema::quote(&name)))?;
+    }
+    let mut statement = database.prepare(
+        "SELECT name FROM sqlite_master WHERE type='index' AND (
+            name GLOB '_fake_sg_connection_unique_*'
+            OR name GLOB '_fake_sg_connection_lookup_*'
+        )",
     )?;
     let old_indexes = statement
         .query_map([], |row| row.get::<_, String>(0))?
@@ -552,6 +582,15 @@ pub(crate) fn ensure_connection_constraints(
         let (source_type, source_id) = endpoint_columns(join, entity, &pair.0)?;
         let (target_type, target_id) = endpoint_columns(join, entity, &pair.1)?;
         let columns = [source_type, source_id, target_type, target_id].map(schema::quote);
+        let table = schema::quote(join);
+        database.execute_batch(&format!(
+            "CREATE INDEX {} ON {table} ({});",
+            schema::quote(&format!("_fake_sg_connection_lookup_{number}")),
+            columns.join(", "),
+        ))?;
+        if !has_unique_connection_constraint(join) {
+            continue;
+        }
         let symmetric = routes.values().any(|route| {
             route.join == *join
                 && route.symmetric
@@ -580,7 +619,6 @@ pub(crate) fn ensure_connection_constraints(
                 "NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = {join_literal} AND r.entity_id = {alias}.id)"
             )
         };
-        let table = schema::quote(join);
         let duplicate: bool = database.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM {table} a JOIN {table} b ON a.id < b.id AND {} WHERE {} AND {})",
@@ -612,22 +650,19 @@ pub(crate) fn ensure_connection_constraints(
             active("c")
         );
         database.execute_batch(&format!(
-            "CREATE INDEX {} ON {table} ({});
-             CREATE TRIGGER {} BEFORE INSERT ON {table}
+            "CREATE TRIGGER {} BEFORE INSERT ON {table}
              BEGIN SELECT RAISE(ABORT, '_fake_sg_duplicate_connection') WHERE {duplicate_insert}; END;
              CREATE TRIGGER {} BEFORE UPDATE ON {table}
              BEGIN SELECT RAISE(ABORT, '_fake_sg_duplicate_connection') WHERE {duplicate_update}; END;
              CREATE TRIGGER {} BEFORE DELETE ON _fake_sg_retired_entities
              BEGIN SELECT RAISE(ABORT, '_fake_sg_duplicate_connection') WHERE {duplicate_revive}; END;",
-            schema::quote(&format!("_fake_sg_connection_lookup_{number}")),
-            columns.join(", "),
             schema::quote(&format!("_fake_sg_connection_insert_{number}")),
             schema::quote(&format!("_fake_sg_connection_update_{number}")),
             schema::quote(&format!("_fake_sg_connection_revive_{number}")),
         ))?;
     }
     database.execute_batch(
-        "CREATE TABLE _fake_sg_connection_constraints_v2 (version INTEGER NOT NULL)",
+        "CREATE TABLE _fake_sg_connection_constraints_v3 (version INTEGER NOT NULL)",
     )?;
     Ok(())
 }

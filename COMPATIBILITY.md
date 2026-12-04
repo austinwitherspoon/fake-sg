@@ -25,7 +25,7 @@ worked.
 | Method | Status | Notes |
 | --- | --- | --- |
 | `create`, `update` | Partial | Most common fields, links, defaults, and validations work. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
-| `delete`, `revive` | Partial | Soft-deletes and restores records, including many automatic cascades. See [Deleting and reviving records](#deleting-and-reviving-records). |
+| `delete`, `revive` | Supported | Soft-deletes and restores records, matching Shotgun's cascades, non-retireable errors, unique-field checks, and Connection rules. See [Deleting and reviving records](#deleting-and-reviving-records). |
 | `batch` | Partial | Runs supported `create`, `update`, and `delete` operations together in one atomic transaction. |
 
 ### Files, URLs, and thumbnails
@@ -116,17 +116,21 @@ worked.
 ### Deleting and reviving records
 
 - **Soft deletes:** `delete()` retires records without erasing data, and `revive()` restores them. Single-entity references to retired records read and filter as `None`, and retired links stay hidden until revived.
+- **Non-retireable entities:** `PageHit` and `PageSetting` reject `delete()` (`Entity type ... doesn't respond to retirement`) and return `False` on `revive()`. `EventLogEntry` rejects both `delete()` and `revive()` with `CRUD ERROR #4`. Missing IDs return `CRUD ERROR #3` first.
+- **Unique checks on `revive()`:** Conflicting retired `Tag` (`name`, case-insensitive), `Project` (`name`, case-sensitive), `HumanUser` (`login`, case-insensitive), and `PublishedFileType` (`code`, case-sensitive) records cannot be revived while an active record uses the same value.
 - **Automatic cascades when deleting:**
-  - Retiring `Asset`, `Shot`, `Sequence`, `Episode`, `Level`, `PublishedFile`, `Performer`, `Contract`, `FilesystemLocation`, `PipelineConfiguration`, or `Mocap*` entities also retires linked `Task` and `Version` records.
+  - Retiring `Asset`, `Shot`, `Sequence`, `Episode`, `Level`, `PublishedFile`, `Performer`, `Routine`, `Contract`, `FilesystemLocation`, `PipelineConfiguration`, or `Mocap*` entities also retires linked `Task` and `Version` records.
   - Retiring `Playlist`, `Composition`, `Cut`, `CutItem`, `Group`, `HumanUser`, `Department`, `Tag`, `Version`, `Booking`, `TimeLog`, or `Attachment` retires linked `Task` records (but not `Version` records).
-  - Retiring the types above also retires `Note` records left with no remaining active links (a retired `Task` link still prevents this cascade).
-  - Retiring a `Note` retires its `Reply` records. Deleting an active `Reply` whose parent Note is missing or retired returns an error; reviving it is allowed.
+  - Retiring a `Task` retires linked `TaskDependency` records on both sides (`task` and `dependent_task`); retiring a `TaskTemplate` retires `Task` records linked via `task_template`.
+  - Retiring the types above (including `TaskTemplate`) also retires `Note` records left with no remaining active links (a retired `Task` link still prevents this cascade).
+  - Retiring a `Note` retires its `Reply` records. Deleting an active `Reply` whose parent entity is missing or retired returns an error; reviving it is allowed.
   - Retiring a `HumanUser` retires their active `Contract` records and recalculates assigned `Task` schedules.
-  - Retiring a `Project` retires its project-owned records.
+  - Retiring a `Project` retires its project-owned records (including `Page` records).
+  - Retiring an entity retires its active Connection records (except `CutVersionConnection`, `ApiUserProjectConnection`, and `PublishedFileDependency`, matching Shotgun).
 - **Restoring cascades on `revive()`:**
-  - `revive()` restores records that `fake-sg` automatically retired, not records retired independently. (Automatic-retirement history is not available for records that were already retired when you cloned the database.)
-  - Exception: reviving a `Project` also restores records retired in the same second as the Project, including independently retired ones (matching Shotgun).
-- **Connection records:** Direct Connection records can be deleted and replaced; reviving a retired duplicate returns an error (exact error wording is not implemented for all Connection types).
+  - `revive()` restores records that `fake-sg` automatically retired, not records retired independently. (Shotgun's API does not expose automatic-retirement causes for records that were already retired before cloning.)
+  - Exception: reviving a `Project` also restores project-owned records retired in the same second as the Project, including independently retired ones (matching Shotgun).
+- **Connection records:** Direct Connection records can be deleted and replaced. Reviving a retired duplicate on a unique-indexed Connection (including `TaskDependency`) returns Shotgun's `CRUD ERROR #10` with the matching `sgcu_*` index name; Connection types without a unique index (`AssetEpisodeConnection`, `AssetLevelConnection`, `ProjectTaskTemplateConnection`, `PipelineConfigurationUserConnection`, `PublishedFileDependency`, `ApiUserProjectConnection`) allow duplicates on both `create()` and `revive()`.
 
 ---
 

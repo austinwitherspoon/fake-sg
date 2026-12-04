@@ -793,7 +793,11 @@ fn mutate(
             let name = params.get("type").and_then(Value::as_str).unwrap_or("");
             let message = match method {
                 "create" => format!("API create() CRUD ERROR #6: Create failed for [{name}]: Validation failed: There is already a connection between the entities."),
-                "revive" => format!("API revive() CRUD ERROR #10: Revive failed for [{name} with id={}]: Can't unretire the entity because a field has a non-unique value for a unique index", params.get("id").and_then(Value::as_i64).unwrap_or_default()),
+                "revive" => format!(
+                    "API revive() CRUD ERROR #10: Revive failed for [{name} with id={}]: Can't unretire the entity because a field has a non-unique value for a unique index: {}",
+                    params.get("id").and_then(Value::as_i64).unwrap_or_default(),
+                    connection_unique_index_name(name),
+                ),
                 _ => format!("API {method}() failed for [{name}]: There is already a connection between the entities."),
             };
             Err(fault(message))
@@ -883,6 +887,11 @@ fn create(
         ));
     }
     if requires_project(name)
+        && !(name == "Task"
+            && fields.iter().any(|entry| {
+                entry.get("field_name").and_then(Value::as_str) == Some("task_template")
+                    && entry.get("value").is_some_and(|value| !value.is_null())
+            }))
         && !fields.iter().any(|entry| {
             entry.get("field_name").and_then(Value::as_str) == Some("project")
                 && entry.get("value").is_some_and(|value| !value.is_null())
@@ -2782,7 +2791,22 @@ fn retire(
         .and_then(Value::as_bool)
         == Some(false)
     {
-        return Err(fault(format!("Retirement of {name} is not implemented")));
+        if name == "EventLogEntry" {
+            let verb = if method == "delete" {
+                "deleted"
+            } else {
+                "revived"
+            };
+            return Err(fault(format!(
+                "API {method}() CRUD ERROR #4: Entity of type EventLogEntry can not be {verb} by this user. Rule: Admin -- PermissionRule 271: DENY retire_entity FOR entity_type => EventLogEntry"
+            )));
+        }
+        if method == "revive" {
+            return Ok(json!(false));
+        }
+        return Err(fault(format!(
+            "API delete() CRUD ERROR #10: Delete failed for [{name} with id={id}]: Entity type {name} doesn't respond to retirement"
+        )));
     }
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS _fake_sg_retired_entities (
@@ -2822,6 +2846,9 @@ fn retire(
         if method == "revive" && matches!(name, "Tag" | "Project") {
             validate_unique_name(entity, transaction, name, id, "revive")?;
         }
+        if method == "revive" && matches!(name, "HumanUser" | "PublishedFileType") {
+            validate_revival_uniqueness(entity, transaction, name, id)?;
+        }
         if method == "delete" {
             record_retirement_time(transaction, name, id)?;
         }
@@ -2839,11 +2866,16 @@ fn retire(
                 (name, id),
             )?;
         }
+        retire_entity_connections(schema, transaction, name, id, method == "delete")?;
         if has_note_retirement_cascade(name) {
             retire_dependents(schema, transaction, name, id, method == "delete")?;
         }
         if name == "Note" {
             retire_note_replies(schema, transaction, id, method == "delete")?;
+        } else if name == "Task" {
+            retire_task_dependencies(schema, transaction, id, method == "delete")?;
+        } else if name == "TaskTemplate" {
+            retire_task_template_tasks(schema, transaction, id, method == "delete")?;
         } else if name == "HumanUser" {
             retire_user_contracts(schema, transaction, id, method == "delete")?;
             let tasks = super::schedule::recalculate_user(schema, transaction, id)?;
@@ -3332,6 +3364,7 @@ fn retire_project_entities(
         "Attachment",
         "FilesystemLocation",
         "PipelineConfiguration",
+        "Page",
         "Task",
         "Version",
         "Note",
@@ -3389,6 +3422,10 @@ fn retire_project_entities(
             };
             if changed {
                 touch_updated_at(entity, transaction, kind, id)?;
+                retire_entity_connections(schema, transaction, kind, id, deleting)?;
+                if kind == "Task" {
+                    retire_task_dependencies(schema, transaction, id, deleting)?;
+                }
                 if has_note_retirement_cascade(kind) {
                     retire_dependents(schema, transaction, kind, id, deleting)?;
                 } else if kind == "Note" {
@@ -3565,7 +3602,10 @@ fn retire_dependents(
                 };
                 if changed {
                     touch_updated_at(entity, transaction, kind, id)?;
-                    if kind == "Version" {
+                    retire_entity_connections(schema, transaction, kind, id, deleting)?;
+                    if kind == "Task" {
+                        retire_task_dependencies(schema, transaction, id, deleting)?;
+                    } else if kind == "Version" {
                         retire_dependents(schema, transaction, kind, id, deleting)?;
                     }
                 }
@@ -3717,4 +3757,256 @@ fn restore_automatic_retirement(
         )?;
     }
     Ok(marker != 0)
+}
+
+/// Derive Shotgun's PostgreSQL unique index name for a connection entity.
+fn connection_unique_index_name(name: &str) -> String {
+    if name == "TaskDependency" {
+        return "sgcu_task_dependencies".to_owned();
+    }
+    let stem = name.strip_suffix("Connection").unwrap_or(name);
+    let mut snake = String::with_capacity(stem.len() + 8);
+    for ch in stem.chars() {
+        if ch == '_' {
+            if !snake.ends_with('_') {
+                snake.push('_');
+            }
+        } else if ch.is_ascii_uppercase() {
+            if !snake.is_empty() && !snake.ends_with('_') {
+                snake.push('_');
+            }
+            snake.push(ch.to_ascii_lowercase());
+        } else {
+            snake.push(ch.to_ascii_lowercase());
+        }
+    }
+    let snake = snake.trim_matches('_');
+    format!("sgcu_{snake}_conn")
+}
+
+/// Reject reviving HumanUser or PublishedFileType records that conflict with active unique fields.
+fn validate_revival_uniqueness(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    kind: &str,
+    id: i64,
+) -> Result<(), ReadError> {
+    let (field_name, case_insensitive) = match kind {
+        "HumanUser" => ("login", true),
+        "PublishedFileType" => ("code", false),
+        _ => return Ok(()),
+    };
+    let Some(column) = entity
+        .fields
+        .get(field_name)
+        .and_then(|field| field.storage.scalar_column())
+        .map(schema::quote)
+    else {
+        return Ok(());
+    };
+    let value: Option<String> = transaction.query_row(
+        &format!("SELECT {column} FROM {} WHERE id = ?1", schema::quote(kind)),
+        [id],
+        |row| row.get(0),
+    )?;
+    let Some(value) = value.filter(|text| !text.is_empty()) else {
+        return Ok(());
+    };
+    let mut statement = transaction.prepare(&format!(
+        "SELECT t.{column} FROM {} t WHERE t.id != ?1 AND t.{column} IS NOT NULL AND NOT EXISTS \
+         (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?2 AND r.entity_id = t.id)",
+        schema::quote(kind)
+    ))?;
+    let existing_values = statement.query_map((id, kind), |row| row.get::<_, String>(0))?;
+    for existing in existing_values {
+        let existing = existing?;
+        let conflicts = if case_insensitive {
+            existing.to_lowercase() == value.to_lowercase()
+        } else {
+            existing == value
+        };
+        if conflicts {
+            return Err(fault(match kind {
+                "HumanUser" => format!(
+                    "API revive() CRUD ERROR #10: Revive failed for [HumanUser with id={id}]: Can't revive the Person because the column 'Login' (login) has a non-unique value '{value}'."
+                ),
+                "PublishedFileType" => format!(
+                    "API revive() CRUD ERROR #10: Revive failed for [PublishedFileType with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'PublishedFileType'"
+                ),
+                _ => unreachable!(),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Retire or restore TaskDependency records linked to either side of a Task.
+fn retire_task_dependencies(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    task_id: i64,
+    deleting: bool,
+) -> Result<(), ReadError> {
+    let Some(dep) = schema.entities.get("TaskDependency") else {
+        return Ok(());
+    };
+    let mut clauses = Vec::new();
+    for field_name in ["task", "dependent_task"] {
+        if let Some((type_column, id_column)) = dep
+            .fields
+            .get(field_name)
+            .and_then(|field| field.storage.entity_columns())
+        {
+            clauses.push(format!(
+                "({} = 'Task' AND {} = ?1)",
+                schema::quote(type_column),
+                schema::quote(id_column),
+            ));
+        }
+    }
+    if clauses.is_empty() {
+        return Ok(());
+    }
+    let mut statement = transaction.prepare(&format!(
+        "SELECT id FROM {} WHERE {}",
+        schema::quote("TaskDependency"),
+        clauses.join(" OR "),
+    ))?;
+    let ids = statement
+        .query_map([task_id], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    for id in ids {
+        let changed = if deleting {
+            mark_automatic_retirement(transaction, "TaskDependency", id, "Task", task_id)?
+        } else {
+            restore_automatic_retirement(
+                transaction,
+                "TaskDependency",
+                id,
+                Some(("Task", task_id)),
+            )?
+        };
+        if changed {
+            touch_updated_at(dep, transaction, "TaskDependency", id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Retire or restore Tasks belonging to a TaskTemplate via its task_template field.
+fn retire_task_template_tasks(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    template_id: i64,
+    deleting: bool,
+) -> Result<(), ReadError> {
+    let Some(task) = schema.entities.get("Task") else {
+        return Ok(());
+    };
+    let Some((type_column, id_column)) = task
+        .fields
+        .get("task_template")
+        .and_then(|field| field.storage.entity_columns())
+    else {
+        return Ok(());
+    };
+    let mut statement = transaction.prepare(&format!(
+        "SELECT id FROM {} WHERE {} = 'TaskTemplate' AND {} = ?1",
+        schema::quote("Task"),
+        schema::quote(type_column),
+        schema::quote(id_column),
+    ))?;
+    let ids = statement
+        .query_map([template_id], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    for id in ids {
+        let changed = if deleting {
+            mark_automatic_retirement(transaction, "Task", id, "TaskTemplate", template_id)?
+        } else {
+            restore_automatic_retirement(
+                transaction,
+                "Task",
+                id,
+                Some(("TaskTemplate", template_id)),
+            )?
+        };
+        if changed {
+            touch_updated_at(task, transaction, "Task", id)?;
+            retire_entity_connections(schema, transaction, "Task", id, deleting)?;
+            retire_task_dependencies(schema, transaction, id, deleting)?;
+        }
+    }
+    Ok(())
+}
+
+/// Retire or restore Connection records referencing a retired or revived endpoint.
+fn retire_entity_connections(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    parent: &str,
+    parent_id: i64,
+    deleting: bool,
+) -> Result<(), ReadError> {
+    if parent.ends_with("Connection")
+        || matches!(parent, "TaskDependency" | "PublishedFileDependency")
+    {
+        return Ok(());
+    }
+    for (conn_name, conn_entity) in &schema.entities {
+        if conn_entity.official_schema.is_none()
+            || !conn_name.ends_with("Connection")
+            || matches!(
+                conn_name.as_str(),
+                "CutVersionConnection" | "ApiUserProjectConnection"
+            )
+        {
+            continue;
+        }
+        let mut clauses = Vec::new();
+        for (field_name, field) in &conn_entity.fields {
+            if matches!(field_name.as_str(), "created_by" | "updated_by") {
+                continue;
+            }
+            let FieldType::Entity(metadata) = &field.data_type else {
+                continue;
+            };
+            if let Some(allowed) = metadata.allowed_types()?
+                && !allowed.contains(&parent)
+            {
+                continue;
+            }
+            if let Some((type_column, id_column)) = field.storage.entity_columns() {
+                clauses.push(format!(
+                    "({} = ?1 AND {} = ?2)",
+                    schema::quote(type_column),
+                    schema::quote(id_column),
+                ));
+            }
+        }
+        if clauses.is_empty() {
+            continue;
+        }
+        let mut statement = transaction.prepare(&format!(
+            "SELECT id FROM {} WHERE {}",
+            schema::quote(conn_name),
+            clauses.join(" OR "),
+        ))?;
+        let ids = statement
+            .query_map((parent, parent_id), |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        for id in ids {
+            let changed = if deleting {
+                mark_automatic_retirement(transaction, conn_name, id, parent, parent_id)?
+            } else {
+                restore_automatic_retirement(transaction, conn_name, id, Some((parent, parent_id)))?
+            };
+            if changed {
+                touch_updated_at(conn_entity, transaction, conn_name, id)?;
+            }
+        }
+    }
+    Ok(())
 }

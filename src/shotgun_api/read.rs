@@ -1477,47 +1477,6 @@ pub(super) fn connection_visibility(route: &MultiRoute<'_>, alias: &str) -> Stri
     )
 }
 
-/// Hide directly queried connection records whose routed endpoints are retired.
-fn connection_endpoint_visibility(
-    schema: &Schema,
-    name: &str,
-    entity: &Entity,
-) -> ReadResult<String> {
-    let mut clauses = std::collections::BTreeSet::new();
-    for owner in schema.entities.values() {
-        for candidate in owner.fields.values() {
-            let FieldType::MultiEntity(metadata) = &candidate.data_type else {
-                continue;
-            };
-            if metadata.inferred_connection()? != Some(name) {
-                continue;
-            }
-            let (Some(source), Some(target)) = (
-                metadata.inferred_source_field()?,
-                metadata.inferred_target_field()?,
-            ) else {
-                continue;
-            };
-            for endpoint in [source, target] {
-                let (kind, id) = entity_columns(field(entity, endpoint)?)?;
-                clauses.insert(format!(
-                    "(r.entity_type = t.{} AND r.entity_id = t.{})",
-                    schema::quote(kind),
-                    schema::quote(id)
-                ));
-            }
-        }
-    }
-    if clauses.is_empty() {
-        Ok(String::new())
-    } else {
-        Ok(format!(
-            " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE {})",
-            clauses.into_iter().collect::<Vec<_>>().join(" OR ")
-        ))
-    }
-}
-
 /// Filter a connection-backed multi-entity field with any-match semantics.
 fn multi_filter(
     schema: &Schema,
@@ -2866,9 +2825,6 @@ pub(super) fn read_in_transaction(
     predicate.push_sql(") AND (");
     predicate.push_expr(archived);
     predicate.push_sql(")");
-    if has_retired_table {
-        predicate.push_sql(&connection_endpoint_visibility(schema, name, entity)?);
-    }
 
     let mut count_query = SqlExpr::raw(format!("SELECT count(*) FROM {table} t WHERE "));
     count_query.push_expr(predicate.clone());

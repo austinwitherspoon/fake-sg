@@ -610,6 +610,96 @@ def client(snapshot, tmp_path_factory):
                         "(entity_type, name, data_type, value_column) VALUES ('LocalStorage', ?, 'text', ?)",
                         (name, name),
                     )
+        database.execute('ALTER TABLE "HumanUser" ADD COLUMN login TEXT')
+        database.execute(
+            "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column) "
+            "VALUES ('HumanUser', 'login', 'text', 'login')"
+        )
+        database.execute('ALTER TABLE "Task" ADD COLUMN task_template__type TEXT')
+        database.execute('ALTER TABLE "Task" ADD COLUMN task_template__id INTEGER')
+        database.execute(
+            "INSERT INTO _fake_sg_display_columns "
+            "(entity_type, name, data_type, entity_type_column, entity_id_column, official_schema) "
+            "VALUES ('Task', 'task_template', 'entity', 'task_template__type', 'task_template__id', "
+            "'{\"properties\":{\"valid_types\":{\"value\":[\"TaskTemplate\"]}}}')"
+        )
+        for kind in ("EventLogEntry", "PageHit", "PageSetting"):
+            database.execute(f'CREATE TABLE "{kind}" (id INTEGER PRIMARY KEY)')
+            database.execute(f'INSERT INTO "{kind}" (id) VALUES (1)')
+            database.execute(
+                "INSERT INTO _fake_sg_entities (name, official_schema, javascript_schema) "
+                "VALUES (?, '{}', '{\"retireable\":false}')",
+                (kind,),
+            )
+            database.execute(
+                "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column) "
+                "VALUES (?, 'id', 'number', 'id')",
+                (kind,),
+            )
+        database.execute('CREATE TABLE "PublishedFileType" (id INTEGER PRIMARY KEY, code TEXT)')
+        database.execute(
+            "INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('PublishedFileType', '{}')"
+        )
+        database.execute(
+            "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column) "
+            "VALUES ('PublishedFileType', 'id', 'number', 'id'), ('PublishedFileType', 'code', 'text', 'code')"
+        )
+        database.execute(
+            'CREATE TABLE "Page" (id INTEGER PRIMARY KEY, name TEXT, entity_type TEXT, '
+            'project__type TEXT, project__id INTEGER)'
+        )
+        database.execute("INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Page', '{}')")
+        database.execute(
+            "INSERT INTO _fake_sg_display_columns "
+            "(entity_type, name, data_type, value_column, entity_type_column, entity_id_column) "
+            "VALUES ('Page', 'id', 'number', 'id', NULL, NULL), "
+            "('Page', 'name', 'text', 'name', NULL, NULL), "
+            "('Page', 'entity_type', 'entity_type', 'entity_type', NULL, NULL), "
+            "('Page', 'project', 'entity', NULL, 'project__type', 'project__id')"
+        )
+        for conn, left_field, left_type, right_field, right_type, host_field in (
+            ("TaskDependency", "task", "Task", "dependent_task", "Task", "upstream_tasks"),
+            ("PublishedFileDependency", "published_file", "PublishedFile", "dependent_published_file", "PublishedFile", "upstream_published_files"),
+            ("PlaylistVersionConnection", "playlist", "Playlist", "version", "Version", "versions"),
+            ("CutVersionConnection", "cut", "Cut", "version", "Version", "versions"),
+            ("GroupUserConnection", "group", "Group", "user", "HumanUser", "users"),
+            ("ProjectUserConnection", "project", "Project", "user", "HumanUser", "users"),
+            ("Shot_sg_vendor_groups_Connection", "shot", "Shot", "group", "Group", "sg_vendor_groups"),
+            ("AssetEpisodeConnection", "asset", "Asset", "episode", "Episode", "episodes"),
+        ):
+            database.execute(
+                f'CREATE TABLE "{conn}" (id INTEGER PRIMARY KEY, '
+                f'"{left_field}__type" TEXT, "{left_field}__id" INTEGER, '
+                f'"{right_field}__type" TEXT, "{right_field}__id" INTEGER)'
+            )
+            database.execute(
+                "INSERT INTO _fake_sg_entities (name, official_schema) VALUES (?, '{}')", (conn,)
+            )
+            database.execute(
+                "INSERT INTO _fake_sg_display_columns "
+                "(entity_type, name, data_type, entity_type_column, entity_id_column, official_schema) "
+                "VALUES (?, ?, 'entity', ?, ?, ?), (?, ?, 'entity', ?, ?, ?)",
+                (
+                    conn, left_field, f"{left_field}__type", f"{left_field}__id",
+                    json.dumps({"properties": {"valid_types": {"value": [left_type]}}}),
+                    conn, right_field, f"{right_field}__type", f"{right_field}__id",
+                    json.dumps({"properties": {"valid_types": {"value": [right_type]}}}),
+                ),
+            )
+            database.execute(
+                "INSERT INTO _fake_sg_display_columns "
+                "(entity_type, name, data_type, official_schema, inferred_schema) "
+                "VALUES (?, ?, 'multi_entity', ?, ?)",
+                (
+                    left_type, host_field,
+                    json.dumps({"properties": {"valid_types": {"value": [right_type]}}}),
+                    json.dumps({
+                        "through_join_entity_type": conn,
+                        "fake_sg_source_field": left_field,
+                        "fake_sg_target_field": right_field,
+                    }),
+                ),
+            )
     port = start_server(str(path))
     shotgun = Shotgun(
         f"http://127.0.0.1:{port}", login="test", password="test",
@@ -628,11 +718,6 @@ def identity_clients(client, tmp_path):
     path = tmp_path / "identity.sqlite"
     with sqlite3.connect(client._fake_sg_test_database) as source, sqlite3.connect(path) as database:
         source.backup(database)
-        database.execute('ALTER TABLE "HumanUser" ADD COLUMN login TEXT')
-        database.execute(
-            "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column) "
-            "VALUES ('HumanUser', 'login', 'text', 'login')"
-        )
         human_id = database.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM HumanUser").fetchone()[0]
         database.execute(
             "INSERT INTO HumanUser (id, cached_display_name, login) VALUES (?, ?, ?)",
@@ -4336,3 +4421,248 @@ def test_read_options_and_faults(client, snapshot):
     assert retired["id"] == snapshot["seed"]["entities"]["asset_retired"]["id"]
     with pytest.raises(Fault, match="not implemented"):
         client.find("Asset", [["sg_fake_sg_checkbox", "greater_than", True]])
+
+
+def test_non_retireable_entities_delete_and_revive(client):
+    """Non-retireable entities match Shotgun's delete faults and revive behavior."""
+    event = client.find_one("EventLogEntry", [], ["id"])
+    assert event is not None
+    with pytest.raises(Fault, match=r"CRUD ERROR #4: Entity of type EventLogEntry can not be deleted"):
+        client.delete("EventLogEntry", event["id"])
+    with pytest.raises(Fault, match=r"CRUD ERROR #4: Entity of type EventLogEntry can not be revived"):
+        client.revive("EventLogEntry", event["id"])
+    for kind in ("PageHit", "PageSetting"):
+        record = client.find_one(kind, [], ["id"])
+        assert record is not None
+        with pytest.raises(
+            Fault,
+            match=rf"CRUD ERROR #10: Delete failed for \[{kind} with id={record['id']}\]: Entity type {kind} doesn't respond to retirement",
+        ):
+            client.delete(kind, record["id"])
+        assert client.revive(kind, record["id"]) is False
+        for op in (client.delete, client.revive):
+            with pytest.raises(Fault, match=r"CRUD ERROR #3"):
+                op(kind, 999999999)
+
+
+def test_revive_unique_constraints_human_user_and_published_file_type(client):
+    """HumanUser.login (case-insensitive) and PublishedFileType.code (case-sensitive) block conflicting revives."""
+    first_user = client.create("HumanUser", {"login": "ReviveUniqueUser", "firstname": "First", "lastname": "User"})
+    second_user = None
+    first_pft = client.create("PublishedFileType", {"code": "ReviveUniquePft"})
+    second_pft = case_pft = None
+    try:
+        assert client.delete("HumanUser", first_user["id"]) is True
+        second_user = client.create(
+            "HumanUser", {"login": "reviveuniqueuser", "firstname": "Second", "lastname": "User"}
+        )
+        with pytest.raises(
+            Fault,
+            match=r"Can't revive the Person because the column 'Login' \(login\) has a non-unique value 'ReviveUniqueUser'\.",
+        ):
+            client.revive("HumanUser", first_user["id"])
+        assert client.delete("HumanUser", second_user["id"]) is True
+        assert client.revive("HumanUser", first_user["id"]) is True
+
+        assert client.delete("PublishedFileType", first_pft["id"]) is True
+        case_pft = client.create("PublishedFileType", {"code": "reviveuniquepft"})
+        assert client.revive("PublishedFileType", first_pft["id"]) is True
+        assert client.delete("PublishedFileType", first_pft["id"]) is True
+        second_pft = client.create("PublishedFileType", {"code": "ReviveUniquePft"})
+        with pytest.raises(Fault, match=r"(?s)PG::InFailedSqlTransaction.*'PublishedFileType'"):
+            client.revive("PublishedFileType", first_pft["id"])
+        assert client.delete("PublishedFileType", second_pft["id"]) is True
+        assert client.revive("PublishedFileType", first_pft["id"]) is True
+    finally:
+        for kind, record in (
+            ("HumanUser", first_user),
+            ("HumanUser", second_user),
+            ("PublishedFileType", first_pft),
+            ("PublishedFileType", second_pft),
+            ("PublishedFileType", case_pft),
+        ):
+            if record:
+                client.delete(kind, record["id"])
+
+
+def test_task_and_task_template_retirement_cascades(client, snapshot):
+    """Task retirement cascades to both TaskDependency sides; TaskTemplate cascades to template Tasks."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "cascade task asset"})
+    t1 = client.create("Task", {"project": project, "entity": asset, "content": "t1"})
+    t2 = client.create("Task", {"project": project, "entity": asset, "content": "t2"})
+    t3 = client.create("Task", {"project": project, "entity": asset, "content": "t3"})
+    td_down = client.create("TaskDependency", {"task": t1, "dependent_task": t2})
+    td_up = client.create("TaskDependency", {"task": t3, "dependent_task": t1})
+    td_manual = client.create("TaskDependency", {"task": t1, "dependent_task": t3})
+    template = client.create("TaskTemplate", {"code": "cascade template"})
+    t_template = client.create("Task", {"task_template": template, "content": "from template"})
+    t_entity = client.create("Task", {"project": project, "entity": template, "content": "entity template"})
+    v_entity = client.create("Version", {"project": project, "entity": template, "code": "version template"})
+    note_template = client.create("Note", {"project": project, "subject": "note template", "note_links": [template]})
+    try:
+        assert client.delete("TaskDependency", td_manual["id"]) is True
+        assert client.delete("Task", t1["id"]) is True
+        for td in (td_down, td_up):
+            assert client.find_one("TaskDependency", [["id", "is", td["id"]]]) is None
+            assert client.find_one("TaskDependency", [["id", "is", td["id"]]], retired_only=True) is not None
+        assert client.revive("Task", t1["id"]) is True
+        for td in (td_down, td_up):
+            assert client.find_one("TaskDependency", [["id", "is", td["id"]]]) is not None
+        assert client.find_one("TaskDependency", [["id", "is", td_manual["id"]]]) is None
+
+        assert client.delete("TaskTemplate", template["id"]) is True
+        assert client.find_one("Task", [["id", "is", t_template["id"]]]) is None
+        assert client.find_one("Task", [["id", "is", t_template["id"]]], retired_only=True) is not None
+        assert client.find_one("Task", [["id", "is", t_entity["id"]]]) is not None
+        assert client.find_one("Version", [["id", "is", v_entity["id"]]]) is not None
+        assert client.find_one("Note", [["id", "is", note_template["id"]]]) is None
+        assert client.revive("TaskTemplate", template["id"]) is True
+        assert client.find_one("Task", [["id", "is", t_template["id"]]]) is not None
+        assert client.find_one("Note", [["id", "is", note_template["id"]]]) is not None
+    finally:
+        for kind, record in (
+            ("Note", note_template),
+            ("Version", v_entity),
+            ("Task", t_entity),
+            ("Task", t_template),
+            ("TaskTemplate", template),
+            ("TaskDependency", td_down),
+            ("TaskDependency", td_up),
+            ("TaskDependency", td_manual),
+            ("Task", t1),
+            ("Task", t2),
+            ("Task", t3),
+            ("Asset", asset),
+        ):
+            client.delete(kind, record["id"])
+
+
+def test_project_retirement_cascades_to_page_and_connections(client):
+    """Retiring a Project also retires its Pages and Connection rows, restoring them on revive."""
+    project = client.create("Project", {"name": "project page and conn cascade"})
+    page = client.create("Page", {"name": "project cascade page", "project": project, "entity_type": "Asset"})
+    user = client.create("HumanUser", {"login": "proj_conn_cascade_user", "firstname": "Proj", "lastname": "User"})
+    puc = client.create("ProjectUserConnection", {"project": project, "user": user})
+    asset = client.create("Asset", {"project": project, "code": "proj cascade asset"})
+    shot = client.create("Shot", {"project": project, "code": "proj cascade shot"})
+    asc = client.create("AssetShotConnection", {"asset": asset, "shot": shot})
+    try:
+        assert client.delete("Project", project["id"]) is True
+        for kind, record in (
+            ("Page", page),
+            ("ProjectUserConnection", puc),
+            ("AssetShotConnection", asc),
+        ):
+            assert client.find_one(kind, [["id", "is", record["id"]]], include_archived_projects=True) is None
+            assert (
+                client.find_one(
+                    kind, [["id", "is", record["id"]]], retired_only=True, include_archived_projects=True
+                )
+                is not None
+            )
+        assert client.revive("Project", project["id"]) is True
+        for kind, record in (
+            ("Page", page),
+            ("ProjectUserConnection", puc),
+            ("AssetShotConnection", asc),
+        ):
+            assert client.find_one(kind, [["id", "is", record["id"]]], include_archived_projects=True) is not None
+    finally:
+        client.delete("HumanUser", user["id"])
+        client.delete("Project", project["id"])
+
+
+def test_connection_endpoint_cascades_and_duplicate_revive_rules(client, snapshot):
+    """Endpoint deletes cascade to Connections (with Shotgun exceptions), and duplicate revives match Shotgun."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "conn cascade asset"})
+    shot = client.create("Shot", {"project": project, "code": "conn cascade shot"})
+    episode = client.create("Episode", {"project": project, "code": "conn cascade episode"})
+    playlist = client.create("Playlist", {"project": project, "code": "conn cascade playlist"})
+    version = client.create("Version", {"project": project, "code": "conn cascade version"})
+    cut = client.create("Cut", {"project": project, "code": "conn cascade cut"})
+    group = client.create("Group", {"code": "conn cascade group"})
+    user = client.create("HumanUser", {"login": "conn_cascade_user", "firstname": "Conn", "lastname": "User"})
+    pf1 = client.create("PublishedFile", {"project": project, "code": "conn cascade pf1"})
+    pf2 = client.create("PublishedFile", {"project": project, "code": "conn cascade pf2"})
+
+    asc = client.create("AssetShotConnection", {"asset": asset, "shot": shot})
+    pvc = client.create("PlaylistVersionConnection", {"playlist": playlist, "version": version})
+    cvc = client.create("CutVersionConnection", {"cut": cut, "version": version})
+    guc = client.create("GroupUserConnection", {"group": group, "user": user})
+    svg = client.create("Shot_sg_vendor_groups_Connection", {"shot": shot, "group": group})
+    pfd = client.create("PublishedFileDependency", {"published_file": pf1, "dependent_published_file": pf2})
+    aep1 = client.create("AssetEpisodeConnection", {"asset": asset, "episode": episode})
+    aep2 = asc2 = svg2 = None
+    try:
+        # Endpoint delete retires Connection; deleting both endpoints and reviving the first restores it.
+        assert client.delete("Asset", asset["id"]) is True
+        assert client.find_one("AssetShotConnection", [["id", "is", asc["id"]]]) is None
+        assert client.find_one("AssetShotConnection", [["id", "is", asc["id"]]], retired_only=True) is not None
+        assert client.delete("Shot", shot["id"]) is True
+        assert client.revive("Asset", asset["id"]) is True
+        assert client.find_one("AssetShotConnection", [["id", "is", asc["id"]]]) is not None
+        assert client.revive("Shot", shot["id"]) is True
+
+        # Playlist, Group, and Shot_sg_vendor_groups_Connection cascade on endpoint delete/revive.
+        assert client.delete("Playlist", playlist["id"]) is True
+        assert client.find_one("PlaylistVersionConnection", [["id", "is", pvc["id"]]], retired_only=True) is not None
+        assert client.revive("Playlist", playlist["id"]) is True
+        assert client.find_one("PlaylistVersionConnection", [["id", "is", pvc["id"]]]) is not None
+
+        assert client.delete("Group", group["id"]) is True
+        assert client.find_one("GroupUserConnection", [["id", "is", guc["id"]]], retired_only=True) is not None
+        assert client.find_one("Shot_sg_vendor_groups_Connection", [["id", "is", svg["id"]]], retired_only=True) is not None
+        assert client.revive("Group", group["id"]) is True
+        assert client.find_one("GroupUserConnection", [["id", "is", guc["id"]]]) is not None
+        assert client.find_one("Shot_sg_vendor_groups_Connection", [["id", "is", svg["id"]]]) is not None
+
+        # CutVersionConnection and PublishedFileDependency do NOT cascade on endpoint delete.
+        assert client.delete("Cut", cut["id"]) is True
+        assert client.find_one("CutVersionConnection", [["id", "is", cvc["id"]]]) is not None
+        assert client.revive("Cut", cut["id"]) is True
+        assert client.delete("PublishedFile", pf1["id"]) is True
+        assert client.find_one("PublishedFileDependency", [["id", "is", pfd["id"]]]) is not None
+        assert client.revive("PublishedFile", pf1["id"]) is True
+
+        # Exact unique index name on duplicate revive for unique Connections.
+        assert client.delete("AssetShotConnection", asc["id"]) is True
+        asc2 = client.create("AssetShotConnection", {"asset": asset, "shot": shot})
+        with pytest.raises(Fault, match=r"unique index: sgcu_asset_shot_conn$"):
+            client.revive("AssetShotConnection", asc["id"])
+
+        assert client.delete("Shot_sg_vendor_groups_Connection", svg["id"]) is True
+        svg2 = client.create("Shot_sg_vendor_groups_Connection", {"shot": shot, "group": group})
+        with pytest.raises(Fault, match=r"unique index: sgcu_shot_sg_vendor_groups_conn$"):
+            client.revive("Shot_sg_vendor_groups_Connection", svg["id"])
+
+        # Non-unique Connections allow duplicate create and duplicate revive.
+        assert client.delete("AssetEpisodeConnection", aep1["id"]) is True
+        aep2 = client.create("AssetEpisodeConnection", {"asset": asset, "episode": episode})
+        assert client.revive("AssetEpisodeConnection", aep1["id"]) is True
+    finally:
+        for kind, record in (
+            ("AssetShotConnection", asc),
+            ("AssetShotConnection", asc2),
+            ("Shot_sg_vendor_groups_Connection", svg),
+            ("Shot_sg_vendor_groups_Connection", svg2),
+            ("AssetEpisodeConnection", aep1),
+            ("AssetEpisodeConnection", aep2),
+            ("PlaylistVersionConnection", pvc),
+            ("CutVersionConnection", cvc),
+            ("GroupUserConnection", guc),
+            ("PublishedFileDependency", pfd),
+            ("PublishedFile", pf1),
+            ("PublishedFile", pf2),
+            ("Cut", cut),
+            ("Version", version),
+            ("Playlist", playlist),
+            ("Episode", episode),
+            ("Shot", shot),
+            ("Asset", asset),
+            ("Group", group),
+            ("HumanUser", user),
+        ):
+            if record:
+                client.delete(kind, record["id"])
