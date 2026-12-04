@@ -642,13 +642,35 @@ fn update(
                     |row| row.get(0),
                 )?;
                 let existing: Option<Value> = stored
-                    .map(|stored| serde_json::from_str(&stored))
+                    .as_deref()
+                    .map(serde_json::from_str)
                     .transpose()
                     .map_err(|_| fault(format!("Invalid stored URL for {field_name:?}")))?;
                 if existing.as_ref().is_some_and(|value| !value.is_object()) {
                     return Err(fault(format!("Invalid stored URL for {field_name:?}")));
                 }
-                web_url_value(value, existing.as_ref())?
+                let normalized = web_url_value(value, existing.as_ref())?;
+                let SqlValue::Text(serialized) = normalized else {
+                    return Err(fault("Invalid normalized web URL"));
+                };
+                let mut url: Value = serde_json::from_str(&serialized)
+                    .map_err(|error| ReadError::Internal(Box::new(error)))?;
+                let unchanged = existing.as_ref() == Some(&url);
+                if name == "Attachment" && field_name == "this_file" {
+                    let object = url
+                        .as_object_mut()
+                        .ok_or_else(|| fault("Invalid normalized web URL"))?;
+                    object.insert("type".to_owned(), json!("Attachment"));
+                    object.insert("id".to_owned(), json!(id));
+                } else if !unchanged {
+                    create_web_attachment(schema, transaction, name, id, fields, &url)?;
+                    changed = true;
+                }
+                if unchanged {
+                    SqlValue::Text(stored.ok_or_else(|| fault("Stored web URL is unavailable"))?)
+                } else {
+                    SqlValue::Text(url.to_string())
+                }
             } else if matches!(field.data_type, FieldType::Serializable(_))
                 && matches!(
                     (name, field_name),
@@ -1364,6 +1386,68 @@ fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, ReadError> 
         }
     }
     .ok_or_else(|| fault(format!("Invalid value for {} field", kind.as_str())))
+}
+
+/// Create the Attachment associated with a web URL and link it to its owner.
+fn create_web_attachment(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    owner: &str,
+    owner_id: i64,
+    fields: &[Value],
+    url: &Value,
+) -> Result<(), ReadError> {
+    let owner_entity = schema
+        .entities
+        .get(owner)
+        .ok_or_else(|| fault("URL owner schema is unavailable"))?;
+    let project = if owner == "Project" {
+        Some(json!({"type": "Project", "id": owner_id}))
+    } else if let Some(value) = fields.iter().find_map(|field| {
+        (field.get("field_name").and_then(Value::as_str) == Some("project"))
+            .then(|| field.get("value"))
+            .flatten()
+    }) {
+        (!value.is_null()).then(|| value.clone())
+    } else if let Some((kind, id)) = owner_entity
+        .fields
+        .get("project")
+        .and_then(|field| field.storage.entity_columns())
+    {
+        let link: (Option<String>, Option<i64>) = transaction.query_row(
+            &format!(
+                "SELECT {}, {} FROM {} WHERE id = ?1",
+                schema::quote(kind),
+                schema::quote(id),
+                schema::quote(owner),
+            ),
+            [owner_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        match link {
+            (None, None) => None,
+            (Some(kind), Some(id)) => Some(json!({"type": kind, "id": id})),
+            _ => return Err(fault("Invalid URL owner project reference")),
+        }
+    } else {
+        None
+    };
+    let mut attachment_fields = vec![
+        json!({"field_name": "this_file", "value": url}),
+        json!({
+            "field_name": "attachment_links",
+            "value": [{"type": owner, "id": owner_id}],
+        }),
+    ];
+    if let Some(project) = project {
+        attachment_fields.push(json!({"field_name": "project", "value": project}));
+    }
+    create(
+        schema,
+        transaction,
+        &json!({"type": "Attachment", "fields": attachment_fields, "return_fields": []}),
+    )?;
+    Ok(())
 }
 
 /// Normalize a web URL to the object returned by Shotgun, rejecting unsupported uploads.

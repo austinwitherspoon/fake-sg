@@ -1518,6 +1518,52 @@ def capture_workday_rule_mutations(
     return cases
 
 
+def capture_web_url_attachments(
+    client: Shotgun, private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture Attachment creation and links for repeated web URL writes."""
+    project = client.create("Project", {"name": f"synthetic web attachments {uuid4().hex}"})
+    asset = None
+    cases = []
+    try:
+        asset = client.create("Asset", {"project": project, "code": "synthetic web attachments"})
+        for value in (
+            {"url": "https://example.invalid/a.txt"},
+            {"url": "https://example.invalid/a.txt"},
+            {"url": "https://example.invalid/a.txt", "name": "custom"},
+            {"url": "https://example.invalid/a.txt"},
+            {"url": "https://example.invalid/b.txt"},
+            None,
+        ):
+            result = client.update("Asset", asset["id"], {"sg_creative_brief": value})
+            attachments = client.find(
+                "Attachment", [["project", "is", project]],
+                ["this_file", "attachment_links"], order=[{"field_name": "id", "direction": "asc"}],
+            )
+            case = {
+                "value": value,
+                "result": result["sg_creative_brief"],
+                "attachments": [{
+                    "file": {key: row["this_file"][key] for key in ("url", "name", "content_type", "link_type")},
+                    "file_identity_matches": (
+                        row["this_file"].get("type") == "Attachment"
+                        and row["this_file"].get("id") == row["id"]
+                    ),
+                    "linked_to_asset": any(
+                        link["type"] == "Asset" and link["id"] == asset["id"]
+                        for link in row["attachment_links"]
+                    ),
+                } for row in attachments],
+            }
+            check_public_data(case, private_values)
+            cases.append(case)
+    finally:
+        if asset is not None:
+            client.delete("Asset", asset["id"])
+        client.delete("Project", project["id"])
+    return cases
+
+
 def capture_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -1869,6 +1915,9 @@ def main() -> None:
             client, private_values,
         )
         query_results["workday_rule_mutations"] = capture_workday_rule_mutations(
+            client, private_values,
+        )
+        query_results["web_url_attachments"] = capture_web_url_attachments(
             client, private_values,
         )
         check_public_data(query_results, private_values)

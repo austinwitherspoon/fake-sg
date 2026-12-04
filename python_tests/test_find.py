@@ -99,6 +99,10 @@ def client(snapshot, tmp_path_factory):
                 id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
                 target__type TEXT, target__id INTEGER
             );
+            CREATE TABLE AttachmentLinkConnection (
+                id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
+                target__type TEXT, target__id INTEGER
+            );
             CREATE TABLE Version (
                 id INTEGER PRIMARY KEY, code TEXT, entity__type TEXT, entity__id INTEGER,
                 project__type TEXT, project__id INTEGER
@@ -128,6 +132,7 @@ def client(snapshot, tmp_path_factory):
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('AssetShotConnection', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('AssetSiblingConnection', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('TaskAssigneeConnection', NULL);
+            INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('AttachmentLinkConnection', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Project', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Department', '{}'), ('Step', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('ActionMenuItem', '{}');
@@ -195,6 +200,10 @@ def client(snapshot, tmp_path_factory):
                 (entity_type, name, data_type, entity_type_column, entity_id_column)
                 VALUES ('TaskAssigneeConnection', 'source', 'entity', 'source__type', 'source__id'),
                        ('TaskAssigneeConnection', 'target', 'entity', 'target__type', 'target__id');
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, entity_type_column, entity_id_column)
+                VALUES ('AttachmentLinkConnection', 'source', 'entity', 'source__type', 'source__id'),
+                       ('AttachmentLinkConnection', 'target', 'entity', 'target__type', 'target__id');
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, official_schema, javascript_schema, inferred_schema)
                 VALUES ('Asset', 'siblings', 'multi_entity',
@@ -432,6 +441,21 @@ def client(snapshot, tmp_path_factory):
                     "INSERT INTO _fake_sg_display_columns "
                     "(entity_type, name, data_type, entity_type_column, entity_id_column) "
                     "VALUES ('WorkDayRule', 'user', 'entity', 'user__type', 'user__id')"
+                )
+            elif kind == "Attachment":
+                database.execute('ALTER TABLE "Attachment" ADD COLUMN this_file TEXT')
+                database.execute(
+                    "INSERT INTO _fake_sg_display_columns "
+                    "(entity_type, name, data_type, value_column) "
+                    "VALUES ('Attachment', 'this_file', 'url', 'this_file')"
+                )
+                database.execute(
+                    "INSERT INTO _fake_sg_display_columns "
+                    "(entity_type, name, data_type, official_schema, inferred_schema) "
+                    "VALUES ('Attachment', 'attachment_links', 'multi_entity', "
+                    "'{\"properties\":{\"valid_types\":{\"value\":[\"Asset\"]}}}', "
+                    "'{\"through_join_entity_type\":\"AttachmentLinkConnection\","
+                    "\"fake_sg_source_field\":\"source\",\"fake_sg_target_field\":\"target\"}')"
                 )
     port = start_server(str(path))
     shotgun = Shotgun(
@@ -1986,6 +2010,72 @@ def test_task_schedule_rejects_unimplemented_scoped_rules(client, snapshot):
         with sqlite3.connect(path) as database:
             database.execute("DELETE FROM WorkDayRule WHERE id = -100")
         client.delete("Task", task["id"])
+
+
+def test_web_url_attachment_reference_mutations(client, snapshot):
+    """Replay web URL writes and their Attachment records and owner links."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "web attachment replay"})
+    attachments = []
+    try:
+        for case in snapshot["web_url_attachments"]:
+            result = client.update("Asset", asset["id"], {"sg_creative_brief": case["value"]})
+            assert result["sg_creative_brief"] == case["result"]
+            attachments = client.find(
+                "Attachment", [["attachment_links", "is", asset]], ["this_file", "attachment_links"],
+                order=[{"field_name": "id", "direction": "asc"}],
+            )
+            observed = [{
+                "file": {key: row["this_file"][key] for key in ("url", "name", "content_type", "link_type")},
+                "file_identity_matches": (
+                    row["this_file"].get("type") == "Attachment"
+                    and row["this_file"].get("id") == row["id"]
+                ),
+                "linked_to_asset": any(
+                    link["type"] == "Asset" and link["id"] == asset["id"]
+                    for link in row["attachment_links"]
+                ),
+            } for row in attachments]
+            assert observed == case["attachments"]
+    finally:
+        for attachment in attachments:
+            client.delete("Attachment", attachment["id"])
+        client.delete("Asset", asset["id"])
+
+
+def test_web_url_attachment_creation_and_batch_rollback(client, snapshot):
+    """Create the linked Attachment with its owner and roll it back with a failed batch."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {
+        "sg_creative_brief": {"url": "https://example.invalid/create"},
+        "project": project, "code": "web attachment create",
+    })
+    try:
+        def linked():
+            """Read the Attachments generated for this disposable owner."""
+            return client.find(
+                "Attachment", [["attachment_links", "is", asset]], ["project", "this_file"],
+            )
+
+        before = linked()
+        assert len(before) == 1
+        assert before[0]["project"]["id"] == project["id"]
+        assert before[0]["this_file"]["id"] == before[0]["id"]
+        with pytest.raises(Fault):
+            client.batch([
+                {"request_type": "update", "entity_type": "Asset", "entity_id": asset["id"],
+                 "data": {"sg_creative_brief": {"url": "https://example.invalid/rollback"}}},
+                {"request_type": "update", "entity_type": "Asset", "entity_id": asset["id"],
+                 "data": {"missing_field": "invalid"}},
+            ])
+        assert linked() == before
+        assert client.find_one("Asset", [["id", "is", asset["id"]]], ["sg_creative_brief"])[
+            "sg_creative_brief"
+        ]["url"] == "https://example.invalid/create"
+    finally:
+        for attachment in client.find("Attachment", [["attachment_links", "is", asset]]):
+            client.delete("Attachment", attachment["id"])
+        client.delete("Asset", asset["id"])
 
 
 def test_web_url_mutations_and_readback(client, snapshot):
