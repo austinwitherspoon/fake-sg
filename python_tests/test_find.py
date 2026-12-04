@@ -1839,7 +1839,7 @@ def test_workday_rule_reference_mutations(client, snapshot):
     """Replay scheduling side effects of creating, deleting, and reviving scoped rules."""
     project = snapshot["seed"]["project"]
     user = snapshot["seed"]["entities"]["recipient"]
-    fields = ["start_date", "due_date", "duration", "milestone"]
+    fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
     tasks = []
     try:
         for assigned, initial in (
@@ -1847,11 +1847,16 @@ def test_workday_rule_reference_mutations(client, snapshot):
             (True, {"start_date": "2026-12-07", "duration": 1440}),
             (True, {"start_date": "2026-12-07"}),
             (True, {"start_date": "2026-12-09", "milestone": True}),
+            (True, {"start_date": "2026-12-07", "duration": 1440}),
         ):
             tasks.append(client.create("Task", {
                 "project": project, "content": "rule lifecycle replay",
                 "task_assignees": [user] if assigned else [], **initial,
             }))
+        client.update("Task", tasks[-1]["id"], {"splits": [
+            {"start": "2026-12-07", "end": "2026-12-08"},
+            {"start": "2026-12-14", "end": "2026-12-15"},
+        ]})
 
         def capture():
             """Read only schedule fields for comparison with the source."""
@@ -1877,33 +1882,66 @@ def test_workday_rule_reference_mutations(client, snapshot):
                 client.delete("WorkDayRule", rule["id"])
     finally:
         for task in tasks:
+            if task == tasks[-1]:
+                client.update("Task", task["id"], {"splits": None})
             client.delete("Task", task["id"])
 
 
 def test_workday_rule_split_recalculation_rolls_back(client, snapshot):
-    """Reject unsupported split reflow without persisting the new rule or changing the task."""
+    """Roll back rule deletion when split reflow would produce adjacent segments."""
     project = snapshot["seed"]["project"]
-    task = client.create("Task", {
-        "project": project, "content": "split rule rollback",
-        "start_date": "2026-12-07", "duration": 1440,
+    rule = client.create("WorkDayRule", {
+        "project": project, "day_of_week": 3, "working": False, "precedence": 1,
+        "start_date": "2026-12-09", "end_date": "2026-12-09",
     })
+    task = client.create("Task", {"project": project, "content": "split rule rollback"})
+    splits = [
+        {"start": "2026-12-07", "end": "2026-12-08"},
+        {"start": "2026-12-10", "end": "2026-12-11"},
+    ]
+    try:
+        client.update("Task", task["id"], {"splits": splits})
+        with pytest.raises(Fault, match="only one calendar day away"):
+            client.delete("WorkDayRule", rule["id"])
+        assert client.find_one("WorkDayRule", [["id", "is", rule["id"]]]) is not None
+        assert client.find_one("Task", [["id", "is", task["id"]]], ["splits"])["splits"] == splits
+    finally:
+        client.update("Task", task["id"], {"splits": None})
+        client.delete("Task", task["id"])
+        client.delete("WorkDayRule", rule["id"])
+
+
+def test_workday_rule_reflows_only_matching_split_dates(client, snapshot):
+    """Keep unrelated splits intact but reflow even a matching unchanged workday."""
+    project = snapshot["seed"]["project"]
+    task = client.create("Task", {"project": project, "content": "split rule range"})
     splits = [
         {"start": "2026-12-07", "end": "2026-12-08"},
         {"start": "2026-12-14", "end": "2026-12-15"},
     ]
-    path = client._fake_sg_test_database
     try:
         client.update("Task", task["id"], {"splits": splits})
-        with sqlite3.connect(path) as database:
-            count = database.execute("SELECT COUNT(*) FROM WorkDayRule").fetchone()[0]
-        with pytest.raises(Fault, match="Workday rule changes affecting split Tasks"):
-            client.create("WorkDayRule", {
-                "project": project, "day_of_week": 3, "working": False, "precedence": 1,
-            })
-        with sqlite3.connect(path) as database:
-            assert database.execute("SELECT COUNT(*) FROM WorkDayRule").fetchone()[0] == count
-        assert client.find_one("Task", [["id", "is", task["id"]]], ["splits"])["splits"] == splits
+        future = client.create("WorkDayRule", {
+            "project": project, "day_of_week": 3, "working": False, "precedence": 1,
+            "start_date": "2027-01-06", "end_date": "2027-01-06",
+        })
+        try:
+            assert client.find_one("Task", [["id", "is", task["id"]]], ["splits"])["splits"] == splits
+        finally:
+            client.delete("WorkDayRule", future["id"])
+        matching = client.create("WorkDayRule", {
+            "project": project, "day_of_week": 3, "working": True, "precedence": 1,
+        })
+        try:
+            result = client.find_one("Task", [["id", "is", task["id"]]], ["splits", "split_durations"])
+            assert result["splits"] == [
+                splits[0], {"start": "2026-12-12", "end": "2026-12-15"},
+            ]
+            assert result["split_durations"] == [2, 3, 2]
+        finally:
+            client.delete("WorkDayRule", matching["id"])
     finally:
+        client.update("Task", task["id"], {"splits": None})
         client.delete("Task", task["id"])
 
 

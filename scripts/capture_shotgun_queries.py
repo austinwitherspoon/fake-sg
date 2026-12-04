@@ -1459,7 +1459,7 @@ def capture_workday_rule_mutations(
     user = None
     tasks = []
     cases = []
-    fields = ["start_date", "due_date", "duration", "milestone"]
+    fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
     try:
         user = client.create("HumanUser", {
             "login": f"fake_sg_rule_{uuid4().hex}", "firstname": "Rule",
@@ -1470,11 +1470,16 @@ def capture_workday_rule_mutations(
             (True, {"start_date": "2026-12-07", "duration": 1440}),
             (True, {"start_date": "2026-12-07"}),
             (True, {"start_date": "2026-12-09", "milestone": True}),
+            (True, {"start_date": "2026-12-07", "duration": 1440}),
         ):
             tasks.append(client.create("Task", {
                 "project": project, "content": "synthetic rule change",
                 "task_assignees": [user] if assigned else [], **initial,
             }))
+        client.update("Task", tasks[-1]["id"], {"splits": [
+            {"start": "2026-12-07", "end": "2026-12-08"},
+            {"start": "2026-12-14", "end": "2026-12-15"},
+        ]})
 
         def capture() -> list[dict[str, Any]]:
             """Record only synthetic Task scheduling fields, not source identities."""
@@ -1504,6 +1509,8 @@ def capture_workday_rule_mutations(
                 client.delete("WorkDayRule", rule["id"])
     finally:
         for task in tasks:
+            if task == tasks[-1]:
+                client.update("Task", task["id"], {"splits": None})
             client.delete("Task", task["id"])
         if user is not None:
             client.delete("HumanUser", user["id"])

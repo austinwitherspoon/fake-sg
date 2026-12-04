@@ -49,8 +49,8 @@ objects and arrays. Task dates and durations use the cloned site-wide workday
 calendar, project and assigned-user rules (including recurring and date-bounded
 rules), and workday length. A day is working if any assigned user can work.
 Calculations require a full-data clone. Creating, retiring, or reviving scoped
-workday rules reschedules affected unsplit tasks; mutations that would
-recalculate split tasks and mutations of site-wide rules return faults. Explicit
+workday rules reschedules affected tasks, including splits; mutations of
+site-wide rules return faults. Explicit
 split segments can be set or cleared; clearing an existing split can also
 update dates or duration. Existing splits can be moved by start date, resized
 by duration, or extended and shortened by due date. Non-null split payloads

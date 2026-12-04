@@ -452,14 +452,37 @@ pub(super) fn recalculate_rule(
         .get("user")
         .and_then(|field| field.storage.entity_columns())
         .ok_or_else(|| fault("WorkDayRule user storage is unavailable"))?;
-    let (project_id, user_id): (Option<i64>, Option<i64>) = transaction.query_row(
+    let rule_column = |name| {
+        rule.fields
+            .get(name)
+            .and_then(|field| field.storage.scalar_column())
+            .ok_or_else(|| fault(&format!("WorkDayRule {name} storage is unavailable")))
+    };
+    let (project_id, user_id, weekday, rule_start, rule_end): (
+        Option<i64>,
+        Option<i64>,
+        i64,
+        Option<String>,
+        Option<String>,
+    ) = transaction.query_row(
         &format!(
-            "SELECT {}, {} FROM \"WorkDayRule\" WHERE id = ?1",
+            "SELECT {}, {}, {}, {}, {} FROM \"WorkDayRule\" WHERE id = ?1",
             schema::quote(project),
-            schema::quote(user)
+            schema::quote(user),
+            schema::quote(rule_column("day_of_week")?),
+            schema::quote(rule_column("start_date")?),
+            schema::quote(rule_column("end_date")?),
         ),
         [rule_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
     )?;
     if project_id.is_some() && user_id.is_some() {
         return Err(fault(
@@ -475,11 +498,6 @@ pub(super) fn recalculate_rule(
         .ok_or_else(|| fault("Task schema is unavailable"))?;
     let [start, _, duration, milestone] =
         columns(task).ok_or_else(|| fault("Task schedule storage is unavailable"))?;
-    let splits = task
-        .fields
-        .get("splits")
-        .and_then(|field| field.storage.scalar_column())
-        .ok_or_else(|| fault("Task split storage is unavailable"))?;
     let (_, task_project) = task
         .fields
         .get("project")
@@ -508,33 +526,111 @@ pub(super) fn recalculate_rule(
     let owner = project_id
         .or(user_id)
         .ok_or_else(|| fault("Missing rule owner"))?;
+    let rule_start = rule_start
+        .as_deref()
+        .map(|date| day_number(transaction, date))
+        .transpose()?;
+    let rule_end = rule_end
+        .as_deref()
+        .map(|date| day_number(transaction, date))
+        .transpose()?;
     let mut statement = transaction.prepare(&format!(
-        "SELECT t.id, t.{} IS NOT NULL FROM \"Task\" t WHERE {owner_filter} \
+        "SELECT t.id FROM \"Task\" t WHERE {owner_filter} \
          AND t.{} IS NOT NULL AND t.{} IS NOT NULL AND t.{} IS NOT 1 \
          AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'Task' AND r.entity_id = t.id) \
          ORDER BY t.id",
-        schema::quote(splits), schema::quote(start), schema::quote(duration), schema::quote(milestone)
+        schema::quote(start), schema::quote(duration), schema::quote(milestone)
     ))?;
     let tasks = statement
-        .query_map([owner], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        .query_map([owner], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<i64>, _>>()?;
     let mut changed = Vec::new();
-    for (id, split) in tasks {
-        if split {
-            return Err(fault(
-                "Workday rule changes affecting split Tasks are not implemented",
-            ));
-        }
+    for id in tasks {
         let fields = [json!({"field_name": "task_assignees"})];
         let before = snapshot(task, transaction, id, &fields)?
             .ok_or_else(|| fault("Task schedule storage is unavailable"))?;
-        if apply(schema, task, transaction, id, &fields, before, true)? {
+        let relevant = match (&before.start, &before.due) {
+            (Some(start), Some(due)) => {
+                (day_number(transaction, start)?..=day_number(transaction, due)?).any(|day| {
+                    (day + 1).rem_euclid(7) == weekday
+                        && rule_start.is_none_or(|start| day >= start)
+                        && rule_end.is_none_or(|end| day <= end)
+                })
+            }
+            _ => true,
+        };
+        if !relevant {
+            continue;
+        }
+        let split_column = task
+            .fields
+            .get("splits")
+            .and_then(|field| field.storage.scalar_column())
+            .ok_or_else(|| fault("Task split storage is unavailable"))?;
+        let split: bool = transaction.query_row(
+            &format!(
+                "SELECT {} IS NOT NULL FROM \"Task\" WHERE id = ?1",
+                schema::quote(split_column)
+            ),
+            [id],
+            |row| row.get(0),
+        )?;
+        let updated = if split {
+            let current = Calendar::load(schema, transaction, id)?;
+            reflow_rule_splits(schema, task, transaction, id, &before, &current)?
+        } else {
+            apply(schema, task, transaction, id, &fields, before, true)?
+        };
+        if updated {
             changed.push(id);
         }
     }
     Ok(changed)
+}
+
+/// Rebuild split dates from their working-day counts after a calendar change.
+fn reflow_rule_splits(
+    schema: &Schema,
+    entity: &Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+    before: &Snapshot,
+    calendar: &Calendar,
+) -> Result<bool, ReadError> {
+    let counts = split_counts(entity, transaction, id)?;
+    let start = before
+        .start
+        .as_deref()
+        .ok_or_else(|| fault("Task split start date is unavailable"))?;
+    let mut start = day_number(transaction, start)?;
+    let mut segments = Vec::new();
+    for (index, days) in counts.iter().step_by(2).enumerate() {
+        let minutes = days
+            .checked_mul(calendar.minutes_per_day)
+            .ok_or_else(|| fault("Task duration is too large"))?;
+        let end = calendar.shift(start, minutes, 1)?;
+        segments.push(
+            json!({"start": day_text(transaction, start)?, "end": day_text(transaction, end)?}),
+        );
+        if let Some(gap) = counts.get(index * 2 + 1) {
+            let minutes = gap
+                .checked_mul(calendar.minutes_per_day)
+                .ok_or_else(|| fault("Task duration is too large"))?;
+            start = if minutes == 0 {
+                end + 1
+            } else {
+                calendar.shift(end + 1, minutes, 1)? + 1
+            };
+        }
+    }
+    set_splits(
+        schema,
+        entity,
+        transaction,
+        id,
+        before,
+        &Value::Array(segments),
+    )
 }
 
 /// Shift a schedule date, avoiding calendar lookups for zero or negative durations.
