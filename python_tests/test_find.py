@@ -1389,8 +1389,8 @@ def test_milestone_clears_existing_split_task(client, snapshot):
     filters = [["id", "is", task["id"]]]
     try:
         assert client.find_one("Task", filters, fields)["splits"] == splits
-        with pytest.raises(Fault, match="Task scheduling with splits is not implemented"):
-            client.update("Task", task["id"], {"duration": 480})
+        with pytest.raises(Fault, match="only one calendar day away"):
+            client.update("Task", task["id"], {"due_date": "2026-12-09"})
         client.update("Task", task["id"], {"milestone": True})
         result = client.find_one("Task", filters, fields)
         assert [result[field] for field in fields] == [

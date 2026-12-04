@@ -1112,11 +1112,15 @@ def capture_task_split_mutations(
     first = {"start": "2026-12-07", "end": "2026-12-08"}
     second = {"start": "2026-12-10", "end": "2026-12-11"}
     splits = [first, second]
+    zero_gap = [{"start": "2026-12-11", "end": "2026-12-11"},
+                {"start": "2026-12-14", "end": "2026-12-14"}]
+    three_splits = [{"start": "2026-12-07", "end": "2026-12-07"},
+                    {"start": "2026-12-09", "end": "2026-12-09"},
+                    {"start": "2026-12-11", "end": "2026-12-11"}]
     transitions = [
         ({}, {"splits": splits}),
         ({}, {"splits": [dict(first, label="synthetic"), second]}),
-        ({}, {"splits": [{"start": "2026-12-11", "end": "2026-12-11"},
-                          {"start": "2026-12-14", "end": "2026-12-14"}]}),
+        ({}, {"splits": zero_gap}),
         ({}, {"splits": splits, "start_date": "2026-12-01", "duration": 1}),
         ({"splits": splits}, {"splits": splits}),
         ({"splits": splits}, {"splits": None}),
@@ -1126,6 +1130,30 @@ def capture_task_split_mutations(
         ({"splits": splits}, {"splits": None, "start_date": None}),
         ({"splits": splits}, {"splits": None, "duration": 480}),
         ({"splits": splits}, {"splits": None, "due_date": "2026-12-18"}),
+        ({"splits": splits}, {"start_date": "2026-12-08"}),
+        ({"splits": splits}, {"start_date": "2026-12-12"}),
+        ({"splits": splits}, {"start_date": None}),
+        ({"splits": splits}, {"due_date": None}),
+        ({"splits": splits}, {"due_date": "2026-12-10"}),
+        ({"splits": splits}, {"due_date": "2026-12-09"}),
+        ({"splits": splits}, {"due_date": "2026-12-08"}),
+        ({"splits": splits}, {"due_date": "2026-12-12"}),
+        ({"splits": splits}, {"due_date": "2026-12-18"}),
+        ({"splits": splits}, {"duration": None}),
+        ({"splits": splits}, {"duration": -480}),
+        ({"splits": splits}, {"duration": 481}),
+        ({"splits": splits}, {"duration": 960}),
+        ({"splits": splits}, {"duration": 1440}),
+        ({"splits": splits}, {"duration": 1441}),
+        ({"splits": splits}, {"duration": 1921}),
+        ({"splits": splits}, {"duration": 2400}),
+        ({"splits": zero_gap}, {"start_date": "2026-12-07"}),
+        ({"splits": three_splits}, {"duration": 960}),
+        ({"splits": three_splits}, {"start_date": "2026-12-14"}),
+        ({"splits": three_splits}, {"due_date": "2026-12-09"}),
+        ({"splits": three_splits}, {"due_date": "2026-12-10"}),
+        ({"splits": [dict(first, label="synthetic"), second]}, {"duration": 1440}),
+        ({"splits": [dict(first, label="synthetic"), second]}, {"due_date": "2026-12-13"}),
         ({"splits": splits}, {"splits": [first, {"start": "2026-12-08", "end": "2026-12-11"}]}),
         ({"splits": splits}, {"splits": [first, {"start": "2026-12-09", "end": "2026-12-10"}]}),
         ({"splits": splits}, {"splits": [first, {"start": "2026-12-12", "end": "2026-12-13"}]}),
@@ -1140,6 +1168,8 @@ def capture_task_split_mutations(
             case = {"setup": setup, "update": update}
             try:
                 client.update("Task", task["id"], update)
+            except AuthenticationFault:
+                raise
             except Fault as error:
                 case["error"] = str(error).replace(f"Task: {task['id']}", "Task: <id>")
             result = client.find_one("Task", [["id", "is", task["id"]]], fields)

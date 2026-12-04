@@ -457,6 +457,16 @@ def test_capture_propagates_unexpected_client_errors(
         capture_shotgun_queries.capture_queries(client, query_results["seed"], [])
 
 
+def test_split_capture_propagates_authentication_failure(query_results: dict[str, Any]) -> None:
+    """Do not record an authentication failure as an ordinary split validation fault."""
+    client = MagicMock()
+    client.create.return_value = {"id": 123}
+    client.update.side_effect = AuthenticationFault("authentication failed")
+    with pytest.raises(AuthenticationFault, match="authentication failed"):
+        capture_shotgun_queries.capture_task_split_mutations(client, query_results["seed"], [])
+    client.delete.assert_called_once_with("Task", 123)
+
+
 @pytest.mark.parametrize("authentication_error", [False, True])
 def test_seed_and_capture_use_one_client_and_save_only_completed_results(
     query_results: dict[str, Any],
