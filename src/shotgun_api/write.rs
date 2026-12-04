@@ -1055,8 +1055,7 @@ fn update(
             continue;
         }
         if matches!(field.data_type, FieldType::MultiEntity(_)) {
-            let field_changed =
-                update_multi(schema, transaction, name, id, field_name, field, entry)?;
+            let field_changed = update_multi(schema, transaction, name, id, field, entry, method)?;
             changed |= field_changed;
             recalculate_assignees |= name == "Task" && field_name == "task_assignees";
         } else if let FieldType::Entity(metadata) = &field.data_type {
@@ -1183,7 +1182,7 @@ fn update(
             {
                 datetime_value(transaction, name, field_name, value)?
             } else if matches!(field.data_type, FieldType::EntityType(_)) {
-                entity_type_value(schema, name, field_name, value)?
+                entity_type_value(schema, method, name, field_name, value)?
             } else if matches!(field.data_type, FieldType::Url(_)) && !value.is_null() {
                 let stored: Option<String> = transaction.query_row(
                     &format!(
@@ -1285,14 +1284,14 @@ fn update(
                     ("Project", "tracking_settings") | ("SavedFilter", "filters")
                 )
             {
-                serializable_value(name, field_name, value)?
+                serializable_value(method, name, field_name, value)?
             } else if matches!(field.data_type, FieldType::Color(_))
                 && matches!(
                     (name, field_name),
                     ("Task" | "Project" | "Department" | "Step", "color")
                 )
             {
-                color_value(name, value)?
+                color_value(method, name, value)?
             } else {
                 scalar_value(&field.data_type, value)?
             };
@@ -1622,7 +1621,12 @@ fn touch_updated_at(
 }
 
 /// Store supported serializable fields as JSON using their observed API rules.
-fn serializable_value(entity: &str, field: &str, value: &Value) -> Result<SqlValue, ReadError> {
+fn serializable_value(
+    method: &str,
+    entity: &str,
+    field: &str,
+    value: &Value,
+) -> Result<SqlValue, ReadError> {
     match value {
         Value::Null => Ok(SqlValue::Null),
         Value::Object(_) => Ok(SqlValue::Text(value.to_string())),
@@ -1631,7 +1635,7 @@ fn serializable_value(entity: &str, field: &str, value: &Value) -> Result<SqlVal
             "API update() CRUD ERROR #5: Update failed for [Project.tracking_settings]: no implicit conversion of String into Integer",
         )),
         _ => Err(fault(format!(
-            "API update() {entity}.{field} expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n Array,\n NilClass] data type(s) but got {}:\n{}",
+            "API {method}() {entity}.{field} expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n Array,\n NilClass] data type(s) but got {}:\n{}",
             ruby_class(value),
             super::read::ruby_value(value)
         ))),
@@ -1641,6 +1645,7 @@ fn serializable_value(entity: &str, field: &str, value: &Value) -> Result<SqlVal
 /// Validate entity-type values against actual source schema entities, not generated joins.
 fn entity_type_value(
     schema: &Schema,
+    method: &str,
     entity: &str,
     field: &str,
     value: &Value,
@@ -1650,7 +1655,7 @@ fn entity_type_value(
     }
     let name = value.as_str().ok_or_else(|| {
         fault(format!(
-            "API update() {entity}.{field} expected [String, NilClass] data type(s) but got {}:\n{}",
+            "API {method}() {entity}.{field} expected [String, NilClass] data type(s) but got {}:\n{}",
             ruby_class(value),
             super::read::ruby_value(value)
         ))
@@ -1680,7 +1685,7 @@ pub(super) fn ruby_class(value: &Value) -> &'static str {
 }
 
 /// Validate observed color formats and preserve Task-specific normalization.
-fn color_value(entity: &str, value: &Value) -> Result<SqlValue, ReadError> {
+fn color_value(method: &str, entity: &str, value: &Value) -> Result<SqlValue, ReadError> {
     if entity != "Task" && value.is_null() {
         return Ok(SqlValue::Null);
     }
@@ -1692,7 +1697,7 @@ fn color_value(entity: &str, value: &Value) -> Result<SqlValue, ReadError> {
     }
     let text = value.as_str().ok_or_else(|| {
         fault(format!(
-            "API update() {entity}.color expected [String, NilClass] data type(s) but got {}:\n{}",
+            "API {method}() {entity}.color expected [String, NilClass] data type(s) but got {}:\n{}",
             ruby_class(value),
             super::read::ruby_value(value)
         ))
@@ -1767,10 +1772,14 @@ fn update_multi(
     transaction: &Transaction<'_>,
     owner: &str,
     owner_id: i64,
-    field_name: &str,
     field: &schema::Field,
     entry: &Value,
+    method: &str,
 ) -> Result<bool, ReadError> {
+    let field_name = entry
+        .get("field_name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| fault("Mutation field name must be a string"))?;
     let FieldType::MultiEntity(metadata) = &field.data_type else {
         return Err(fault("Not a multi-entity field"));
     };
@@ -1784,12 +1793,8 @@ fn update_multi(
         .ok_or_else(|| fault("Mutation field value is missing"))?;
     let links = value.as_array().ok_or_else(|| {
         fault(format!(
-            "API update() {owner}.{field_name} expected [Array] data type(s) but got {}:\n{}",
-            if value.is_null() {
-                "NilClass"
-            } else {
-                "invalid value"
-            },
+            "API {method}() {owner}.{field_name} expected [Array] data type(s) but got {}:\n{}",
+            ruby_class(value),
             super::read::ruby_value(value)
         ))
     })?;

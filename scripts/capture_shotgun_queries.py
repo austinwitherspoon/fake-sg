@@ -1865,6 +1865,9 @@ def capture_mutations(
             ("create_invalid_number", {"sg_fake_sg_number": "bad"}),
             ("create_invalid_text", {"sg_fake_sg_text": 123}),
             ("create_unknown_field", {"sg_does_not_exist": 1}),
+            ("create_null_multi", {"shots": None}),
+            ("create_integer_multi", {"shots": 1}),
+            ("create_string_multi", {"shots": "text"}),
         ):
             unexpected = run(label, "create", {
                 "entity_type": "Asset",
@@ -1873,6 +1876,15 @@ def capture_mutations(
             if unexpected is not None:
                 client.delete("Asset", unexpected["id"])
                 raise RuntimeError(f"Expected {label} to fail")
+        for label, kind, data in (
+            ("create_invalid_entity_type", "ActionMenuItem", {"title": "invalid create", "entity_type": 1}),
+            ("create_invalid_color", "Project", {"name": "invalid create", "color": 1}),
+            ("create_invalid_serializable", "Project", {"name": "invalid create", "tracking_settings": 1}),
+        ):
+            unexpected = run(label, "create", {"entity_type": kind, "data": data})
+            if unexpected is not None:
+                client.delete(kind, unexpected["id"])
+                raise RuntimeError(f"Expected {label} to fail")
         for label, data in (
             ("update_text", {"sg_fake_sg_text": "mutation"}),
             ("update_null", {"sg_fake_sg_text": None}),
@@ -1880,6 +1892,8 @@ def capture_mutations(
             ("invalid_list", {"sg_fake_sg_list": "invalid synthetic value"}),
             ("invalid_checkbox_null", {"sg_fake_sg_checkbox": None}),
             ("invalid_checkbox_integer", {"sg_fake_sg_checkbox": 0}),
+            ("invalid_multi_null", {"shots": None}),
+            ("invalid_multi_integer", {"shots": 1}),
             ("invalid_single_link", {"sg_fake_sg_entity": {"type": "Asset", "id": -1}}),
             ("invalid_number_type", {"sg_fake_sg_number": "not-a-number"}),
             ("invalid_float_integer", {"sg_fake_sg_float": 1}),
