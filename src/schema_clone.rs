@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use chrono::{Datelike, Days, NaiveDate};
 use reqwest::{Url, blocking::Client, header::COOKIE, redirect::Policy};
 use serde_json::{Map, Value, json};
 
@@ -214,6 +215,41 @@ struct Source {
 /// Calendar information needed to evaluate a single global workday rule.
 type GlobalWorkdayRule = (i64, bool, Option<String>, Option<String>, i64);
 
+/// Choose an applicable date for a recurring exception, if its range contains one.
+fn recurring_exception_date(rule: &GlobalWorkdayRule) -> schema::Result<Option<String>> {
+    if rule.4 != 1 || matches!((&rule.2, &rule.3), (Some(start), Some(end)) if start == end) {
+        return Ok(None);
+    }
+    let parse = |value: &Option<String>| -> schema::Result<Option<NaiveDate>> {
+        value
+            .as_ref()
+            .map(|date| {
+                NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                    .map_err(|_| io::Error::other("WorkDayRule has invalid date").into())
+            })
+            .transpose()
+    };
+    let start = parse(&rule.2)?;
+    let end = parse(&rule.3)?;
+    if start.zip(end).is_some_and(|(start, end)| start > end) {
+        return Ok(None);
+    }
+    let anchor = NaiveDate::from_ymd_opt(2000, 1, 2)
+        .ok_or_else(|| io::Error::other("Could not construct calendar probe date"))?;
+    let weekday = |date: NaiveDate| i64::from(date.weekday().num_days_from_sunday());
+    let date = if let Some(start) = start {
+        start.checked_add_days(Days::new((rule.0 - weekday(start)).rem_euclid(7) as u64))
+    } else if let Some(end) = end.filter(|end| *end < anchor) {
+        end.checked_sub_days(Days::new((weekday(end) - rule.0).rem_euclid(7) as u64))
+    } else {
+        anchor.checked_add_days(Days::new((rule.0 - weekday(anchor)).rem_euclid(7) as u64))
+    };
+    Ok(date
+        .filter(|date| start.is_none_or(|start| *date >= start))
+        .filter(|date| end.is_none_or(|end| *date <= end))
+        .map(|date| date.format("%Y-%m-%d").to_string()))
+}
+
 /// An API fault with redacted text and its machine-readable error code.
 #[derive(Debug)]
 struct ApiFault {
@@ -308,14 +344,18 @@ impl Source {
             page += 1;
         }
         // A retired owner can read as null, making its scoped rule look site-wide.
-        // Check single-day exceptions against the source's effective site calendar.
-        let dates: BTreeSet<_> = rules
+        let recurring_dates = rules
+            .iter()
+            .map(recurring_exception_date)
+            .collect::<schema::Result<Vec<_>>>()?;
+        let mut dates: BTreeSet<_> = rules
             .iter()
             .filter_map(|rule| match (&rule.2, &rule.3) {
                 (Some(start), Some(end)) if start == end => Some(start.clone()),
                 _ => None,
             })
             .collect();
+        dates.extend(recurring_dates.iter().flatten().cloned());
         let mut exceptions = BTreeMap::new();
         for date in dates {
             let result = self.rpc(
@@ -329,9 +369,15 @@ impl Source {
                 .get("working")
                 .and_then(Value::as_bool)
                 .ok_or_else(|| io::Error::other("work_schedule_read has invalid working value"))?;
-            let effective = match entry.get("reason").and_then(Value::as_str) {
-                Some("STUDIO_WORK_WEEK") => None,
-                Some("STUDIO_EXCEPTION") => Some(working),
+            let effective = match entry.get("reason") {
+                Some(Value::String(reason)) if reason == "STUDIO_WORK_WEEK" => Some(None),
+                Some(Value::String(reason)) if reason == "STUDIO_EXCEPTION" => Some(Some(working)),
+                Some(Value::Number(reason)) if reason.as_i64() == Some(0) => {
+                    eprintln!(
+                        "Warning: source calendar returned an unclassified rule reason; retaining ambiguous rules"
+                    );
+                    None
+                }
                 _ => {
                     return Err(io::Error::other(
                         "work_schedule_read has invalid site-wide reason",
@@ -341,12 +387,21 @@ impl Source {
             };
             exceptions.insert(date, effective);
         }
-        rules.retain(|rule| match (&rule.2, &rule.3) {
-            (Some(start), Some(end)) if start == end => exceptions
-                .get(start)
-                .is_some_and(|value| *value == Some(rule.1)),
-            _ => true,
-        });
+        rules = rules
+            .into_iter()
+            .zip(recurring_dates)
+            .filter_map(|(rule, recurring)| {
+                let keep = match (&rule.2, &rule.3) {
+                    (Some(start), Some(end)) if start == end => exceptions
+                        .get(start)
+                        .is_some_and(|value| value.is_none_or(|value| value == Some(rule.1))),
+                    _ => recurring
+                        .as_ref()
+                        .is_none_or(|date| exceptions.get(date) != Some(&Some(None))),
+                };
+                keep.then_some(rule)
+            })
+            .collect();
         Ok(rules)
     }
 

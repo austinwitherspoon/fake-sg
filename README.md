@@ -62,10 +62,10 @@ calendar, project and assigned-user rules (including combined project-user,
 recurring, and date-bounded rules), and workday length. A day is working if any assigned user can work.
 Calculations require a full-data clone. Creating, retiring, or reviving scoped
 and site-wide workday rules reschedules affected tasks, including splits.
-Single-day site exceptions are checked against
-the source calendar during cloning; recurring scoped rules whose retired owners
-read as null, and matching rules on real site exceptions, can still affect
-site-wide precedence. Explicit split segments can be set or cleared;
+Single-day and recurring precedence-one site exceptions are checked against
+the source calendar during cloning. Rules whose retired owners read as null
+can still affect site-wide precedence when the effective source calendar does
+not disambiguate them. Explicit split segments can be set or cleared;
 clearing an existing split can also
 update dates or duration. Existing splits can be moved by start date, resized
 by duration, or extended and shortened by due date. Non-null split payloads

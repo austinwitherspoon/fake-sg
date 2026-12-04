@@ -323,6 +323,58 @@ def test_clone_rejects_missing_effective_calendar_date(shotgun_site, tmp_path):
     assert not output.exists()
 
 
+def test_clone_checks_recurring_exceptions_against_source_calendar(shotgun_site, tmp_path):
+    """Exclude disproved hidden-owner rules and retain genuine or ambiguous recurring rules."""
+    import fake_sg
+
+    server, requests, state = shotgun_site
+    state["official"]["Task"].update({
+        "start_date": api_field("date"), "due_date": api_field("date"),
+        "duration": api_field("duration"),
+    })
+    state["official"]["WorkDayRule"] = {
+        "day_of_week": api_field("number"), "working": api_field("checkbox"),
+        "start_date": api_field("date"), "end_date": api_field("date"),
+        "precedence": api_field("number"), "project": api_field("entity"),
+        "user": api_field("entity"),
+    }
+    definitions = [
+        (3, False, None, None, 1),
+        (3, False, "2031-02-01", "2031-03-01", 1),
+        (4, False, "2031-02-01", None, 1),
+        (5, False, None, "1999-12-31", 1),
+        (3, False, "2031-02-06", "2031-02-07", 1),
+        (0, True, None, None, 0),
+        (2, False, None, None, 2),
+        (1, False, "2031-02-01", "2031-03-01", 1),
+    ]
+    state["records"][("WorkDayRule", "active")] = [
+        {"type": "WorkDayRule", "id": index, "day_of_week": day, "working": working,
+         "start_date": start, "end_date": end, "precedence": precedence}
+        for index, (day, working, start, end, precedence) in enumerate(definitions, 1)
+    ]
+    state["work_schedule"] = {
+        "2000-01-05": {"reason": "STUDIO_WORK_WEEK", "working": True},
+        "2031-02-05": {"reason": "STUDIO_WORK_WEEK", "working": True},
+        "2031-02-06": {"reason": "STUDIO_EXCEPTION", "working": False},
+        "1999-12-31": {"reason": "STUDIO_EXCEPTION", "working": True},
+        "2031-02-03": {"reason": 0, "working": True},
+    }
+    output = tmp_path / "recurring-calendar.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret")
+    with sqlite3.connect(output) as database:
+        actual = set(database.execute(
+            "SELECT day_of_week, working, start_date, end_date, precedence "
+            "FROM _fake_sg_global_workday_rules"
+        ).fetchall())
+    assert actual == set(definitions[2:])
+    calls = [
+        body["params"][1] for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "work_schedule_read"
+    ]
+    assert {call["start_date"] for call in calls} == set(state["work_schedule"])
+
+
 def test_clone_rejects_invalid_task_workday_preference(shotgun_site, tmp_path):
     """Do not publish a clone whose scheduling preference is missing or invalid."""
     import fake_sg

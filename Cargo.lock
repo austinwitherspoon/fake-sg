@@ -419,6 +419,7 @@ name = "fake-sg"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "clap",
  "getrandom 0.4.3",
  "image",
