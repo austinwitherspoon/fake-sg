@@ -2072,6 +2072,22 @@ def test_generated_identifier_display_names_follow_writes(client, snapshot, kind
         client.delete(kind, record["id"])
 
 
+def test_empty_task_content_uses_placeholder_display(client, snapshot):
+    """Keep the source's dash display name when Task content is empty."""
+    project = snapshot["seed"]["project"]
+    task = client.create("Task", {"project": project, "content": None}, return_fields=["cached_display_name"])
+    try:
+        assert task["content"] is None
+        assert task["cached_display_name"] == "-"
+        client.update("Task", task["id"], {"content": "named"})
+        for value in (None, "", "   "):
+            client.update("Task", task["id"], {"content": value})
+            saved = client.find_one("Task", [["id", "is", task["id"]]], ["content", "cached_display_name"])
+            assert saved["content"] is None and saved["cached_display_name"] == "-"
+    finally:
+        client.delete("Task", task["id"])
+
+
 @pytest.mark.parametrize("kind,identifier,other", [
     ("Project", "name", "sg_description"),
     ("Group", "code", "cached_display_name"),

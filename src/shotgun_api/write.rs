@@ -1683,7 +1683,12 @@ fn update(
             {
                 assignments.push(format!("{} = ?", schema::quote(display)));
                 changed_columns.push(schema::quote(display));
-                values.push(scalar_value(&field.data_type, value)?);
+                let display_value = scalar_value(&field.data_type, value)?;
+                values.push(if name == "Task" && display_value == SqlValue::Null {
+                    SqlValue::Text("-".to_owned())
+                } else {
+                    display_value
+                });
             }
         }
         return_fields.push(field_name.to_owned());
