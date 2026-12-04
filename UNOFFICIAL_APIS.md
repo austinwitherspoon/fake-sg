@@ -468,7 +468,7 @@ user to choose `retarget_set_id`.
 
 `/page/1076` (Site Preferences).
 
-### `GET|POST /preferences/get_prefs` (observed)
+### `GET|POST /preferences/get_prefs` (observed, implemented)
 
 Returns every site preference.
 
@@ -515,7 +515,7 @@ Useful pref families:
 - `format_*`, `week_end_day`, `language`, `session_expiry`, and other
   display and formatting settings.
 
-### `POST /preferences/update_prefs` (observed)
+### `POST /preferences/update_prefs` (observed, implemented without `permissions`)
 
 Saves changed preferences. Only modified keys are sent.
 

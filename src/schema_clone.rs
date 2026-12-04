@@ -15,7 +15,10 @@ use chrono::{Datelike, Days, NaiveDate};
 use reqwest::{Url, blocking::Client, header::COOKIE, redirect::Policy};
 use serde_json::{Map, Value, json};
 
-use crate::schema::{self, Entity, Field, FieldStorage, FieldType, Metadata, Schema};
+use crate::{
+    preferences::SitePreferences,
+    schema::{self, Entity, Field, FieldStorage, FieldType, Metadata, Schema},
+};
 
 pub(crate) mod connections;
 pub(crate) mod records;
@@ -97,24 +100,32 @@ pub fn clone_schema_with_data(
     }
     let source = Source::new(server, credentials)?;
     let (schema, mut warnings) = source.fetch_schema()?;
+    let site_preferences = source.fetch_preferences(&mut warnings);
     let hours_per_day = if schema.entities.get("Task").is_some_and(|entity| {
         ["start_date", "due_date", "duration"]
             .iter()
             .all(|name| entity.fields.contains_key(*name))
     }) {
-        let preferences = source.rpc(
-            "preferences_read",
-            Some(&json!({"prefs": ["hours_per_day"]})),
-        )?;
-        Some(
-            preferences
-                .get("hours_per_day")
-                .and_then(Value::as_f64)
-                .filter(|hours| hours.is_finite() && *hours > 0.0)
-                .ok_or_else(|| {
-                    io::Error::other("preferences_read returned invalid hours_per_day")
-                })?,
-        )
+        if let Some(hours) = site_preferences
+            .as_ref()
+            .and_then(SitePreferences::hours_per_day)
+        {
+            Some(hours)
+        } else {
+            let preferences = source.rpc(
+                "preferences_read",
+                Some(&json!({"prefs": ["hours_per_day"]})),
+            )?;
+            Some(
+                preferences
+                    .get("hours_per_day")
+                    .and_then(Value::as_f64)
+                    .filter(|hours| hours.is_finite() && *hours > 0.0)
+                    .ok_or_else(|| {
+                        io::Error::other("preferences_read returned invalid hours_per_day")
+                    })?,
+            )
+        }
     } else {
         None
     };
@@ -129,6 +140,9 @@ pub fn clone_schema_with_data(
         None
     };
     let store_preferences = |database: &rusqlite::Transaction<'_>| -> schema::Result<()> {
+        if let Some(prefs) = &site_preferences {
+            prefs.write_to_transaction(database)?;
+        }
         if let Some(hours) = hours_per_day {
             database.execute_batch(
                 "CREATE TABLE _fake_sg_site_preferences (name TEXT PRIMARY KEY, value REAL NOT NULL)",
@@ -611,6 +625,49 @@ impl Source {
         parse_schema(&official, &entities, schema)
     }
 
+    /// Fetch and sanitize all site preferences from `/preferences/get_prefs`,
+    /// falling back to `preferences_read` with a warning when web preference
+    /// access is unavailable (for example, non-admin credentials).
+    fn fetch_preferences(&self, warnings: &mut Vec<String>) -> Option<SitePreferences> {
+        let session_result = self.rpc("get_session_token", None);
+        if let Ok(token_result) = session_result
+            && let Some(token) = token_result
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            && let Ok(url) = self.base.join("preferences/get_prefs")
+            && let Ok(response) = self
+                .client
+                .get(url)
+                .header(COOKIE, format!("_session_id={token}"))
+                .send()
+            && response.status().is_success()
+            && let Ok(payload) = response.json::<Value>()
+            && let Ok(sanitized) = SitePreferences::from_get_prefs_sanitized(&payload)
+        {
+            return Some(sanitized);
+        }
+
+        // Fall back to official API `preferences_read` when web preferences cannot be read.
+        match self.rpc("preferences_read", Some(&json!({"prefs": []}))) {
+            Ok(Value::Object(map)) => {
+                warnings.push(
+                    "Could not fetch full site preferences from /preferences/get_prefs; \
+                     cloned only API-visible preferences via preferences_read"
+                        .to_owned(),
+                );
+                Some(SitePreferences::from_preferences_read_fallback(&map))
+            }
+            _ => {
+                warnings.push(
+                    "Could not fetch site preferences from /preferences/get_prefs or preferences_read"
+                        .to_owned(),
+                );
+                None
+            }
+        }
+    }
+
     /// Send an authenticated JSON-RPC call and report HTTP or API faults explicitly.
     fn rpc(&self, method: &str, params: Option<&Value>) -> schema::Result<Value> {
         let mut arguments = vec![self.auth.clone()];
@@ -659,7 +716,7 @@ impl Source {
         if let Some(result) = response.get("results") {
             Ok(result.clone())
         } else if (method == "get_session_token" && response.get("session_id").is_some())
-            || (method == "preferences_read" && response.get("hours_per_day").is_some())
+            || (method == "preferences_read" && response.is_object())
         {
             Ok(response)
         } else {

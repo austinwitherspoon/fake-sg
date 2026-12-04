@@ -10,6 +10,7 @@ use crate::schema::Schema;
 
 mod shotgun_api;
 
+pub mod preferences;
 pub mod schema;
 pub mod schema_clone;
 

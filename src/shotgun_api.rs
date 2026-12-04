@@ -13,12 +13,13 @@ use axum::{
     body::Bytes,
     extract::DefaultBodyLimit,
     http::{HeaderMap, Method, StatusCode, Uri, header},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-use crate::schema::Schema;
+use crate::{preferences::SitePreferences, schema::Schema};
 
 mod computed;
 mod decimal;
@@ -67,6 +68,8 @@ pub fn routes() -> Router {
             "/thumbnail/filmstrip/{entity_type}/{id}",
             get(upload::thumbnail_filmstrip),
         )
+        .route("/preferences/get_prefs", get(get_prefs).post(get_prefs))
+        .route("/preferences/update_prefs", post(update_prefs))
         .fallback(prefixed_json_rpc)
         .layer(Extension(Arc::new(identity::Sessions::default())))
 }
@@ -90,6 +93,7 @@ enum RpcMethod {
     Revive,
     Batch,
     GetSessionToken,
+    PreferencesRead,
     WorkScheduleRead,
     WorkScheduleUpdate,
 }
@@ -106,6 +110,7 @@ impl RpcMethod {
             "revive" => Some(Self::Revive),
             "batch" => Some(Self::Batch),
             "get_session_token" => Some(Self::GetSessionToken),
+            "preferences_read" => Some(Self::PreferencesRead),
             "work_schedule_read" => Some(Self::WorkScheduleRead),
             "work_schedule_update" => Some(Self::WorkScheduleUpdate),
             _ => None,
@@ -179,11 +184,49 @@ async fn json_rpc(
         .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
         .map(|authority| format!("http://{authority}"));
     match method {
-        Some(RpcMethod::Info) => Json(json!({"results": {"version": [7, 3, 0]}})).into_response(),
+        Some(RpcMethod::Info) => Json(json!({"results": {"version": [7, 10, 0]}})).into_response(),
         Some(RpcMethod::GetSessionToken) => {
             match request_claim(&sessions, &payload).and_then(|claim| sessions.issue(claim)) {
                 Ok(token) => Json(json!({"results": {"session_id": token}})).into_response(),
                 Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
+            }
+        }
+        Some(RpcMethod::PreferencesRead) => {
+            let params = read_params(&payload).cloned();
+            let Some(raw_prefs) = params
+                .as_ref()
+                .and_then(|p| p.get("prefs"))
+                .and_then(Value::as_array)
+            else {
+                return Json(json!({
+                    "exception": true,
+                    "error_code": 103,
+                    "message": "API preferences_read() 'prefs' must be an array."
+                }))
+                .into_response();
+            };
+            let requested: Vec<String> = raw_prefs
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            let result = tokio::task::spawn_blocking(move || -> Result<Value, rusqlite::Error> {
+                let conn =
+                    Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let prefs = SitePreferences::load(&conn);
+                Ok(Value::Object(prefs.preferences_read(&requested)))
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(value).into_response(),
+                Ok(Err(error)) => {
+                    eprintln!("Shotgun preferences_read internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun preferences_read task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
             }
         }
         Some(RpcMethod::Read) => {
@@ -323,6 +366,66 @@ async fn json_rpc(
     }
 }
 
+/// Return all stored site preferences in Shotgun's `/preferences/get_prefs` format.
+async fn get_prefs(Extension(database): Extension<PathBuf>) -> Response {
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, rusqlite::Error> {
+        let conn = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(SitePreferences::load(&conn).to_get_prefs_json())
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(error)) => {
+            eprintln!("Shotgun get_prefs internal error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(error) => {
+            eprintln!("Shotgun get_prefs task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Apply form-encoded site preference updates matching Shotgun's `POST /preferences/update_prefs`.
+///
+/// Requires `pref_type=site` in the form body (returning HTTP 500 when absent, matching
+/// the real server). Ignores unknown keys and returns HTTP 200 `text/html` `" "` on success.
+async fn update_prefs(Extension(database): Extension<PathBuf>, body: Bytes) -> Response {
+    let Ok(body_str) = std::str::from_utf8(&body) else {
+        return (StatusCode::BAD_REQUEST, "Invalid form body").into_response();
+    };
+    let Ok(parsed_url) = reqwest::Url::parse(&format!("http://localhost/?{body_str}")) else {
+        return (StatusCode::BAD_REQUEST, "Invalid form body").into_response();
+    };
+    let pairs: Vec<(String, String)> = parsed_url.query_pairs().into_owned().collect();
+    let has_pref_type = pairs
+        .iter()
+        .any(|(key, value)| key == "pref_type" && !value.is_empty());
+    if !has_pref_type {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    let updates: Vec<(String, String)> = pairs
+        .into_iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "pref_type" | "csrf_token" | "permissions"))
+        .collect();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut conn = Connection::open(&database)?;
+        SitePreferences::apply_updates(&mut conn, &updates)
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => Html(" ").into_response(),
+        Ok(Err(error)) => {
+            eprintln!("Shotgun update_prefs internal error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(error) => {
+            eprintln!("Shotgun update_prefs task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 /// Support the client's optional base URL path while preserving ordinary 404s.
 ///
 /// `Config.set_server_params` appends `api3/json` to a base URL ending in a
@@ -339,6 +442,22 @@ async fn prefixed_json_rpc(
     if uri.path().ends_with("/api3/json") {
         if method == Method::POST {
             json_rpc(schema, database, sessions, headers, body).await
+        } else {
+            (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
+        }
+    } else if uri.path().ends_with("/preferences/get_prefs") {
+        if method == Method::GET || method == Method::POST {
+            get_prefs(database).await
+        } else {
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, "GET, POST")],
+            )
+                .into_response()
+        }
+    } else if uri.path().ends_with("/preferences/update_prefs") {
+        if method == Method::POST {
+            update_prefs(database, body).await
         } else {
             (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
         }

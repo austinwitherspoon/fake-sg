@@ -238,7 +238,7 @@ def test_clone_captures_task_workday_preference(shotgun_site, tmp_path, all_data
         if isinstance(body, dict) and body.get("method_name") == "preferences_read"
     ]
     assert len(preference_calls) == 1
-    assert preference_calls[0]["params"][1] == {"prefs": ["hours_per_day"]}
+    assert preference_calls[0]["params"][1] == {"prefs": []}
     calendar_calls = [
         body["params"][1] for _, body in requests
         if isinstance(body, dict) and body.get("method_name") == "read"
@@ -539,7 +539,13 @@ def test_python_clone_preserves_schema_and_relationships(shotgun_site, tmp_path,
     output = tmp_path / "schema.sqlite"
     fake_sg.clone_schema(server, str(output), login="tester", password="secret")
     assert [entry[0] for entry in requests] == [
-        "/site/api3/json", "/site/api3/json", "/site/api3/json", "/site/page/reload_schema",
+        "/site/api3/json",
+        "/site/api3/json",
+        "/site/api3/json",
+        "/site/page/reload_schema",
+        "/site/api3/json",
+        "/site/preferences/get_prefs",
+        "/site/api3/json",
     ]
     assert requests[0][1]["params"] == [{"user_login": "tester", "user_password": "secret"}]
     assert requests[3][1] == "_session_id=test-token"

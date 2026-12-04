@@ -1,6 +1,11 @@
 //! Read supported Shotgun fields from a cloned SQLite database.
 
-use std::{fmt, path::Path, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::Path,
+    str::FromStr,
+};
 
 use bigdecimal::BigDecimal;
 use rusqlite::{
@@ -9,7 +14,10 @@ use rusqlite::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::schema::{self, Entity, Field, FieldType, Schema};
+use crate::{
+    preferences::SitePreferences,
+    schema::{self, Entity, Field, FieldType, Schema},
+};
 
 mod dotted;
 
@@ -874,7 +882,15 @@ pub(super) fn compile_filter_value(
     has_retired_table: bool,
 ) -> ReadResult<SqlExpr> {
     let node = FilterNode::parse(raw_filter)?;
-    filter(schema, entity_name, entity, &node, clock, has_retired_table)
+    filter(
+        schema,
+        entity_name,
+        entity,
+        &node,
+        clock,
+        has_retired_table,
+        &SitePreferences::default(),
+    )
 }
 
 /// Build the archived-project exclusion SQL predicate for an entity query.
@@ -919,6 +935,7 @@ fn filter(
     node: &FilterNode<'_>,
     clock: &str,
     has_retired_table: bool,
+    prefs: &SitePreferences,
 ) -> ReadResult<SqlExpr> {
     match node {
         FilterNode::Group {
@@ -928,9 +945,32 @@ fn filter(
             if conditions.is_empty() {
                 return Ok(SqlExpr::raw(operator.empty_identity()));
             }
+            if matches!(operator, LogicalOperator::And)
+                && prefs.enable_strong_and_multi_entity_filtering()
+            {
+                return strong_and_filter(
+                    schema,
+                    entity_name,
+                    entity,
+                    conditions,
+                    clock,
+                    has_retired_table,
+                    prefs,
+                );
+            }
             let expressions = conditions
                 .iter()
-                .map(|child| filter(schema, entity_name, entity, child, clock, has_retired_table))
+                .map(|child| {
+                    filter(
+                        schema,
+                        entity_name,
+                        entity,
+                        child,
+                        clock,
+                        has_retired_table,
+                        prefs,
+                    )
+                })
                 .collect::<ReadResult<Vec<_>>>()?;
             Ok(SqlExpr::wrap(
                 "(",
@@ -946,6 +986,19 @@ fn filter(
             let name = *name;
             let relation = *relation;
             let values = *values;
+            if name == "tag_list" || name.starts_with("tag_list.") {
+                return tag_list_filter(
+                    schema,
+                    entity_name,
+                    entity,
+                    name,
+                    relation,
+                    values,
+                    clock,
+                    has_retired_table,
+                    prefs,
+                );
+            }
             if name != "id" && !name.contains('.') && !entity.fields.contains_key(name) {
                 return Err(fault(format!(
                     "API read() {entity_name}.{name} doesn't exist:\n{}",
@@ -1130,6 +1183,244 @@ fn filter(
             }
         }
     }
+}
+
+/// Compile filters targeting `tag_list` (or `tag_list.*`) according to
+/// `enable_tag_list_translation`.
+#[allow(clippy::too_many_arguments)]
+fn tag_list_filter(
+    schema: &Schema,
+    entity_name: &str,
+    entity: &Entity,
+    name: &str,
+    relation: ParsedRelation<'_>,
+    values: &[Value],
+    clock: &str,
+    has_retired_table: bool,
+    prefs: &SitePreferences,
+) -> ReadResult<SqlExpr> {
+    if !prefs.enable_tag_list_translation() || !entity.fields.contains_key("tags") {
+        return Err(fault(format!(
+            "API read() {entity_name}.{name} doesn't exist:\n{}",
+            ruby_condition(name, relation.as_str(), values)
+        )));
+    }
+    let tags_field = field(entity, "tags")?;
+    if let Some(rest) = name.strip_prefix("tag_list.") {
+        let rewritten = format!("tags.{rest}");
+        return dotted::filter(
+            schema,
+            entity_name,
+            entity,
+            &rewritten,
+            relation,
+            values,
+            clock,
+            has_retired_table,
+        );
+    }
+    if values == [Value::Null]
+        || matches!(
+            relation,
+            ParsedRelation::Known(
+                Relation::NameIs | Relation::NameContains | Relation::NameNotContains
+            )
+        )
+    {
+        return multi_filter(
+            schema,
+            LinkContext {
+                root: entity_name,
+                owner: entity_name,
+                alias: "t",
+                path: "tags",
+            },
+            tags_field,
+            relation,
+            values,
+            has_retired_table,
+        );
+    }
+    if values.iter().any(|v| !v.is_string() && !v.is_null()) {
+        return Err(fault(
+            "Uncaught exception! Name List must be a string or array of strings",
+        ));
+    }
+    dotted::filter(
+        schema,
+        entity_name,
+        entity,
+        "tags.Tag.name",
+        relation,
+        values,
+        clock,
+        has_retired_table,
+    )
+}
+
+/// Compile an `AND` filter group with `enable_strong_and_multi_entity_filtering`
+/// enabled, merging sibling dotted conditions on the same multi-entity route into
+/// a single `EXISTS` subquery so all conditions must match the same linked record.
+fn strong_and_filter(
+    schema: &Schema,
+    entity_name: &str,
+    entity: &Entity,
+    conditions: &[FilterNode<'_>],
+    clock: &str,
+    has_retired_table: bool,
+    prefs: &SitePreferences,
+) -> ReadResult<SqlExpr> {
+    // Group sibling dotted multi-entity conditions by (first_field, target_entity_type).
+    let mut grouped_indices: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+    for (idx, child) in conditions.iter().enumerate() {
+        if let FilterNode::Condition { path, .. } = child {
+            let parts: Vec<_> = path.split('.').collect();
+            if parts.len() >= 3
+                && !parts.len().is_multiple_of(2)
+                && let Some(first_field) = entity.fields.get(parts[0])
+                && matches!(first_field.data_type, FieldType::MultiEntity(_))
+            {
+                grouped_indices
+                    .entry((parts[0], parts[1]))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+    }
+
+    let mut consumed = BTreeSet::new();
+    let mut expressions = Vec::new();
+
+    for ((first, target_name), indices) in &grouped_indices {
+        if indices.len() < 2 {
+            continue;
+        }
+        let first_field = field(entity, first)?;
+        let FieldType::MultiEntity(metadata) = &first_field.data_type else {
+            continue;
+        };
+        if metadata
+            .allowed_types()?
+            .is_some_and(|types| !types.contains(target_name))
+        {
+            return Err(fault(format!(
+                "Entity type {target_name:?} is not allowed in dotted path"
+            )));
+        }
+        let target = schema
+            .entities
+            .get(*target_name)
+            .ok_or_else(|| fault(format!("Unknown dotted entity type {target_name:?}")))?;
+        let route = multi_route(schema, entity_name, first, first_field)?;
+
+        let mut leaf_predicates = Vec::with_capacity(indices.len());
+        let mut all_simple = true;
+        for &idx in indices {
+            let FilterNode::Condition {
+                path,
+                relation,
+                values,
+            } = &conditions[idx]
+            else {
+                unreachable!();
+            };
+            let parts: Vec<_> = path.split('.').collect();
+            let rest = parts[2..].join(".");
+            let (leaf_entity, leaf_name, column) = if !rest.contains('.') {
+                let col = if rest == "id" {
+                    "id"
+                } else {
+                    scalar_column(target, &rest)?
+                };
+                (
+                    target,
+                    parts[2],
+                    SqlExpr::raw(format!("m.{}", schema::quote(col))),
+                )
+            } else {
+                let Ok(sub) = dotted::DottedPath::resolve(schema, target_name, target, &rest)?
+                else {
+                    all_simple = false;
+                    break;
+                };
+                if sub.has_multi_hop() {
+                    all_simple = false;
+                    break;
+                }
+                let col = if sub.leaf == "id" {
+                    "id"
+                } else {
+                    scalar_column(sub.entity, sub.leaf)?
+                };
+                let expr = dotted::scalar_through(&sub.hops, "m", col, has_retired_table)?;
+                (sub.entity, sub.leaf, expr)
+            };
+            let predicate = scalar_filter(
+                entity_name,
+                leaf_entity,
+                leaf_name,
+                path,
+                *relation,
+                values,
+                clock,
+                column,
+            )?;
+            leaf_predicates.push(predicate);
+        }
+        if !all_simple {
+            continue;
+        }
+        for &idx in indices {
+            consumed.insert(idx);
+        }
+
+        let mut expr = SqlExpr::raw("EXISTS (SELECT 1 FROM ");
+        expr.push_sql(&format!(
+            "{} c JOIN {} m ON c.{} IS ",
+            route_source(&route),
+            schema::quote(target_name),
+            schema::quote(route.target_type),
+        ));
+        expr.push_param(SqlValue::Text((*target_name).to_owned()));
+        expr.push_sql(&format!(
+            " AND m.id = c.{} WHERE c.{} IS ",
+            schema::quote(route.target_id),
+            schema::quote(route.source_type),
+        ));
+        expr.push_param(SqlValue::Text(entity_name.to_owned()));
+        expr.push_sql(&format!(" AND c.{} = t.id", schema::quote(route.source_id)));
+        if has_retired_table {
+            expr.push_sql(&connection_visibility(&route, "c"));
+        }
+        for predicate in leaf_predicates {
+            expr.push_sql(" AND (");
+            expr.push_expr(predicate);
+            expr.push_sql(")");
+        }
+        expr.push_sql(")");
+        expressions.push(expr);
+    }
+
+    for (idx, child) in conditions.iter().enumerate() {
+        if consumed.contains(&idx) {
+            continue;
+        }
+        expressions.push(filter(
+            schema,
+            entity_name,
+            entity,
+            child,
+            clock,
+            has_retired_table,
+            prefs,
+        )?);
+    }
+
+    Ok(SqlExpr::wrap(
+        "(",
+        SqlExpr::join(expressions, LogicalOperator::And.sql_separator()),
+        ")",
+    ))
 }
 
 /// Match boolean checkbox filters with `is` / `is_not` and null support.
@@ -3001,6 +3292,9 @@ enum Projection<'a> {
         leaf: &'a str,
         target_id_index: usize,
     },
+    TagList {
+        field: &'a Field,
+    },
 }
 
 /// Look up an entity's cached display name, returning `None` if the referenced row is missing.
@@ -3117,6 +3411,7 @@ pub(super) fn decode_scalar_value(
     field_name: &str,
     data_type: Option<&FieldType>,
     value: SqlValue,
+    prefs: &SitePreferences,
 ) -> ReadResult<Value> {
     if matches!(value, SqlValue::Null) {
         return Ok(Value::Null);
@@ -3127,8 +3422,12 @@ pub(super) fn decode_scalar_value(
             Some(FieldType::Number(_) | FieldType::Duration(_) | FieldType::Timecode(_)),
             SqlValue::Integer(value),
         ) => Ok(json!(value)),
-        (Some(FieldType::Footage(_)), SqlValue::Integer(value)) => {
-            Ok(json!(super::footage::format(value)))
+        (Some(FieldType::Footage(_)), SqlValue::Integer(frames)) => {
+            Ok(super::footage::format_with(
+                frames,
+                prefs.format_footage_fields(),
+                prefs.frames_per_foot(),
+            ))
         }
         (Some(FieldType::Float(_) | FieldType::Currency(_)), SqlValue::Real(value))
             if value.is_finite() =>
@@ -3401,6 +3700,7 @@ pub(super) fn read_in_transaction(
             },
         )?;
     }
+    let prefs = SitePreferences::load(transaction);
     let mut request = ReadRequest::parse(params)?;
     let name = request.entity_type;
     let entity = schema
@@ -3408,8 +3708,40 @@ pub(super) fn read_in_transaction(
         .get(name)
         .filter(|entity| entity.official_schema.is_some())
         .ok_or_else(|| fault(format!("Unknown entity type {name:?}")))?;
+    if !prefs.is_entity_enabled(name) {
+        let valid_types: Vec<Value> = schema
+            .entities
+            .iter()
+            .filter(|(etype, entity)| {
+                entity.official_schema.is_some() && prefs.is_entity_enabled(etype)
+            })
+            .map(|(etype, _)| Value::String(etype.clone()))
+            .collect();
+        return Err(fault(format!(
+            "API read() invalid/missing string entity 'type':\n{}\nValid entity types:\n{}",
+            ruby_value(params.unwrap_or(&Value::Null)),
+            ruby_value(&Value::Array(valid_types))
+        )));
+    }
+    let max_per_page = prefs.api_max_entities_per_page();
+    if max_per_page > 0 && request.paging.entities_per_page > max_per_page {
+        let paging_val = params.and_then(|p| p.get("paging")).unwrap_or(&Value::Null);
+        return Err(fault(format!(
+            "API read() 'paging' 'entities_per_page' > {max_per_page} (maximum):\n{}",
+            ruby_value(paging_val)
+        )));
+    }
+    let translate_tag_list =
+        prefs.enable_tag_list_translation() && entity.fields.contains_key("tags");
+    let requested_tag_list = translate_tag_list && request.return_fields.contains(&"tag_list");
     // The source silently omits plain return fields that the entity does not have.
     request.return_fields.retain(|field_name| {
+        if *field_name == "tag_list" {
+            return translate_tag_list;
+        }
+        if *field_name == "tags" && requested_tag_list {
+            return false;
+        }
         field_name.contains('.') || *field_name == "id" || entity.fields.contains_key(*field_name)
     });
     let has_retired_table: bool = transaction.query_row(
@@ -3421,7 +3753,11 @@ pub(super) fn read_in_transaction(
     let mut select_columns = vec![SqlExpr::raw("t.id")];
     let mut fields = Vec::with_capacity(request.return_fields.len());
     for &field_name in &request.return_fields {
-        if field_name.contains('.') {
+        if field_name == "tag_list" && translate_tag_list {
+            let tags_field = field(entity, "tags")?;
+            multi_route(schema, name, "tags", tags_field)?;
+            fields.push(Projection::TagList { field: tags_field });
+        } else if field_name.contains('.') {
             // The source leaves out dotted fields it cannot read through single-entity links.
             let Ok(dotted) = dotted::DottedPath::resolve(schema, name, entity, field_name)? else {
                 continue;
@@ -3606,6 +3942,7 @@ pub(super) fn read_in_transaction(
         &request.filters,
         &clock,
         has_retired_table,
+        &prefs,
     )?;
     let retired = request.return_only == ReturnOnly::Retired;
     let retirement = if has_retired_table {
@@ -3735,7 +4072,14 @@ pub(super) fn read_in_transaction(
                         };
                         record.insert(
                             (*field_name).into(),
-                            decode_scalar_value(schema, transaction, field_name, data_type, value)?,
+                            decode_scalar_value(
+                                schema,
+                                transaction,
+                                field_name,
+                                data_type,
+                                value,
+                                &prefs,
+                            )?,
                         );
                     }
                     Projection::Dotted {
@@ -3752,7 +4096,14 @@ pub(super) fn read_in_transaction(
                         };
                         record.insert(
                             (*field_name).into(),
-                            decode_scalar_value(schema, transaction, field_name, data_type, value)?,
+                            decode_scalar_value(
+                                schema,
+                                transaction,
+                                field_name,
+                                data_type,
+                                value,
+                                &prefs,
+                            )?,
                         );
                     }
                     Projection::Entity {
@@ -3824,6 +4175,27 @@ pub(super) fn read_in_transaction(
                                 has_retired_table,
                             )?,
                         );
+                    }
+                    Projection::TagList { field: link } => {
+                        let tags = multi_values(
+                            schema,
+                            transaction,
+                            name,
+                            record_id,
+                            "tags",
+                            link,
+                            has_retired_table,
+                        )?;
+                        let names = tags
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|item| item.get("name").cloned())
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        record.insert("tag_list".into(), Value::Array(names));
                     }
                     Projection::Password { name: field_name } => {
                         record.insert((*field_name).into(), Value::String("*******".to_owned()));
@@ -3946,6 +4318,7 @@ pub(super) fn read_in_transaction(
                                     sort.field_name,
                                     Some(&field(entity, sort.field_name)?.data_type),
                                     raw,
+                                    &prefs,
                                 )?);
                             }
                         }
@@ -4436,6 +4809,23 @@ mod tests {
     #[test]
     fn paging_info_handles_max_page_size_without_overflow() {
         let (_dir, path, schema) = sample_read_db();
+        let mut conn = Connection::open(&path).unwrap();
+        let prefs = SitePreferences::from_get_prefs_sanitized(&json!({
+            "sorted_keys": ["api_max_entities_per_page"],
+            "prefs": {
+                "api_max_entities_per_page": {
+                    "value": i64::MAX,
+                    "default_value": 5000,
+                    "options": "number"
+                }
+            },
+            "ld_online": false,
+            "ld_prefs": []
+        }))
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        prefs.write_to_transaction(&tx).unwrap();
+        tx.commit().unwrap();
         let params = json!({
             "type": "Child",
             "return_fields": ["id"],

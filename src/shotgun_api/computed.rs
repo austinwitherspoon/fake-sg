@@ -219,7 +219,8 @@ pub(super) fn evaluate_summary(
                             .get(summary_field)
                             .map(|field| &field.data_type)
                     };
-                    decode_scalar_value(schema, transaction, summary_field, data_type, raw)
+                    let prefs = crate::preferences::SitePreferences::load(transaction);
+                    decode_scalar_value(schema, transaction, summary_field, data_type, raw, &prefs)
                 }
                 _ => unreachable!(),
             }

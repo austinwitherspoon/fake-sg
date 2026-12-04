@@ -1,0 +1,903 @@
+"""Comprehensive unit and integration tests for site preferences.
+
+Covers preference storage, sanitization during cloning, HTTP endpoints
+(`/preferences/get_prefs`, `/preferences/update_prefs`), JSON-RPC
+`preferences_read`, and every API behavior impacted by site preference changes.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+import pytest
+from shotgun_api3 import Fault, Shotgun
+
+
+def _load_standard_schema() -> dict[str, Any]:
+    """Load the tracked standard schema fixture used as a base for test databases."""
+    path = Path(__file__).parent / "test_data" / "standard_schema.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _build_preferences_db(db_path: Path) -> None:
+    """Create a self-contained SQLite database with standard entities, a footage field,
+    workday scheduling tables, and full site preferences metadata.
+    """
+    standard = _load_standard_schema()
+    # Add a custom footage field on Shot for footage preference testing.
+    standard["Shot"]["fields"].append(
+        {
+            "name": "sg_footage",
+            "data_type": "footage",
+            "display_name": "Footage",
+            "description": "Test footage field",
+            "value_column": "sg_footage",
+            "entity_type_column": None,
+            "entity_id_column": None,
+            "official_schema": {
+                "data_type": {"value": "footage"},
+                "editable": {"value": True},
+                "name": {"value": "Footage"},
+                "properties": {"default_value": {"value": None}},
+            },
+            "javascript_schema": {
+                "data_type": "footage",
+                "editable": True,
+                "column_name": "sg_footage",
+            },
+            "inferred_schema": None,
+        }
+    )
+    if "PermissionRuleSet" not in standard:
+        standard["PermissionRuleSet"] = {
+            "official_schema": {"name": {"value": "Permission Rule Set"}},
+            "javascript_schema": None,
+            "inferred_schema": None,
+            "fields": [
+                {"name": "id", "data_type": "number", "value_column": "id", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "number"}, "editable": {"value": False}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "code", "data_type": "text", "value_column": "code", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "text"}, "editable": {"value": False}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "display_name", "data_type": "text", "value_column": "display_name", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "text"}, "editable": {"value": False}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "entity_type", "data_type": "text", "value_column": "entity_type", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "text"}, "editable": {"value": False}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "cached_display_name", "data_type": "text", "value_column": "cached_display_name", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "text"}, "editable": {"value": False}}, "javascript_schema": None, "inferred_schema": None},
+            ],
+        }
+    if "ApiUser" not in standard:
+        standard["ApiUser"] = {
+            "official_schema": {"name": {"value": "Script"}},
+            "javascript_schema": None,
+            "inferred_schema": None,
+            "fields": [
+                {"name": "id", "data_type": "number", "value_column": "id", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "number"}, "editable": {"value": False}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "firstname", "data_type": "text", "value_column": "firstname", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "text"}, "editable": {"value": True}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "cached_display_name", "data_type": "text", "value_column": "cached_display_name", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "text"}, "editable": {"value": False}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "permission_rule_set", "data_type": "entity", "value_column": None, "entity_type_column": "permission_rule_set_type", "entity_id_column": "permission_rule_set_id", "official_schema": {"data_type": {"value": "entity"}, "editable": {"value": True}, "properties": {"valid_types": {"value": ["PermissionRuleSet"]}}}, "javascript_schema": None, "inferred_schema": None},
+            ],
+        }
+    if "Step" not in standard:
+        standard["Step"] = {
+            "official_schema": {"name": {"value": "Pipeline Step"}},
+            "javascript_schema": None,
+            "inferred_schema": None,
+            "fields": [
+                {"name": "id", "data_type": "number", "value_column": "id", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "number"}, "editable": {"value": False}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "code", "data_type": "text", "value_column": "code", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "text"}, "editable": {"value": True}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "entity_type", "data_type": "entity_type", "value_column": "entity_type", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "entity_type"}, "editable": {"value": True}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "cached_display_name", "data_type": "text", "value_column": "cached_display_name", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "text"}, "editable": {"value": False}}, "javascript_schema": None, "inferred_schema": None},
+            ],
+        }
+    if "WorkDayRule" not in standard:
+        standard["WorkDayRule"] = {
+            "official_schema": {"name": {"value": "Work Day Rule"}},
+            "javascript_schema": None,
+            "inferred_schema": None,
+            "fields": [
+                {"name": "id", "data_type": "number", "value_column": "id", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "number"}, "editable": {"value": False}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "day_of_week", "data_type": "number", "value_column": "day_of_week", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "number"}, "editable": {"value": True}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "working", "data_type": "checkbox", "value_column": "working", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "checkbox"}, "editable": {"value": True}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "start_date", "data_type": "date", "value_column": "start_date", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "date"}, "editable": {"value": True}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "end_date", "data_type": "date", "value_column": "end_date", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "date"}, "editable": {"value": True}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "precedence", "data_type": "number", "value_column": "precedence", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "number"}, "editable": {"value": True}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "description", "data_type": "text", "value_column": "description", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "text"}, "editable": {"value": True}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "cached_display_name", "data_type": "text", "value_column": "cached_display_name", "entity_type_column": None, "entity_id_column": None, "official_schema": {"data_type": {"value": "text"}, "editable": {"value": False}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "project", "data_type": "entity", "value_column": None, "entity_type_column": "project_type", "entity_id_column": "project_id", "official_schema": {"data_type": {"value": "entity"}, "editable": {"value": True}, "properties": {"valid_types": {"value": ["Project"]}}}, "javascript_schema": None, "inferred_schema": None},
+                {"name": "user", "data_type": "entity", "value_column": None, "entity_type_column": "user_type", "entity_id_column": "user_id", "official_schema": {"data_type": {"value": "entity"}, "editable": {"value": True}, "properties": {"valid_types": {"value": ["HumanUser"]}}}, "javascript_schema": None, "inferred_schema": None},
+            ],
+        }
+
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE _fake_sg_entities (
+                name TEXT PRIMARY KEY,
+                official_schema TEXT,
+                javascript_schema TEXT,
+                inferred_schema TEXT
+            );
+            CREATE TABLE _fake_sg_display_columns (
+                entity_type TEXT NOT NULL,
+                name TEXT NOT NULL,
+                display_column_id INTEGER,
+                data_type TEXT NOT NULL,
+                display_name TEXT,
+                description TEXT,
+                value_column TEXT,
+                entity_type_column TEXT,
+                entity_id_column TEXT,
+                official_schema TEXT,
+                javascript_schema TEXT,
+                inferred_schema TEXT,
+                PRIMARY KEY (entity_type, name)
+            );
+            CREATE TABLE _fake_sg_retired_entities (
+                entity_type TEXT NOT NULL,
+                entity_id INTEGER NOT NULL,
+                retired_by_type TEXT,
+                retired_by_id INTEGER,
+                retired_at TEXT,
+                PRIMARY KEY (entity_type, entity_id)
+            );
+            CREATE TABLE _fake_sg_site_preferences (
+                name TEXT PRIMARY KEY,
+                value REAL NOT NULL
+            );
+            CREATE TABLE _fake_sg_global_workday_rules (
+                day_of_week INTEGER NOT NULL,
+                working INTEGER NOT NULL,
+                start_date TEXT,
+                end_date TEXT,
+                precedence INTEGER NOT NULL,
+                description TEXT
+            );
+            CREATE TABLE _fake_sg_site_preferences_data (
+                key TEXT PRIMARY KEY,
+                entry_json TEXT NOT NULL
+            );
+            CREATE TABLE _fake_sg_site_preferences_meta (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );
+            """
+        )
+
+        # Populate standard entities & columns.
+        for entity_name, entity_def in standard.items():
+            conn.execute(
+                "INSERT INTO _fake_sg_entities (name, official_schema, javascript_schema, inferred_schema) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    entity_name,
+                    json.dumps(entity_def.get("official_schema"))
+                    if entity_def.get("official_schema") is not None
+                    else None,
+                    json.dumps(entity_def.get("javascript_schema"))
+                    if entity_def.get("javascript_schema") is not None
+                    else None,
+                    json.dumps(entity_def.get("inferred_schema"))
+                    if entity_def.get("inferred_schema") is not None
+                    else None,
+                ),
+            )
+            col_defs = ['"id" INTEGER PRIMARY KEY']
+            seen_cols = {"id"}
+            for fdef in entity_def.get("fields", []):
+                field_name = fdef["name"]
+                val_col = fdef.get("value_column")
+                et_col = fdef.get("entity_type_column")
+                eid_col = fdef.get("entity_id_column")
+                dtype = fdef["data_type"]
+                conn.execute(
+                    "INSERT INTO _fake_sg_display_columns "
+                    "(entity_type, name, display_column_id, data_type, display_name, description, "
+                    " value_column, entity_type_column, entity_id_column, "
+                    " official_schema, javascript_schema, inferred_schema) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        entity_name,
+                        field_name,
+                        fdef.get("display_column_id"),
+                        dtype,
+                        fdef.get("display_name"),
+                        fdef.get("description"),
+                        val_col,
+                        et_col,
+                        eid_col,
+                        json.dumps(fdef.get("official_schema"))
+                        if fdef.get("official_schema") is not None
+                        else None,
+                        json.dumps(fdef.get("javascript_schema"))
+                        if fdef.get("javascript_schema") is not None
+                        else None,
+                        json.dumps(fdef.get("inferred_schema"))
+                        if fdef.get("inferred_schema") is not None
+                        else None,
+                    ),
+                )
+                if val_col and val_col.lower() not in seen_cols:
+                    seen_cols.add(val_col.lower())
+                    affinity = (
+                        "INTEGER"
+                        if dtype in ("number", "checkbox", "duration", "footage")
+                        else "REAL"
+                        if dtype in ("float", "percent", "currency")
+                        else "TEXT"
+                    )
+                    col_defs.append(f'"{val_col}" {affinity}')
+                if et_col and et_col.lower() not in seen_cols:
+                    seen_cols.add(et_col.lower())
+                    col_defs.append(f'"{et_col}" TEXT')
+                if eid_col and eid_col.lower() not in seen_cols:
+                    seen_cols.add(eid_col.lower())
+                    col_defs.append(f'"{eid_col}" INTEGER')
+            conn.execute(f'CREATE TABLE "{entity_name}" ({", ".join(col_defs)})')
+
+        # Seed PermissionRuleSet rows for default role tests.
+        if "PermissionRuleSet" in standard:
+            conn.execute(
+                'INSERT INTO "PermissionRuleSet" (id, code, display_name, entity_type, cached_display_name) '
+                "VALUES (6, 'api_admin', 'API Admin', 'ApiUser', 'API Admin'), "
+                "       (8, 'artist', 'Artist', 'HumanUser', 'Artist'), "
+                "       (9, 'manager', 'Manager', 'HumanUser', 'Manager')"
+            )
+
+        # Seed global Mon-Fri working calendar (Sunday=0, Saturday=6 non-working) and hours_per_day=8.
+        conn.execute(
+            "INSERT INTO _fake_sg_site_preferences (name, value) VALUES ('hours_per_day', 8.0), ('workday_rules_complete', 1)"
+        )
+        for dow in range(7):
+            working = 0 if dow in (0, 6) else 1
+            conn.execute(
+                "INSERT INTO _fake_sg_global_workday_rules "
+                "(day_of_week, working, start_date, end_date, precedence, description) "
+                "VALUES (?, ?, NULL, NULL, 0, NULL)",
+                (dow, working),
+            )
+
+        # Seed full site preferences.
+        prefs = {
+            "hours_per_day": {"value": 8.0, "default_value": 10.0, "options": "float", "display_name": "Hours in a Work Day", "description": None},
+            "api_max_entities_per_page": {"value": 5000, "default_value": 5000, "options": "number", "display_name": "Max Entities Per Page", "description": None},
+            "format_footage_fields": {"value": "10-05", "default_value": "10-05", "options": ["10-05", "10-5", "10+5", "10+05", "10'5&quot;", "10.3125", "165"], "display_name": "Format Footage", "description": None},
+            "frames_per_foot": {"value": 16, "default_value": 16, "options": "number", "display_name": "Frames per Foot", "description": None},
+            "enable_tag_list_translation": {"value": "yes", "default_value": "yes", "options": ["yes", "no"], "display_name": "Enable Tag List Translation", "description": None},
+            "enable_strong_and_multi_entity_filtering": {"value": "no", "default_value": "no", "options": ["yes", "no"], "display_name": "Strong AND Multi-Entity Filtering", "description": None},
+            "field_to_recalculate_on_task_schedule_changes": {"value": "due_date", "default_value": "due_date", "options": [{"value": "due_date", "display": "fields.Task.due_date"}, {"value": "duration", "display": "fields.Task.duration"}], "display_name": "Recalculate Field", "description": None},
+            "enable_task_splits_with_zero_duration": {"value": "no", "default_value": "no", "options": ["yes", "no"], "display_name": "Zero Duration Splits", "description": None},
+            "enforce_type_validation_polymorphic_multi_entities_fields": {"value": "no", "default_value": "no", "options": ["yes", "no"], "display_name": "Polymorphic Type Validation", "description": None},
+            "enable_projects_checks_on_entity_field_updates": {"value": "no", "default_value": "no", "options": ["yes", "no"], "display_name": "Project Checks", "description": None},
+            "bookings_link_people_to_projects": {"value": "yes", "default_value": "yes", "options": ["yes", "no"], "display_name": "Bookings Link People", "description": None},
+            "user_default_permission_rule_set_id": {"value": 8, "default_value": -1, "options": "number", "display_name": "Default User Role", "description": None},
+            "script_default_permission_rule_set_id": {"value": 6, "default_value": -1, "options": "number", "display_name": "Default Script Role", "description": None},
+            "support_local_storage": {"value": "yes", "default_value": "no", "options": ["yes", "no"], "display_name": "Support Local Storage", "description": None},
+            "timecode_framerate": {"value": 23.976, "default_value": 24.0, "options": "float", "display_name": "Timecode Framerate", "description": None},
+            "language": {"value": "en", "default_value": "en", "options": "text", "display_name": "Language", "description": None},
+            "use_assets": {"value": "yes", "default_value": "yes", "options": ["yes", "no"], "display_name": "Use Assets", "description": None},
+            "api_visible_whitelisted_prefs": {
+                "value": "hours_per_day,format_footage_fields,support_local_storage",
+                "default_value": "hours_per_day,format_footage_fields,support_local_storage",
+                "options": "textarea",
+                "display_name": "Visible Prefs",
+                "description": None,
+            },
+            "api_hidden_whitelisted_prefs": {
+                "value": "timecode_framerate,language",
+                "default_value": "timecode_framerate,language",
+                "options": "textarea",
+                "display_name": "Hidden Prefs",
+                "description": None,
+            },
+        }
+        sorted_keys = sorted(prefs.keys())
+        for key, entry in prefs.items():
+            conn.execute(
+                "INSERT INTO _fake_sg_site_preferences_data (key, entry_json) VALUES (?, ?)",
+                (key, json.dumps(entry)),
+            )
+        conn.execute(
+            "INSERT INTO _fake_sg_site_preferences_meta (key, value_json) VALUES "
+            "('sorted_keys', ?), ('ld_online', 'false'), ('ld_prefs', '[]')",
+            (json.dumps(sorted_keys),),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _get_prefs(server_url: str, method: str = "GET") -> dict[str, Any]:
+    """Fetch `/preferences/get_prefs` from a running fake-sg server."""
+    req = Request(f"{server_url}/preferences/get_prefs", method=method)
+    with urlopen(req) as resp:
+        assert resp.status == 200
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _update_prefs(server_url: str, **kwargs: Any) -> tuple[int, str]:
+    """Submit a `POST /preferences/update_prefs` form request to fake-sg."""
+    data = {"pref_type": "site"}
+    data.update({k: str(v) for k, v in kwargs.items()})
+    body = urlencode(data).encode("utf-8")
+    req = Request(
+        f"{server_url}/preferences/update_prefs",
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urlopen(req) as resp:
+        return resp.status, resp.read().decode("utf-8")
+
+
+@pytest.fixture()
+def pref_env(tmp_path: Path):
+    """Start an isolated fake-sg server with a fresh standard + preferences database."""
+    from fake_sg import start_server
+
+    db_path = tmp_path / "prefs.sqlite"
+    _build_preferences_db(db_path)
+    port = start_server(str(db_path))
+    url = f"http://127.0.0.1:{port}"
+    sg = Shotgun(url, script_name="test", api_key="key")
+    return url, sg
+
+
+def test_http_get_and_update_prefs_and_preferences_read(pref_env) -> None:
+    """Verify `/preferences/get_prefs`, `/preferences/update_prefs`, and JSON-RPC `preferences_read`."""
+    url, sg = pref_env
+
+    # GET and POST /preferences/get_prefs return the same structure.
+    data_get = _get_prefs(url, "GET")
+    data_post = _get_prefs(url, "POST")
+    assert data_get == data_post
+    assert data_get["ld_online"] is False
+    assert data_get["ld_prefs"] == []
+    assert set(data_get["sorted_keys"]) == set(data_get["prefs"].keys())
+    assert data_get["prefs"]["api_max_entities_per_page"]["value"] == 5000
+
+    # Omitting pref_type returns HTTP 500 like the real server.
+    bad_req = Request(
+        f"{url}/preferences/update_prefs",
+        data=urlencode({"api_max_entities_per_page": "100"}).encode("utf-8"),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with pytest.raises(HTTPError) as exc_info:
+        urlopen(bad_req)
+    assert exc_info.value.code == 500
+
+    # Valid update returns 200 " ", coerces numbers/floats, ignores unknown keys.
+    status, body = _update_prefs(
+        url,
+        api_max_entities_per_page=250,
+        hours_per_day=7.5,
+        support_local_storage="no",
+        unknown_pref_ignored="abc",
+    )
+    assert status == 200
+    assert body == " "
+
+    after = _get_prefs(url)
+    assert after["prefs"]["api_max_entities_per_page"]["value"] == 250
+    assert after["prefs"]["hours_per_day"]["value"] == 7.5
+    assert after["prefs"]["support_local_storage"]["value"] == "no"
+    assert "unknown_pref_ignored" not in after["prefs"]
+
+    # preferences_read([]) returns only api_visible_whitelisted_prefs with yes/no as bools.
+    visible = sg.preferences_read()
+    assert visible == {
+        "hours_per_day": 7.5,
+        "format_footage_fields": "10-05",
+        "support_local_storage": False,
+    }
+
+    # preferences_read(named) returns visible + hidden whitelisted, omits non-whitelisted/unknown.
+    named = sg.preferences_read(
+        ["timecode_framerate", "language", "api_max_entities_per_page", "does_not_exist"]
+    )
+    assert named == {"timecode_framerate": 23.976, "language": "en"}
+
+    # Missing prefs faults with Shotgun's exact message.
+    rpc_req = Request(
+        f"{url}/api3/json",
+        data=json.dumps({"method_name": "preferences_read", "params": [{}, {}]}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(rpc_req) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    assert payload["exception"] is True
+    assert payload["message"] == "API preferences_read() 'prefs' must be an array."
+
+
+def test_api_max_entities_per_page(pref_env) -> None:
+    """Enforce `api_max_entities_per_page` dynamically when changed."""
+    url, sg = pref_env
+    for i in range(3):
+        sg.create("Project", {"name": f"MaxPageProj_{i}"})
+
+    def _read_page(page_size: int) -> dict[str, Any]:
+        return sg._call_rpc(
+            "read",
+            {
+                "type": "Project",
+                "return_fields": ["id"],
+                "filters": {"logical_operator": "and", "conditions": []},
+                "return_only": "active",
+                "paging": {"entities_per_page": page_size, "current_page": 1},
+            },
+        )
+
+    # Default 5000 rejects 5001 with Shotgun's exact fault format.
+    with pytest.raises(Fault) as exc_info:
+        _read_page(5001)
+    assert "API read() 'paging' 'entities_per_page' > 5000 (maximum):" in str(exc_info.value)
+
+    # Lowering to 2 rejects 3 and allows 2.
+    _update_prefs(url, api_max_entities_per_page=2)
+    with pytest.raises(Fault) as exc_info:
+        _read_page(3)
+    assert "API read() 'paging' 'entities_per_page' > 2 (maximum):" in str(exc_info.value)
+    assert len(_read_page(2)["entities"]) == 2
+
+    # Raising back to 10 allows 3.
+    _update_prefs(url, api_max_entities_per_page=10)
+    assert len(_read_page(10)["entities"]) == 3
+
+
+def test_footage_formatting_parsing_and_filtering(pref_env) -> None:
+    """Verify `format_footage_fields` and `frames_per_foot` across reads, writes, and filters."""
+    url, sg = pref_env
+    proj = sg.create("Project", {"name": "FootageProj"})
+    shot = sg.create("Shot", {"code": "SH010", "project": proj, "sg_footage": 165})
+    assert shot["sg_footage"] == "10-05"
+
+    # All 7 format options on 165 frames (fpf=16).
+    expected_formats = {
+        "10-05": "10-05",
+        "10-5": "10-5",
+        "10+05": "10+05",
+        "10+5": "10+5",
+        '10\'5"': '10\'5"',
+        "10.3125": "10.3125",
+        "165": 165,
+        "10'5&quot;": 165,
+    }
+    for fmt, expected in expected_formats.items():
+        _update_prefs(url, format_footage_fields=fmt)
+        found = sg.find_one("Shot", [["id", "is", shot["id"]]], ["sg_footage"])
+        assert found["sg_footage"] == expected, f"Mismatch for format {fmt!r}"
+
+    # Negative frame counts use Euclidean divmod like Ruby.
+    _update_prefs(url, format_footage_fields="10-05", frames_per_foot=16)
+    for frames, expected in [(0, "0-00"), (5, "0-05"), (16, "1-00"), (-5, "-1-11"), (-165, "-11-11")]:
+        updated = sg.update("Shot", shot["id"], {"sg_footage": frames})
+        assert updated["sg_footage"] == expected
+
+    # All input write forms parse into 165 frames -> "10-05".
+    for raw_input in [165, "10-05", "10-5", "10+05", "10+5", '10\'5"', "10.3125", "165"]:
+        updated = sg.update("Shot", shot["id"], {"sg_footage": raw_input})
+        assert updated["sg_footage"] == "10-05", f"Failed parsing {raw_input!r}"
+
+    # Float input multiplies by frames_per_foot; invalid string coerces to 0; empty/None clears.
+    assert sg.update("Shot", shot["id"], {"sg_footage": 10.5})["sg_footage"] == "10-08"
+    assert sg.update("Shot", shot["id"], {"sg_footage": "not_footage"})["sg_footage"] == "0-00"
+    assert sg.update("Shot", shot["id"], {"sg_footage": ""})["sg_footage"] is None
+    assert sg.update("Shot", shot["id"], {"sg_footage": None})["sg_footage"] is None
+
+    # Changing frames_per_foot immediately changes formatting and parsing.
+    _update_prefs(url, frames_per_foot=20, format_footage_fields="10-05")
+    assert sg.update("Shot", shot["id"], {"sg_footage": 165})["sg_footage"] == "8-05"
+    assert sg.update("Shot", shot["id"], {"sg_footage": "8-05"})["sg_footage"] == "8-05"
+
+    # Filtering compares integer frame counts; formatted strings do not match.
+    assert len(sg.find("Shot", [["id", "is", shot["id"]], ["sg_footage", "is", 165]])) == 1
+    assert len(sg.find("Shot", [["id", "is", shot["id"]], ["sg_footage", "is", "8-05"]])) == 0
+    assert len(sg.find("Shot", [["id", "is", shot["id"]], ["sg_footage", "greater_than", 100]])) == 1
+    assert len(sg.find("Shot", [["id", "is", shot["id"]], ["sg_footage", "between", [100, 200]]])) == 1
+
+
+def test_enable_tag_list_translation(pref_env) -> None:
+    """Verify `tag_list` reads, filters, and writes with `enable_tag_list_translation` on and off."""
+    url, sg = pref_env
+    proj = sg.create("Project", {"name": "TagProj"})
+    tag = sg.create("Tag", {"name": "hero"})
+    shot = sg.create("Shot", {"code": "SH_TAG", "project": proj, "tags": [tag]})
+
+    # ON (default): tag_list returns names; requesting both tags and tag_list returns only tag_list.
+    res_both = sg.find_one("Shot", [["id", "is", shot["id"]]], ["tags", "tag_list"])
+    assert res_both == {"type": "Shot", "id": shot["id"], "tag_list": ["hero"]}
+
+    # Filtering on tag_list works with string names and name_is.
+    assert len(sg.find("Shot", [["id", "is", shot["id"]], ["tag_list", "is", "hero"]])) == 1
+    assert len(sg.find("Shot", [["id", "is", shot["id"]], ["tag_list", "name_is", "hero"]])) == 1
+
+    # Passing a Tag dict to tag_list filter faults like Shotgun.
+    with pytest.raises(Fault) as exc_info:
+        sg.find("Shot", [["tag_list", "is", tag]])
+    assert "Name List must be a string or array of strings" in str(exc_info.value)
+
+    # Updating tag_list with string names creates missing tags and links them.
+    sg.update("Shot", shot["id"], {"tag_list": ["hero", "fx"]})
+    after_write = sg.find_one("Shot", [["id", "is", shot["id"]]], ["tag_list"])
+    assert set(after_write["tag_list"]) == {"hero", "fx"}
+
+    # OFF: tag_list is omitted from return fields and faults in filters and writes.
+    _update_prefs(url, enable_tag_list_translation="no")
+    res_off = sg.find_one("Shot", [["id", "is", shot["id"]]], ["tags", "tag_list"])
+    assert "tag_list" not in res_off
+    assert len(res_off["tags"]) == 2
+
+    with pytest.raises(Fault) as exc_info:
+        sg.find("Shot", [["tag_list", "is", "hero"]])
+    assert "Shot.tag_list doesn't exist" in str(exc_info.value)
+
+    with pytest.raises(Fault) as exc_info:
+        sg.update("Shot", shot["id"], {"tag_list": ["hero"]})
+    assert "Shot.tag_list doesn't exist" in str(exc_info.value)
+
+
+def test_enable_strong_and_multi_entity_filtering(pref_env) -> None:
+    """Verify sibling dotted multi-entity AND conditions with strong AND filtering off vs on."""
+    url, sg = pref_env
+    proj = sg.create("Project", {"name": "StrongAndProj"})
+    asset_a_ip = sg.create("Asset", {"code": "Hero", "sg_status_list": "ip", "project": proj})
+    asset_b_fin = sg.create("Asset", {"code": "Prop", "sg_status_list": "fin", "project": proj})
+    asset_c_both = sg.create("Asset", {"code": "Hero", "sg_status_list": "fin", "project": proj})
+
+    shot_split = sg.create(
+        "Shot", {"code": "SH_SPLIT", "project": proj, "assets": [asset_a_ip, asset_b_fin]}
+    )
+    shot_same = sg.create(
+        "Shot", {"code": "SH_SAME", "project": proj, "assets": [asset_c_both]}
+    )
+
+    filters = [
+        ["project", "is", proj],
+        ["assets.Asset.code", "is", "Hero"],
+        ["assets.Asset.sg_status_list", "is", "fin"],
+    ]
+
+    # OFF (default): matches both shots (different assets satisfy each condition on shot_split).
+    weak_ids = {r["id"] for r in sg.find("Shot", filters, ["id"])}
+    assert weak_ids == {shot_split["id"], shot_same["id"]}
+
+    # ON: matches only shot_same (same Asset satisfies both code="Hero" and status="fin").
+    _update_prefs(url, enable_strong_and_multi_entity_filtering="yes")
+    strong_ids = {r["id"] for r in sg.find("Shot", filters, ["id"])}
+    assert strong_ids == {shot_same["id"]}
+
+
+def test_field_to_recalculate_on_task_schedule_changes(pref_env) -> None:
+    """Verify `work_schedule_update` without `recalculate_field` follows site preference."""
+    url, sg = pref_env
+    proj = sg.create("Project", {"name": "SchedPrefProj"})
+    # Mon 2026-06-01 to Wed 2026-06-03 = 3 working days = 1440 minutes (8h/day).
+    task = sg.create(
+        "Task",
+        {
+            "content": "T1",
+            "project": proj,
+            "start_date": "2026-06-01",
+            "due_date": "2026-06-03",
+        },
+        return_fields=["id", "duration", "due_date"],
+    )
+    assert task["duration"] == 1440
+
+    # Default (due_date): marking Tue 2026-06-02 non-working pushes due_date to Thu 2026-06-04.
+    sg.work_schedule_update("2026-06-02", working=False, project=proj)
+    t1 = sg.find_one("Task", [["id", "is", task["id"]]], ["due_date", "duration"])
+    assert t1["due_date"] == "2026-06-04"
+    assert t1["duration"] == 1440
+
+    # Switch preference to duration: marking Wed 2026-06-03 non-working shortens duration instead!
+    _update_prefs(url, field_to_recalculate_on_task_schedule_changes="duration")
+    sg.work_schedule_update("2026-06-03", working=False, project=proj)
+    t2 = sg.find_one("Task", [["id", "is", task["id"]]], ["due_date", "duration"])
+    assert t2["due_date"] == "2026-06-04"
+    assert t2["duration"] == 960
+
+
+def test_enable_task_splits_with_zero_duration(pref_env) -> None:
+    """Verify 0-working-day split segments follow `enable_task_splits_with_zero_duration`."""
+    url, sg = pref_env
+    proj = sg.create("Project", {"name": "SplitZeroProj"})
+    task = sg.create("Task", {"content": "SplitT", "project": proj})
+    # Segment 1: Mon-Tue (2 working days); Segment 2: Sat-Sun (0 working days).
+    zero_splits = [
+        {"start": "2026-06-01", "end": "2026-06-02"},
+        {"start": "2026-06-06", "end": "2026-06-07"},
+    ]
+
+    # OFF (default): faults with 0 working days error.
+    with pytest.raises(Fault) as exc_info:
+        sg.update("Task", task["id"], {"splits": zero_splits})
+    assert "The split date segment 2 has 0 working days" in str(exc_info.value)
+
+    # ON: accepted with 0 working days on segment 2.
+    _update_prefs(url, enable_task_splits_with_zero_duration="yes")
+    sg.update("Task", task["id"], {"splits": zero_splits})
+    t_saved = sg.find_one("Task", [["id", "is", task["id"]]], ["duration", "split_durations"])
+    assert t_saved["duration"] == 960
+    assert t_saved["split_durations"] == [2, 3, 0]
+
+    # Turning back OFF causes subsequent split writes to fail again.
+    _update_prefs(url, enable_task_splits_with_zero_duration="no")
+    with pytest.raises(Fault) as exc_info:
+        sg.update("Task", task["id"], {"splits": zero_splits})
+    assert "The split date segment 2 has 0 working days" in str(exc_info.value)
+
+
+def test_enforce_type_validation_polymorphic_multi_entities_fields(pref_env) -> None:
+    """Verify polymorphic multi-entity type checks when preference is off vs on."""
+    url, sg = pref_env
+    proj = sg.create("Project", {"name": "PolyProj"})
+    step = sg.create("Step", {"code": "Anim", "entity_type": "Shot"})
+    shot = sg.create("Shot", {"code": "SH_POLY", "project": proj})
+
+    # OFF (default): Step (outside Note.note_links valid_types) is accepted.
+    note = sg.create("Note", {"subject": "PolyNote", "project": proj, "note_links": [step]})
+    assert note["note_links"][0]["type"] == "Step"
+
+    # ON: creating or adding Step faults with Invalid entity type: Step.
+    _update_prefs(url, enforce_type_validation_polymorphic_multi_entities_fields="yes")
+    with pytest.raises(Fault) as exc_info:
+        sg.create("Note", {"subject": "PolyNote2", "project": proj, "note_links": [step]})
+    assert "Invalid entity type: Step" in str(exc_info.value)
+
+    # Keeping an already-linked Step unchanged does not fault; adding a new invalid one does.
+    sg.update("Note", note["id"], {"note_links": [step, shot]})
+    note2 = sg.create("Note", {"subject": "PolyNote3", "project": proj, "note_links": [shot]})
+    with pytest.raises(Fault) as exc_info:
+        sg.update("Note", note2["id"], {"note_links": [step]})
+    assert "Invalid entity type: Step" in str(exc_info.value)
+
+
+def test_enable_projects_checks_on_entity_field_updates(pref_env) -> None:
+    """Verify cross-project link rejection on single-entity and multi-entity fields."""
+    url, sg = pref_env
+    p1 = sg.create("Project", {"name": "CrossP1"})
+    p2 = sg.create("Project", {"name": "CrossP2"})
+    shot1 = sg.create("Shot", {"code": "S1", "project": p1})
+    shot2 = sg.create("Shot", {"code": "S2", "project": p2})
+    asset1 = sg.create("Asset", {"code": "A1", "project": p1})
+    asset2 = sg.create("Asset", {"code": "A2", "project": p2})
+
+    # OFF (default): cross-project links are allowed.
+    t_ok = sg.create("Task", {"content": "CrossOK", "project": p1, "entity": shot2})
+    assert t_ok["entity"]["id"] == shot2["id"]
+    sg.update("Shot", shot1["id"], {"assets": [asset2]})
+
+    # ON: cross-project single-entity and multi-entity links fault with Value is not legal.
+    _update_prefs(url, enable_projects_checks_on_entity_field_updates="yes")
+    with pytest.raises(Fault) as exc_info:
+        sg.create("Task", {"content": "CrossFail", "project": p1, "entity": shot2})
+    assert "Value is not legal." in str(exc_info.value)
+
+    t_same = sg.create("Task", {"content": "SameOK", "project": p1, "entity": shot1})
+    with pytest.raises(Fault) as exc_info:
+        sg.update("Task", t_same["id"], {"entity": shot2})
+    assert "Value is not legal." in str(exc_info.value)
+
+    shot1_clean = sg.create("Shot", {"code": "S1_CLEAN", "project": p1})
+    with pytest.raises(Fault) as exc_info:
+        sg.update("Shot", shot1_clean["id"], {"assets": [asset2]})
+    assert "Value is not legal." in str(exc_info.value)
+
+    # Same-project multi-entity link still succeeds.
+    sg.update("Shot", shot1_clean["id"], {"assets": [asset1]})
+
+
+def test_bookings_link_people_to_projects(pref_env) -> None:
+    """Verify Booking create/update links and unlinks HumanUser.projects based on preference."""
+    url, sg = pref_env
+    p1 = sg.create("Project", {"name": "BookP1"})
+    p2 = sg.create("Project", {"name": "BookP2"})
+    p3 = sg.create("Project", {"name": "BookP3"})
+    user = sg.create("HumanUser", {"login": "book_user", "firstname": "Book", "lastname": "User"})
+
+    # ON (default): creating a Booking adds project to HumanUser.projects.
+    b1 = sg.create(
+        "Booking",
+        {"user": user, "project": p1, "start_date": "2026-06-01", "end_date": "2026-06-02"},
+    )
+    u1 = sg.find_one("HumanUser", [["id", "is", user["id"]]], ["projects"])
+    assert [p["id"] for p in u1["projects"]] == [p1["id"]]
+
+    # Updating Booking from p1 to p2 adds p2 and removes p1 (no other booking in p1).
+    sg.update("Booking", b1["id"], {"project": p2})
+    u2 = sg.find_one("HumanUser", [["id", "is", user["id"]]], ["projects"])
+    assert [p["id"] for p in u2["projects"]] == [p2["id"]]
+
+    # OFF: creating a Booking in p3 does not link p3 to the user.
+    _update_prefs(url, bookings_link_people_to_projects="no")
+    sg.create(
+        "Booking",
+        {"user": user, "project": p3, "start_date": "2026-06-03", "end_date": "2026-06-04"},
+    )
+    u3 = sg.find_one("HumanUser", [["id", "is", user["id"]]], ["projects"])
+    assert [p["id"] for p in u3["projects"]] == [p2["id"]]
+
+
+def test_default_permission_rule_set_ids(pref_env) -> None:
+    """Verify new HumanUser and ApiUser records receive default roles from preferences."""
+    url, sg = pref_env
+
+    # Default preferences (8 for HumanUser, 6 for ApiUser).
+    u1 = sg.create(
+        "HumanUser",
+        {"login": "role_u1", "firstname": "Role", "lastname": "One"},
+        return_fields=["id", "permission_rule_set"],
+    )
+    assert u1["permission_rule_set"]["id"] == 8
+
+    s1 = sg.create(
+        "ApiUser",
+        {"firstname": "role_script_1"},
+        return_fields=["id", "permission_rule_set"],
+    )
+    assert s1["permission_rule_set"]["id"] == 6
+
+    # Changing user_default_permission_rule_set_id to 9 assigns Manager.
+    _update_prefs(url, user_default_permission_rule_set_id=9)
+    u2 = sg.create(
+        "HumanUser",
+        {"login": "role_u2", "firstname": "Role", "lastname": "Two"},
+        return_fields=["id", "permission_rule_set"],
+    )
+    assert u2["permission_rule_set"]["id"] == 9
+
+    # Explicit permission_rule_set overrides the default when editable (ApiUser).
+    s2 = sg.create(
+        "ApiUser",
+        {
+            "firstname": "role_script_2",
+            "permission_rule_set": {"type": "PermissionRuleSet", "id": 8},
+        },
+        return_fields=["id", "permission_rule_set"],
+    )
+    assert s2["permission_rule_set"]["id"] == 8
+
+    # Setting default to -1 leaves permission_rule_set unset.
+    _update_prefs(url, user_default_permission_rule_set_id=-1)
+    u4 = sg.create(
+        "HumanUser",
+        {"login": "role_u4", "firstname": "Role", "lastname": "Four"},
+        return_fields=["id", "permission_rule_set"],
+    )
+    assert u4["permission_rule_set"] is None
+
+
+def test_use_entity_preference_disables_entity(pref_env) -> None:
+    """Verify disabling an entity via `use_<plural>=no` rejects reads and writes."""
+    url, sg = pref_env
+    proj = sg.create("Project", {"name": "UseEntProj"})
+    sg.create("Asset", {"code": "A_ENABLED", "project": proj})
+
+    _update_prefs(url, use_assets="no")
+    with pytest.raises(Fault) as exc_info:
+        sg.find("Asset", [], ["id"])
+    assert "invalid/missing string entity 'type'" in str(exc_info.value)
+
+    with pytest.raises(Fault) as exc_info:
+        sg.create("Asset", {"code": "A_DISABLED", "project": proj})
+    assert "invalid/missing string entity 'type'" in str(exc_info.value)
+
+    _update_prefs(url, use_assets="yes")
+    assert len(sg.find("Asset", [], ["id"])) == 1
+
+
+def test_clone_schema_sanitizes_sensitive_preferences(tmp_path: Path) -> None:
+    """Verify cloning copies all preferences from `/preferences/get_prefs` while
+    redacting serial keys, credentials, certificates, and email addresses.
+    """
+    from fake_sg import clone_schema, start_server
+
+    mock_get_prefs = {
+        "sorted_keys": [
+            "api_max_entities_per_page",
+            "email_notifications_sender",
+            "email_smtp_password",
+            "jwt_secret_key",
+            "license",
+            "saml_certificate",
+            "support_local_storage",
+        ],
+        "prefs": {
+            "api_max_entities_per_page": {"value": 1234, "default_value": 5000, "options": "number"},
+            "email_notifications_sender": {"value": "alerts@secret-studio.com", "default_value": "noreply@shotgun.com", "options": "text"},
+            "email_smtp_password": {"value": "s3cr3t-smtp-pw", "default_value": "", "options": "text"},
+            "jwt_secret_key": {"value": "top-secret-jwt", "default_value": "", "options": "text"},
+            "license": {"value": "SERIAL-KEY-9999-XXXX", "default_value": "", "options": "textarea"},
+            "saml_certificate": {"value": ["-----BEGIN CERTIFICATE-----SECRET"], "default_value": [], "options": "certificate"},
+            "support_local_storage": {"value": "yes", "default_value": "no", "options": ["yes", "no"]},
+        },
+        "ld_online": False,
+        "ld_prefs": [],
+    }
+
+    class MockShotgunHandler(http.server.BaseHTTPRequestHandler):
+        """Serve minimal Shotgun schema + `/preferences/get_prefs` endpoints for clone testing."""
+
+        def log_message(self, format: str, *args: Any) -> None:
+            """Silence HTTP request logs during pytest runs."""
+
+        def do_GET(self) -> None:
+            """Serve `/page/reload_schema` and `/preferences/get_prefs`."""
+            if self.path.startswith("/page/reload_schema"):
+                payload = {
+                    "schema": {
+                        "entity_types": {"Project": {"display_name": "Project"}},
+                        "entity_fields": {
+                            "Project": {
+                                "id": {"data_type": "number"},
+                                "name": {"data_type": "text"},
+                            }
+                        },
+                    }
+                }
+            elif self.path.startswith("/preferences/get_prefs"):
+                payload = mock_get_prefs
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            """Serve JSON-RPC schema and session calls."""
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = req.get("method_name")
+            if method == "schema_read":
+                payload = {"results": {"Project": {"id": {"data_type": {"value": "number"}, "editable": {"value": False}}, "name": {"data_type": {"value": "text"}, "editable": {"value": True}}}}}
+            elif method == "schema_entity_read":
+                payload = {"results": {"Project": {"name": {"value": "Project"}}}}
+            elif method == "get_session_token":
+                payload = {"session_id": "mock-session-123"}
+            else:
+                payload = {"results": {}}
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockShotgunHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        out_db = tmp_path / "cloned.sqlite"
+        clone_schema(f"http://127.0.0.1:{port}", str(out_db), login="admin", password="pw")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Start fake-sg on the cloned DB and inspect `/preferences/get_prefs`.
+    fake_port = start_server(str(out_db))
+    cloned_prefs = _get_prefs(f"http://127.0.0.1:{fake_port}")["prefs"]
+    assert cloned_prefs["api_max_entities_per_page"]["value"] == 1234
+    assert cloned_prefs["support_local_storage"]["value"] == "yes"
+    assert cloned_prefs["license"]["value"] == ""
+    assert cloned_prefs["jwt_secret_key"]["value"] == ""
+    assert cloned_prefs["email_smtp_password"]["value"] == ""
+    assert cloned_prefs["email_notifications_sender"]["value"] == ""
+    assert cloned_prefs["saml_certificate"]["value"] == []
+
+    # Verify raw SQLite bytes contain none of the secret strings.
+    raw_bytes = out_db.read_bytes()
+    for secret in [b"SERIAL-KEY-9999", b"top-secret-jwt", b"s3cr3t-smtp-pw", b"secret-studio.com", b"BEGIN CERTIFICATE"]:
+        assert secret not in raw_bytes

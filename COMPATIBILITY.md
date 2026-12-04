@@ -47,7 +47,7 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `info` | Partial | Returns only `{"version": [7, 3, 0]}`. Shotgun also returns `full_version`, S3 upload flags, authentication settings, and other site details. |
+| `info` | Partial | Returns only `{"version": [7, 10, 0]}`. Shotgun also returns `full_version`, S3 upload flags, authentication settings, and other site details. |
 | `get_session_token` | Partial | Returns a local placeholder token that records the caller's claimed identity. It does not prove that identity. |
 | `authenticate_human_user` | Partial | **Does not check passwords.** Returns any active `HumanUser` with a matching login if the password is not empty. |
 | `connect`, `close`, `set_session_uuid`, `add_user_agent`, `reset_user_agent` | Supported | These run inside the `shotgun_api3` client and need no server support. |
@@ -59,7 +59,7 @@ differences.
 | `schema_read`, `schema_entity_read`, `schema_field_read`, `entity_types`, `schema` | Not supported | Returns `501`. |
 | `schema_field_create`, `schema_field_update`, `schema_field_delete` | Not supported | Returns `501`. |
 | `work_schedule_read`, `work_schedule_update` | Supported | Project and user queries, and all updates, need a full-data clone. See [Task scheduling and workday calendars](#task-scheduling-and-workday-calendars). |
-| `preferences_read` | Not supported | Returns `501`. |
+| `preferences_read` | Supported | Returns API-visible and hidden whitelisted site preferences matching Shotgun's whitelists and yes/no boolean coercion. |
 | `follow`, `unfollow`, `followers`, `following` | Not supported | Returns `501`. |
 | `nav_expand`, `nav_search_entity`, `nav_search_string` | Not supported | Returns `501`. |
 | `export_page`, `update_project_last_accessed`, `user_subscriptions_read`, `user_subscriptions_create` | Not supported | Returns `501`. |
@@ -177,33 +177,31 @@ and Connection rules match Shotgun. The differences are:
 
 ## Site preferences
 
-Shotgun site preferences can change API results. `fake-sg` copies only
-`hours_per_day` and behaves as if every other preference had its default value.
-It does not support these preference-dependent behaviors (details in
-[TODO.md](TODO.md#site-preferences)):
+Cloning copies all site preferences from `/preferences/get_prefs` (redacting
+sensitive values such as serial keys, credentials, certificates, and email
+addresses, or falling back to `preferences_read` with a warning when web
+preferences cannot be read). `fake-sg` serves `GET|POST /preferences/get_prefs`,
+`POST /preferences/update_prefs` (ignoring the optional `permissions` payload),
+and JSON-RPC `preferences_read`.
 
-- The `api_max_entities_per_page` page-size maximum (5000 by default).
-- Footage values formatted with `format_footage_fields` and `frames_per_foot`.
-  `fake-sg` uses the defaults (`10-05` and 16 frames per foot), and cloning a
-  footage field fails if the site returns values in another format.
-- The `tag_list` alias for `tags` (`enable_tag_list_translation`).
-- `enable_strong_and_multi_entity_filtering`, which requires sibling dotted
-  conditions on one multi-entity field to match the same linked record.
-  `fake-sg` always lets each condition match a different linked record, which
-  is Shotgun's default.
-- `work_schedule_update` without `recalculate_field` always uses `due_date`.
-  Shotgun uses `field_to_recalculate_on_task_schedule_changes`.
-- Zero-working-day split segments (`enable_task_splits_with_zero_duration`).
-- Rejecting entity types outside `valid_types` in fields with several allowed
-  types (`enforce_type_validation_polymorphic_multi_entities_fields`).
-  `fake-sg` accepts them, which is Shotgun's default.
-- Cross-project link checks (`enable_projects_checks_on_entity_field_updates`).
-- Adding a Booking's user to its project (`bookings_link_people_to_projects`,
-  on by default).
-- Default roles for new users and scripts (`user_default_permission_rule_set_id`,
-  `script_default_permission_rule_set_id`). Shotgun always assigns one, so this
-  differs even with default preferences.
-- `https` and expiring signed URLs (`enable_ssl_urls`, `media_expiration`).
+API behaviors dynamically follow the stored preferences: `hours_per_day`,
+`api_max_entities_per_page`, `format_footage_fields`, `frames_per_foot`,
+`enable_tag_list_translation`, `enable_strong_and_multi_entity_filtering`,
+`field_to_recalculate_on_task_schedule_changes`,
+`enable_task_splits_with_zero_duration`,
+`enforce_type_validation_polymorphic_multi_entities_fields`,
+`enable_projects_checks_on_entity_field_updates`,
+`bookings_link_people_to_projects`, `user_default_permission_rule_set_id`,
+`script_default_permission_rule_set_id`, and `use_<entity>s` (on reads and writes).
+
+Differences:
+- `enable_ssl_urls` and `media_expiration` are stored but not applied: `fake-sg`
+  keeps using the request's HTTP scheme so local attachment and thumbnail
+  downloads work without TLS.
+- `generate_events_on_join_model_deletion` is stored but has no effect until
+  writes generate event log entries.
+- `display_name_<entity>` and `has_*` schema effects depend on `schema_*_read`,
+  which is not yet implemented.
 
 ---
 

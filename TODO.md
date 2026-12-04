@@ -179,75 +179,32 @@ but not the hazards that corrupt data.
 
 ## Site preferences
 
-The clone copies only `hours_per_day`. These site preferences were observed to
-change API results on a real site. Clone them (through `preferences_read` or
-`/preferences/get_prefs`) and follow them.
+Cloning now copies all site preferences from `/preferences/get_prefs` (redacting
+sensitive values such as serial keys, credentials, certificates, and email
+addresses), serves `GET|POST /preferences/get_prefs`, `POST /preferences/update_prefs`,
+and `preferences_read`, and enforces `hours_per_day`, `api_max_entities_per_page`,
+`format_footage_fields`, `frames_per_foot`, `enable_tag_list_translation`,
+`enable_strong_and_multi_entity_filtering`,
+`field_to_recalculate_on_task_schedule_changes`,
+`enable_task_splits_with_zero_duration`,
+`enforce_type_validation_polymorphic_multi_entities_fields`,
+`enable_projects_checks_on_entity_field_updates`,
+`bookings_link_people_to_projects`, `user_default_permission_rule_set_id`,
+`script_default_permission_rule_set_id`, and `use_<entity>s` on reads and writes.
 
-- [ ] `api_max_entities_per_page` (default 5000): reject larger pages with
-  `API read() 'paging' 'entities_per_page' > 5000 (maximum):` plus the Ruby `pp`
-  of the paging hash. `fake-sg` has no maximum today.
-- [ ] `format_footage_fields` and `frames_per_foot`: footage fields store a
-  frame count. Reads return it formatted with the preference (`"10-05"`,
-  `"10+5"`, `10'5"`, `"10.3125"`, or the integer frame count for `165`).
-  `fake-sg` always uses the defaults (`10-05` and 16 frames per foot), and
-  cloning fails on footage values in another format. `frames_per_foot` isn't
-  returned by `preferences_read`, so cloning it needs `/preferences/get_prefs`.
-- [ ] `enable_tag_list_translation` (default `yes`): `tag_list` is accepted as an
-  alias of `tags` in return fields and filters, and the result key is
-  `tag_list` (requesting both returns only `tag_list`). With the preference off,
-  `tag_list` is dropped from return fields and faults in filters.
-- [ ] `enable_strong_and_multi_entity_filtering` (default `no`): when it is on,
-  sibling dotted conditions in an `and` group that go through the same
-  multi-entity field must all match the same linked record. When it is off, each
-  condition can match a different linked record. `fake-sg` compiles each
-  condition to its own `EXISTS`, which matches the default. Supporting the
-  preference means merging sibling conditions on the same route into one
-  `EXISTS`.
-- [ ] `field_to_recalculate_on_task_schedule_changes` (default `due_date`):
-  `work_schedule_update` without `recalculate_field` uses this preference.
-  `fake-sg` always uses `due_date`. With `duration`, a new non-working day
-  shortened a Task's duration instead of moving its due date.
-- [ ] `enable_task_splits_with_zero_duration` (default `no`): when it is on, a
-  split segment with no working days is accepted instead of faulting with
-  `The split date segment N has 0 working days`. Tasks saved that way make later
-  reschedules fail if the preference is turned off again.
-- [ ] `enforce_type_validation_polymorphic_multi_entities_fields` (default `no`):
-  with the default, Shotgun *accepts* entity types outside `valid_types` in
-  polymorphic multi-entity fields (for example a `Step` in `Note.note_links`).
-  With it on, it faults with `Invalid entity type: Step`. `fake-sg` only checks
-  types for fields with exactly one allowed type, which matches the default.
-  Supporting the preference means also checking fields with several allowed
-  types.
-- [ ] `enable_projects_checks_on_entity_field_updates` (default `no`): when it is
-  on, linking a record from another project (multi-entity or single-entity, such
-  as `Task.entity`) faults with `Value is not legal.`
-- [ ] `bookings_link_people_to_projects` (default `yes`): creating a `Booking`
-  adds its user to the project's `HumanUser.projects`. `fake-sg` doesn't do this
-  even with the default.
-- [ ] `user_default_permission_rule_set_id` and
-  `script_default_permission_rule_set_id`: new `HumanUser` and `ApiUser`
-  records created without a `permission_rule_set` get this role (Artist and
-  API Admin on the test site). The schema's `default_value` is `None`, so this
-  default comes only from the preferences. `fake-sg` sets no role.
-- [ ] `enable_ssl_urls`: switches `image`, `filmstrip_image`, and Attachment
-  `url` values to `https`. `media_expiration` sets the `Expires` time on signed
-  image URLs. Decide whether `fake-sg`'s URLs should follow these or keep using
-  the request scheme.
+Remaining preference-related items that depend on unimplemented features:
+
+- [ ] `enable_ssl_urls` and `media_expiration`: `fake-sg` keeps using the
+  request scheme (`http`) so local attachment/thumbnail downloads work without
+  TLS; decide if signed/expiring URLs should ever be emulated.
 - [ ] `generate_events_on_join_model_deletion`: adds Connection change and
   retirement EventLogEntries when a multi-entity link is removed. This only
   matters once writes generate event log entries.
-- [ ] `use_<entity>s`, `display_name_<entity>`, and `has_tasks` / `has_notes` /
-  `has_versions` / `has_publishes` change the schema: disabled entity types
-  disappear from `schema_*_read`, and reading one faults with
-  `invalid/missing string entity 'type'` and the valid type list. `has_*`
-  changes `valid_types` (for example `Task.entity`). The clone captures the
-  schema as it was, so this only matters if preferences become editable in
-  `fake-sg`.
-- [ ] `preferences_read`: with `prefs: []`, it returns only the preferences in
-  `api_visible_whitelisted_prefs`, with yes/no values as booleans and without a
-  `results` wrapper. Preferences in `api_hidden_whitelisted_prefs` (for example
-  `timecode_framerate` and `language`) are returned only when named. Unknown
-  names are omitted. A missing `prefs` faults with `'prefs' must be an array.`
+- [ ] `display_name_<entity>` and `has_tasks` / `has_notes` / `has_versions` /
+  `has_publishes` effects on `schema_*_read` once schema read methods are
+  implemented.
+- [ ] `permissions` payload on `POST /preferences/update_prefs` once the
+  permissions engine is implemented.
 
 These preferences had no API effect in the tests:
 - `duration_units` and `week_end_day`
@@ -306,7 +263,7 @@ Each of these returns `501` today.
 - [ ] Following and subscriptions: `follow`, `unfollow`, `followers`, `following`,
   `user_subscriptions_read`, `user_subscriptions_create`.
 - [ ] Navigation: `nav_expand`, `nav_search_entity`, `nav_search_string`.
-- [ ] Other: `preferences_read`, `export_page`, `update_project_last_accessed`.
+- [ ] Other: `export_page`, `update_project_last_accessed`.
 
 ## Checks against a real site
 

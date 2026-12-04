@@ -290,6 +290,9 @@ impl Calendar {
                 "Task scheduling requires a full-data clone of workday rules",
             ));
         }
+        let hours = crate::preferences::SitePreferences::load(transaction)
+            .hours_per_day()
+            .unwrap_or(hours);
         let minutes = hours * 60.0;
         if !minutes.is_finite()
             || minutes <= 0.0
@@ -1165,16 +1168,7 @@ fn split_counts(
     let stored = stored.ok_or_else(|| fault("Task split durations are unavailable"))?;
     let values: Vec<i64> =
         serde_json::from_str(&stored).map_err(|error| ReadError::Internal(Box::new(error)))?;
-    if values.len() < 3
-        || values.len().is_multiple_of(2)
-        || values.iter().enumerate().any(|(index, count)| {
-            if index % 2 == 0 {
-                *count <= 0
-            } else {
-                *count < 0
-            }
-        })
-    {
+    if values.len() < 3 || values.len().is_multiple_of(2) || values.iter().any(|count| *count < 0) {
         return Err(fault("Invalid stored Task split durations"));
     }
     Ok(values)
@@ -1299,7 +1293,10 @@ fn set_splits(
                 .push(calendar.duration(previous + 1, start_day - 1)? / calendar.minutes_per_day);
         }
         let minutes = calendar.duration(start_day, end_day)?;
-        if minutes == 0 {
+        if minutes == 0
+            && !crate::preferences::SitePreferences::load(transaction)
+                .enable_task_splits_with_zero_duration()
+        {
             return Err(ReadError::Fault(format!(
                 "API update() CRUD ERROR #5: Update failed for [Task.splits]: The split date segment {} has 0 working days. Task: {id}",
                 index + 1
@@ -2181,9 +2178,10 @@ pub(super) struct WorkScheduleUpdateRequest<'a> {
 }
 
 /// Parse and validate parameters for `work_schedule_update`.
-pub(super) fn parse_work_schedule_update(
-    params: &Value,
-) -> Result<WorkScheduleUpdateRequest<'_>, ReadError> {
+pub(super) fn parse_work_schedule_update<'a>(
+    params: &'a Value,
+    default_recalculate_field: &str,
+) -> Result<WorkScheduleUpdateRequest<'a>, ReadError> {
     let date = parse_schedule_date(params, "work_schedule_update", "date")?;
     let Some(working_value) = params.get("working").filter(|value| !value.is_null()) else {
         return Err(ReadError::Fault(format!(
@@ -2206,7 +2204,13 @@ pub(super) fn parse_work_schedule_update(
         )));
     }
     let mode = match params.get("recalculate_field") {
-        None | Some(Value::Null) => RecalculateMode::DueDate,
+        None | Some(Value::Null) => {
+            if default_recalculate_field == "duration" {
+                RecalculateMode::Duration
+            } else {
+                RecalculateMode::DueDate
+            }
+        }
         Some(Value::String(text)) if text == "due_date" => RecalculateMode::DueDate,
         Some(Value::String(text)) if text == "duration" => RecalculateMode::Duration,
         _ => {

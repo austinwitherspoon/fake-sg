@@ -9,7 +9,10 @@ use rusqlite::{
 use serde_json::{Value, json};
 
 use super::{identity::Claim, read::ReadError};
-use crate::schema::{self, FieldType, Schema};
+use crate::{
+    preferences::SitePreferences,
+    schema::{self, FieldType, Schema},
+};
 
 /// Return a client-facing fault rather than an internal SQLite failure.
 fn fault(message: impl Into<String>) -> ReadError {
@@ -55,20 +58,30 @@ fn valid_entity_types(schema: &Schema) -> String {
 /// Resolve the entity type named by a mutation request, or return the source fault.
 fn request_entity<'a>(
     schema: &'a Schema,
+    prefs: &SitePreferences,
     method: &str,
     params: &Value,
 ) -> Result<(&'a str, &'a schema::Entity), ReadError> {
     params
         .get("type")
         .and_then(Value::as_str)
+        .filter(|name| prefs.is_entity_enabled(name))
         .and_then(|name| schema.entities.get_key_value(name))
         .filter(|(_, entity)| entity.official_schema.is_some())
         .map(|(name, entity)| (name.as_str(), entity))
         .ok_or_else(|| {
+            let valid: Vec<Value> = schema
+                .entities
+                .iter()
+                .filter(|(etype, entity)| {
+                    entity.official_schema.is_some() && prefs.is_entity_enabled(etype)
+                })
+                .map(|(etype, _)| Value::String(etype.clone()))
+                .collect();
             fault(format!(
                 "API {method}() invalid/missing string entity 'type':\n{}\nValid entity types:\n{}",
                 super::read::ruby_value(params),
-                valid_entity_types(schema)
+                super::read::ruby_value(&Value::Array(valid))
             ))
         })
 }
@@ -242,6 +255,7 @@ fn link_type_error(
     field_name: &str,
     field: &schema::Field,
     kind: &str,
+    enforce_polymorphic: bool,
 ) -> Result<Option<String>, ReadError> {
     // Only updates check that Note recipients are users or groups.
     if method == "update"
@@ -270,6 +284,9 @@ fn link_type_error(
         return Ok(None);
     };
     let [expected] = allowed.as_slice() else {
+        if !single && enforce_polymorphic && !allowed.contains(&kind) {
+            return Ok(Some(format!("Invalid entity type: {kind}")));
+        }
         return Ok(None);
     };
     if *expected == kind {
@@ -640,7 +657,18 @@ fn link_note_task_parents(
     let entry = json!({
         "field_name": "note_links", "value": parents, "multi_entity_update_mode": "add",
     });
-    update_multi(schema, transaction, "Note", note_id, links, &entry, method)
+    let prefs = SitePreferences::default();
+    update_multi(
+        schema,
+        transaction,
+        "Note",
+        note_id,
+        links,
+        &entry,
+        method,
+        &prefs,
+        None,
+    )
 }
 
 /// Rewrite returned entity links in the `name`, `type`, `id` layout of update results.
@@ -957,7 +985,11 @@ fn apply_work_schedule_update(
     transaction: &Transaction<'_>,
     params: &Value,
 ) -> Result<Value, ReadError> {
-    let request = super::schedule::parse_work_schedule_update(params)?;
+    let prefs = SitePreferences::load(transaction);
+    let request = super::schedule::parse_work_schedule_update(
+        params,
+        prefs.field_to_recalculate_on_task_schedule_changes(),
+    )?;
     let has_settings: bool = transaction.query_row(
         "SELECT COUNT(*) = 2 FROM sqlite_master WHERE type = 'table' AND name IN \
          ('_fake_sg_site_preferences', '_fake_sg_global_workday_rules')",
@@ -1699,8 +1731,9 @@ fn create_with_schedule_mode(
     params: &Value,
     schedule_mode: super::schedule::RecalculateMode,
 ) -> Result<Value, ReadError> {
-    let (name, entity) = request_entity(schema, "create", params)?;
-    let fields = params
+    let prefs = SitePreferences::load(transaction);
+    let (name, entity) = request_entity(schema, &prefs, "create", params)?;
+    let raw_fields = params
         .get("fields")
         .and_then(Value::as_array)
         .filter(|fields| !fields.is_empty())
@@ -1710,6 +1743,8 @@ fn create_with_schedule_mode(
                 super::read::ruby_value(params)
             ))
         })?;
+    let fields_owned = translate_tag_list_fields(schema, transaction, entity, raw_fields, &prefs)?;
+    let fields = &fields_owned;
     validate_fields(schema, "create", name, entity, fields)?;
     if name == "Note"
         && fields.iter().any(|entry| {
@@ -1916,6 +1951,31 @@ fn create_with_schedule_mode(
     {
         defaults.push((column, SqlValue::Text(format!("Booking {id}"))));
     }
+    if matches!(name, "HumanUser" | "ApiUser")
+        && !supplied.contains("permission_rule_set")
+        && let Some(role_id) = if name == "HumanUser" {
+            prefs.user_default_permission_rule_set_id()
+        } else {
+            prefs.script_default_permission_rule_set_id()
+        }
+        && let Some((type_column, id_column)) = entity
+            .fields
+            .get("permission_rule_set")
+            .and_then(|field| field.storage.entity_columns())
+        && schema.entities.contains_key("PermissionRuleSet")
+        && !defaults.iter().any(|(existing, _)| *existing == id_column)
+    {
+        let role_exists: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM \"PermissionRuleSet\" WHERE id = ?1) \
+             AND NOT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = 'PermissionRuleSet' AND entity_id = ?1)",
+            [role_id],
+            |row| row.get(0),
+        )?;
+        if role_exists {
+            defaults.push((type_column, SqlValue::Text("PermissionRuleSet".to_owned())));
+            defaults.push((id_column, SqlValue::Integer(role_id)));
+        }
+    }
     if matches!(name, "Note" | "Reply")
         && !supplied.contains("publish_status")
         && let Some(column) = entity
@@ -2052,6 +2112,10 @@ fn create_with_schedule_mode(
     validate_connection_links(schema, transaction, name, id)?;
     if name == "Booking" {
         validate_booking_create(entity, transaction, id)?;
+        if prefs.bookings_link_people_to_projects() {
+            let new_pair = booking_user_project(entity, transaction, id)?;
+            sync_booking_user_project(schema, transaction, None, new_pair)?;
+        }
     }
     if name == "WorkDayRule" {
         recalculate_rule_tasks_with_mode(schema, transaction, id, true, schedule_mode)?;
@@ -2282,9 +2346,10 @@ fn update_with(
     scheduled: bool,
 ) -> Result<Value, ReadError> {
     let method = if creating { "create" } else { "update" };
-    let (name, entity) = request_entity(schema, method, params)?;
+    let prefs = SitePreferences::load(transaction);
+    let (name, entity) = request_entity(schema, &prefs, method, params)?;
     let id = request_id(method, params)?;
-    let fields = params
+    let raw_fields = params
         .get("fields")
         .and_then(Value::as_array)
         .filter(|fields| creating || !fields.is_empty())
@@ -2294,6 +2359,12 @@ fn update_with(
                 super::read::ruby_value(params)
             ))
         })?;
+    let fields_owned = if creating {
+        raw_fields.clone()
+    } else {
+        translate_tag_list_fields(schema, transaction, entity, raw_fields, &prefs)?
+    };
+    let fields = &fields_owned;
     if !creating {
         validate_fields(schema, method, name, entity, fields)?;
     }
@@ -2322,6 +2393,16 @@ fn update_with(
     };
     let contract_before = if name == "Contract" {
         Some(contract_values(entity, transaction, id)?)
+    } else {
+        None
+    };
+    let booking_before_pair = if name == "Booking" && !creating {
+        booking_user_project(entity, transaction, id)?
+    } else {
+        None
+    };
+    let owner_project_id = if prefs.enable_projects_checks_on_entity_field_updates() {
+        effective_project_id(entity, transaction, name, id, fields)?
     } else {
         None
     };
@@ -2507,7 +2588,17 @@ fn update_with(
             super::user_state::set(transaction, name, id, "read_by_current_user", true)?;
         }
         if matches!(field.data_type, FieldType::MultiEntity(_)) {
-            let field_changed = update_multi(schema, transaction, name, id, field, entry, method)?;
+            let field_changed = update_multi(
+                schema,
+                transaction,
+                name,
+                id,
+                field,
+                entry,
+                method,
+                &prefs,
+                owner_project_id,
+            )?;
             changed |= field_changed;
             recalculate_assignees |= name == "Task" && field_name == "task_assignees";
             if name == "Task"
@@ -2544,7 +2635,8 @@ fn update_with(
                 (SqlValue::Null, SqlValue::Null)
             } else {
                 let (kind, target_id) = entity_hash(schema, method, value)?;
-                if let Some(detail) = link_type_error(method, name, field_name, field, kind)? {
+                if let Some(detail) = link_type_error(method, name, field_name, field, kind, false)?
+                {
                     return Err(fault(format!(
                         "API update() CRUD ERROR #5: Update failed for [{name}.{field_name}]: {detail}"
                     )));
@@ -2568,6 +2660,17 @@ fn update_with(
                 // Creation accepts a retired project, which then reads as empty.
                 if !exists || retired && !(creating && field_name == "project") {
                     return Err(illegal_link(name, field_name));
+                }
+                if prefs.enable_projects_checks_on_entity_field_updates() {
+                    validate_cross_project_link(
+                        schema,
+                        transaction,
+                        name,
+                        owner_project_id,
+                        field_name,
+                        kind,
+                        target_id,
+                    )?;
                 }
                 (
                     SqlValue::Text(kind.to_owned()),
@@ -2752,7 +2855,7 @@ fn update_with(
             } else if matches!(field.data_type, FieldType::Jsonb(_)) {
                 jsonb_value(creating, name, field_name, value)?
             } else if matches!(field.data_type, FieldType::Footage(_)) {
-                footage_value(creating, name, field_name, value)?
+                footage_value(creating, name, field_name, value, prefs.frames_per_foot())?
             } else if matches!(field.data_type, FieldType::Password(_)) {
                 let Some(password) = password_value(creating, name, field_name, value)? else {
                     return_fields.push(field_name.to_owned());
@@ -2974,6 +3077,17 @@ fn update_with(
         )
     {
         *value = input.clone();
+    }
+    if !creating && name == "Booking" && prefs.bookings_link_people_to_projects() {
+        let booking_after_pair = booking_user_project(entity, transaction, id)?;
+        if booking_before_pair != booking_after_pair {
+            sync_booking_user_project(
+                schema,
+                transaction,
+                booking_before_pair,
+                booking_after_pair,
+            )?;
+        }
     }
     if !creating {
         for entry in fields {
@@ -3432,9 +3546,15 @@ fn footage_value(
     entity: &str,
     field: &str,
     value: &Value,
+    frames_per_foot: i64,
 ) -> Result<SqlValue, ReadError> {
-    use super::footage::{FRAMES_PER_FOOT, Frames};
-    match super::footage::parse_write(value) {
+    use super::footage::Frames;
+    let fpf = if frames_per_foot > 0 {
+        frames_per_foot
+    } else {
+        super::footage::FRAMES_PER_FOOT
+    };
+    match super::footage::parse_write_with(value, fpf) {
         Ok(Frames::Blank) => Ok(SqlValue::Null),
         Ok(Frames::Overflow) => Err(integer_range_fault(creating, entity, field, true)),
         Ok(Frames::Count(frames)) => i32::try_from(frames)
@@ -3445,7 +3565,7 @@ fn footage_value(
             entity,
             field,
             &format!(
-                "'{}' is not a valid format.  Valid formats are: 10-05, 10-5, 10+05, 10+5, 10'5\", 10.3125, 165 with max frames of {FRAMES_PER_FOOT}.",
+                "'{}' is not a valid format.  Valid formats are: 10-05, 10-5, 10+05, 10+5, 10'5\", 10.3125, 165 with max frames of {fpf}.",
                 value.as_str().unwrap_or_default()
             ),
         )),
@@ -3860,6 +3980,7 @@ fn color_value(
 }
 
 /// Reconcile a routed multi-entity field without replacing unchanged Connection rows.
+#[allow(clippy::too_many_arguments)]
 fn update_multi(
     schema: &Schema,
     transaction: &Transaction<'_>,
@@ -3868,6 +3989,8 @@ fn update_multi(
     field: &schema::Field,
     entry: &Value,
     method: &str,
+    prefs: &SitePreferences,
+    owner_project_id: Option<i64>,
 ) -> Result<bool, ReadError> {
     let field_name = entry
         .get("field_name")
@@ -3904,7 +4027,7 @@ fn update_multi(
     let mut desired = std::collections::BTreeSet::new();
     for link in links {
         let (kind, id) = entity_hash(schema, method, link)?;
-        if let Some(detail) = link_type_error(method, owner, field_name, field, kind)? {
+        if let Some(detail) = link_type_error(method, owner, field_name, field, kind, false)? {
             return Err(fault(format!(
                 "API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: {detail}"
             )));
@@ -4001,7 +4124,30 @@ fn update_multi(
         }
     }
     if mode != "remove" {
+        let enforce_polymorphic = prefs.enforce_type_validation_polymorphic_multi_entities_fields();
+        let check_projects = prefs.enable_projects_checks_on_entity_field_updates();
         for (kind, id) in &desired {
+            if !existing.contains_key(&(kind.clone(), *id)) {
+                if enforce_polymorphic
+                    && let Some(detail) =
+                        link_type_error(method, owner, field_name, field, kind, true)?
+                {
+                    return Err(fault(format!(
+                        "API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: {detail}"
+                    )));
+                }
+                if check_projects {
+                    validate_cross_project_link(
+                        schema,
+                        transaction,
+                        owner,
+                        owner_project_id,
+                        field_name,
+                        kind,
+                        *id,
+                    )?;
+                }
+            }
             if existing.contains_key(&(kind.clone(), *id)) {
                 continue;
             }
@@ -4312,7 +4458,8 @@ fn retire(
     method: &str,
     params: &Value,
 ) -> Result<Value, ReadError> {
-    let (name, entity) = request_entity(schema, method, params)?;
+    let prefs = SitePreferences::load(transaction);
+    let (name, entity) = request_entity(schema, &prefs, method, params)?;
     let id = request_id(method, params)?;
     let exists: Option<i64> = transaction
         .query_row(
@@ -4584,6 +4731,326 @@ fn validate_unique_name(
                 ),
                 _ => return Err(fault("Invalid unique-name operation")),
             }));
+        }
+    }
+    Ok(())
+}
+
+/// Translate legacy `tag_list` write fields into `tags` Tag entity links when
+/// `enable_tag_list_translation` is enabled.
+///
+/// Matches Shotgun's behavior: `tag_list` accepts a string or array of strings
+/// (faulting otherwise), looks up or creates active `Tag` records by name, and
+/// rewrites the field entry to target `tags`.
+fn translate_tag_list_fields(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity: &schema::Entity,
+    fields: &[Value],
+    prefs: &SitePreferences,
+) -> Result<Vec<Value>, ReadError> {
+    if !prefs.enable_tag_list_translation() || !entity.fields.contains_key("tags") {
+        return Ok(fields.to_vec());
+    }
+    let mut translated = Vec::with_capacity(fields.len());
+    for entry in fields {
+        if entry.get("field_name").and_then(Value::as_str) != Some("tag_list") {
+            translated.push(entry.clone());
+            continue;
+        }
+        let value = entry
+            .get("value")
+            .ok_or_else(|| fault("Mutation field value is missing"))?;
+        let names: Vec<String> = match value {
+            Value::Null => Vec::new(),
+            Value::String(text) => text
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(text) = item.as_str() else {
+                        return Err(fault(
+                            "Uncaught exception! Name List must be a string or array of strings",
+                        ));
+                    };
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_owned());
+                    }
+                }
+                out
+            }
+            _ => {
+                return Err(fault(
+                    "Uncaught exception! Name List must be a string or array of strings",
+                ));
+            }
+        };
+        let mut tag_refs = Vec::with_capacity(names.len());
+        if let Some(tag_entity) = schema.entities.get("Tag")
+            && let Some(name_col) = tag_entity
+                .fields
+                .get("name")
+                .and_then(|field| field.storage.scalar_column())
+        {
+            for tag_name in names {
+                let existing_id: Option<i64> = transaction
+                    .query_row(
+                        &format!(
+                            "SELECT id FROM \"Tag\" WHERE lower({}) = lower(?1) \
+                             AND NOT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = 'Tag' AND entity_id = id) \
+                             ORDER BY id LIMIT 1",
+                            schema::quote(name_col)
+                        ),
+                        [&tag_name],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let tag_id = match existing_id {
+                    Some(id) => id,
+                    None => {
+                        let created = create(
+                            schema,
+                            transaction,
+                            &json!({
+                                "type": "Tag",
+                                "fields": [{"field_name": "name", "value": tag_name}],
+                                "return_fields": ["id"]
+                            }),
+                        )?;
+                        created
+                            .get("id")
+                            .and_then(Value::as_i64)
+                            .ok_or_else(|| fault("Failed to create Tag for tag_list"))?
+                    }
+                };
+                tag_refs.push(json!({"type": "Tag", "id": tag_id}));
+            }
+        }
+        let mut rewritten = entry.clone();
+        if let Some(obj) = rewritten.as_object_mut() {
+            obj.insert("field_name".to_owned(), json!("tags"));
+            obj.insert("value".to_owned(), Value::Array(tag_refs));
+        }
+        translated.push(rewritten);
+    }
+    Ok(translated)
+}
+
+/// Resolve the effective `project` ID of the record being created or updated,
+/// checking the incoming `fields` first and falling back to the stored column.
+fn effective_project_id(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    owner: &str,
+    owner_id: i64,
+    fields: &[Value],
+) -> Result<Option<i64>, ReadError> {
+    if let Some(entry) = fields
+        .iter()
+        .rev()
+        .find(|entry| entry.get("field_name").and_then(Value::as_str) == Some("project"))
+    {
+        return Ok(entry
+            .get("value")
+            .and_then(Value::as_object)
+            .and_then(|obj| obj.get("id"))
+            .and_then(Value::as_i64));
+    }
+    let Some((_, id_column)) = entity
+        .fields
+        .get("project")
+        .and_then(|field| field.storage.entity_columns())
+    else {
+        return Ok(None);
+    };
+    let project_id: Option<i64> = transaction
+        .query_row(
+            &format!(
+                "SELECT {} FROM {} WHERE id = ?1",
+                schema::quote(id_column),
+                schema::quote(owner)
+            ),
+            [owner_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(project_id)
+}
+
+/// Reject linking a record from another project when
+/// `enable_projects_checks_on_entity_field_updates` is enabled.
+fn validate_cross_project_link(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    owner: &str,
+    owner_project_id: Option<i64>,
+    field_name: &str,
+    target_kind: &str,
+    target_id: i64,
+) -> Result<(), ReadError> {
+    if field_name == "project" {
+        return Ok(());
+    }
+    let Some(owner_project) = owner_project_id else {
+        return Ok(());
+    };
+    let Some(target_entity) = schema.entities.get(target_kind) else {
+        return Ok(());
+    };
+    let Some((_, id_column)) = target_entity
+        .fields
+        .get("project")
+        .and_then(|field| field.storage.entity_columns())
+    else {
+        return Ok(());
+    };
+    let target_project: Option<i64> = transaction
+        .query_row(
+            &format!(
+                "SELECT {} FROM {} WHERE id = ?1",
+                schema::quote(id_column),
+                schema::quote(target_kind)
+            ),
+            [target_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(target_project) = target_project
+        && target_project != owner_project
+    {
+        return Err(illegal_link(owner, field_name));
+    }
+    Ok(())
+}
+
+/// Read a `Booking` record's `(HumanUser id, Project id)` pair if both are set.
+fn booking_user_project(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<Option<(i64, i64)>, ReadError> {
+    let Some((user_type_col, user_id_col)) = entity
+        .fields
+        .get("user")
+        .and_then(|field| field.storage.entity_columns())
+    else {
+        return Ok(None);
+    };
+    let Some((proj_type_col, proj_id_col)) = entity
+        .fields
+        .get("project")
+        .and_then(|field| field.storage.entity_columns())
+    else {
+        return Ok(None);
+    };
+    let pair: Option<(i64, i64)> = transaction
+        .query_row(
+            &format!(
+                "SELECT {}, {}, {}, {} FROM \"Booking\" WHERE id = ?1",
+                schema::quote(user_type_col),
+                schema::quote(user_id_col),
+                schema::quote(proj_type_col),
+                schema::quote(proj_id_col),
+            ),
+            [id],
+            |row| {
+                let ut: Option<String> = row.get(0)?;
+                let uid: Option<i64> = row.get(1)?;
+                let pt: Option<String> = row.get(2)?;
+                let pid: Option<i64> = row.get(3)?;
+                Ok(match (ut.as_deref(), uid, pt.as_deref(), pid) {
+                    (Some("HumanUser"), Some(uid), Some("Project"), Some(pid)) => Some((uid, pid)),
+                    _ => None,
+                })
+            },
+        )
+        .optional()?
+        .flatten();
+    Ok(pair)
+}
+
+/// Synchronize `HumanUser.projects` when a `Booking` is created or its user/project
+/// changes while `bookings_link_people_to_projects` is enabled.
+fn sync_booking_user_project(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    old_pair: Option<(i64, i64)>,
+    new_pair: Option<(i64, i64)>,
+) -> Result<(), ReadError> {
+    let Some(human_user) = schema.entities.get("HumanUser") else {
+        return Ok(());
+    };
+    let Some(projects_field) = human_user.fields.get("projects") else {
+        return Ok(());
+    };
+    if super::read::multi_route(schema, "HumanUser", "projects", projects_field).is_err() {
+        return Ok(());
+    }
+    let default_prefs = SitePreferences::default();
+    if let Some((user_id, project_id)) = new_pair {
+        let entry = json!({
+            "field_name": "projects",
+            "value": [{"type": "Project", "id": project_id}],
+            "multi_entity_update_mode": "add",
+        });
+        let _ = update_multi(
+            schema,
+            transaction,
+            "HumanUser",
+            user_id,
+            projects_field,
+            &entry,
+            "update",
+            &default_prefs,
+            None,
+        )?;
+    }
+    if let Some((old_user_id, old_project_id)) = old_pair
+        && old_pair != new_pair
+        && let Some(booking_entity) = schema.entities.get("Booking")
+        && let Some((_, user_id_col)) = booking_entity
+            .fields
+            .get("user")
+            .and_then(|field| field.storage.entity_columns())
+        && let Some((_, proj_id_col)) = booking_entity
+            .fields
+            .get("project")
+            .and_then(|field| field.storage.entity_columns())
+    {
+        let other_bookings: bool = transaction.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM \"Booking\" b WHERE b.{} = ?1 AND b.{} = ?2 \
+                 AND NOT EXISTS(SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'Booking' AND r.entity_id = b.id))",
+                schema::quote(user_id_col),
+                schema::quote(proj_id_col),
+            ),
+            (old_user_id, old_project_id),
+            |row| row.get(0),
+        )?;
+        if !other_bookings {
+            let entry = json!({
+                "field_name": "projects",
+                "value": [{"type": "Project", "id": old_project_id}],
+                "multi_entity_update_mode": "remove",
+            });
+            let _ = update_multi(
+                schema,
+                transaction,
+                "HumanUser",
+                old_user_id,
+                projects_field,
+                &entry,
+                "update",
+                &default_prefs,
+                None,
+            )?;
         }
     }
     Ok(())

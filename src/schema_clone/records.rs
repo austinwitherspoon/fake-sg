@@ -955,16 +955,20 @@ fn insert_record(
                     }
                     // The API only returns a mask, so cloned users have no password.
                     FieldType::Password(_) => SqlValue::Null,
-                    FieldType::Footage(_) => SqlValue::Integer(
-                        value
-                            .as_str()
-                            .and_then(crate::shotgun_api::footage::parse_formatted)
-                            .ok_or_else(|| {
-                                io::Error::other(format!(
-                                    "read {entity_name}: footage field {name} has unsupported value {value}; only the default `10-05` format with 16 frames per foot is supported"
-                                ))
-                            })?,
-                    ),
+                    FieldType::Footage(_) => {
+                        let prefs = crate::preferences::SitePreferences::load(database);
+                        let fmt = prefs.format_footage_fields();
+                        let fpf = prefs.frames_per_foot();
+                        let frames = crate::shotgun_api::footage::parse_formatted_with(
+                            value, fmt, fpf,
+                        )
+                        .ok_or_else(|| {
+                            io::Error::other(format!(
+                                "read {entity_name}: footage field {name} has unsupported value {value} for format `{fmt}` ({fpf} frames per foot)"
+                            ))
+                        })?;
+                        SqlValue::Integer(frames)
+                    }
                     _ => scalar(value)?,
                 };
                 columns.insert(column.clone(), stored);
@@ -1234,9 +1238,6 @@ mod tests {
         let record = validate_record("Asset", &other, &fields).unwrap();
         let error =
             insert_record(&transaction, "Asset", &entity, &record, false, &fields).unwrap_err();
-        assert!(
-            error.to_string().contains("default `10-05` format"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("format `10-05`"), "{error}");
     }
 }

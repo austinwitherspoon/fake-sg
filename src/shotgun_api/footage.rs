@@ -1,13 +1,12 @@
-//! Convert Shotgun `footage` values between their stored frame counts and API text.
+//! Convert Shotgun `footage` values between their stored frame counts and API values.
 //!
-//! Shotgun stores a footage field as a 32-bit frame count and returns it as
-//! `"<feet>-<frames>"` text using the site's `format_footage_fields` preference
-//! (`10-05` by default) and 16 frames per foot. Writes accept several formats and
-//! fall back to Ruby's `String#to_i`, so odd input becomes a frame count instead of
-//! a fault. Filters compare frame counts after converting each value with `to_i`.
-//! `fake-sg` follows the default preferences.
+//! Shotgun stores a footage field as a 32-bit frame count and returns it formatted
+//! using the site's `format_footage_fields` (`10-05` by default) and `frames_per_foot`
+//! (16 by default) preferences. Writes accept several formats and fall back to Ruby's
+//! `String#to_i`, so odd input becomes a frame count instead of a fault. Filters compare
+//! frame counts after converting each value with `to_i`.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Frames in one foot of 35mm film, Shotgun's default `frames_per_foot` preference.
 pub(crate) const FRAMES_PER_FOOT: i64 = 16;
@@ -30,6 +29,7 @@ pub(super) struct InvalidFormat;
 /// Format a stored frame count the way Shotgun's default `10-05` preference does.
 ///
 /// Feet are rounded toward negative infinity, so -3 frames is `-1-13`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn format(frames: i64) -> String {
     format!(
         "{}-{:02}",
@@ -38,45 +38,134 @@ pub(crate) fn format(frames: i64) -> String {
     )
 }
 
+/// Format a stored frame count according to the site's `format_footage_fields`
+/// and `frames_per_foot` preferences.
+pub(crate) fn format_with(frames: i64, format_pref: &str, frames_per_foot: i64) -> Value {
+    let fpf = if frames_per_foot > 0 {
+        frames_per_foot
+    } else {
+        FRAMES_PER_FOOT
+    };
+    let feet = frames.div_euclid(fpf);
+    let rem = frames.rem_euclid(fpf);
+    match format_pref {
+        "10-05" => Value::String(format!("{feet}-{rem:02}")),
+        "10-5" => Value::String(format!("{feet}-{rem}")),
+        "10+05" => Value::String(format!("{feet}+{rem:02}")),
+        "10+5" => Value::String(format!("{feet}+{rem}")),
+        "10'5\"" => Value::String(format!("{feet}'{rem}\"")),
+        "10.3125" => {
+            let value = frames as f64 / fpf as f64;
+            let formatted = if value.fract() == 0.0 {
+                format!("{value:.1}")
+            } else {
+                format!("{value}")
+            };
+            Value::String(formatted)
+        }
+        _ => json!(frames),
+    }
+}
+
 /// Read a value returned by Shotgun with the default `10-05` format back into frames.
 ///
 /// Cloning uses this to store the frame count. It returns `None` for text that
 /// isn't in that format, such as values from a site with another preference.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_formatted(text: &str) -> Option<i64> {
-    let (feet, frames) = text.rsplit_once('-')?;
-    if frames.len() != 2 || !frames.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let digits = feet.strip_prefix('-').unwrap_or(feet);
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let frames: i64 = frames.parse().ok()?;
-    if frames >= FRAMES_PER_FOOT {
-        return None;
-    }
-    feet.parse::<i64>()
-        .ok()?
-        .checked_mul(FRAMES_PER_FOOT)?
-        .checked_add(frames)
+    parse_formatted_with(&Value::String(text.to_owned()), "10-05", FRAMES_PER_FOOT)
 }
 
-/// Convert a write value into a frame count the way Shotgun does.
+/// Read a footage value returned by Shotgun during cloning back into integer frames,
+/// honoring the cloned site's `format_footage_fields` and `frames_per_foot`.
+pub(crate) fn parse_formatted_with(
+    value: &Value,
+    format_pref: &str,
+    frames_per_foot: i64,
+) -> Option<i64> {
+    let fpf = if frames_per_foot > 0 {
+        frames_per_foot
+    } else {
+        FRAMES_PER_FOOT
+    };
+    if let Some(frames) = value.as_i64() {
+        return Some(frames);
+    }
+    let text = value.as_str()?;
+    match format_pref {
+        "10-05" | "10-5" | "10+05" | "10+5" | "10'5\"" => {
+            let (delim, padded, suffix) = match format_pref {
+                "10-05" => ('-', true, ""),
+                "10-5" => ('-', false, ""),
+                "10+05" => ('+', true, ""),
+                "10+5" => ('+', false, ""),
+                "10'5\"" => ('\'', false, "\""),
+                _ => unreachable!(),
+            };
+            let inner = if suffix.is_empty() {
+                text
+            } else {
+                text.strip_suffix(suffix)?
+            };
+            let (feet, frames) = inner.rsplit_once(delim)?;
+            if (padded && frames.len() != 2)
+                || frames.is_empty()
+                || !frames.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            let digits = feet.strip_prefix('-').unwrap_or(feet);
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let frames: i64 = frames.parse().ok()?;
+            if frames >= fpf {
+                return None;
+            }
+            feet.parse::<i64>()
+                .ok()?
+                .checked_mul(fpf)?
+                .checked_add(frames)
+        }
+        "10.3125" => {
+            let feet: f64 = text.parse().ok()?;
+            feet.is_finite()
+                .then_some((feet * fpf as f64).round() as i64)
+        }
+        _ => text.parse::<i64>().ok(),
+    }
+}
+
+/// Convert a write value into a frame count using the default 16 frames per foot.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn parse_write(value: &Value) -> Result<Frames, InvalidFormat> {
+    parse_write_with(value, FRAMES_PER_FOOT)
+}
+
+/// Convert a write value into a frame count the way Shotgun does using `frames_per_foot`.
 ///
 /// Callers check the JSON class first; only numbers and strings reach here.
 /// Numbers are converted to Ruby's text form and then read like strings.
-pub(super) fn parse_write(value: &Value) -> Result<Frames, InvalidFormat> {
+pub(super) fn parse_write_with(
+    value: &Value,
+    frames_per_foot: i64,
+) -> Result<Frames, InvalidFormat> {
+    let fpf = if frames_per_foot > 0 {
+        frames_per_foot
+    } else {
+        FRAMES_PER_FOOT
+    };
     match value {
         Value::Null => Ok(Frames::Blank),
         Value::Number(number) => {
             let text = number.to_string();
             if text.contains(['.', 'e', 'E']) {
-                Ok(float_frames(number.as_f64().unwrap_or(f64::NAN)))
+                Ok(float_frames_with(number.as_f64().unwrap_or(f64::NAN), fpf))
             } else {
                 Ok(to_i(&text))
             }
         }
-        Value::String(text) => parse_text(text),
+        Value::String(text) => parse_text_with(text, fpf),
         _ => Ok(Frames::Blank),
     }
 }
@@ -101,7 +190,7 @@ pub(super) fn filter_frames(value: &Value) -> Option<Frames> {
 }
 
 /// Read a string write value: feet-and-frames forms, decimal feet, or Ruby `to_i`.
-fn parse_text(text: &str) -> Result<Frames, InvalidFormat> {
+fn parse_text_with(text: &str, fpf: i64) -> Result<Frames, InvalidFormat> {
     if text
         .chars()
         .all(|character| matches!(character, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r' | '\0'))
@@ -112,7 +201,7 @@ fn parse_text(text: &str) -> Result<Frames, InvalidFormat> {
     let lines = || text.split('\n');
     if let Some((feet, frames)) = lines().find_map(feet_and_frames) {
         if frames.trim_start_matches('0').len() > 2
-            || frames.parse::<i64>().map_err(|_| InvalidFormat)? >= FRAMES_PER_FOOT
+            || frames.parse::<i64>().map_err(|_| InvalidFormat)? >= fpf
         {
             return Err(InvalidFormat);
         }
@@ -122,12 +211,12 @@ fn parse_text(text: &str) -> Result<Frames, InvalidFormat> {
             "" => Frames::Count(frames as i64),
             digits => {
                 let feet: i128 = digits.parse().map_err(|_| InvalidFormat)?;
-                bounded(feet * i128::from(FRAMES_PER_FOOT) + frames)
+                bounded(feet * i128::from(fpf) + frames)
             }
         });
     }
     if lines().any(is_decimal) {
-        return Ok(truncate(to_f(text) * FRAMES_PER_FOOT as f64));
+        return Ok(truncate(to_f(text) * fpf as f64));
     }
     Ok(to_i(text))
 }
@@ -159,7 +248,7 @@ fn is_decimal(line: &str) -> bool {
 /// Ruby writes floats from 1e-4 up to 1e15 as decimals, which match the decimal
 /// feet format when positive. Others use exponent form (`1.5e+16`), which
 /// `to_i` reads as the single digit before the point.
-fn float_frames(value: f64) -> Frames {
+fn float_frames_with(value: f64, fpf: i64) -> Frames {
     if !value.is_finite() {
         return Frames::Overflow;
     }
@@ -179,7 +268,7 @@ fn float_frames(value: f64) -> Frames {
     if value < 0.0 {
         return truncate(value);
     }
-    truncate(value * FRAMES_PER_FOOT as f64)
+    truncate(value * fpf as f64)
 }
 
 /// Round a float toward zero like Ruby's `Float#to_i`.
