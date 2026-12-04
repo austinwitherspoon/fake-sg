@@ -760,10 +760,17 @@ fn scalar_column<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'a str> {
     }
     let field = field(entity, name)?;
     match &field.data_type {
-        FieldType::Serializable(_) if matches!(name, "tracking_settings" | "filters") => field
-            .storage
-            .scalar_column()
-            .ok_or_else(|| fault(format!("Field {name:?} has no stored value"))),
+        FieldType::Serializable(_)
+            if matches!(
+                name,
+                "tracking_settings" | "filters" | "splits" | "split_durations"
+            ) =>
+        {
+            field
+                .storage
+                .scalar_column()
+                .ok_or_else(|| fault(format!("Field {name:?} has no stored value")))
+        }
         FieldType::Text(_)
         | FieldType::Checkbox(_)
         | FieldType::Number(_)
@@ -2674,11 +2681,20 @@ fn decode_scalar_value(
             Ok(parsed)
         }
         (Some(FieldType::Serializable(_)), SqlValue::Text(value))
-            if matches!(field_name, "tracking_settings" | "filters") =>
+            if matches!(
+                field_name,
+                "tracking_settings" | "filters" | "splits" | "split_durations"
+            ) =>
         {
             let parsed: Value = serde_json::from_str(&value)
                 .map_err(|_| fault(format!("Invalid stored value for {field_name:?}")))?;
-            if !parsed.is_object() && !(field_name == "filters" && parsed.is_array()) {
+            let valid = match field_name {
+                "tracking_settings" => parsed.is_object(),
+                "filters" => parsed.is_object() || parsed.is_array(),
+                "splits" | "split_durations" => parsed.is_array(),
+                _ => false,
+            };
+            if !valid {
                 return Err(fault(format!("Invalid stored value for {field_name:?}")));
             }
             Ok(parsed)

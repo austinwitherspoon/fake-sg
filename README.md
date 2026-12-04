@@ -48,8 +48,9 @@ Project tracking settings support JSON objects; SavedFilter filters support JSON
 objects and arrays. Unsplit Task dates and durations use the cloned site-wide
 workday calendar and workday length. Calculations require a full-data clone
 and return faults when project or user workday rules are present; split
-mutations and split scheduling are not implemented. Milestone tasks keep their
-dates synchronized and their duration at zero.
+mutations and split scheduling are not implemented. Cloned split values can
+be read. Milestone tasks keep their dates synchronized, their duration at zero,
+and clear existing splits.
 Asset, Shot, Version, and Task identifiers receive source-style
 defaults when omitted; those types and Note require a project. Routed
 multi-entity `set`, `add`, and `remove` updates preserve

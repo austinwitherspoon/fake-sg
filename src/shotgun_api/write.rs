@@ -420,6 +420,9 @@ fn update(
         let value = entry
             .get("value")
             .ok_or_else(|| fault("Mutation field value is missing"))?;
+        if name == "Task" && field_name == "splits" {
+            return Err(fault("Updating Task.splits is not implemented"));
+        }
         if !creating && requires_project(name) && field_name == "project" && value.is_null() {
             return Err(fault(format!(
                 "API update() CRUD ERROR #31: Update failed for [{name}.project]. Project entities must belong to a project."
@@ -742,10 +745,23 @@ fn apply_milestone_schedule(
         .or(start_value)
         .map(|value| value.as_str().map(str::to_owned))
         .unwrap_or_else(|| old_due.or(old_start));
+    let split_column = entity
+        .fields
+        .get("splits")
+        .and_then(|field| field.storage.scalar_column());
+    let (split_assignment, split_comparison) = split_column
+        .map(|column| {
+            let column = schema::quote(column);
+            (
+                format!(", {column} = NULL"),
+                format!(" OR {column} IS NOT NULL"),
+            )
+        })
+        .unwrap_or_default();
     Ok(transaction.execute(
         &format!(
-            "UPDATE \"Task\" SET {start} = ?1, {due} = ?1, {duration} = 0 \
-             WHERE id = ?2 AND ({start} IS NOT ?1 OR {due} IS NOT ?1 OR {duration} IS NOT 0)"
+            "UPDATE \"Task\" SET {start} = ?1, {due} = ?1, {duration} = 0{split_assignment} \
+             WHERE id = ?2 AND ({start} IS NOT ?1 OR {due} IS NOT ?1 OR {duration} IS NOT 0{split_comparison})"
         ),
         rusqlite::params![date, id],
     )? != 0)

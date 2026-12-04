@@ -92,7 +92,8 @@ def client(snapshot, tmp_path_factory):
             CREATE TABLE Task (
                 id INTEGER PRIMARY KEY, content TEXT, entity__type TEXT, entity__id INTEGER,
                 project__type TEXT, project__id INTEGER,
-                milestone INTEGER, start_date TEXT, due_date TEXT, duration INTEGER
+                milestone INTEGER, start_date TEXT, due_date TEXT, duration INTEGER,
+                splits TEXT, split_durations TEXT
             );
             CREATE TABLE Version (
                 id INTEGER PRIMARY KEY, code TEXT, entity__type TEXT, entity__id INTEGER,
@@ -172,6 +173,8 @@ def client(snapshot, tmp_path_factory):
                        ('Task', 'start_date', 'date', 'start_date', NULL, NULL),
                        ('Task', 'due_date', 'date', 'due_date', NULL, NULL),
                        ('Task', 'duration', 'duration', 'duration', NULL, NULL),
+                       ('Task', 'splits', 'serializable', 'splits', NULL, NULL),
+                       ('Task', 'split_durations', 'serializable', 'split_durations', NULL, NULL),
                        ('Version', 'code', 'text', 'code', NULL, NULL),
                        ('Version', 'entity', 'entity', NULL, 'entity__type', 'entity__id'),
                        ('Version', 'project', 'entity', NULL, 'project__type', 'project__id');
@@ -1367,6 +1370,32 @@ def test_task_milestone_mutations(client, snapshot):
         client.update("Task", task["id"], {"start_date": None})
         row = client.find_one("Task", filters, fields)
         assert [row[field] for field in fields] == [True, None, None, 0]
+    finally:
+        client.delete("Task", task["id"])
+
+
+def test_milestone_clears_existing_split_task(client, snapshot):
+    """Read cloned split metadata and match the source milestone transition."""
+    project = snapshot["seed"]["project"]
+    task = client.create("Task", {"project": project, "content": "split milestone test"})
+    splits = [{"start": "2026-12-07", "end": "2026-12-08"},
+              {"start": "2026-12-10", "end": "2026-12-11"}]
+    with sqlite3.connect(client._fake_sg_test_database) as database:
+        database.execute(
+            "UPDATE Task SET start_date = ?, due_date = ?, duration = ?, splits = ?, split_durations = ? WHERE id = ?",
+            ("2026-12-07", "2026-12-11", 1920, json.dumps(splits), json.dumps([2, 1, 2]), task["id"]),
+        )
+    fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
+    filters = [["id", "is", task["id"]]]
+    try:
+        assert client.find_one("Task", filters, fields)["splits"] == splits
+        with pytest.raises(Fault, match="Updating Task.splits is not implemented"):
+            client.update("Task", task["id"], {"splits": None})
+        client.update("Task", task["id"], {"milestone": True})
+        result = client.find_one("Task", filters, fields)
+        assert [result[field] for field in fields] == [
+            "2026-12-11", "2026-12-11", 0, True, None, [2, 1, 2],
+        ]
     finally:
         client.delete("Task", task["id"])
 
