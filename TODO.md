@@ -239,8 +239,6 @@ Each of these returns `501` today.
 
 - [ ] Notes and activity: `note_thread_read`, `activity_stream_read`. These need
   event log and activity records generated on writes.
-- [ ] Following and subscriptions: `follow`, `unfollow`, `followers`, `following`,
-  `user_subscriptions_read`, `user_subscriptions_create`.
 - [ ] Navigation: `nav_expand`, `nav_search_entity`, `nav_search_string`.
 - [ ] Other: `export_page`, `update_project_last_accessed`.
 

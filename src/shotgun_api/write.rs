@@ -36,7 +36,7 @@ const ENTITY_VALUE_CLASSES: [&str; 5] = [
 ];
 
 /// Check whether a request names an API-visible entity type.
-fn is_api_entity(schema: &Schema, name: &str) -> bool {
+pub(super) fn is_api_entity(schema: &Schema, name: &str) -> bool {
     schema
         .entities
         .get(name)
@@ -44,7 +44,7 @@ fn is_api_entity(schema: &Schema, name: &str) -> bool {
 }
 
 /// Render the source's sorted list of valid entity types for type faults.
-fn valid_entity_types(schema: &Schema) -> String {
+pub(super) fn valid_entity_types(schema: &Schema) -> String {
     let mut names = schema
         .entities
         .iter()
@@ -845,11 +845,13 @@ pub(super) fn initialize_actor(
     Ok(())
 }
 
-/// Mark a Reply's parent Note read for the caller after the Reply is written.
+/// Mark a Reply's parent Note read for the caller after the Reply is written,
+/// and auto-follow the parent Note for the Reply's HumanUser author on create.
 fn mark_reply_note_read(
     entity: &schema::Entity,
     transaction: &Transaction<'_>,
     reply_id: i64,
+    creating: bool,
 ) -> Result<(), ReadError> {
     let Some((kind_column, id_column)) = entity
         .fields
@@ -871,6 +873,27 @@ fn mark_reply_note_read(
         && kind == "Note"
     {
         super::user_state::set(transaction, "Note", note_id, "read_by_current_user", true)?;
+        if creating
+            && let Some((user_type_col, user_id_col)) = entity
+                .fields
+                .get("user")
+                .and_then(|field| field.storage.entity_columns())
+        {
+            let reply_user: (Option<String>, Option<i64>) = transaction.query_row(
+                &format!(
+                    "SELECT {}, {} FROM \"Reply\" WHERE id = ?1",
+                    schema::quote(user_type_col),
+                    schema::quote(user_id_col)
+                ),
+                [reply_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if let (Some(user_kind), Some(user_id)) = reply_user
+                && user_kind == "HumanUser"
+            {
+                super::follow::add_follow(transaction, user_id, "Note", note_id)?;
+            }
+        }
     }
     Ok(())
 }
@@ -2075,6 +2098,12 @@ fn create_with_schedule_mode(
         params_from_iter(&values),
     )?;
     super::user_state::mark_created(transaction, name, id)?;
+    if name == "Note"
+        && let Some((kind, actor_id)) = current_actor(transaction)?
+        && kind == "HumanUser"
+    {
+        super::follow::add_follow(transaction, actor_id, "Note", id)?;
+    }
     update(
         schema,
         transaction,
@@ -2589,6 +2618,21 @@ fn update_with(
             super::user_state::set(transaction, name, id, "read_by_current_user", true)?;
         }
         if matches!(field.data_type, FieldType::MultiEntity(_)) {
+            let old_task_assignees = if name == "Task" && field_name == "task_assignees" {
+                if creating {
+                    Some(std::collections::BTreeSet::new())
+                } else {
+                    Some(super::follow::linked_human_users(
+                        schema,
+                        transaction,
+                        "Task",
+                        id,
+                        "task_assignees",
+                    )?)
+                }
+            } else {
+                None
+            };
             let field_changed = update_multi(
                 schema,
                 transaction,
@@ -2602,6 +2646,27 @@ fn update_with(
             )?;
             changed |= field_changed;
             recalculate_assignees |= name == "Task" && field_name == "task_assignees";
+            if let Some(old_users) = old_task_assignees {
+                let new_users = super::follow::linked_human_users(
+                    schema,
+                    transaction,
+                    "Task",
+                    id,
+                    "task_assignees",
+                )?;
+                for user_id in &new_users {
+                    super::follow::add_follow(transaction, *user_id, "Task", id)?;
+                }
+                for user_id in old_users.difference(&new_users) {
+                    super::follow::remove_follow(transaction, *user_id, "Task", id)?;
+                }
+            } else if name == "Note" && matches!(field_name, "addressings_to" | "addressings_cc") {
+                for user_id in
+                    super::follow::linked_human_users(schema, transaction, "Note", id, field_name)?
+                {
+                    super::follow::add_follow(transaction, user_id, "Note", id)?;
+                }
+            }
             if name == "Task"
                 && matches!(field_name, "upstream_tasks" | "downstream_tasks")
                 && field_changed
@@ -3001,7 +3066,7 @@ fn update_with(
         update_note_display_name(entity, transaction, id)?;
     }
     if name == "Reply" {
-        mark_reply_note_read(entity, transaction, id)?;
+        mark_reply_note_read(entity, transaction, id, creating)?;
     }
     if name == "Attachment" {
         fill_attachment_display_name(entity, transaction, id)?;
@@ -4157,6 +4222,57 @@ fn color_value(
     )))
 }
 
+/// Read the active `(entity_type, entity_id)` targets of a routed multi-entity field.
+pub(super) fn read_multi_links(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    owner: &str,
+    owner_id: i64,
+    field_name: &str,
+) -> Result<Option<Vec<(String, i64)>>, ReadError> {
+    let Some(field) = schema
+        .entities
+        .get(owner)
+        .and_then(|entity| entity.fields.get(field_name))
+    else {
+        return Ok(None);
+    };
+    if !matches!(field.data_type, FieldType::MultiEntity(_)) {
+        return Ok(None);
+    }
+    let route = super::read::multi_route(schema, owner, field_name, field)?;
+    let has_retirement: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
+        [],
+        |row| row.get(0),
+    )?;
+    let source_type = schema::quote(route.source_type);
+    let source_id = schema::quote(route.source_id);
+    let target_type = schema::quote(route.target_type);
+    let target_id = schema::quote(route.target_id);
+    let visibility = if has_retirement {
+        super::read::connection_visibility(&route, "c")
+    } else {
+        String::new()
+    };
+    let active_connection = if has_retirement {
+        " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?3 AND r.entity_id = c.id)"
+    } else {
+        " AND ?3 IS NOT NULL"
+    };
+    let source = super::read::route_source(&route);
+    let mut statement = transaction.prepare(&format!(
+        "SELECT c.{target_type}, c.{target_id} FROM {source} c \
+         WHERE c.{source_type} = ?1 AND c.{source_id} = ?2{active_connection}{visibility}"
+    ))?;
+    let rows = statement
+        .query_map((owner, owner_id, route.join), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(rows))
+}
+
 /// Reconcile a routed multi-entity field without replacing unchanged Connection rows.
 #[allow(clippy::too_many_arguments)]
 fn update_multi(
@@ -4740,6 +4856,7 @@ fn retire(
             )?;
         }
         retire_entity_connections(schema, transaction, name, id, method == "delete")?;
+        super::follow::on_retire_or_revive(transaction, name, id, method == "delete")?;
         if has_note_retirement_cascade(name) {
             retire_dependents(schema, transaction, name, id, method == "delete")?;
         }

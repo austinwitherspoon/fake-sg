@@ -24,6 +24,7 @@ use crate::{SharedSchema, preferences::SitePreferences};
 mod computed;
 mod decimal;
 mod dependency;
+mod follow;
 pub(crate) mod footage;
 mod identity;
 mod read;
@@ -31,6 +32,7 @@ mod ruby;
 mod schedule;
 mod schema_ops;
 mod smart_cut;
+mod subscriptions;
 mod summarize;
 mod text_search;
 mod upload;
@@ -107,6 +109,12 @@ enum RpcMethod {
     SchemaFieldDelete,
     Summarize,
     QueryDisplayNameCache,
+    Follow,
+    Unfollow,
+    Followers,
+    Following,
+    UserSubscriptionsRead,
+    UserSubscriptionsCreate,
 }
 
 impl RpcMethod {
@@ -132,6 +140,12 @@ impl RpcMethod {
             "schema_field_delete" => Some(Self::SchemaFieldDelete),
             "summarize" => Some(Self::Summarize),
             "query_display_name_cache" => Some(Self::QueryDisplayNameCache),
+            "follow" => Some(Self::Follow),
+            "unfollow" => Some(Self::Unfollow),
+            "followers" => Some(Self::Followers),
+            "following" => Some(Self::Following),
+            "user_subscriptions_read" => Some(Self::UserSubscriptionsRead),
+            "user_subscriptions_create" => Some(Self::UserSubscriptionsCreate),
             _ => None,
         }
     }
@@ -520,6 +534,141 @@ async fn json_rpc(
                 }
                 Err(error) => {
                     eprintln!("Shotgun query_display_name_cache task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(RpcMethod::Follow) => {
+            let params = read_params(&payload).cloned();
+            let result = tokio::task::spawn_blocking(move || {
+                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+                follow::follow(&schema, &database, params.as_ref())
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(value).into_response(),
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 103, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun follow internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun follow task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(RpcMethod::Unfollow) => {
+            let params = read_params(&payload).cloned();
+            let result = tokio::task::spawn_blocking(move || {
+                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+                follow::unfollow(&schema, &database, params.as_ref())
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(value).into_response(),
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 103, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun unfollow internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun unfollow task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(RpcMethod::Followers) => {
+            let params = read_params(&payload).cloned();
+            let result = tokio::task::spawn_blocking(move || {
+                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+                follow::followers(&schema, &database, params.as_ref())
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 103, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun followers internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun followers task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(RpcMethod::Following) => {
+            let params = read_params(&payload).cloned();
+            let result = tokio::task::spawn_blocking(move || {
+                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+                follow::following(&schema, &database, params.as_ref())
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 103, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun following internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun following task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(RpcMethod::UserSubscriptionsRead) => {
+            let result = tokio::task::spawn_blocking(move || {
+                subscriptions::user_subscriptions_read(&database)
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 103, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun user_subscriptions_read internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun user_subscriptions_read task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(RpcMethod::UserSubscriptionsCreate) => {
+            let params = read_params(&payload).cloned();
+            let result = tokio::task::spawn_blocking(move || {
+                subscriptions::user_subscriptions_create(&database, params.as_ref())
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(value).into_response(),
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 103, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun user_subscriptions_create internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun user_subscriptions_create task failed: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
             }

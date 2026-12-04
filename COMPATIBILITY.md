@@ -61,9 +61,10 @@ differences.
 | `schema_field_create`, `schema_field_update`, `schema_field_delete` | Supported | Updates both SQLite tables/columns and schema metadata atomically, including custom `entity` reverse fields, `multi_entity` Connection tables, retired-field name tombstones, and per-project `visible` overrides. |
 | `work_schedule_read`, `work_schedule_update` | Supported | Project and user queries, and all updates, need a full-data clone. See [Task scheduling and workday calendars](#task-scheduling-and-workday-calendars). |
 | `preferences_read` | Supported | Returns API-visible and hidden whitelisted site preferences matching Shotgun's whitelists and yes/no boolean coercion. |
-| `follow`, `unfollow`, `followers`, `following` | Not supported | Returns `501`. |
+| `follow`, `unfollow`, `followers`, `following` | Supported | Matches Shotgun's response shapes, ordering, filters, faults, retirement/revival visibility, and auto-follow side effects for Task assignees, Notes, and Replies. Site permission checks on `follow()` are not emulated, and existing follow relationships are not copied during cloning. |
+| `user_subscriptions_read`, `user_subscriptions_create` | Partial | Stored locally in SQLite matching `shotgun_api3`'s contract (`humanUserId` / `subscription` entries, hiding retired users). Self-hosted Shotgun servers without Autodesk cloud subscription management return `Not Found`. |
 | `nav_expand`, `nav_search_entity`, `nav_search_string` | Not supported | Returns `501`. |
-| `export_page`, `update_project_last_accessed`, `user_subscriptions_read`, `user_subscriptions_create` | Not supported | Returns `501`. |
+| `export_page`, `update_project_last_accessed` | Not supported | Returns `501`. |
 
 ---
 
