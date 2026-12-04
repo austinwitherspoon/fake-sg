@@ -1539,9 +1539,12 @@ fn update(
                     .map(|choice| format!("'{choice}'"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                return Err(fault(format!(
-                    "API update() CRUD ERROR #5: Update failed for [{name}.{field_name}]: '{text}' is not a valid list value. Valid list values: {choices}."
-                )));
+                return Err(invalid_choice(
+                    creating,
+                    name,
+                    field_name,
+                    &format!("'{text}' is not a valid list value. Valid list values: {choices}."),
+                ));
             }
             if let (FieldType::StatusList(metadata), Some(text)) =
                 (&field.data_type, value.as_str())
@@ -1555,9 +1558,12 @@ fn update(
                         .map(|choice| format!("'{choice}'"))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    return Err(fault(format!(
-                        "API update() CRUD ERROR #5: Update failed for [{name}.{field_name}]: '{text}' is not a valid status. Valid statuses: {choices}."
-                    )));
+                    return Err(invalid_choice(
+                        creating,
+                        name,
+                        field_name,
+                        &format!("'{text}' is not a valid status. Valid statuses: {choices}."),
+                    ));
                 }
             }
             let sql_value = if matches!(field.data_type, FieldType::DateTime(_)) && !value.is_null()
@@ -2501,6 +2507,18 @@ fn normalized_text(value: &str) -> Option<&str> {
     let value =
         value.trim_matches(|character: char| character == '\0' || character.is_ascii_whitespace());
     (!value.chars().all(char::is_whitespace)).then_some(value)
+}
+
+/// Match source create and update fault envelopes for an invalid list or status value.
+fn invalid_choice(creating: bool, name: &str, field_name: &str, detail: &str) -> ReadError {
+    let message = format!("Update failed for [{name}.{field_name}]: {detail}");
+    if creating {
+        fault(format!(
+            "API create() CRUD ERROR #6: Invalid field value, update failed [5 - {message}]"
+        ))
+    } else {
+        fault(format!("API update() CRUD ERROR #5: {message}"))
+    }
 }
 
 /// Validate a supported scalar value before storing it in SQLite.

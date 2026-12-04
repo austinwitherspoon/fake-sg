@@ -2655,6 +2655,32 @@ def test_list_mutations_clear_blank_values(client, snapshot, field, valid):
         client.delete("Asset", asset["id"])
 
 
+@pytest.mark.parametrize(("field", "detail"), [
+    ("sg_fake_sg_list", "'invalid' is not a valid list value. Valid list values: 'Alpha', 'Beta', 'Gamma'."),
+    ("sg_status_list", "'invalid' is not a valid status. Valid statuses: 'wtg', 'ip', 'fin'."),
+])
+def test_invalid_list_mutation_faults(client, snapshot, field, detail):
+    """Return distinct source faults for create and update and roll back invalid writes."""
+    project = snapshot["seed"]["project"]
+    code = "invalid list creation"
+    message = f"Update failed for [Asset.{field}]: {detail}"
+    with pytest.raises(Fault) as error:
+        client.create("Asset", {"project": project, "code": code, field: "invalid"})
+    assert str(error.value) == (
+        f"API create() CRUD ERROR #6: Invalid field value, update failed [5 - {message}]"
+    )
+    assert client.find_one("Asset", [["code", "is", code]]) is None
+
+    asset = client.create("Asset", {"project": project, "code": "invalid list update"})
+    try:
+        with pytest.raises(Fault) as error:
+            client.update("Asset", asset["id"], {"code": "not saved", field: "invalid"})
+        assert str(error.value) == f"API update() CRUD ERROR #5: {message}"
+        assert client.find_one("Asset", [["id", "is", asset["id"]]], ["code"])["code"] == asset["code"]
+    finally:
+        client.delete("Asset", asset["id"])
+
+
 @pytest.mark.parametrize("field", [
     "sg_fake_sg_number", "sg_fake_sg_percent", "sg_fake_sg_duration", "sg_fake_sg_timecode",
 ])
