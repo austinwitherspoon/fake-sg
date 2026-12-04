@@ -1062,6 +1062,51 @@ def capture_queries(
     return query_results
 
 
+def capture_parent_retirement_mutations(
+    client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture dependent retirement and revival using uniquely named synthetic records."""
+    project = seed["entities"]["secondary_project"]
+    cases = []
+    for kind in ("Episode", "Playlist", "PublishedFile", "FilesystemLocation", "HumanUser"):
+        marker = f"fake-sg-cascade-{uuid4().hex[:16]}"
+        data = {"name": marker} if kind == "HumanUser" else {"project": project, "code": marker}
+        records = []
+        retired_parent = False
+        try:
+            parent = client.create(kind, data)
+            records.append(parent)
+            task = client.create("Task", {"project": project, "content": marker, "entity": parent})
+            records.append(task)
+            version = client.create("Version", {"project": project, "code": marker, "entity": parent})
+            records.append(version)
+            note = client.create("Note", {"project": project, "subject": marker, "note_links": [parent]})
+            records.append(note)
+            retired_parent = client.delete(kind, parent["id"])
+            if not retired_parent:
+                raise RuntimeError(f"Synthetic {kind} was not retired")
+            retired = {
+                row["type"]: client.find_one(row["type"], [["id", "is", row["id"]]], [], retired_only=True)
+                is not None
+                for row in (task, version, note)
+            }
+            if not client.revive(kind, parent["id"]):
+                raise RuntimeError(f"Synthetic {kind} was not revived")
+            retired_parent = False
+            active = {
+                row["type"]: client.find_one(row["type"], [["id", "is", row["id"]]], []) is not None
+                for row in (task, version, note)
+            }
+            cases.append({"kind": kind, "retired": retired, "active_after_revive": active})
+        finally:
+            if retired_parent:
+                client.revive(kind, parent["id"])
+            for record in reversed(records):
+                client.delete(record["type"], record["id"])
+    check_public_data(cases, private_values)
+    return cases
+
+
 def capture_booking_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -2354,6 +2399,9 @@ def main() -> None:
             client, query_results["seed"], private_values,
         )
         query_results["booking_mutations"] = capture_booking_mutations(
+            client, query_results["seed"], private_values,
+        )
+        query_results["parent_retirement_mutations"] = capture_parent_retirement_mutations(
             client, query_results["seed"], private_values,
         )
         query_results["task_schedule_mutations"] = capture_task_schedule_mutations(

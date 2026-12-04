@@ -2445,6 +2445,13 @@ def test_booking_reference_mutations(client, snapshot):
     assert capture_booking_mutations(client, snapshot["seed"], []) == snapshot["booking_mutations"]
 
 
+def test_parent_retirement_reference_mutations(client, snapshot):
+    """Replay source-captured polymorphic parent retirement and revival."""
+    from scripts.capture_shotgun_queries import capture_parent_retirement_mutations
+
+    assert capture_parent_retirement_mutations(client, snapshot["seed"], []) == snapshot["parent_retirement_mutations"]
+
+
 def test_booking_create_and_update_validation(client, snapshot):
     """Enforce observed Booking creation rules without rejecting valid updates."""
     project = snapshot["seed"]["project"]

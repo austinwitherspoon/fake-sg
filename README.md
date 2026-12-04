@@ -404,6 +404,7 @@ its listening port.
 The developer script seeds synthetic data and captures real `find()`,
 `find_one()`, and representative mutation behavior for emulator comparisons. It uses the
 [official filter/type matrix](https://developers.shotgridsoftware.com/python-api/reference.html#valid-operators-by-data-type).
+Mutation captures include polymorphic parent retirement and revival.
 Connection information is supplied by the developer; no server address or
 credentials are stored in the tracked fixture.
 

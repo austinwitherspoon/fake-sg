@@ -490,6 +490,14 @@ def test_booking_capture_propagates_authentication_failure(query_results: dict[s
         capture_shotgun_queries.capture_booking_mutations(client, query_results["seed"], [])
 
 
+def test_parent_retirement_capture_propagates_authentication_failure(query_results: dict[str, Any]) -> None:
+    """Fail the capture rather than recording an authentication error as lifecycle behavior."""
+    client = MagicMock()
+    client.create.side_effect = AuthenticationFault("authentication failed")
+    with pytest.raises(AuthenticationFault, match="authentication failed"):
+        capture_shotgun_queries.capture_parent_retirement_mutations(client, query_results["seed"], [])
+
+
 @pytest.mark.parametrize("authentication_error", [False, True])
 def test_seed_and_capture_use_one_client_and_save_only_completed_results(
     query_results: dict[str, Any],
@@ -531,6 +539,7 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
     monkeypatch.setattr(capture_shotgun_queries, "capture_actor_mutations", lambda *_args: {})
     monkeypatch.setattr(capture_shotgun_queries, "capture_relationship_mutations", lambda *_args: {})
     monkeypatch.setattr(capture_shotgun_queries, "capture_booking_mutations", lambda *_args: [])
+    monkeypatch.setattr(capture_shotgun_queries, "capture_parent_retirement_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_task_schedule_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_task_create_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_task_split_mutations", lambda *_args: [])
