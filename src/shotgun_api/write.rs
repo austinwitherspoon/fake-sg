@@ -829,11 +829,14 @@ fn create(
                 "Required field {name}.{field_name} is missing"
             )));
         }
-        if editable
-            && !supplied.contains(field_name.as_str())
-            && let (Some(value), Some(column)) = (default, field.storage.scalar_column())
+        if !supplied.contains(field_name.as_str())
+            && let Some(column) = field.storage.scalar_column()
         {
-            defaults.push((column, scalar_value(&field.data_type, value)?));
+            if editable && let Some(value) = default {
+                defaults.push((column, scalar_value(&field.data_type, value)?));
+            } else if default.is_none() && matches!(field.data_type, FieldType::Checkbox(_)) {
+                defaults.push((column, SqlValue::Integer(0)));
+            }
         }
     }
     let table = schema::quote(name);
@@ -863,6 +866,15 @@ fn create(
         && !defaults.iter().any(|(existing, _)| *existing == column)
     {
         defaults.push((column, SqlValue::Integer(0)));
+    }
+    if name == "Task"
+        && !supplied.contains("color")
+        && let Some(field) = entity.fields.get("color")
+        && matches!(field.data_type, FieldType::Color(_))
+        && let Some(column) = field.storage.scalar_column()
+        && !defaults.iter().any(|(existing, _)| *existing == column)
+    {
+        defaults.push((column, SqlValue::Text("pipeline_step".to_owned())));
     }
     if name == "WorkDayRule" {
         for field_name in ["day_of_week", "working", "precedence"] {

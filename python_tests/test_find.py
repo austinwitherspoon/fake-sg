@@ -304,6 +304,20 @@ def client(snapshot, tmp_path_factory):
         database.execute("ALTER TABLE Project ADD COLUMN color TEXT")
         database.execute("ALTER TABLE Project ADD COLUMN name TEXT")
         database.execute("ALTER TABLE Project ADD COLUMN tracking_settings TEXT")
+        for kind, field in (
+            ("Project", "is_template"), ("Asset", "sg_keep"), ("Task", "pinned"),
+            ("Task", "dependency_violation"), ("Version", "flagged"), ("Note", "client_note"),
+        ):
+            database.execute(f'ALTER TABLE "{kind}" ADD COLUMN "{field}" INTEGER')
+            database.execute(
+                "INSERT INTO _fake_sg_display_columns "
+                "(entity_type, name, data_type, value_column, official_schema) VALUES (?, ?, 'checkbox', ?, '{}')",
+                (kind, field, field),
+            )
+        database.execute(
+            "UPDATE _fake_sg_display_columns SET official_schema = '{}' "
+            "WHERE entity_type = 'Project' AND name = 'archived'"
+        )
         database.execute(
             "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column) "
             "VALUES ('Asset', 'sg_creative_brief', 'url', 'sg_creative_brief'), "
@@ -356,7 +370,7 @@ def client(snapshot, tmp_path_factory):
             elif operation.get("entity_type") == "Note" and operation.get("key") in {"note_0", "note_1", "note_2", "note_3"}:
                 project = data["project"]
                 database.execute(
-                    "INSERT INTO Note VALUES (?, ?, ?, ?)",
+                    "INSERT INTO Note (id, subject, project__type, project__id) VALUES (?, ?, ?, ?)",
                     (operation["id"], data["subject"], project["type"], project["id"]),
                 )
                 for target in data["note_links"]:
@@ -916,6 +930,16 @@ def test_mutation_reference_cases(client, snapshot):
                 assert actual == expected, step["label"]
     finally:
         client.delete("Asset", entity_id)
+
+
+def test_mutation_default_reference_cases(client, snapshot):
+    """Match captured default and explicit values for built-in checkbox and Task color fields."""
+    for case in snapshot["mutation_defaults"]:
+        entity = client.create(case["entity_type"], case["data"], return_fields=case["fields"])
+        try:
+            assert {field: entity[field] for field in case["fields"]} == case["values"]
+        finally:
+            client.delete(case["entity_type"], entity["id"])
 
 
 def test_relationship_mutation_reference_cases(client, snapshot):

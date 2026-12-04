@@ -1823,6 +1823,35 @@ def capture_uploaded_attachment(
             client.delete("Project", project["id"])
 
 
+def capture_mutation_defaults(
+    client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture built-in defaults from disposable records, including read-only fields."""
+    project = seed["entities"]["secondary_project"]
+    cases = (
+        ("Project", {"name": "mutation default project"}, ["archived", "is_template"]),
+        ("Asset", {"project": project, "code": "mutation defaults"}, ["sg_keep", "sg_fake_sg_checkbox"]),
+        ("Asset", {"project": project, "code": "explicit mutation defaults", "sg_keep": True},
+         ["sg_keep", "sg_fake_sg_checkbox"]),
+        ("Task", {"project": project, "content": "mutation defaults"},
+         ["pinned", "dependency_violation", "milestone", "color"]),
+        ("Version", {"project": project, "code": "mutation defaults"}, ["flagged"]),
+        ("Note", {"project": project, "subject": "mutation defaults"}, ["client_note"]),
+    )
+    observations = []
+    for kind, data, fields in cases:
+        entity = client.create(kind, data, return_fields=fields)
+        try:
+            observations.append({
+                "entity_type": kind, "data": data, "fields": fields,
+                "values": {field: entity[field] for field in fields},
+            })
+        finally:
+            client.delete(kind, entity["id"])
+    check_public_data(observations, private_values)
+    return observations
+
+
 def capture_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -2196,6 +2225,9 @@ def main() -> None:
         print(f"Created {len(shotgun_data_snapshot['entities'])} synthetic entities")
         query_results = capture_queries(client, shotgun_data_snapshot, private_values)
         query_results["mutations"] = capture_mutations(client, query_results["seed"], private_values)
+        query_results["mutation_defaults"] = capture_mutation_defaults(
+            client, query_results["seed"], private_values,
+        )
         query_results["relationship_mutations"] = capture_relationship_mutations(
             client, query_results["seed"], private_values,
         )

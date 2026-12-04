@@ -74,7 +74,9 @@ ignore them.
 Milestone tasks keep their dates synchronized, their duration at zero, and
 clear existing splits.
 Asset, Shot, Version, and Task identifiers receive source-style
-defaults when omitted; those types and Note require a project. Routed
+defaults when omitted; those types and Note require a project. Stored checkbox
+fields without a schema default start as false, and Task colors default to
+`pipeline_step`. Routed
 multi-entity `set`, `add`, and `remove` updates preserve
 unchanged Connection rows, including symmetric links. Unambiguous single-entity
 reverse links can also be updated. Newly allocated record and Connection IDs are not reused after

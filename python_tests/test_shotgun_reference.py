@@ -519,6 +519,7 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
     monkeypatch.setattr(capture_shotgun_queries, "seed_project", seed)
     monkeypatch.setattr(capture_shotgun_queries, "make_queries", lambda _snapshot: queries)
     monkeypatch.setattr(capture_shotgun_queries, "capture_mutations", lambda *_args: [])
+    monkeypatch.setattr(capture_shotgun_queries, "capture_mutation_defaults", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_relationship_mutations", lambda *_args: {})
     monkeypatch.setattr(capture_shotgun_queries, "capture_task_schedule_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_task_create_mutations", lambda *_args: [])
