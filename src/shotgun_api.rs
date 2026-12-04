@@ -32,7 +32,10 @@ pub fn routes() -> Router {
         .route("/api3/json", post(json_rpc))
         .route("/upload/share_thumbnail", post(share_thumbnail))
         .route("/upload/api_link_file", post(link_file))
-        .route("/upload/publish_thumbnail", post(publish_thumbnail))
+        .route(
+            "/upload/publish_thumbnail",
+            post(upload::publish_thumbnail).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route(
             "/upload/upload_file",
             post(upload::upload_file).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
@@ -50,6 +53,11 @@ pub fn routes() -> Router {
         .route(
             "/file_serve/attachment/{id}",
             get(upload::download_attachment),
+        )
+        .route("/thumbnail/api_image/{id}", get(upload::thumbnail_image))
+        .route(
+            "/thumbnail/filmstrip/{entity_type}/{id}",
+            get(upload::thumbnail_filmstrip),
         )
         .fallback(prefixed_json_rpc)
 }
@@ -257,16 +265,6 @@ async fn share_thumbnail() -> (StatusCode, &'static str) {
 /// thumbnail uploads triggered by `create` or `update`.
 async fn link_file() -> (StatusCode, &'static str) {
     // TODO: Create and link the Attachment for the uploaded storage object.
-    not_implemented()
-}
-
-/// Upload and publish a thumbnail directly to the Shotgun server.
-///
-/// Used by `Shotgun._upload_to_sg` through `upload`, `upload_thumbnail`,
-/// `upload_filmstrip_thumbnail`, `share_thumbnail`, and thumbnail uploads
-/// triggered by `create` or `update`.
-async fn publish_thumbnail() -> (StatusCode, &'static str) {
-    // TODO: Accept the thumbnail form and attach the uploaded image.
     not_implemented()
 }
 

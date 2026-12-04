@@ -68,7 +68,6 @@ def server_url(schema_database) -> str:
         ("POST", "/site/api3/json"),
         ("POST", "/upload/share_thumbnail"),
         ("POST", "/upload/api_link_file"),
-        ("POST", "/upload/publish_thumbnail"),
         ("POST", "/upload/api_get_upload_link_info"),
         ("POST", "/upload/api_get_upload_link_for_part"),
         ("POST", "/upload/api_complete_multipart_upload"),

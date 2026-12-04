@@ -1,4 +1,4 @@
-//! Accept and serve ordinary uploaded Attachment files stored in SQLite.
+//! Accept and serve uploaded Attachment files and thumbnails stored in SQLite.
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
@@ -16,6 +16,7 @@ use super::{read::ReadError, write};
 use crate::schema::Schema;
 
 const STORED_URL_PREFIX: &str = "/_fake_sg/upload/";
+const THUMBNAIL_PREFIX: &str = "/_fake_sg/thumbnail/";
 
 /// The metadata and bytes submitted by a direct, non-thumbnail upload.
 pub(super) struct Upload {
@@ -29,9 +30,40 @@ pub(super) struct Upload {
     pub bytes: Vec<u8>,
 }
 
+/// A decoded thumbnail upload and its target entity.
+pub(super) struct Thumbnail {
+    pub entity_type: String,
+    pub entity_id: i64,
+    pub filmstrip: bool,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Multipart metadata and one file received from the Python client.
+struct UploadForm {
+    fields: BTreeMap<String, String>,
+    filename: String,
+    content_type: String,
+    bytes: Vec<u8>,
+}
+
 /// Return an internal URL that can be resolved against each server's current origin.
 pub(super) fn stored_url(id: i64) -> String {
     format!("{STORED_URL_PREFIX}{id}")
+}
+
+/// Build a stored URL for the thumbnail or entity-specific filmstrip.
+pub(super) fn stored_thumbnail_url(
+    id: i64,
+    entity_type: &str,
+    entity_id: i64,
+    filmstrip: bool,
+) -> String {
+    if filmstrip {
+        format!("{THUMBNAIL_PREFIX}filmstrip/{entity_type}/{entity_id}")
+    } else {
+        format!("{THUMBNAIL_PREFIX}api_image/{id}")
+    }
 }
 
 /// Expand server-owned upload URLs in a JSON response using the request's origin.
@@ -53,7 +85,18 @@ pub(super) fn expand_urls(value: &mut Value, origin: Option<&str>) -> Result<(),
                 let origin = origin.ok_or("A valid Host header is required for uploaded URLs")?;
                 *url = Value::String(format!("{origin}/file_serve/attachment/{id}"));
             }
-            for value in object.values_mut() {
+            let entity_record = object.get("type").and_then(Value::as_str).is_some()
+                && object.get("id").and_then(Value::as_i64).is_some();
+            for (name, value) in object.iter_mut() {
+                if entity_record
+                    && matches!(name.rsplit('.').next(), Some("image" | "filmstrip_image"))
+                    && let Some(url) = value.as_str()
+                    && let Some(path) = url.strip_prefix(THUMBNAIL_PREFIX)
+                {
+                    let origin =
+                        origin.ok_or("A valid Host header is required for thumbnail URLs")?;
+                    *value = Value::String(format!("{origin}/thumbnail/{path}"));
+                }
                 expand_urls(value, origin)?;
             }
         }
@@ -66,66 +109,37 @@ pub(super) fn expand_urls(value: &mut Value, origin: Option<&str>) -> Result<(),
 pub(super) async fn upload_file(
     Extension(schema): Extension<Arc<Schema>>,
     Extension(database): Extension<PathBuf>,
-    mut multipart: Multipart,
+    multipart: Multipart,
 ) -> Response {
-    let mut fields = BTreeMap::new();
-    let mut file = None;
-    loop {
-        let field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
-        };
-        let Some(name) = field.name().map(str::to_owned) else {
-            return (StatusCode::BAD_REQUEST, "Missing upload field name").into_response();
-        };
-        if name == "file" {
-            if file.is_some() {
-                return (StatusCode::BAD_REQUEST, "Duplicate upload file").into_response();
-            }
-            let content_type = field
-                .content_type()
-                .unwrap_or("application/octet-stream")
-                .to_owned();
-            let filename = field.file_name().unwrap_or("").to_owned();
-            let bytes = match field.bytes().await {
-                Ok(bytes) => bytes.to_vec(),
-                Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
-            };
-            file = Some((filename, content_type, bytes));
-        } else {
-            let value = match field.text().await {
-                Ok(value) => value,
-                Err(error) => return (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
-            };
-            if fields.insert(name, value).is_some() {
-                return (StatusCode::BAD_REQUEST, "Duplicate upload field").into_response();
-            }
-        }
-    }
+    let form = match parse_form(multipart, "file").await {
+        Ok(form) => form,
+        Err(response) => return response,
+    };
     let parsed = || -> Result<Upload, &'static str> {
-        let entity_type = fields
+        let entity_type = form
+            .fields
             .get("entity_type")
             .filter(|value| !value.is_empty())
             .ok_or("Missing entity type")?;
-        let entity_id = fields
+        let entity_id = form
+            .fields
             .get("entity_id")
             .and_then(|value| value.parse::<i64>().ok())
             .filter(|id| *id > 0)
             .ok_or("Invalid entity ID")?;
-        let (filename, content_type, bytes) = file.ok_or("Missing upload file")?;
-        if bytes.is_empty() {
-            return Err("Upload file is empty");
-        }
         Ok(Upload {
             entity_type: entity_type.clone(),
             entity_id,
-            field_name: fields.get("field_name").cloned(),
-            display_name: fields.get("display_name").cloned().unwrap_or(filename),
-            content_type,
-            created_at: fields.get("created_at").cloned(),
-            tag_list: fields.get("tag_list").cloned(),
-            bytes,
+            field_name: form.fields.get("field_name").cloned(),
+            display_name: form
+                .fields
+                .get("display_name")
+                .cloned()
+                .unwrap_or(form.filename),
+            content_type: form.content_type,
+            created_at: form.fields.get("created_at").cloned(),
+            tag_list: form.fields.get("tag_list").cloned(),
+            bytes: form.bytes,
         })
     };
     let upload = match parsed() {
@@ -141,6 +155,127 @@ pub(super) async fn upload_file(
         }
         Err(error) => {
             eprintln!("Shotgun upload task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Read a multipart form with exactly one nonempty named file.
+async fn parse_form(mut multipart: Multipart, file_field: &str) -> Result<UploadForm, Response> {
+    let mut fields = BTreeMap::new();
+    let mut file = None;
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(error) => return Err((StatusCode::BAD_REQUEST, error.to_string()).into_response()),
+        };
+        let Some(name) = field.name().map(str::to_owned) else {
+            return Err((StatusCode::BAD_REQUEST, "Missing upload field name").into_response());
+        };
+        if name == file_field {
+            if file.is_some() {
+                return Err((StatusCode::BAD_REQUEST, "Duplicate upload file").into_response());
+            }
+            let content_type = field
+                .content_type()
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let filename = field.file_name().unwrap_or("").to_owned();
+            let bytes = match field.bytes().await {
+                Ok(bytes) => bytes.to_vec(),
+                Err(error) => {
+                    return Err((StatusCode::BAD_REQUEST, error.to_string()).into_response());
+                }
+            };
+            file = Some((filename, content_type, bytes));
+        } else {
+            let value = match field.text().await {
+                Ok(value) => value,
+                Err(error) => {
+                    return Err((StatusCode::BAD_REQUEST, error.to_string()).into_response());
+                }
+            };
+            if fields.insert(name, value).is_some() {
+                return Err((StatusCode::BAD_REQUEST, "Duplicate upload field").into_response());
+            }
+        }
+    }
+    let (filename, content_type, bytes) =
+        file.ok_or_else(|| "0:Missing upload file".into_response())?;
+    if bytes.is_empty() {
+        return Err("0:Upload file is empty".into_response());
+    }
+    Ok(UploadForm {
+        fields,
+        filename,
+        content_type,
+        bytes,
+    })
+}
+
+/// Publish a directly uploaded image or filmstrip for the requested entity.
+pub(super) async fn publish_thumbnail(
+    Extension(schema): Extension<Arc<Schema>>,
+    Extension(database): Extension<PathBuf>,
+    multipart: Multipart,
+) -> Response {
+    let form = match parse_form(multipart, "thumb_image").await {
+        Ok(form) => form,
+        Err(response) => return response,
+    };
+    let Some(entity_type) = form
+        .fields
+        .get("entity_type")
+        .filter(|value| !value.is_empty())
+        .cloned()
+    else {
+        return "0:Missing entity type".into_response();
+    };
+    let Some(entity_id) = form
+        .fields
+        .get("entity_id")
+        .and_then(|id| id.parse::<i64>().ok())
+        .filter(|id| *id > 0)
+    else {
+        return "0:Invalid entity ID".into_response();
+    };
+    let filmstrip = form
+        .fields
+        .get("filmstrip")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1");
+    let result = tokio::task::spawn_blocking(move || -> Result<i64, ReadError> {
+        let reader = image::ImageReader::new(std::io::Cursor::new(&form.bytes))
+            .with_guessed_format()
+            .map_err(|error| ReadError::Fault(format!("Invalid thumbnail: {error}")))?;
+        let format = reader
+            .format()
+            .ok_or_else(|| ReadError::Fault("Unsupported thumbnail image".into()))?;
+        reader
+            .decode()
+            .map_err(|error| ReadError::Fault(format!("Invalid thumbnail: {error}")))?;
+        write::upload_thumbnail(
+            &schema,
+            &database,
+            Thumbnail {
+                entity_type,
+                entity_id,
+                filmstrip,
+                content_type: format.to_mime_type().to_owned(),
+                bytes: form.bytes,
+            },
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(id)) => format!("1:{id}").into_response(),
+        Ok(Err(ReadError::Fault(message))) => format!("0:{message}").into_response(),
+        Ok(Err(ReadError::Internal(error))) => {
+            eprintln!("Shotgun thumbnail internal error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(error) => {
+            eprintln!("Shotgun thumbnail task failed: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -171,15 +306,7 @@ pub(super) async fn download_attachment(
         Ok(row)
     }).await;
     match result {
-        Ok(Ok(Some((content_type, bytes)))) => match header::HeaderValue::from_str(&content_type) {
-            Ok(content_type) => {
-                ([(header::CONTENT_TYPE, content_type)], Body::from(bytes)).into_response()
-            }
-            Err(error) => {
-                eprintln!("Invalid stored upload content type: {error}");
-                StatusCode::INTERNAL_SERVER_ERROR.into_response()
-            }
-        },
+        Ok(Ok(Some(file))) => file_response(file),
         Ok(Ok(None)) => (StatusCode::BAD_REQUEST, "Attachment is unavailable").into_response(),
         Ok(Err(error)) => {
             eprintln!("Shotgun download internal error: {error:?}");
@@ -187,6 +314,99 @@ pub(super) async fn download_attachment(
         }
         Err(error) => {
             eprintln!("Shotgun download task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Return an uploaded file using its validated stored content type.
+fn file_response((content_type, bytes): (String, Vec<u8>)) -> Response {
+    match header::HeaderValue::from_str(&content_type) {
+        Ok(content_type) => {
+            ([(header::CONTENT_TYPE, content_type)], Body::from(bytes)).into_response()
+        }
+        Err(error) => {
+            eprintln!("Invalid stored upload content type: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Serve a thumbnail by its generated ID.
+pub(super) async fn thumbnail_image(
+    Extension(database): Extension<PathBuf>,
+    Path(id): Path<i64>,
+) -> Response {
+    thumbnail_response(database, None, id).await
+}
+
+/// Serve the current filmstrip associated with a specific entity.
+pub(super) async fn thumbnail_filmstrip(
+    Extension(schema): Extension<Arc<Schema>>,
+    Extension(database): Extension<PathBuf>,
+    Path((entity_type, id)): Path<(String, i64)>,
+) -> Response {
+    thumbnail_response(database, Some((schema, entity_type)), id).await
+}
+
+/// Look up thumbnail bytes without exposing SQL errors as missing images.
+async fn thumbnail_response(
+    database: PathBuf,
+    entity_type: Option<(Arc<Schema>, String)>,
+    id: i64,
+) -> Response {
+    let result = tokio::task::spawn_blocking(move || -> Result<_, ReadError> {
+            let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            connection.busy_timeout(Duration::from_secs(5))?;
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_fake_sg_thumbnails')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(None);
+            }
+            let row: Option<(String, Vec<u8>)> = if let Some((schema, entity_type)) = entity_type {
+                let Some(column) = schema.entities.get(&entity_type)
+                    .and_then(|entity| entity.fields.get("filmstrip_image"))
+                    .filter(|field| matches!(field.data_type, crate::schema::FieldType::Image(_)))
+                    .and_then(|field| field.storage.scalar_column())
+                else {
+                    return Ok(None);
+                };
+                let active: bool = connection.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {} e WHERE e.id = ?1 AND e.{} = ?2 \
+                     AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?3 AND r.entity_id = e.id))",
+                     crate::schema::quote(&entity_type), crate::schema::quote(column)),
+                    (id, stored_thumbnail_url(0, &entity_type, id, true), &entity_type),
+                    |row| row.get(0),
+                )?;
+                if !active {
+                    return Ok(None);
+                }
+                connection.query_row(
+                    "SELECT content_type, contents FROM _fake_sg_thumbnails WHERE entity_type = ?1 AND entity_id = ?2 AND filmstrip = 1 ORDER BY id DESC LIMIT 1",
+                    (&entity_type, id),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional()?
+            } else {
+                connection.query_row(
+                    "SELECT content_type, contents FROM _fake_sg_thumbnails WHERE id = ?1 AND filmstrip = 0",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional()?
+            };
+            Ok(row)
+        }).await;
+    match result {
+        Ok(Ok(Some(file))) => file_response(file),
+        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(error)) => {
+            eprintln!("Shotgun thumbnail download error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(error) => {
+            eprintln!("Shotgun thumbnail download task failed: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }

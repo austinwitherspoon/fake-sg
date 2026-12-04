@@ -289,6 +289,80 @@ pub(super) fn upload(
     Ok(id)
 }
 
+/// Store a thumbnail and atomically set its entity image field.
+pub(super) fn upload_thumbnail(
+    schema: &Schema,
+    path: &Path,
+    thumbnail: super::upload::Thumbnail,
+) -> Result<i64, ReadError> {
+    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    database.busy_timeout(Duration::from_secs(5))?;
+    let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)?;
+    let entity = schema
+        .entities
+        .get(&thumbnail.entity_type)
+        .filter(|entity| entity.official_schema.is_some())
+        .ok_or_else(|| fault("Unknown thumbnail entity type"))?;
+    let name = if thumbnail.filmstrip {
+        "filmstrip_image"
+    } else {
+        "image"
+    };
+    let field = entity
+        .fields
+        .get(name)
+        .filter(|field| matches!(field.data_type, FieldType::Image(_)))
+        .ok_or_else(|| fault("Thumbnail field is unavailable"))?;
+    let column = field
+        .storage
+        .scalar_column()
+        .ok_or_else(|| fault("Thumbnail storage is unavailable"))?;
+    let exists: bool = transaction.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {} e WHERE e.id = ?1 \
+         AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?2 AND r.entity_id = e.id))",
+         schema::quote(&thumbnail.entity_type)),
+        (&thumbnail.entity_id, &thumbnail.entity_type),
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(fault("Thumbnail owner does not exist or is retired"));
+    }
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _fake_sg_thumbnails (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
+            filmstrip INTEGER NOT NULL, content_type TEXT NOT NULL, contents BLOB NOT NULL
+        )",
+    )?;
+    transaction.execute(
+        "INSERT INTO _fake_sg_thumbnails (entity_type, entity_id, filmstrip, content_type, contents) VALUES (?1, ?2, ?3, ?4, ?5)",
+        (&thumbnail.entity_type, thumbnail.entity_id, thumbnail.filmstrip, &thumbnail.content_type, &thumbnail.bytes),
+    )?;
+    let id = transaction.last_insert_rowid();
+    let url = super::upload::stored_thumbnail_url(
+        id,
+        &thumbnail.entity_type,
+        thumbnail.entity_id,
+        thumbnail.filmstrip,
+    );
+    transaction.execute(
+        &format!(
+            "UPDATE {} SET {} = ?1 WHERE id = ?2",
+            schema::quote(&thumbnail.entity_type),
+            schema::quote(column)
+        ),
+        (&url, thumbnail.entity_id),
+    )?;
+    touch_updated_at(
+        entity,
+        &transaction,
+        &thumbnail.entity_type,
+        thumbnail.entity_id,
+    )?;
+    transaction.commit()?;
+    Ok(id)
+}
+
 /// Find or create the active, case-insensitive tags named in an upload form.
 fn upload_tags(
     schema: &Schema,

@@ -1645,6 +1645,38 @@ def capture_local_url_attachments(
     return cases
 
 
+def capture_thumbnail_mutations(
+    client: Shotgun, private_values: list[str | None],
+) -> dict[str, Any]:
+    """Capture thumbnail and filmstrip URL shapes and clearing behavior."""
+    project = asset = None
+    try:
+        project = client.create("Project", {"name": f"synthetic thumbnails {uuid4().hex}"})
+        asset = client.create("Asset", {"project": project, "code": "synthetic thumbnails"})
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "synthetic.png"
+            path.write_bytes(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            ))
+            thumbnail_id = client.upload_thumbnail("Asset", asset["id"], str(path))
+            client.upload_filmstrip_thumbnail("Asset", asset["id"], str(path))
+        record = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
+        result = {
+            "image_path_matches": urlsplit(record["image"]).path == f"/thumbnail/api_image/{thumbnail_id}",
+            "filmstrip_path_matches": urlsplit(record["filmstrip_image"]).path == f"/thumbnail/filmstrip/Asset/{asset['id']}",
+        }
+        client.update("Asset", asset["id"], {"image": None})
+        cleared = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
+        result["both_cleared"] = cleared["image"] is None and cleared["filmstrip_image"] is None
+        check_public_data(result, private_values)
+        return result
+    finally:
+        if asset is not None:
+            client.delete("Asset", asset["id"])
+        if project is not None:
+            client.delete("Project", project["id"])
+
+
 def capture_uploaded_attachment(
     client: Shotgun, private_values: list[str | None],
 ) -> dict[str, Any]:
@@ -2058,6 +2090,7 @@ def main() -> None:
             client, private_values,
         )
         query_results["uploaded_attachment"] = capture_uploaded_attachment(client, private_values)
+        query_results["thumbnail_mutations"] = capture_thumbnail_mutations(client, private_values)
         check_public_data(query_results, private_values)
     finally:
         client.close()

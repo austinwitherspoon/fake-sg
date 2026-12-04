@@ -1,11 +1,14 @@
 """Replay captured query cases against a small local SQLite-backed server."""
 
+import base64
 import json
 import pickle
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import urlopen
 
 import pytest
 from shotgun_api3 import Shotgun
@@ -2117,6 +2120,53 @@ def test_image_clear_also_clears_filmstrip(client, snapshot):
         after = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
         assert after["image"] is None
         assert after["filmstrip_image"] is None
+    finally:
+        client.delete("Asset", asset["id"])
+
+
+def test_thumbnail_uploads_through_create_and_update(client, snapshot, tmp_path):
+    """Upload, read, and clear image and filmstrip fields through the Python client."""
+    project = snapshot["seed"]["project"]
+    path = tmp_path / "synthetic.png"
+    contents = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    path.write_bytes(contents)
+    asset = client.create("Asset", {
+        "project": project, "code": "thumbnail upload", "image": str(path),
+        "filmstrip_image": str(path),
+    })
+    try:
+        assert asset["image"].startswith(f"{client.base_url}/thumbnail/api_image/")
+        assert asset["filmstrip_image"] == f"{client.base_url}/thumbnail/filmstrip/Asset/{asset['id']}"
+        with urlopen(asset["image"]) as response:
+            assert response.headers["Content-Type"] == "image/png"
+            assert response.read() == contents
+        with urlopen(asset["filmstrip_image"]) as response:
+            assert response.read() == contents
+        result = client.update("Asset", asset["id"], {"image": str(path)})
+        assert result["image"] != asset["image"]
+        row = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
+        assert row["image"] == result["image"]
+        assert row["filmstrip_image"] == asset["filmstrip_image"]
+        bad = tmp_path / "invalid.png"
+        bad.write_bytes(b"not an image")
+        with pytest.raises(ShotgunError):
+            client.upload_thumbnail("Asset", asset["id"], str(bad))
+        assert client.find_one("Asset", [["id", "is", asset["id"]]], ["image"])["image"] == result["image"]
+        with pytest.raises(ShotgunError):
+            client.upload_thumbnail("Asset", 2_000_000_000, str(path))
+        client.update("Asset", asset["id"], {"image": None})
+        cleared = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
+        observed = {
+            "image_path_matches": asset["image"].startswith(f"{client.base_url}/thumbnail/api_image/"),
+            "filmstrip_path_matches": asset["filmstrip_image"] == f"{client.base_url}/thumbnail/filmstrip/Asset/{asset['id']}",
+            "both_cleared": cleared["image"] is None and cleared["filmstrip_image"] is None,
+        }
+        assert observed == snapshot["thumbnail_mutations"]
+        with pytest.raises(HTTPError) as error:
+            urlopen(asset["filmstrip_image"])
+        assert error.value.code == 404
     finally:
         client.delete("Asset", asset["id"])
 
