@@ -25,6 +25,7 @@ stub-gen = ["python", "dep:pyo3-stub-gen"]
 [dependencies]
 axum = "0.8"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+mime_guess = "2.0.5"
 pyo3 = { version = "0.27", optional = true }
 pyo3-stub-gen = { version = "0.17", optional = true, default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls", "system-proxy"] }

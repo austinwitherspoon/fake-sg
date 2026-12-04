@@ -407,7 +407,7 @@ def client(snapshot, tmp_path_factory):
         for kind in (
             "Sequence", "Episode", "Playlist", "PublishedFile", "Composition", "Cut", "CutItem",
             "Level", "MocapPass", "MocapSetup", "MocapTake", "MocapTakeRange",
-            "Performer", "Routine", "TimeLog", "WorkDayRule", "Booking", "Attachment",
+            "Performer", "Routine", "TimeLog", "WorkDayRule", "Booking", "Attachment", "LocalStorage",
             "FilesystemLocation", "PipelineConfiguration",
         ):
             database.execute(
@@ -444,10 +444,17 @@ def client(snapshot, tmp_path_factory):
                 )
             elif kind == "Attachment":
                 database.execute('ALTER TABLE "Attachment" ADD COLUMN this_file TEXT')
+                database.execute('ALTER TABLE "Attachment" ADD COLUMN local_storage__type TEXT')
+                database.execute('ALTER TABLE "Attachment" ADD COLUMN local_storage__id INTEGER')
                 database.execute(
                     "INSERT INTO _fake_sg_display_columns "
                     "(entity_type, name, data_type, value_column) "
                     "VALUES ('Attachment', 'this_file', 'url', 'this_file')"
+                )
+                database.execute(
+                    "INSERT INTO _fake_sg_display_columns "
+                    "(entity_type, name, data_type, entity_type_column, entity_id_column) "
+                    "VALUES ('Attachment', 'local_storage', 'entity', 'local_storage__type', 'local_storage__id')"
                 )
                 database.execute(
                     "INSERT INTO _fake_sg_display_columns "
@@ -457,6 +464,20 @@ def client(snapshot, tmp_path_factory):
                     "'{\"through_join_entity_type\":\"AttachmentLinkConnection\","
                     "\"fake_sg_source_field\":\"source\",\"fake_sg_target_field\":\"target\"}')"
                 )
+            elif kind == "LocalStorage":
+                database.execute('ALTER TABLE "LocalStorage" ADD COLUMN cached_display_name TEXT')
+                database.execute(
+                    "INSERT INTO _fake_sg_display_columns "
+                    "(entity_type, name, data_type, value_column) "
+                    "VALUES ('LocalStorage', 'cached_display_name', 'text', 'cached_display_name')"
+                )
+                for name in ("linux_path", "mac_path", "windows_path"):
+                    database.execute(f'ALTER TABLE "LocalStorage" ADD COLUMN "{name}" TEXT')
+                    database.execute(
+                        "INSERT INTO _fake_sg_display_columns "
+                        "(entity_type, name, data_type, value_column) VALUES ('LocalStorage', ?, 'text', ?)",
+                        (name, name),
+                    )
     port = start_server(str(path))
     shotgun = Shotgun(
         f"http://127.0.0.1:{port}", login="test", password="test",
@@ -2012,6 +2033,134 @@ def test_task_schedule_rejects_unimplemented_scoped_rules(client, snapshot):
         client.delete("Task", task["id"])
 
 
+def test_local_url_attachment_reference_mutations(client, snapshot):
+    """Replay local URL path mapping and linked Attachment results from the source."""
+    project = snapshot["seed"]["project"]
+    roots = {
+        "linux": "/fake_sg_local_synthetic",
+        "mac": "/Volumes/fake_sg_local_synthetic",
+        "windows": "Z:\\fake_sg_local_synthetic",
+    }
+    storage = client.create("LocalStorage", {
+        "code": "synthetic local storage", **{f"{key}_path": value for key, value in roots.items()},
+    })
+    asset = client.create("Asset", {"project": project, "code": "local attachment replay"})
+    attachments = []
+
+    def clean(value):
+        """Normalize storage identities and platform roots for fixture comparison."""
+        result = {key: item for key, item in value.items() if key not in {"id", "type", "local_path", "url"}}
+        if result.get("local_storage") is not None:
+            assert result["local_storage"]["id"] == storage["id"]
+            result["local_storage"] = "<storage>"
+        for platform, root in roots.items():
+            key = f"local_path_{platform}"
+            if isinstance(result.get(key), str):
+                result[key] = result[key].replace(root, f"<{platform}>")
+        return result
+
+    try:
+        for case in snapshot["local_url_attachments"]:
+            value = dict(case["value"])
+            for platform, root in roots.items():
+                value["local_path"] = value["local_path"].replace(f"<{platform}>", root)
+            result = client.update("Asset", asset["id"], {"sg_creative_brief": value})
+            assert clean(result["sg_creative_brief"]) == case["result"], case
+            attachments = client.find(
+                "Attachment", [["attachment_links", "is", asset]],
+                ["this_file", "attachment_links", "local_storage"],
+                order=[{"field_name": "id", "direction": "asc"}],
+            )
+            assert all(row["local_storage"]["id"] == storage["id"] for row in attachments)
+            observed = [{
+                "file": clean(row["this_file"]),
+                "file_identity_matches": (
+                    row["this_file"].get("type") == "Attachment"
+                    and row["this_file"].get("id") == row["id"]
+                ),
+                "linked_to_asset": any(
+                    link["type"] == "Asset" and link["id"] == asset["id"]
+                    for link in row["attachment_links"]
+                ),
+            } for row in attachments]
+            assert observed == case["attachments"], case
+        previous_count = len(attachments)
+        client.update("Asset", asset["id"], {"sg_creative_brief": result["sg_creative_brief"]})
+        attachments = client.find("Attachment", [["attachment_links", "is", asset]])
+        assert len(attachments) == previous_count + 1
+        client.update("LocalStorage", storage["id"], {"windows_path": "Z:\\changed_synthetic"})
+        result = client.find_one("Asset", [["id", "is", asset["id"]]], ["sg_creative_brief"])
+        assert result["sg_creative_brief"]["local_path_windows"] == "Z:\\changed_synthetic\\folder\\a.txt"
+        with pytest.raises(Fault, match="doesn't match any defined Local Storage"):
+            client.update("Asset", asset["id"], {"sg_creative_brief": {"local_path": "/not_a_storage/file.txt"}})
+    finally:
+        for attachment in attachments:
+            client.delete("Attachment", attachment["id"])
+        client.delete("Asset", asset["id"])
+        client.delete("LocalStorage", storage["id"])
+
+
+def test_local_url_storage_selection(client, snapshot):
+    """Choose the longest live storage root and reject non-boundary matches."""
+    project = snapshot["seed"]["project"]
+    first = client.create("LocalStorage", {
+        "code": "synthetic root", "linux_path": "/fake_sg_root",
+    })
+    second = client.create("LocalStorage", {
+        "code": "synthetic nested", "linux_path": "/fake_sg_root/nested",
+    })
+    asset = client.create("Asset", {"project": project, "code": "storage selection"})
+    attachments = []
+    try:
+        value = client.update("Asset", asset["id"], {
+            "sg_creative_brief": {"local_path": "/fake_sg_root/nested/test.txt"},
+        })["sg_creative_brief"]
+        assert value["local_storage"]["id"] == second["id"]
+        assert value["relative_path"] == "test.txt"
+        assert value["local_path_windows"] is None
+        assert client.delete("LocalStorage", second["id"])
+        value = client.update("Asset", asset["id"], {
+            "sg_creative_brief": {"local_path": "/fake_sg_root/nested/next.txt"},
+        })["sg_creative_brief"]
+        assert value["local_storage"]["id"] == first["id"]
+        assert value["relative_path"] == "nested/next.txt"
+        for path in ("/fake_sg_root", "/fake_sg_root_other/file.txt"):
+            with pytest.raises(Fault, match="doesn't match any defined Local Storage"):
+                client.update("Asset", asset["id"], {"sg_creative_brief": {"local_path": path}})
+        with pytest.raises(Fault, match="invalid/missing url hash string 'local_path'"):
+            client.update("Asset", asset["id"], {"sg_creative_brief": {"local_path": ""}})
+    finally:
+        attachments = client.find("Attachment", [["attachment_links", "is", asset]])
+        for attachment in attachments:
+            client.delete("Attachment", attachment["id"])
+        client.delete("Asset", asset["id"])
+        client.delete("LocalStorage", first["id"])
+        client.delete("LocalStorage", second["id"])
+
+
+def test_direct_attachment_local_storage_override(client, snapshot):
+    """Derive implicit storage, but preserve an explicit Attachment storage override."""
+    project = snapshot["seed"]["project"]
+    storage = client.create("LocalStorage", {"code": "direct storage", "linux_path": "/fake_sg_direct"})
+    attachments = []
+    try:
+        for supplied in (None, storage):
+            attachment = client.create("Attachment", {
+                "project": project,
+                "this_file": {"local_path": "/fake_sg_direct/file.txt"},
+                "local_storage": supplied,
+            }, return_fields=["this_file", "local_storage"])
+            attachments.append(attachment)
+            assert attachment["local_storage"]["id"] == storage["id"]
+            expected = "file.txt" if supplied is None else "/fake_sg_direct/file.txt"
+            assert attachment["this_file"]["relative_path"] == expected
+            assert attachment["this_file"]["id"] == attachment["id"]
+    finally:
+        for attachment in attachments:
+            client.delete("Attachment", attachment["id"])
+        client.delete("LocalStorage", storage["id"])
+
+
 def test_web_url_attachment_reference_mutations(client, snapshot):
     """Replay web URL writes and their Attachment records and owner links."""
     project = snapshot["seed"]["project"]
@@ -2061,6 +2210,13 @@ def test_web_url_attachment_creation_and_batch_rollback(client, snapshot):
         assert len(before) == 1
         assert before[0]["project"]["id"] == project["id"]
         assert before[0]["this_file"]["id"] == before[0]["id"]
+        client.update("Asset", asset["id"], {"sg_creative_brief": {
+            **before[0]["this_file"], "url": "https://example.invalid/reassigned",
+            "storage": "ignored", "relative_path": "ignored", "local_path_linux": None,
+        }})
+        reassigned = linked()
+        assert len(reassigned) == 2
+        assert any(row["this_file"]["url"] == "https://example.invalid/reassigned" for row in reassigned)
         with pytest.raises(Fault):
             client.batch([
                 {"request_type": "update", "entity_type": "Asset", "entity_id": asset["id"],
@@ -2068,10 +2224,10 @@ def test_web_url_attachment_creation_and_batch_rollback(client, snapshot):
                 {"request_type": "update", "entity_type": "Asset", "entity_id": asset["id"],
                  "data": {"missing_field": "invalid"}},
             ])
-        assert linked() == before
+        assert linked() == reassigned
         assert client.find_one("Asset", [["id", "is", asset["id"]]], ["sg_creative_brief"])[
             "sg_creative_brief"
-        ]["url"] == "https://example.invalid/create"
+        ]["url"] == "https://example.invalid/reassigned"
     finally:
         for attachment in client.find("Attachment", [["attachment_links", "is", asset]]):
             client.delete("Attachment", attachment["id"])
@@ -2115,7 +2271,7 @@ def test_web_url_mutations_and_readback(client, snapshot):
         })["sg_creative_brief"] == {
             "url": expected["url"], "name": expected["url"], "content_type": None, "link_type": "web",
         }
-        with pytest.raises(Fault, match="unrecognized"):
+        with pytest.raises(Fault, match="doesn't match any defined Local Storage"):
             client.update("Asset", record["id"], {
                 "sg_creative_brief": {"local_path": "/synthetic"},
             })

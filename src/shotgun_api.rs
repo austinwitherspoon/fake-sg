@@ -21,6 +21,7 @@ use crate::schema::Schema;
 
 mod read;
 mod schedule;
+mod url;
 mod write;
 
 /// Register the client's fixed server routes so both server entry points share them.

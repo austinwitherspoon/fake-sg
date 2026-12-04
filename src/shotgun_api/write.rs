@@ -522,6 +522,21 @@ fn update(
             changed |= field_changed;
             assignees_changed |= name == "Task" && field_name == "task_assignees" && field_changed;
         } else if let FieldType::Entity(metadata) = &field.data_type {
+            if creating
+                && name == "Attachment"
+                && field_name == "local_storage"
+                && value.is_null()
+                && fields.iter().any(|entry| {
+                    entry.get("field_name").and_then(Value::as_str) == Some("this_file")
+                        && entry
+                            .get("value")
+                            .and_then(Value::as_object)
+                            .is_some_and(|object| object.contains_key("local_path"))
+                })
+            {
+                return_fields.push(field_name.to_owned());
+                continue;
+            }
             let (kind_column, id_column) = field
                 .storage
                 .entity_columns()
@@ -649,21 +664,76 @@ fn update(
                 if existing.as_ref().is_some_and(|value| !value.is_object()) {
                     return Err(fault(format!("Invalid stored URL for {field_name:?}")));
                 }
-                let normalized = web_url_value(value, existing.as_ref())?;
+                let local = value
+                    .as_object()
+                    .is_some_and(|object| object.contains_key("local_path"));
+                let explicit_storage = if local && name == "Attachment" && field_name == "this_file"
+                {
+                    let supplied = fields.iter().find_map(|entry| {
+                        (entry.get("field_name").and_then(Value::as_str) == Some("local_storage"))
+                            .then(|| entry.get("value"))
+                            .flatten()
+                    });
+                    match supplied {
+                        None | Some(Value::Null) => None,
+                        Some(storage) => {
+                            if storage.get("type").and_then(Value::as_str) != Some("LocalStorage") {
+                                return Err(illegal_link(name, "local_storage"));
+                            }
+                            Some(
+                                storage
+                                    .get("id")
+                                    .and_then(Value::as_i64)
+                                    .ok_or_else(|| illegal_link(name, "local_storage"))?,
+                            )
+                        }
+                    }
+                } else {
+                    None
+                };
+                let normalized = if local {
+                    super::url::local_value(schema, transaction, value, explicit_storage)?
+                } else {
+                    web_url_value(value, existing.as_ref())?
+                };
                 let SqlValue::Text(serialized) = normalized else {
                     return Err(fault("Invalid normalized web URL"));
                 };
                 let mut url: Value = serde_json::from_str(&serialized)
                     .map_err(|error| ReadError::Internal(Box::new(error)))?;
-                let unchanged = existing.as_ref() == Some(&url);
+                let unchanged = !local && existing.as_ref() == Some(&url);
                 if name == "Attachment" && field_name == "this_file" {
                     let object = url
                         .as_object_mut()
                         .ok_or_else(|| fault("Invalid normalized web URL"))?;
                     object.insert("type".to_owned(), json!("Attachment"));
                     object.insert("id".to_owned(), json!(id));
+                    if local && explicit_storage.is_none() {
+                        let (kind, storage_id) = entity
+                            .fields
+                            .get("local_storage")
+                            .and_then(|field| field.storage.entity_columns())
+                            .ok_or_else(|| {
+                                fault("Attachment local storage field is unavailable")
+                            })?;
+                        let target_id = url
+                            .get("local_storage")
+                            .and_then(|storage| storage.get("id"))
+                            .and_then(Value::as_i64)
+                            .ok_or_else(|| fault("Local URL storage identity is unavailable"))?;
+                        assignments.extend([
+                            format!("{} = ?", schema::quote(kind)),
+                            format!("{} = ?", schema::quote(storage_id)),
+                        ]);
+                        changed_columns.extend([schema::quote(kind), schema::quote(storage_id)]);
+                        values.extend([
+                            SqlValue::Text("LocalStorage".to_owned()),
+                            SqlValue::Integer(target_id),
+                        ]);
+                    }
                 } else if !unchanged {
-                    create_web_attachment(schema, transaction, name, id, fields, &url)?;
+                    let attachment_value = if local { value } else { &url };
+                    create_url_attachment(schema, transaction, name, id, fields, attachment_value)?;
                     changed = true;
                 }
                 if unchanged {
@@ -705,6 +775,7 @@ fn update(
                 "Project" => Some("name"),
                 "Task" => Some("content"),
                 "Note" => Some("subject"),
+                "LocalStorage" => Some("code"),
                 _ => None,
             };
             if display_source == Some(field_name)
@@ -1388,8 +1459,8 @@ fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, ReadError> 
     .ok_or_else(|| fault(format!("Invalid value for {} field", kind.as_str())))
 }
 
-/// Create the Attachment associated with a web URL and link it to its owner.
-fn create_web_attachment(
+/// Create the Attachment associated with a URL and link it to its owner.
+fn create_url_attachment(
     schema: &Schema,
     transaction: &Transaction<'_>,
     owner: &str,
@@ -1456,7 +1527,20 @@ fn web_url_value(value: &Value, existing: Option<&Value>) -> Result<SqlValue, Re
         .as_object()
         .ok_or_else(|| fault("URL mutations require a URL object or null"))?;
     for key in object.keys() {
-        if !matches!(key.as_str(), "url" | "name" | "content_type" | "link_type") {
+        if !matches!(
+            key.as_str(),
+            "url"
+                | "name"
+                | "content_type"
+                | "link_type"
+                | "id"
+                | "type"
+                | "storage"
+                | "relative_path"
+                | "local_path_linux"
+                | "local_path_mac"
+                | "local_path_windows"
+        ) {
             return Err(fault(format!(
                 "API update() unrecognized {key:?} key:\n{}",
                 super::read::ruby_value(value)

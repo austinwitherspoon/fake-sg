@@ -2646,6 +2646,8 @@ fn multi_values(
 
 /// Decode a SQLite scalar value according to its schema `FieldType`.
 fn decode_scalar_value(
+    schema: &Schema,
+    database: &Connection,
     field_name: &str,
     data_type: Option<&FieldType>,
     value: SqlValue,
@@ -2678,7 +2680,7 @@ fn decode_scalar_value(
             if !parsed.is_object() {
                 return Err(fault(format!("Invalid stored URL for {field_name:?}")));
             }
-            Ok(parsed)
+            super::url::materialize(schema, database, parsed)
         }
         (Some(FieldType::Serializable(_)), SqlValue::Text(value))
             if matches!(
@@ -2932,7 +2934,7 @@ pub(super) fn read_in_transaction(
                         };
                         record.insert(
                             (*field_name).into(),
-                            decode_scalar_value(field_name, data_type, value)?,
+                            decode_scalar_value(schema, transaction, field_name, data_type, value)?,
                         );
                     }
                     Projection::Dotted {
@@ -2949,7 +2951,7 @@ pub(super) fn read_in_transaction(
                         };
                         record.insert(
                             (*field_name).into(),
-                            decode_scalar_value(field_name, data_type, value)?,
+                            decode_scalar_value(schema, transaction, field_name, data_type, value)?,
                         );
                     }
                     Projection::Entity {

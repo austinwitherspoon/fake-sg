@@ -1564,6 +1564,87 @@ def capture_web_url_attachments(
     return cases
 
 
+def capture_local_url_attachments(
+    client: Shotgun, private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture local URL paths and Attachment links using disposable storage roots."""
+    suffix = uuid4().hex
+    roots = {
+        "linux": f"/fake_sg_reference_{suffix}",
+        "mac": f"/Volumes/fake_sg_reference_{suffix}",
+        "windows": f"Z:\\fake_sg_reference_{suffix}",
+    }
+    storage = project = asset = None
+    cases = []
+    try:
+        storage = client.create("LocalStorage", {
+            "code": f"synthetic_{suffix}", **{f"{key}_path": value for key, value in roots.items()},
+        })
+        project = client.create("Project", {"name": f"synthetic local attachments {suffix}"})
+        asset = client.create("Asset", {"project": project, "code": "synthetic local attachments"})
+
+        def clean(value: dict[str, Any]) -> dict[str, Any]:
+            """Replace disposable storage identities and roots with replay placeholders."""
+            result = {
+                key: item for key, item in value.items()
+                if key not in {"id", "type", "local_path", "url"}
+            }
+            if result.get("local_storage") is not None:
+                result["local_storage"] = "<storage>"
+            for platform, root in roots.items():
+                key = f"local_path_{platform}"
+                if isinstance(result.get(key), str):
+                    result[key] = result[key].replace(root, f"<{platform}>")
+            return result
+
+        for value in (
+            {"local_path": f"{roots['linux']}/folder/a.txt"},
+            {"local_path": f"{roots['linux']}/folder/a.txt"},
+            {"local_path": f"{roots['windows']}\\folder\\image.JPG"},
+            {"local_path": f"{roots['linux']}/folder/render.exr"},
+            {"local_path": f"{roots['linux']}/folder/render.dpx"},
+            {"local_path": f"{roots['linux']}/folder/config.yaml"},
+            {"local_path": f"{roots['linux']}/folder/scene.ma"},
+            {"local_path": f"{roots['linux']}/folder/archive.gz"},
+            {"local_path": f"{roots['mac']}/folder/no_extension"},
+            {"local_path": f"{roots['linux']}/folder/file.fake_sg_unknown"},
+            {"local_path": f"{roots['linux']}/folder/a.txt", "name": "custom", "content_type": "custom/type"},
+        ):
+            result = client.update("Asset", asset["id"], {"sg_creative_brief": value})
+            attachments = client.find(
+                "Attachment", [["project", "is", project]],
+                ["this_file", "attachment_links"], order=[{"field_name": "id", "direction": "asc"}],
+            )
+            input_value = dict(value)
+            for platform, root in roots.items():
+                input_value["local_path"] = input_value["local_path"].replace(root, f"<{platform}>")
+            case = {
+                "value": input_value,
+                "result": clean(result["sg_creative_brief"]),
+                "attachments": [{
+                    "file": clean(row["this_file"]),
+                    "file_identity_matches": (
+                        row["this_file"].get("type") == "Attachment"
+                        and row["this_file"].get("id") == row["id"]
+                    ),
+                    "linked_to_asset": any(
+                        link["type"] == "Asset" and link["id"] == asset["id"]
+                        for link in row["attachment_links"]
+                    ),
+                } for row in attachments],
+            }
+            check_public_data(case, private_values)
+            cases.append(case)
+    finally:
+        if asset is not None:
+            client.delete("Asset", asset["id"])
+        if project is not None:
+            client.delete("Project", project["id"])
+        if storage is not None:
+            client.delete("LocalStorage", storage["id"])
+    return cases
+
+
 def capture_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -1918,6 +1999,9 @@ def main() -> None:
             client, private_values,
         )
         query_results["web_url_attachments"] = capture_web_url_attachments(
+            client, private_values,
+        )
+        query_results["local_url_attachments"] = capture_local_url_attachments(
             client, private_values,
         )
         check_public_data(query_results, private_values)

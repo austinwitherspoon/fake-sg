@@ -39,9 +39,10 @@ API-visible records from an existing Shotgun site, and both servers load its
 schema into memory on startup. Other Shotgun API behavior and the compatibility
 features below are not fully implemented yet. Basic
 scalar and single-entity `create`/`update` are supported; unsupported fields
-return faults. Web URL values can be read, set, and cleared; changed web URLs
-create linked Attachment records. Local and uploaded URL mutations are not
-implemented. Task color writes use different source
+return faults. Web and local-path URL values can be read, set, and cleared;
+URL writes create linked Attachment records. Local paths are resolved through
+cloned LocalStorage roots, with common MIME types inferred from file names.
+Uploaded URL mutations are not implemented. Task color writes use different source
 validation and normalization rules from Project, Department, and Step colors.
 Entity-type fields accept source schema entity names; invalid-type faults do not
 yet include the source server's ordered list of valid types.
