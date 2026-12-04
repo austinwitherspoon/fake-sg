@@ -2457,6 +2457,23 @@ def test_scalar_mutation_type_validation(client, snapshot):
         client.delete("Asset", asset["id"])
 
 
+@pytest.mark.parametrize("field, valid", [("sg_fake_sg_list", "Alpha"), ("sg_status_list", "ip")])
+def test_list_mutations_clear_blank_values(client, snapshot, field, valid):
+    """Blank list and status values clear the field without trimming nonblank values."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "list blank test", field: "\u2003"})
+    try:
+        assert asset[field] is None
+        assert client.update("Asset", asset["id"], {field: valid})[field] == valid
+        assert client.update("Asset", asset["id"], {field: " \t"})[field] is None
+        with pytest.raises(Fault):
+            client.update("Asset", asset["id"], {field: f" {valid} "})
+        with pytest.raises(Fault):
+            client.update("Asset", asset["id"], {field: "\0"})
+    finally:
+        client.delete("Asset", asset["id"])
+
+
 def test_datetime_mutations_normalize_to_utc(client, snapshot):
     """Return source-style update strings while storing normalized UTC datetimes."""
     project = snapshot["seed"]["project"]

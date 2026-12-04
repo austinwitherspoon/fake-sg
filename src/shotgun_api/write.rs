@@ -1522,6 +1522,7 @@ fn update(
                 continue;
             }
             if let (FieldType::List(metadata), Some(text)) = (&field.data_type, value.as_str())
+                && !text.chars().all(char::is_whitespace)
                 && let Some(choices) = metadata.valid_values()?
                 && !choices.contains(&text)
             {
@@ -1536,6 +1537,7 @@ fn update(
             }
             if let (FieldType::StatusList(metadata), Some(text)) =
                 (&field.data_type, value.as_str())
+                && !text.chars().all(char::is_whitespace)
                 && let Some(choices) = metadata.valid_values()?
             {
                 let hidden = metadata.hidden_values()?.unwrap_or_default();
@@ -2431,9 +2433,14 @@ fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, ReadError> 
         FieldType::Text(_) => value.as_str().map(|value| {
             normalized_text(value).map_or(SqlValue::Null, |value| SqlValue::Text(value.to_owned()))
         }),
-        FieldType::List(_) | FieldType::StatusList(_) | FieldType::EntityType(_) => {
-            value.as_str().map(|value| SqlValue::Text(value.to_owned()))
-        }
+        FieldType::List(_) | FieldType::StatusList(_) => value.as_str().map(|value| {
+            if value.chars().all(char::is_whitespace) {
+                SqlValue::Null
+            } else {
+                SqlValue::Text(value.to_owned())
+            }
+        }),
+        FieldType::EntityType(_) => value.as_str().map(|value| SqlValue::Text(value.to_owned())),
         FieldType::Date(_) => value
             .as_str()
             .filter(|value| super::read::valid_date(value))
