@@ -1674,6 +1674,34 @@ fn update(
             } else {
                 scalar_value(&field.data_type, value)?
             };
+            if let SqlValue::Real(number) = &sql_value
+                && matches!(
+                    field.data_type,
+                    FieldType::Float(_) | FieldType::Currency(_)
+                )
+                && field
+                    .data_type
+                    .metadata()
+                    .javascript_property("field_type")?
+                    == Some(&json!("dynamic"))
+            {
+                let limit = if matches!(field.data_type, FieldType::Currency(_)) {
+                    1e13
+                } else {
+                    1e9
+                };
+                if number.abs() >= limit {
+                    return Err(fault(if creating {
+                        format!(
+                            "API create() CRUD ERROR #6: Create failed for [{name}]: PG::NumericValueOutOfRange: ERROR:  numeric field overflow\n"
+                        )
+                    } else {
+                        format!(
+                            "API update() CRUD ERROR #5: Update failed for [{name}.{field_name}]: Invalid statement."
+                        )
+                    }));
+                }
+            }
             if split_overrides_schedule
                 && matches!(
                     field_name,
@@ -2495,7 +2523,16 @@ fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, ReadError> 
                     .map(|number| number as i64)
             })
             .map(SqlValue::Integer),
-        FieldType::Float(_) | FieldType::Currency(_) | FieldType::Percent(_) => value
+        FieldType::Float(_) | FieldType::Currency(_) => {
+            if let Value::Number(number) = value {
+                return Ok(SqlValue::Real(super::decimal::round(
+                    number,
+                    kind.as_str(),
+                )?));
+            }
+            None
+        }
+        FieldType::Percent(_) => value
             .as_f64()
             .filter(|value| value.is_finite())
             .map(SqlValue::Real),

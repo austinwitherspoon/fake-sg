@@ -2431,12 +2431,9 @@ fn number_filter(
     for value in values {
         sql_values.push(match (kind, value) {
             (_, Value::Null) => SqlValue::Null,
-            (NumericKind::Real, Value::Number(value)) if value.is_f64() => SqlValue::Real(
-                value
-                    .as_f64()
-                    .filter(|value| value.is_finite())
-                    .ok_or_else(|| fault("Float filter requires finite numbers"))?,
-            ),
+            (NumericKind::Real, Value::Number(value)) if value.is_f64() => {
+                SqlValue::Real(super::decimal::round(value, data_type)?)
+            }
             (NumericKind::Integer | NumericKind::Timecode, Value::Number(value)) => {
                 SqlValue::Integer(value.as_i64().ok_or_else(|| {
                     invalid_value(entity_name, name, "Integer", &Value::Number(value.clone()))

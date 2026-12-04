@@ -43,6 +43,9 @@ return faults. Text writes trim ASCII boundaries and store blank text as null.
 Blank list and status values also clear the field; nonblank values are not trimmed.
 Integer-like scalar mutations enforce the source's signed 32-bit storage bounds;
 fractional durations are truncated before the bounds check.
+Float and currency writes and filters round to six and two decimal places,
+respectively, with half values rounded away from zero. Dynamic decimal fields
+also enforce their observed source storage bounds.
 Web and local-path URL values can be read, set, and cleared;
 URL writes create linked Attachment records. Local paths are resolved through
 cloned LocalStorage roots, with common MIME types inferred from file names.

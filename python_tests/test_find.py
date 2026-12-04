@@ -452,6 +452,11 @@ def client(snapshot, tmp_path_factory):
             "UPDATE _fake_sg_display_columns SET official_schema = ? WHERE entity_type = 'Asset' AND name = 'sg_fake_sg_list'",
             (json.dumps({"properties": {"valid_values": {"value": ["Alpha", "Beta", "Gamma"]}}}),),
         )
+        database.execute(
+            "UPDATE _fake_sg_display_columns SET javascript_schema = ? "
+            "WHERE entity_type = 'Asset' AND name IN ('sg_fake_sg_float', 'sg_fake_sg_currency')",
+            (json.dumps({"field_type": "dynamic"}),),
+        )
         retired = snapshot["seed"]["entities"]["asset_retired"]["id"]
         database.execute("INSERT INTO _fake_sg_retired_entities VALUES ('Asset', ?)", (retired,))
         for kind in ("Asset", "Task"):
@@ -2661,6 +2666,49 @@ def test_integer_mutations_enforce_source_storage_bounds(client, snapshot, field
         if field == "sg_fake_sg_duration":
             assert client.update("Asset", asset["id"], {field: -2147483648.9})[field] == -(2**31)
             assert client.update("Asset", asset["id"], {field: 2147483647.9})[field] == 2**31 - 1
+    finally:
+        client.delete("Asset", asset["id"])
+
+
+@pytest.mark.parametrize(("field", "input_value", "rounded", "same_value", "smaller"), [
+    ("sg_fake_sg_float", 1.2345675, 1.234568, 1.2345684, 1.234567),
+    ("sg_fake_sg_float", -0.0000005, -0.000001, -0.0000014, -0.000002),
+    ("sg_fake_sg_currency", 1.005, 1.01, 1.014, 1.004),
+    ("sg_fake_sg_currency", -2.675, -2.68, -2.684, -2.686),
+])
+def test_decimal_mutations_and_filters_use_source_precision(client, snapshot, field, input_value, rounded, same_value, smaller):
+    """Round decimal writes and filter values to source precision, including half ties."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "decimal precision", field: input_value})
+    try:
+        assert asset[field] == rounded
+        filters = [["id", "is", asset["id"]]]
+        assert client.find_one("Asset", filters + [[field, "is", same_value]])
+        assert client.find_one("Asset", filters + [[field, "greater_than", smaller]])
+        assert client.update("Asset", asset["id"], {field: input_value})[field] == rounded
+    finally:
+        client.delete("Asset", asset["id"])
+
+
+@pytest.mark.parametrize(("field", "accepted", "overflow"), [
+    ("sg_fake_sg_float", 999999999.9999994, 999999999.9999996),
+    ("sg_fake_sg_currency", 9999999999999.99, 9999999999999.996),
+])
+def test_dynamic_decimal_mutations_enforce_source_bounds(client, snapshot, field, accepted, overflow):
+    """Enforce observed dynamic decimal storage bounds after rounding."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "decimal bounds", field: accepted})
+    try:
+        for value in (overflow, -overflow):
+            with pytest.raises(Fault) as error:
+                client.update("Asset", asset["id"], {field: value})
+            assert str(error.value) == f"API update() CRUD ERROR #5: Update failed for [Asset.{field}]: Invalid statement."
+            with pytest.raises(Fault) as error:
+                client.create("Asset", {"project": project, "code": "overflow", field: value})
+            assert str(error.value) == (
+                "API create() CRUD ERROR #6: Create failed for [Asset]: "
+                "PG::NumericValueOutOfRange: ERROR:  numeric field overflow\n"
+            )
     finally:
         client.delete("Asset", asset["id"])
 

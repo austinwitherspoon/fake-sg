@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::schema::Schema;
 
+mod decimal;
 mod identity;
 mod read;
 mod schedule;
