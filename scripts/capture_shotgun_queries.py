@@ -1861,6 +1861,19 @@ def capture_mutations(
         seed["mutation_asset"] = entity_link(asset)
         entity_id = asset["id"]
         for label, data in (
+            ("create_invalid_checkbox", {"sg_fake_sg_checkbox": None}),
+            ("create_invalid_number", {"sg_fake_sg_number": "bad"}),
+            ("create_invalid_text", {"sg_fake_sg_text": 123}),
+            ("create_unknown_field", {"sg_does_not_exist": 1}),
+        ):
+            unexpected = run(label, "create", {
+                "entity_type": "Asset",
+                "data": {"project": project, "code": "invalid create", **data},
+            })
+            if unexpected is not None:
+                client.delete("Asset", unexpected["id"])
+                raise RuntimeError(f"Expected {label} to fail")
+        for label, data in (
             ("update_text", {"sg_fake_sg_text": "mutation"}),
             ("update_null", {"sg_fake_sg_text": None}),
             ("update_list", {"sg_fake_sg_list": "Alpha"}),

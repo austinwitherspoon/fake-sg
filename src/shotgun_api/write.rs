@@ -941,6 +941,7 @@ fn update(
     params: &Value,
     creating: bool,
 ) -> Result<Value, ReadError> {
+    let method = if creating { "create" } else { "update" };
     let name = params
         .get("type")
         .and_then(Value::as_str)
@@ -1017,7 +1018,7 @@ fn update(
         }
         let field = entity.fields.get(field_name).ok_or_else(|| {
             fault(format!(
-                "API update() {name}.{field_name} doesn't exist:\n{}",
+                "API {method}() {name}.{field_name} doesn't exist:\n{}",
                 super::read::ruby_value(entry)
             ))
         })?;
@@ -1144,11 +1145,11 @@ fn update(
                     Value::Bool(_) => unreachable!("boolean values were already accepted"),
                 };
                 return Err(fault(format!(
-                    "API update() {name}.{field_name} expected [FalseClass, TrueClass] data type(s) but got {class}:\n{}",
+                    "API {method}() {name}.{field_name} expected [FalseClass, TrueClass] data type(s) but got {class}:\n{}",
                     super::read::ruby_value(value)
                 )));
             }
-            validate_scalar_input(name, field_name, &field.data_type, value)?;
+            validate_scalar_input(method, name, field_name, &field.data_type, value)?;
             if let (FieldType::List(metadata), Some(text)) = (&field.data_type, value.as_str())
                 && let Some(choices) = metadata.valid_values()?
                 && !choices.contains(&text)
@@ -1481,6 +1482,7 @@ pub(super) fn apply_milestone_schedule(
 
 /// Match source scalar input classes and date-format errors before writing any values.
 fn validate_scalar_input(
+    method: &str,
     entity: &str,
     field: &str,
     kind: &FieldType,
@@ -1507,7 +1509,7 @@ fn validate_scalar_input(
     };
     if let Some(expected) = expected {
         return Err(fault(format!(
-            "API update() {entity}.{field} expected [{expected}] data type(s) but got {}:\n{}",
+            "API {method}() {entity}.{field} expected [{expected}] data type(s) but got {}:\n{}",
             ruby_class(value),
             super::read::ruby_value(value)
         )));
