@@ -1973,6 +1973,26 @@ def test_site_workday_rule_missing_calendar_entry_rolls_back(client):
         client.delete("WorkDayRule", rule["id"])
 
 
+def test_site_workday_rule_requires_complete_calendar(client):
+    """Reject site-wide mutations if the clone did not copy all workday rules."""
+    path = client._fake_sg_test_database
+    with sqlite3.connect(path) as database:
+        database.execute(
+            "UPDATE _fake_sg_site_preferences SET value = 0 WHERE name = 'workday_rules_complete'"
+        )
+    try:
+        with pytest.raises(Fault, match="requires a full-data clone"):
+            client.create("WorkDayRule", {
+                "day_of_week": 3, "working": False, "precedence": 1,
+                "start_date": "2031-02-05", "end_date": "2031-02-05",
+            })
+    finally:
+        with sqlite3.connect(path) as database:
+            database.execute(
+                "UPDATE _fake_sg_site_preferences SET value = 1 WHERE name = 'workday_rules_complete'"
+            )
+
+
 def test_site_workday_rule_precedence_and_duplicates(client, snapshot):
     """Keep scoped tie precedence and retain an identical remaining site rule."""
     projects = [snapshot["seed"]["project"], snapshot["seed"]["entities"]["secondary_project"]]
