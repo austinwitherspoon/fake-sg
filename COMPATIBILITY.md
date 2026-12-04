@@ -183,6 +183,36 @@ and Connection rules match Shotgun. The differences are:
 
 ---
 
+## Site preferences
+
+Shotgun site preferences can change API results. `fake-sg` copies only
+`hours_per_day` and behaves as if every other preference had its default value.
+It does not support these preference-dependent behaviors (details in
+[TODO.md](TODO.md#site-preferences)):
+
+- The `api_max_entities_per_page` page-size maximum (5000 by default).
+- Footage values formatted with `format_footage_fields` and `frames_per_foot`.
+- The `tag_list` alias for `tags` (`enable_tag_list_translation`).
+- `enable_strong_and_multi_entity_filtering`, which requires sibling dotted
+  conditions on one multi-entity field to match the same linked record.
+  `fake-sg` always lets each condition match a different linked record, which
+  is Shotgun's default.
+- `work_schedule_update` without `recalculate_field` always uses `due_date`.
+  Shotgun uses `field_to_recalculate_on_task_schedule_changes`.
+- Zero-working-day split segments (`enable_task_splits_with_zero_duration`).
+- Rejecting entity types outside `valid_types` in fields with several allowed
+  types (`enforce_type_validation_polymorphic_multi_entities_fields`).
+  `fake-sg` accepts them, which is Shotgun's default.
+- Cross-project link checks (`enable_projects_checks_on_entity_field_updates`).
+- Adding a Booking's user to its project (`bookings_link_people_to_projects`,
+  on by default).
+- Default roles for new users and scripts (`user_default_permission_rule_set_id`,
+  `script_default_permission_rule_set_id`). Shotgun always assigns one, so this
+  differs even with default preferences.
+- `https` and expiring signed URLs (`enable_ssl_urls`, `media_expiration`).
+
+---
+
 ## Task scheduling and workday calendars
 
 `work_schedule_read`, `work_schedule_update`, automatic Task date and duration
