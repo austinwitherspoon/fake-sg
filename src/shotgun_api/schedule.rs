@@ -106,7 +106,7 @@ fn day_text(transaction: &Transaction<'_>, day: i64) -> Result<String, ReadError
         .ok_or_else(|| fault("Task schedule is outside the supported date range"))
 }
 
-/// Load dated rules for one project or user, rejecting unsupported recurring rules.
+/// Load recurring and date-bounded rules for one project or user.
 fn scoped_rules(
     entity: &Entity,
     transaction: &Transaction<'_>,
@@ -156,7 +156,7 @@ fn scoped_rules(
     let mut statement = transaction.prepare(&format!(
         "SELECT w.{}, w.{}, w.{}, w.{}, w.{} FROM \"WorkDayRule\" w \
          WHERE w.{} = ?1 AND w.{} IS NULL \
-         AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'WorkDayRule' AND r.entity_id = w.id)",
+         AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'WorkDayRule' AND r.entity_id = w.id) ORDER BY w.id",
         schema::quote(weekday), schema::quote(working), schema::quote(start),
         schema::quote(end), schema::quote(precedence), schema::quote(owner_column),
         schema::quote(other_column)
@@ -165,18 +165,17 @@ fn scoped_rules(
     while let Some(row) = rows.next()? {
         let start: Option<String> = row.get(2)?;
         let end: Option<String> = row.get(3)?;
-        let (Some(start), Some(end)) = (start, end) else {
-            return Err(fault(if scope == 1 {
-                "Recurring project workday rules are not implemented"
-            } else {
-                "Recurring user workday rules are not implemented"
-            }));
-        };
         rules.push(Rule {
             weekday: row.get(0)?,
             working: row.get(1)?,
-            start: Some(day_number(transaction, &start)?),
-            end: Some(day_number(transaction, &end)?),
+            start: start
+                .as_deref()
+                .map(|date| day_number(transaction, date))
+                .transpose()?,
+            end: end
+                .as_deref()
+                .map(|date| day_number(transaction, date))
+                .transpose()?,
             precedence: row.get(4)?,
             scope,
             user_id: (scope == 2).then_some(owner_id),
@@ -361,10 +360,10 @@ impl Calendar {
         Ok(false)
     }
 
-    /// Resolve one user's highest-precedence rule, falling back to project and site rules.
+    /// Resolve the highest precedence, preferring user and project rules on ties.
     fn working_for(&self, day: i64, user: Option<i64>) -> Result<bool, ReadError> {
         let weekday = (day + 1).rem_euclid(7);
-        let mut matched: Option<((i64, i64), bool, bool)> = None;
+        let mut matched: Option<((i64, i64), bool)> = None;
         for rule in &self.rules {
             if rule.user_id.is_some() && rule.user_id != user
                 || rule.weekday != weekday
@@ -373,18 +372,14 @@ impl Calendar {
             {
                 continue;
             }
-            let priority = (rule.scope, rule.precedence);
+            let priority = (rule.precedence, rule.scope);
             match matched {
-                Some((precedence, working, conflict)) if precedence == priority => {
-                    matched = Some((precedence, working, conflict || working != rule.working));
-                }
-                Some((precedence, _, _)) if precedence > priority => {}
-                _ => matched = Some((priority, rule.working, false)),
+                Some((precedence, _)) if precedence >= priority => {}
+                _ => matched = Some((priority, rule.working)),
             }
         }
         match matched {
-            Some((_, _, true)) => Err(fault("Conflicting workday rules have equal precedence")),
-            Some((_, working, false)) => Ok(working),
+            Some((_, working)) => Ok(working),
             None => Err(fault("No workday rule for Task schedule date")),
         }
     }

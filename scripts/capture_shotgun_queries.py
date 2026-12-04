@@ -1351,6 +1351,106 @@ def capture_user_calendar_mutations(
     return cases
 
 
+def capture_recurring_calendar_mutations(
+    client: Shotgun, private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture project and user weekly rules with optional inclusive date bounds."""
+    project = client.create("Project", {"name": f"synthetic weekly calendar {uuid4().hex}"})
+    user = None
+    cases = []
+    try:
+        user = client.create("HumanUser", {
+            "login": f"fake_sg_weekly_{uuid4().hex}", "firstname": "Weekly",
+            "lastname": "Calendar", "sg_status_list": "dis",
+        })
+        for owner in ("project", "user"):
+            for start, end in (
+                (None, None), ("2026-12-09", None), (None, "2026-12-09"),
+                ("2026-12-10", None), (None, "2026-12-08"),
+                ("2026-12-09", "2026-12-09"),
+            ):
+                data = {
+                    owner: project if owner == "project" else user,
+                    "day_of_week": 3, "working": False, "precedence": 1,
+                    "start_date": start, "end_date": end,
+                }
+                rule = client.create("WorkDayRule", data)
+                try:
+                    task = client.create("Task", {
+                        "project": project, "content": "synthetic weekly calendar",
+                        "start_date": "2026-12-07", "duration": 1440,
+                        "task_assignees": [user] if owner == "user" else [],
+                    }, return_fields=["start_date", "due_date", "duration"])
+                    try:
+                        case = {
+                            "owner": owner, "start": start, "end": end,
+                            "result": {field: task[field] for field in ("start_date", "due_date", "duration")},
+                        }
+                        check_public_data(case, private_values)
+                        cases.append(case)
+                    finally:
+                        client.delete("Task", task["id"])
+                finally:
+                    client.delete("WorkDayRule", rule["id"])
+    finally:
+        if user is not None:
+            client.delete("HumanUser", user["id"])
+        client.delete("Project", project["id"])
+    return cases
+
+
+def capture_calendar_precedence_mutations(
+    client: Shotgun, private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture conflicting project and user rule precedence and equal-priority ties."""
+    project = client.create("Project", {"name": f"synthetic rule priority {uuid4().hex}"})
+    user = None
+    cases = []
+    try:
+        user = client.create("HumanUser", {
+            "login": f"fake_sg_priority_{uuid4().hex}", "firstname": "Priority",
+            "lastname": "Calendar", "sg_status_list": "dis",
+        })
+        scenarios = [
+            [("project", False, 100), ("user", True, 1)],
+            [("project", False, 1), ("user", True, 100)],
+            [("project", False, 1), ("user", True, 1)],
+            [("user", True, 1), ("project", False, 1)],
+            [("project", False, 1), ("project", True, 1)],
+            [("project", True, 1), ("project", False, 1)],
+            [("project", False, 1), ("project", True, 2)],
+            [("project", False, 2), ("project", True, 1)],
+        ]
+        for rules in scenarios:
+            created = []
+            try:
+                for owner, working, precedence in rules:
+                    created.append(client.create("WorkDayRule", {
+                        owner: project if owner == "project" else user,
+                        "day_of_week": 3, "working": working, "precedence": precedence,
+                    }))
+                assigned = any(owner == "user" for owner, _, _ in rules)
+                task = client.create("Task", {
+                    "project": project, "content": "synthetic priority calendar",
+                    "start_date": "2026-12-07", "duration": 1440,
+                    "task_assignees": [user] if assigned else [],
+                }, return_fields=["due_date"])
+                try:
+                    case = {"rules": rules, "due_date": task["due_date"]}
+                    check_public_data(case, private_values)
+                    cases.append(case)
+                finally:
+                    client.delete("Task", task["id"])
+            finally:
+                for rule in created:
+                    client.delete("WorkDayRule", rule["id"])
+    finally:
+        if user is not None:
+            client.delete("HumanUser", user["id"])
+        client.delete("Project", project["id"])
+    return cases
+
+
 def capture_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -1693,6 +1793,12 @@ def main() -> None:
             client, private_values,
         )
         query_results["user_calendar_mutations"] = capture_user_calendar_mutations(
+            client, private_values,
+        )
+        query_results["recurring_calendar_mutations"] = capture_recurring_calendar_mutations(
+            client, private_values,
+        )
+        query_results["calendar_precedence_mutations"] = capture_calendar_precedence_mutations(
             client, private_values,
         )
         check_public_data(query_results, private_values)
