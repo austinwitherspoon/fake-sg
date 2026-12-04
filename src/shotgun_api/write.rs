@@ -81,6 +81,7 @@ pub(super) fn write(
     path: &Path,
     method: &str,
     params: Option<&Value>,
+    origin: Option<&str>,
 ) -> Result<Value, ReadError> {
     let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     database.busy_timeout(Duration::from_secs(5))?;
@@ -89,7 +90,7 @@ pub(super) fn write(
     transaction.execute_batch("SAVEPOINT fake_sg_mutation")?;
     let result = crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)
         .map_err(ReadError::from)
-        .and_then(|()| mutate(schema, &transaction, method, params));
+        .and_then(|()| mutate(schema, &transaction, method, params, origin));
     match result {
         Ok(result) => {
             transaction.execute_batch("RELEASE fake_sg_mutation")?;
@@ -119,6 +120,239 @@ pub(super) fn write(
     }
 }
 
+/// Create an uploaded Attachment and its optional owner field atomically.
+pub(super) fn upload(
+    schema: &Schema,
+    path: &Path,
+    upload: super::upload::Upload,
+) -> Result<i64, ReadError> {
+    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    database.busy_timeout(Duration::from_secs(5))?;
+    let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)?;
+    let owner = schema
+        .entities
+        .get(&upload.entity_type)
+        .filter(|entity| entity.official_schema.is_some())
+        .ok_or_else(|| fault("Unknown upload entity type"))?;
+    let exists: bool = transaction.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {} WHERE id = ?1)",
+            schema::quote(&upload.entity_type)
+        ),
+        [upload.entity_id],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(fault("Upload owner does not exist"));
+    }
+    let target_column = if let Some(name) = &upload.field_name {
+        let field = owner
+            .fields
+            .get(name)
+            .ok_or_else(|| fault("Upload field does not exist"))?;
+        if !matches!(field.data_type, FieldType::Url(_))
+            || field
+                .official_schema()
+                .and_then(|schema| schema.get("editable"))
+                .and_then(|editable| editable.get("value"))
+                .and_then(Value::as_bool)
+                == Some(false)
+        {
+            return Err(fault("Upload field is not an editable URL field"));
+        }
+        Some(
+            field
+                .storage
+                .scalar_column()
+                .ok_or_else(|| fault("Upload field storage is unavailable"))?,
+        )
+    } else {
+        None
+    };
+    let project = attachment_project(
+        schema,
+        &transaction,
+        &upload.entity_type,
+        upload.entity_id,
+        &[],
+    )?;
+    let mut fields = vec![json!({
+        "field_name": "attachment_links",
+        "value": [{"type": upload.entity_type, "id": upload.entity_id}]
+    })];
+    if let Some(project) = project {
+        fields.push(json!({"field_name": "project", "value": project}));
+    }
+    if let Some(tag_list) = &upload.tag_list {
+        let tags = upload_tags(schema, &transaction, tag_list)?;
+        fields.push(json!({"field_name": "tags", "value": tags}));
+    }
+    let result = create(
+        schema,
+        &transaction,
+        &json!({"type": "Attachment", "fields": fields, "return_fields": []}),
+    )?;
+    let id = result
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| fault("Created Attachment has no ID"))?;
+    let attachment = schema
+        .entities
+        .get("Attachment")
+        .ok_or_else(|| fault("Attachment schema is unavailable"))?;
+    let file_column = attachment
+        .fields
+        .get("this_file")
+        .and_then(|field| field.storage.scalar_column())
+        .ok_or_else(|| fault("Attachment file storage is unavailable"))?;
+    let value = json!({
+        "type": "Attachment", "id": id, "link_type": "upload",
+        "url": super::upload::stored_url(id), "name": upload.display_name, "content_type": upload.content_type,
+    }).to_string();
+    transaction.execute(
+        &format!(
+            "UPDATE \"Attachment\" SET {} = ?1 WHERE id = ?2",
+            schema::quote(file_column)
+        ),
+        (&value, id),
+    )?;
+    let column = attachment
+        .fields
+        .get("file_size")
+        .and_then(|field| field.storage.scalar_column())
+        .ok_or_else(|| fault("Attachment file size storage is unavailable"))?;
+    let size = i64::try_from(upload.bytes.len()).map_err(|_| fault("Upload file is too large"))?;
+    transaction.execute(
+        &format!(
+            "UPDATE \"Attachment\" SET {} = ?1 WHERE id = ?2",
+            schema::quote(column)
+        ),
+        (size, id),
+    )?;
+    if let Some(created_at) = &upload.created_at {
+        let column = attachment
+            .fields
+            .get("created_at")
+            .and_then(|field| field.storage.scalar_column())
+            .ok_or_else(|| fault("Attachment creation time storage is unavailable"))?;
+        let (seconds, suffix) = created_at
+            .split_at_checked(19)
+            .ok_or_else(|| fault("Invalid upload creation time"))?;
+        let suffix = if let Some(fraction) = suffix.strip_prefix('.') {
+            let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return Err(fault("Invalid upload creation time"));
+            }
+            &fraction[digits..]
+        } else {
+            suffix
+        };
+        let value = format!("{seconds}{suffix}");
+        let normalized: Option<String> = transaction.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%SZ', ?1)",
+            [value],
+            |row| row.get(0),
+        )?;
+        let normalized = normalized
+            .filter(|value| super::read::valid_datetime(value))
+            .ok_or_else(|| fault("Invalid upload creation time"))?;
+        transaction.execute(
+            &format!(
+                "UPDATE \"Attachment\" SET {} = ?1 WHERE id = ?2",
+                schema::quote(column)
+            ),
+            (normalized, id),
+        )?;
+    }
+    if let Some(column) = target_column {
+        transaction.execute(
+            &format!(
+                "UPDATE {} SET {} = ?1 WHERE id = ?2",
+                schema::quote(&upload.entity_type),
+                schema::quote(column)
+            ),
+            (&value, upload.entity_id),
+        )?;
+        touch_updated_at(owner, &transaction, &upload.entity_type, upload.entity_id)?;
+    }
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _fake_sg_uploads (
+            attachment_id INTEGER PRIMARY KEY, content_type TEXT NOT NULL, contents BLOB NOT NULL
+        )",
+    )?;
+    transaction.execute(
+        "INSERT INTO _fake_sg_uploads (attachment_id, content_type, contents) VALUES (?1, ?2, ?3)",
+        (id, upload.content_type, upload.bytes),
+    )?;
+    transaction.commit()?;
+    Ok(id)
+}
+
+/// Find or create the active, case-insensitive tags named in an upload form.
+fn upload_tags(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    tag_list: &str,
+) -> Result<Vec<Value>, ReadError> {
+    let tag = schema
+        .entities
+        .get("Tag")
+        .ok_or_else(|| fault("Tag schema is unavailable"))?;
+    let name_column = tag
+        .fields
+        .get("name")
+        .and_then(|field| field.storage.scalar_column())
+        .ok_or_else(|| fault("Tag name storage is unavailable"))?;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut links = Vec::new();
+    let mut names = Vec::<&str>::new();
+    for name in tag_list
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        if let Some(previous) = names
+            .iter_mut()
+            .find(|previous| previous.eq_ignore_ascii_case(name))
+        {
+            *previous = name;
+        } else {
+            names.push(name);
+        }
+    }
+    for name in names {
+        let existing: Option<i64> = transaction.query_row(
+            &format!(
+                "SELECT t.id FROM \"Tag\" t WHERE t.{} = ?1 COLLATE NOCASE \
+                 AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'Tag' AND r.entity_id = t.id) ORDER BY t.id LIMIT 1",
+                schema::quote(name_column)
+            ),
+            [name],
+            |row| row.get(0),
+        ).optional()?;
+        let id = if let Some(id) = existing {
+            id
+        } else {
+            let result = create(
+                schema,
+                transaction,
+                &json!({
+                    "type": "Tag", "fields": [{"field_name": "name", "value": name}], "return_fields": []
+                }),
+            )?;
+            result
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| fault("Created Tag has no ID"))?
+        };
+        if ids.insert(id) {
+            links.push(json!({"type": "Tag", "id": id}));
+        }
+    }
+    Ok(links)
+}
+
 /// Snapshot allocated IDs before rolling back entity changes inside the outer write lock.
 fn sequence_values(transaction: &Transaction<'_>) -> Result<Vec<(String, i64)>, ReadError> {
     let exists: bool = transaction.query_row(
@@ -136,18 +370,98 @@ fn sequence_values(transaction: &Transaction<'_>) -> Result<Vec<(String, i64)>, 
         .collect::<Result<Vec<_>, _>>()?)
 }
 
+/// Reject assigning one of this server's uploaded files through a URL mutation.
+fn reject_uploaded_urls(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    params: &Value,
+    origin: Option<&str>,
+) -> Result<(), ReadError> {
+    let Some(entity) = params
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(|name| schema.entities.get(name))
+    else {
+        return Ok(());
+    };
+    let Some(fields) = params.get("fields").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let Some(origin) = origin.and_then(|origin| reqwest::Url::parse(origin).ok()) else {
+        return Ok(());
+    };
+    for entry in fields {
+        let Some(field) = entry
+            .get("field_name")
+            .and_then(Value::as_str)
+            .and_then(|name| entity.fields.get(name))
+        else {
+            continue;
+        };
+        if !matches!(field.data_type, FieldType::Url(_)) {
+            continue;
+        }
+        let Some(value) = entry.get("value") else {
+            continue;
+        };
+        let Some(url) = value
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(|url| reqwest::Url::parse(url).ok())
+        else {
+            continue;
+        };
+        if url.scheme() != origin.scheme()
+            || url.host() != origin.host()
+            || url.port_or_known_default() != origin.port_or_known_default()
+        {
+            continue;
+        }
+        let Some(id) = url
+            .path()
+            .strip_prefix("/file_serve/attachment/")
+            .and_then(|path| path.split('/').next())
+            .and_then(|id| id.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        let has_uploads: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_fake_sg_uploads')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_uploads
+            && transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM _fake_sg_uploads WHERE attachment_id = ?1)",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(fault(format!(
+                "API update() url hash string 'url' can't refer to an uploaded file:\n{}",
+                super::read::ruby_value(value)
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Apply a single mutation within its caller's transaction.
 fn mutate(
     schema: &Schema,
     transaction: &Transaction<'_>,
     method: &str,
     params: &Value,
+    origin: Option<&str>,
 ) -> Result<Value, ReadError> {
+    if matches!(method, "create" | "update") {
+        reject_uploaded_urls(schema, transaction, params, origin)?;
+    }
     let result = match method {
         "delete" | "revive" => retire(schema, transaction, method, params),
         "update" => update(schema, transaction, params, false),
         "create" => create(schema, transaction, params),
-        "batch" => batch(schema, transaction, params),
+        "batch" => batch(schema, transaction, params, origin),
         _ => Err(fault(format!("Mutation {method:?} is not implemented"))),
     };
     match result {
@@ -171,6 +485,7 @@ fn batch(
     schema: &Schema,
     transaction: &Transaction<'_>,
     params: &Value,
+    origin: Option<&str>,
 ) -> Result<Value, ReadError> {
     let calls = params
         .as_array()
@@ -182,7 +497,7 @@ fn batch(
             .and_then(Value::as_str)
             .filter(|method| matches!(*method, "create" | "update" | "delete"))
             .ok_or_else(|| fault("Invalid batch request type"))?;
-        match mutate(schema, transaction, method, call) {
+        match mutate(schema, transaction, method, call, origin) {
             Ok(result) => results.push(result),
             Err(ReadError::Fault(message)) => {
                 return Err(fault(format!(
@@ -772,7 +1087,7 @@ fn update(
             values.push(sql_value);
             let display_source = match name {
                 "Asset" | "Shot" => Some("code"),
-                "Project" => Some("name"),
+                "Project" | "Tag" => Some("name"),
                 "Task" => Some("content"),
                 "Note" => Some("subject"),
                 "LocalStorage" => Some("code"),
@@ -1468,6 +1783,33 @@ fn create_url_attachment(
     fields: &[Value],
     url: &Value,
 ) -> Result<(), ReadError> {
+    let project = attachment_project(schema, transaction, owner, owner_id, fields)?;
+    let mut attachment_fields = vec![
+        json!({"field_name": "this_file", "value": url}),
+        json!({
+            "field_name": "attachment_links",
+            "value": [{"type": owner, "id": owner_id}],
+        }),
+    ];
+    if let Some(project) = project {
+        attachment_fields.push(json!({"field_name": "project", "value": project}));
+    }
+    create(
+        schema,
+        transaction,
+        &json!({"type": "Attachment", "fields": attachment_fields, "return_fields": []}),
+    )?;
+    Ok(())
+}
+
+/// Resolve the owning project used for an Attachment created for an entity.
+fn attachment_project(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    owner: &str,
+    owner_id: i64,
+    fields: &[Value],
+) -> Result<Option<Value>, ReadError> {
     let owner_entity = schema
         .entities
         .get(owner)
@@ -1503,22 +1845,7 @@ fn create_url_attachment(
     } else {
         None
     };
-    let mut attachment_fields = vec![
-        json!({"field_name": "this_file", "value": url}),
-        json!({
-            "field_name": "attachment_links",
-            "value": [{"type": owner, "id": owner_id}],
-        }),
-    ];
-    if let Some(project) = project {
-        attachment_fields.push(json!({"field_name": "project", "value": project}));
-    }
-    create(
-        schema,
-        transaction,
-        &json!({"type": "Attachment", "fields": attachment_fields, "return_fields": []}),
-    )?;
-    Ok(())
+    Ok(project)
 }
 
 /// Normalize a web URL to the object returned by Shotgun, rejecting unsupported uploads.

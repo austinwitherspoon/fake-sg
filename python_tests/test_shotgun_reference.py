@@ -514,6 +514,7 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
     monkeypatch.setattr(capture_shotgun_queries, "capture_workday_rule_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_web_url_attachments", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_local_url_attachments", lambda *_args: [])
+    monkeypatch.setattr(capture_shotgun_queries, "capture_uploaded_attachment", lambda *_args: {})
 
     if authentication_error:
         with pytest.raises(AuthenticationFault):

@@ -69,12 +69,10 @@ def server_url(schema_database) -> str:
         ("POST", "/upload/share_thumbnail"),
         ("POST", "/upload/api_link_file"),
         ("POST", "/upload/publish_thumbnail"),
-        ("POST", "/upload/upload_file"),
         ("POST", "/upload/api_get_upload_link_info"),
         ("POST", "/upload/api_get_upload_link_for_part"),
         ("POST", "/upload/api_complete_multipart_upload"),
         ("GET", "/upload/get_thumbnail_url?entity_type=Asset&entity_id=1"),
-        ("GET", "/file_serve/attachment/123"),
     ],
 )
 def test_shotgun_routes_return_not_implemented(

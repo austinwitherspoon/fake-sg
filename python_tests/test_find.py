@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from shotgun_api3 import Shotgun
-from shotgun_api3.shotgun import Fault, ShotgunError
+from shotgun_api3.shotgun import Fault, ShotgunError, ShotgunFileDownloadError
 
 
 @pytest.fixture(scope="module")
@@ -121,7 +121,7 @@ def client(snapshot, tmp_path_factory):
                 id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
                 target__type TEXT, target__id INTEGER
             );
-            CREATE TABLE Tag (id INTEGER PRIMARY KEY, cached_display_name TEXT);
+            CREATE TABLE Tag (id INTEGER PRIMARY KEY, cached_display_name TEXT, name TEXT);
             CREATE TABLE Tagging (
                 id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
                 target__type TEXT, target__id INTEGER
@@ -243,6 +243,7 @@ def client(snapshot, tmp_path_factory):
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
                 VALUES ('Tag', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
+                       ('Tag', 'name', 'text', 'name', NULL, NULL),
                        ('Asset', 'tags', 'multi_entity', NULL, NULL, NULL),
                        ('Tagging', 'source', 'entity', NULL, 'source__type', 'source__id'),
                        ('Tagging', 'target', 'entity', NULL, 'target__type', 'target__id');
@@ -371,7 +372,8 @@ def client(snapshot, tmp_path_factory):
                 )
             elif operation.get("entity_type") == "Tag":
                 database.execute(
-                    "INSERT INTO Tag VALUES (?, ?)", (operation["id"], data["name"]),
+                    "INSERT INTO Tag (id, cached_display_name, name) VALUES (?, ?, ?)",
+                    (operation["id"], data["name"], data["name"]),
                 )
         mutation_shot = snapshot["seed"]["mutation_shot"]
         secondary = snapshot["seed"]["entities"]["secondary_project"]
@@ -444,12 +446,16 @@ def client(snapshot, tmp_path_factory):
                 )
             elif kind == "Attachment":
                 database.execute('ALTER TABLE "Attachment" ADD COLUMN this_file TEXT')
+                database.execute('ALTER TABLE "Attachment" ADD COLUMN file_size INTEGER')
+                database.execute('ALTER TABLE "Attachment" ADD COLUMN created_at TEXT')
                 database.execute('ALTER TABLE "Attachment" ADD COLUMN local_storage__type TEXT')
                 database.execute('ALTER TABLE "Attachment" ADD COLUMN local_storage__id INTEGER')
                 database.execute(
                     "INSERT INTO _fake_sg_display_columns "
                     "(entity_type, name, data_type, value_column) "
-                    "VALUES ('Attachment', 'this_file', 'url', 'this_file')"
+                    "VALUES ('Attachment', 'this_file', 'url', 'this_file'), "
+                    "('Attachment', 'file_size', 'number', 'file_size'), "
+                    "('Attachment', 'created_at', 'date_time', 'created_at')"
                 )
                 database.execute(
                     "INSERT INTO _fake_sg_display_columns "
@@ -462,6 +468,14 @@ def client(snapshot, tmp_path_factory):
                     "VALUES ('Attachment', 'attachment_links', 'multi_entity', "
                     "'{\"properties\":{\"valid_types\":{\"value\":[\"Asset\"]}}}', "
                     "'{\"through_join_entity_type\":\"AttachmentLinkConnection\","
+                    "\"fake_sg_source_field\":\"source\",\"fake_sg_target_field\":\"target\"}')"
+                )
+                database.execute(
+                    "INSERT INTO _fake_sg_display_columns "
+                    "(entity_type, name, data_type, official_schema, inferred_schema) "
+                    "VALUES ('Attachment', 'tags', 'multi_entity', "
+                    "'{\"properties\":{\"valid_types\":{\"value\":[\"Tag\"]}}}', "
+                    "'{\"through_join_entity_type\":\"Tagging\","
                     "\"fake_sg_source_field\":\"source\",\"fake_sg_target_field\":\"target\"}')"
                 )
             elif kind == "LocalStorage":
@@ -2200,6 +2214,110 @@ def test_local_url_unix_root_storage(client, snapshot):
             client.delete("Attachment", attachment["id"])
         client.delete("Asset", asset["id"])
         client.delete("LocalStorage", storage["id"])
+
+
+def test_uploaded_attachment_round_trip(client, snapshot, tmp_path):
+    """Upload a file, read its Attachment and owner, and download the stored bytes."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "upload owner"})
+    path = tmp_path / "synthetic.txt"
+    contents = b"synthetic upload contents"
+    path.write_bytes(contents)
+    attachment_id = None
+    other_attachment_id = None
+    tags = []
+    try:
+        attachment_id = client.upload(
+            "Asset", asset["id"], str(path), field_name="sg_creative_brief",
+            display_name="Synthetic Display",
+            created_at=datetime(2020, 1, 2, 3, 4, 5, 999999, tzinfo=timezone(timedelta(hours=3))),
+            tag_list="synthetic_upload_tag, synthetic_upload_tag, , synthetic_upload_tag_other",
+        )
+        attachment = client.find_one("Attachment", [["id", "is", attachment_id]], [
+            "this_file", "file_size", "created_at", "project", "attachment_links", "tags",
+        ])
+        tags = list(attachment["tags"])
+        assert {tag["name"] for tag in tags} == {"synthetic_upload_tag", "synthetic_upload_tag_other"}
+        other_attachment_id = client.upload(
+            "Asset", asset["id"], str(path),
+            tag_list="SYNTHETIC_UPLOAD_TAG,Synthetic_Upload_CASE,synthetic_upload_case",
+        )
+        other_attachment = client.find_one("Attachment", [["id", "is", other_attachment_id]], ["tags"])
+        assert next(tag for tag in tags if tag["name"] == "synthetic_upload_tag") in other_attachment["tags"]
+        new_tag = next(tag for tag in other_attachment["tags"] if tag["name"] == "synthetic_upload_case")
+        tags.append(new_tag)
+        value = attachment["this_file"]
+        assert value == {
+            "type": "Attachment", "id": attachment_id, "link_type": "upload",
+            "url": f"{client.base_url}/file_serve/attachment/{attachment_id}",
+            "name": "Synthetic Display", "content_type": "text/plain",
+        }
+        assert attachment["file_size"] == len(contents)
+        assert attachment["created_at"] == datetime(2020, 1, 2, 0, 4, 5)
+        assert attachment["project"]["id"] == project["id"]
+        assert any(link["id"] == asset["id"] and link["type"] == "Asset"
+                   for link in attachment["attachment_links"])
+        owner = client.find_one("Asset", [["id", "is", asset["id"]]], ["sg_creative_brief"])
+        assert owner["sg_creative_brief"] == value
+        reference = {
+            "name": value["name"], "content_type": value["content_type"], "link_type": value["link_type"],
+            "file_size": attachment["file_size"],
+            "created_at": attachment["created_at"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "attachment_identity_matches": value["type"] == "Attachment" and value["id"] == attachment_id,
+            "download_path_matches": value["url"].endswith(f"/file_serve/attachment/{attachment_id}"),
+            "owner_value_matches": owner["sg_creative_brief"] == value,
+            "project_matches": attachment["project"]["id"] == project["id"],
+            "linked_to_asset": any(link["type"] == "Asset" and link["id"] == asset["id"]
+                                   for link in attachment["attachment_links"]),
+            "tag_names": sorted(tag["name"].replace("synthetic_upload_tag", "<tag>")
+                                for tag in attachment["tags"]),
+        }
+        assert reference == snapshot["uploaded_attachment"]
+        assert client.download_attachment(value) == contents
+        assert client.download_attachment(attachment_id) == contents
+        with pytest.raises(Fault, match="can't refer to an uploaded file"):
+            client.update("Asset", asset["id"], {"sg_creative_brief": value})
+        with pytest.raises(Fault, match="can't refer to an uploaded file"):
+            client.batch([{"request_type": "update", "entity_type": "Asset",
+                           "entity_id": asset["id"], "data": {"sg_creative_brief": value}}])
+        assert client.delete("Attachment", attachment_id)
+        with pytest.raises(ShotgunFileDownloadError):
+            client.download_attachment(attachment_id)
+        assert client.revive("Attachment", attachment_id)
+        assert client.download_attachment(attachment_id) == contents
+        other_client = Shotgun(client.base_url.replace("127.0.0.1", "localhost"),
+                               login="test", password="test")
+        try:
+            other = other_client.find_one("Attachment", [["id", "is", attachment_id]], ["this_file"])
+            assert other["this_file"]["url"] == f"{other_client.base_url}/file_serve/attachment/{attachment_id}"
+            assert other_client.download_attachment(other["this_file"]) == contents
+        finally:
+            other_client.close()
+    finally:
+        if attachment_id is not None:
+            client.delete("Attachment", attachment_id)
+        if other_attachment_id is not None:
+            client.delete("Attachment", other_attachment_id)
+        for tag in tags:
+            client.delete("Tag", tag["id"])
+        client.delete("Asset", asset["id"])
+
+
+def test_upload_failures_are_atomic(client, snapshot, tmp_path):
+    """Reject invalid owners, fields, and unsupported options without leaving Attachments."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "invalid upload owner"})
+    path = tmp_path / "synthetic.txt"
+    path.write_text("synthetic", encoding="utf-8")
+    try:
+        for kwargs in ({"field_name": "code"}, {"field_name": "missing"}):
+            with pytest.raises(ShotgunError):
+                client.upload("Asset", asset["id"], str(path), **kwargs)
+        with pytest.raises(ShotgunError):
+            client.upload("Asset", 999999999, str(path))
+        assert client.find("Attachment", [["attachment_links", "is", asset]]) == []
+    finally:
+        client.delete("Asset", asset["id"])
 
 
 def test_web_url_attachment_reference_mutations(client, snapshot):

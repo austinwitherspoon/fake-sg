@@ -42,7 +42,11 @@ scalar and single-entity `create`/`update` are supported; unsupported fields
 return faults. Web and local-path URL values can be read, set, and cleared;
 URL writes create linked Attachment records. Local paths are resolved through
 cloned LocalStorage roots, with common MIME types inferred from file names.
-Uploaded URL mutations are not implemented. Task color writes use different source
+Ordinary file uploads through `shotgun_api3.upload` are stored in SQLite and
+can be downloaded while the Attachment is active. Uploaded files are limited
+to 64 MiB per multipart request; thumbnail and cloud upload endpoints remain
+unimplemented. Session tokens are placeholders and do not authenticate users;
+cloned Attachment files are not downloaded during cloning. Task color writes use different source
 validation and normalization rules from Project, Department, and Step colors.
 Entity-type fields accept source schema entity names; invalid-type faults do not
 yet include the source server's ordered list of valid types.

@@ -1645,6 +1645,59 @@ def capture_local_url_attachments(
     return cases
 
 
+def capture_uploaded_attachment(
+    client: Shotgun, private_values: list[str | None],
+) -> dict[str, Any]:
+    """Capture uploaded file metadata without recording source URLs or identities."""
+    suffix = uuid4().hex
+    tag_prefix = f"synthetic_upload_{suffix}"
+    project = asset = attachment_id = None
+    tags = []
+    try:
+        project = client.create("Project", {"name": f"synthetic upload {suffix}"})
+        asset = client.create("Asset", {"project": project, "code": "synthetic upload"})
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "synthetic.txt"
+            path.write_bytes(b"synthetic upload contents")
+            attachment_id = client.upload(
+                "Asset", asset["id"], str(path), field_name="sg_creative_brief",
+                display_name="Synthetic Display",
+                created_at=datetime(2020, 1, 2, 3, 4, 5, 999999, tzinfo=timezone(timedelta(hours=3))),
+                tag_list=f"{tag_prefix}, {tag_prefix}, , {tag_prefix}_other",
+            )
+        attachment = client.find_one("Attachment", [["id", "is", attachment_id]], [
+            "this_file", "file_size", "created_at", "project", "attachment_links", "tags",
+        ])
+        tags = attachment["tags"]
+        owner = client.find_one("Asset", [["id", "is", asset["id"]]], ["sg_creative_brief"])
+        value = attachment["this_file"]
+        result = {
+            "name": value["name"],
+            "content_type": value["content_type"],
+            "link_type": value["link_type"],
+            "file_size": attachment["file_size"],
+            "created_at": attachment["created_at"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "attachment_identity_matches": value.get("type") == "Attachment" and value.get("id") == attachment_id,
+            "download_path_matches": urlsplit(value["url"]).path == f"/file_serve/attachment/{attachment_id}",
+            "owner_value_matches": owner["sg_creative_brief"] == value,
+            "project_matches": attachment["project"]["id"] == project["id"],
+            "linked_to_asset": any(link["type"] == "Asset" and link["id"] == asset["id"]
+                                   for link in attachment["attachment_links"]),
+            "tag_names": sorted(tag["name"].replace(tag_prefix, "<tag>") for tag in tags),
+        }
+        check_public_data(result, private_values)
+        return result
+    finally:
+        if attachment_id is not None:
+            client.delete("Attachment", attachment_id)
+        if asset is not None:
+            client.delete("Asset", asset["id"])
+        for tag in tags:
+            client.delete("Tag", tag["id"])
+        if project is not None:
+            client.delete("Project", project["id"])
+
+
 def capture_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -2004,6 +2057,7 @@ def main() -> None:
         query_results["local_url_attachments"] = capture_local_url_attachments(
             client, private_values,
         )
+        query_results["uploaded_attachment"] = capture_uploaded_attachment(client, private_values)
         check_public_data(query_results, private_values)
     finally:
         client.close()

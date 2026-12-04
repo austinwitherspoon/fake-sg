@@ -11,7 +11,8 @@ use std::{path::PathBuf, sync::Arc};
 use axum::{
     Extension, Json, Router,
     body::Bytes,
-    http::{Method, StatusCode, Uri, header},
+    extract::DefaultBodyLimit,
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -21,6 +22,7 @@ use crate::schema::Schema;
 
 mod read;
 mod schedule;
+mod upload;
 mod url;
 mod write;
 
@@ -31,7 +33,10 @@ pub fn routes() -> Router {
         .route("/upload/share_thumbnail", post(share_thumbnail))
         .route("/upload/api_link_file", post(link_file))
         .route("/upload/publish_thumbnail", post(publish_thumbnail))
-        .route("/upload/upload_file", post(upload_file))
+        .route(
+            "/upload/upload_file",
+            post(upload::upload_file).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/upload/api_get_upload_link_info", post(upload_link_info))
         .route(
             "/upload/api_get_upload_link_for_part",
@@ -42,7 +47,10 @@ pub fn routes() -> Router {
             post(complete_multipart_upload),
         )
         .route("/upload/get_thumbnail_url", get(thumbnail_url))
-        .route("/file_serve/attachment/{id}", get(download_attachment))
+        .route(
+            "/file_serve/attachment/{id}",
+            get(upload::download_attachment),
+        )
         .fallback(prefixed_json_rpc)
 }
 
@@ -64,6 +72,7 @@ enum RpcMethod {
     Delete,
     Revive,
     Batch,
+    GetSessionToken,
 }
 
 impl RpcMethod {
@@ -77,6 +86,7 @@ impl RpcMethod {
             "delete" => Some(Self::Delete),
             "revive" => Some(Self::Revive),
             "batch" => Some(Self::Batch),
+            "get_session_token" => Some(Self::GetSessionToken),
             _ => None,
         }
     }
@@ -110,6 +120,7 @@ fn read_params(payload: &Value) -> Option<&Value> {
 async fn json_rpc(
     Extension(schema): Extension<Arc<Schema>>,
     Extension(database): Extension<PathBuf>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if body.is_empty() {
@@ -123,8 +134,16 @@ async fn json_rpc(
         .get("method_name")
         .and_then(Value::as_str)
         .and_then(RpcMethod::parse);
+    let origin = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
+        .map(|authority| format!("http://{authority}"));
     match method {
         Some(RpcMethod::Info) => Json(json!({"results": {"version": [7, 3, 0]}})).into_response(),
+        Some(RpcMethod::GetSessionToken) => {
+            Json(json!({"results": {"session_id": "fake-sg-unauthenticated"}})).into_response()
+        }
         Some(RpcMethod::Read) => {
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
@@ -132,7 +151,10 @@ async fn json_rpc(
             })
             .await;
             match result {
-                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
+                Ok(Ok(mut value)) => match upload::expand_urls(&mut value, origin.as_deref()) {
+                    Ok(()) => Json(json!({"results": value})).into_response(),
+                    Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+                },
                 Ok(Err(read::ReadError::Fault(message))) => Json(json!({
                     "exception": true, "error_code": 104, "message": message
                 }))
@@ -162,12 +184,22 @@ async fn json_rpc(
                 Some(RpcMethod::Batch) => "batch",
                 _ => "revive",
             };
+            let write_origin = origin.clone();
             let result = tokio::task::spawn_blocking(move || {
-                write::write(&schema, &database, method, params.as_ref())
+                write::write(
+                    &schema,
+                    &database,
+                    method,
+                    params.as_ref(),
+                    write_origin.as_deref(),
+                )
             })
             .await;
             match result {
-                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
+                Ok(Ok(mut value)) => match upload::expand_urls(&mut value, origin.as_deref()) {
+                    Ok(()) => Json(json!({"results": value})).into_response(),
+                    Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+                },
                 Ok(Err(read::ReadError::Fault(message))) => Json(json!({
                     "exception": true, "error_code": 104, "message": message
                 }))
@@ -195,11 +227,12 @@ async fn prefixed_json_rpc(
     uri: Uri,
     schema: Extension<Arc<Schema>>,
     database: Extension<PathBuf>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if uri.path().ends_with("/api3/json") {
         if method == Method::POST {
-            json_rpc(schema, database, body).await
+            json_rpc(schema, database, headers, body).await
         } else {
             (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
         }
@@ -234,14 +267,6 @@ async fn link_file() -> (StatusCode, &'static str) {
 /// triggered by `create` or `update`.
 async fn publish_thumbnail() -> (StatusCode, &'static str) {
     // TODO: Accept the thumbnail form and attach the uploaded image.
-    not_implemented()
-}
-
-/// Upload an attachment directly to the Shotgun server.
-///
-/// Used by `Shotgun._upload_to_sg` through `upload` for non-thumbnail files.
-async fn upload_file() -> (StatusCode, &'static str) {
-    // TODO: Accept the file form and create its Attachment.
     not_implemented()
 }
 
@@ -285,16 +310,6 @@ async fn complete_multipart_upload() -> (StatusCode, &'static str) {
 /// methods such as `authenticate_human_user` can reach it through `find_one`.
 async fn thumbnail_url() -> (StatusCode, &'static str) {
     // TODO: Return the legacy thumbnail URL response for the requested entity.
-    not_implemented()
-}
-
-/// Download an Attachment using its server-side ID.
-///
-/// `Shotgun.get_attachment_download_url` constructs this path for an
-/// Attachment ID or entity link, and `download_attachment` requests it.
-/// A caller-supplied attachment URL may instead point elsewhere.
-async fn download_attachment() -> (StatusCode, &'static str) {
-    // TODO: Authenticate and serve the requested Attachment.
     not_implemented()
 }
 
@@ -361,6 +376,7 @@ mod tests {
         let response = json_rpc(
             Extension(Arc::new(schema)),
             Extension(missing_db),
+            HeaderMap::new(),
             Bytes::from(body),
         )
         .await;
