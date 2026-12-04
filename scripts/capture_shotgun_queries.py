@@ -1154,6 +1154,8 @@ def capture_task_split_mutations(
         ({"splits": splits}, {"due_date": "2026-12-10"}),
         ({"splits": splits}, {"due_date": "2026-12-09"}),
         ({"splits": splits}, {"due_date": "2026-12-08"}),
+        ({"splits": splits}, {"due_date": "2026-12-04"}),
+        ({"splits": splits}, {"due_date": "2026-12-06"}),
         ({"splits": splits}, {"due_date": "2026-12-12"}),
         ({"splits": splits}, {"due_date": "2026-12-18"}),
         ({"splits": splits}, {"duration": None}),

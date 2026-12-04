@@ -508,9 +508,8 @@ fn edit_splits(
             let end_day = day_number(transaction, end)?;
             if due_day < start_day {
                 if index == 0 {
-                    return Err(fault(
-                        "Setting a split Task due date before its start is not implemented",
-                    ));
+                    last_index = Some(0);
+                    break;
                 }
                 segment.insert("start".to_owned(), value.clone());
             }
@@ -527,8 +526,9 @@ fn edit_splits(
                 .start
                 .as_deref()
                 .ok_or_else(|| fault("Task split start date is unavailable"))?;
+            let start_day = day_number(transaction, start)?;
             let duration = Calendar::load(schema, transaction)?
-                .duration(day_number(transaction, start)?, due_day)?;
+                .duration(start_day.min(due_day), start_day.max(due_day))?;
             let duration_column = entity
                 .fields
                 .get("duration")
