@@ -2023,6 +2023,32 @@ def test_site_workday_rule_precedence_and_duplicates(client, snapshot):
             client.delete("WorkDayRule", rule["id"])
 
 
+def test_site_workday_rule_batch_rollback(client, snapshot):
+    """Roll back calendar rows and rescheduled tasks when a later batch operation fails."""
+    project = snapshot["seed"]["project"]
+    task = client.create("Task", {
+        "project": project, "content": "site calendar batch rollback",
+        "start_date": "2031-02-03", "duration": 1440,
+    })
+    try:
+        with pytest.raises(Fault):
+            client.batch([
+                {"request_type": "create", "entity_type": "WorkDayRule", "data": {
+                    "day_of_week": 3, "working": False, "precedence": 19,
+                    "start_date": "2031-02-05", "end_date": "2031-02-05",
+                }},
+                {"request_type": "update", "entity_type": "Task", "entity_id": task["id"],
+                 "data": {"start_date": "invalid-date"}},
+            ])
+        assert client.find_one("Task", [["id", "is", task["id"]]], ["due_date"])["due_date"] == "2031-02-05"
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            assert database.execute(
+                "SELECT COUNT(*) FROM _fake_sg_global_workday_rules WHERE precedence = 19"
+            ).fetchone() == (0,)
+    finally:
+        client.delete("Task", task["id"])
+
+
 def test_workday_rule_reference_mutations(client, snapshot):
     """Replay scheduling side effects of creating, deleting, and reviving scoped rules."""
     project = snapshot["seed"]["project"]
