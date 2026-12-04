@@ -764,7 +764,7 @@ fn update(
     let mut values = Vec::new();
     let mut return_fields = Vec::new();
     let mut changed = false;
-    let mut assignees_changed = false;
+    let mut recalculate_assignees = false;
     for entry in fields {
         let field_name = entry
             .get("field_name")
@@ -835,7 +835,7 @@ fn update(
             let field_changed =
                 update_multi(schema, transaction, name, id, field_name, field, entry)?;
             changed |= field_changed;
-            assignees_changed |= name == "Task" && field_name == "task_assignees" && field_changed;
+            recalculate_assignees |= name == "Task" && field_name == "task_assignees";
         } else if let FieldType::Entity(metadata) = &field.data_type {
             if creating
                 && name == "Attachment"
@@ -1139,7 +1139,7 @@ fn update(
                 id,
                 fields,
                 schedule,
-                assignees_changed,
+                recalculate_assignees,
             )?;
         }
     }

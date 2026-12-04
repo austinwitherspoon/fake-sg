@@ -2067,6 +2067,34 @@ def test_task_schedule_combined_project_user_rule(client, snapshot):
             client.delete("WorkDayRule", rule["id"])
 
 
+def test_split_task_noop_assignee_update_reflows(client, snapshot):
+    """Reflow split dates even when the submitted assignment leaves links unchanged."""
+    project = snapshot["seed"]["project"]
+    user = snapshot["seed"]["entities"]["recipient"]
+    task = client.create("Task", {
+        "project": project, "content": "split no-op assignee", "task_assignees": [user],
+    })
+    try:
+        client.update("Task", task["id"], {"splits": [
+            {"start": "2026-12-07", "end": "2026-12-08"},
+            {"start": "2026-12-14", "end": "2026-12-15"},
+        ]})
+        for mode, assignees in (("set", [user]), ("add", [user]), ("remove", [])):
+            client.update("Task", task["id"], {"task_assignees": assignees},
+                          multi_entity_update_modes={"task_assignees": mode})
+            saved = client.find_one("Task", [["id", "is", task["id"]]],
+                                    ["splits", "split_durations", "duration"])
+            assert saved["splits"] == [
+                {"start": "2026-12-07", "end": "2026-12-08"},
+                {"start": "2026-12-12", "end": "2026-12-15"},
+            ]
+            assert saved["split_durations"] == [2, 3, 2]
+            assert saved["duration"] == 1920
+    finally:
+        client.update("Task", task["id"], {"splits": None})
+        client.delete("Task", task["id"])
+
+
 def test_local_url_attachment_reference_mutations(client, snapshot):
     """Replay local URL path mapping and linked Attachment results from the source."""
     project = snapshot["seed"]["project"]

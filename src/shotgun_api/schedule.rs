@@ -1223,7 +1223,7 @@ pub(super) fn apply(
     id: i64,
     fields: &[Value],
     mut schedule: Snapshot,
-    assignees_changed: bool,
+    recalculate_assignees: bool,
 ) -> Result<bool, ReadError> {
     let Some([start_column, due_column, duration_column, milestone_column]) = columns(entity)
     else {
@@ -1234,12 +1234,30 @@ pub(super) fn apply(
             .iter()
             .any(|field| field.get("field_name").and_then(Value::as_str) == Some(name))
     };
-    if assignees_changed
+    if recalculate_assignees
         && !["start_date", "due_date", "duration", "splits"]
             .iter()
             .any(|name| has_field(name))
         && let Some(start) = schedule.start.clone()
     {
+        if let Some(column) = entity
+            .fields
+            .get("splits")
+            .and_then(|field| field.storage.scalar_column())
+        {
+            let has_splits: bool = transaction.query_row(
+                &format!(
+                    "SELECT {} IS NOT NULL FROM \"Task\" WHERE id = ?1",
+                    schema::quote(column)
+                ),
+                [id],
+                |row| row.get(0),
+            )?;
+            if has_splits {
+                let calendar = Calendar::load(schema, transaction, id)?;
+                return reflow_rule_splits(schema, entity, transaction, id, &schedule, &calendar);
+            }
+        }
         let entry = json!({"field_name": "start_date", "value": start});
         return apply(schema, entity, transaction, id, &[entry], schedule, false);
     }
