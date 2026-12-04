@@ -1758,7 +1758,7 @@ fn color_value(method: &str, entity: &str, value: &Value) -> Result<SqlValue, Re
     if entity != "Task" {
         let category = if is_format { "range in" } else { "format for" };
         return Err(fault(format!(
-            "API update() invalid {category} color value:\n{}\nCorrect format is '127,127,127' with values from 0 to 255 inclusive.",
+            "API {method}() invalid {category} color value:\n{}\nCorrect format is '127,127,127' with values from 0 to 255 inclusive.",
             super::read::ruby_value(value)
         )));
     }

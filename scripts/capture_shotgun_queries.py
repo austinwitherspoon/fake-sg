@@ -1883,6 +1883,8 @@ def capture_mutations(
         for label, kind, data in (
             ("create_invalid_entity_type", "ActionMenuItem", {"title": "invalid create", "entity_type": 1}),
             ("create_invalid_color", "Project", {"name": "invalid create", "color": 1}),
+            ("create_invalid_color_format", "Project", {"name": "invalid create", "color": "blue"}),
+            ("create_invalid_color_range", "Project", {"name": "invalid create", "color": "256,2,3"}),
             ("create_invalid_serializable", "Project", {"name": "invalid create", "tracking_settings": 1}),
             ("create_invalid_serializable_array", "Project", {"name": "invalid create", "tracking_settings": []}),
             ("create_invalid_task_color", "Task", {"project": project, "content": "invalid create", "color": "bad"}),
