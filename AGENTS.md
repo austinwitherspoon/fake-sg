@@ -82,6 +82,8 @@ planned features as already implemented.
 - `python_tests/test_data/standard_schema.json`: standard-field schema subset for
   common entity types, used by `python_tests/test_standard_mutations.py` to replay
   the snapshot's `note_mutations` and `entity_mutations`.
+- `UNOFFICIAL_APIS.md`: observed web-app-only endpoints (permissions, site
+  preferences) that `shotgun_api3` does not expose; none are implemented yet.
 - `Cargo.toml`: Rust dependencies and build targets. The internal library is
   named `fake_sg_core` to avoid Windows debug-symbol collisions with the binary.
 - `pyproject.toml`: Maturin extension build and uv test dependencies. Python
