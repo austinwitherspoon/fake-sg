@@ -1826,6 +1826,29 @@ def test_linked_owner_retirement_cascades_to_note_and_reply(client, snapshot, ki
             client.delete(child_kind, row["id"])
 
 
+@pytest.mark.parametrize("retire_user", [False, True])
+def test_contract_retirement_cascades_to_task_and_version(client, snapshot, retire_user):
+    """Retire and restore Contract-linked Tasks and Versions directly or through its user."""
+    project = snapshot["seed"]["project"]
+    user = client.create("HumanUser", {"name": "Contract Cascade"})
+    contract = client.create("Contract", {"user": user, "start_date": "2031-02-04"})
+    task = client.create("Task", {"project": project, "content": "cascade", "entity": contract})
+    version = client.create("Version", {"project": project, "code": "cascade", "entity": contract})
+    parent = user if retire_user else contract
+    try:
+        assert client.delete(parent["type"], parent["id"])
+        for row in (task, version):
+            assert client.find_one(row["type"], [["id", "is", row["id"]]], retired_only=True)
+        assert client.revive(parent["type"], parent["id"])
+        for row in (task, version):
+            assert client.find_one(row["type"], [["id", "is", row["id"]]])
+    finally:
+        client.revive("HumanUser", user["id"])
+        client.revive("Contract", contract["id"])
+        for row in (version, task, contract, user):
+            client.delete(row["type"], row["id"])
+
+
 def test_contract_revival_requires_active_user_and_restores_notes(client, snapshot):
     """Keep the Contract and its dependents retired until its user can be revived."""
     project = snapshot["seed"]["project"]
@@ -2236,6 +2259,7 @@ def test_note_display_name_tracks_optional_subject(client, snapshot):
     ("Group", "code", "cached_display_name"),
     ("TaskTemplate", "code", "description"),
     ("Tag", "name", "cached_display_name"),
+    ("Contract", "code", "cached_display_name"),
 ])
 def test_sitewide_identifier_defaults_and_validation(client, kind, identifier, other):
     """Generate site-wide identifiers and keep their display names synchronized."""

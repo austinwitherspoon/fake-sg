@@ -81,7 +81,7 @@ Asset, Shot, Version, Task, Sequence, Episode, Playlist, Level, Cut, CutItem,
 PublishedFile, Composition, Performer, MocapPass, MocapSetup, MocapTake,
 MocapTakeRange, Routine, and FilesystemLocation identifiers receive source-style
 defaults when omitted; those types and Note require a project. Project, Group, Tag, TaskTemplate,
-and PipelineConfiguration
+Contract, and PipelineConfiguration
 also receive generated identifiers. These generated identifiers keep their
 display names synchronized.
 Active Tag names must be unique under Unicode lowercase comparison; retired
@@ -104,7 +104,7 @@ Newly allocated record and Connection IDs are not reused after
 the server removes a Connection row or rolls back a failed mutation. `delete` and `revive` retire and restore records without removing their data;
 retired Connection endpoints hide their relationships until revival, but other
 retirement side effects are only partially implemented. Retiring an Asset,
-Shot, Sequence, Episode, Level, PublishedFile, Performer, FilesystemLocation,
+Shot, Sequence, Episode, Level, PublishedFile, Performer, Contract, FilesystemLocation,
 PipelineConfiguration, or observed mocap entities also retires linked Tasks and
 Versions. Playlist, Composition, Cut, CutItem, Group, HumanUser, Department,
 Tag, Version, Booking, TimeLog, and Attachment retire linked Tasks but not
