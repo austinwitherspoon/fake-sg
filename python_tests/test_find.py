@@ -123,7 +123,10 @@ def client(snapshot, tmp_path_factory):
             );
             CREATE TABLE GroupEntity (id INTEGER PRIMARY KEY, cached_display_name TEXT);
             ALTER TABLE GroupEntity RENAME TO "Group";
-            CREATE TABLE HumanUser (id INTEGER PRIMARY KEY, cached_display_name TEXT);
+            CREATE TABLE HumanUser (
+                id INTEGER PRIMARY KEY, cached_display_name TEXT,
+                name TEXT, firstname TEXT, lastname TEXT, updated_at TEXT
+            );
             CREATE TABLE NoteAddressing (
                 id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
                 target__type TEXT, target__id INTEGER
@@ -250,6 +253,10 @@ def client(snapshot, tmp_path_factory):
                 (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
                 VALUES ('Group', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
                        ('HumanUser', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
+                       ('HumanUser', 'name', 'text', 'name', NULL, NULL),
+                       ('HumanUser', 'firstname', 'text', 'firstname', NULL, NULL),
+                       ('HumanUser', 'lastname', 'text', 'lastname', NULL, NULL),
+                       ('HumanUser', 'updated_at', 'date_time', 'updated_at', NULL, NULL),
                        ('Note', 'addressings_to', 'multi_entity', NULL, NULL, NULL),
                        ('NoteAddressing', 'source', 'entity', NULL, 'source__type', 'source__id'),
                        ('NoteAddressing', 'target', 'entity', NULL, 'target__type', 'target__id');
@@ -278,6 +285,9 @@ def client(snapshot, tmp_path_factory):
             UPDATE _fake_sg_display_columns
                 SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot"]}}}'
                 WHERE entity_type = 'Task' AND name = 'entity';
+            UPDATE _fake_sg_display_columns
+                SET official_schema = '{"editable":{"value":true},"mandatory":{"value":true}}'
+                WHERE entity_type = 'HumanUser' AND name = 'name';
         """)
         for operation in snapshot["seed"]["operations"]:
             if operation["method"] != "create" or operation.get("entity_type") != "Asset":
@@ -401,7 +411,7 @@ def client(snapshot, tmp_path_factory):
                 database.execute('INSERT INTO "Group" VALUES (?, ?)', (operation["id"], data["code"]))
             elif operation.get("entity_type") == "HumanUser" and operation.get("key") in {"recipient", "second_recipient"}:
                 database.execute(
-                    "INSERT INTO HumanUser VALUES (?, ?)",
+                    "INSERT INTO HumanUser (id, cached_display_name) VALUES (?, ?)",
                     (operation["id"], f'{data["firstname"]} {data["lastname"]}'),
                 )
             elif operation.get("entity_type") == "Tag":
@@ -1646,6 +1656,44 @@ def test_contract_revival_requires_active_user_and_restores_notes(client, snapsh
         for kind, row in [("Reply", reply), ("Note", note), ("Contract", contract),
                           ("Contract", orphan), ("HumanUser", user)]:
             client.delete(kind, row["id"])
+
+
+def test_human_user_name_creation_and_updates(client):
+    """Derive and synchronize names using source-observed precedence and defaults."""
+    user = client.create(
+        "HumanUser", {"firstname": " Synthetic ", "lastname": " Probe "},
+        return_fields=["name", "cached_display_name"],
+    )
+    fallback = client.create("HumanUser", {"firstname": "First"}, return_fields=["name", "lastname"])
+    fields = ["name", "firstname", "lastname", "cached_display_name", "updated_at"]
+    try:
+        assert user["name"] == user["cached_display_name"] == "Synthetic Probe"
+        assert user["firstname"] == "Synthetic" and user["lastname"] == "Probe"
+        suffix = fallback["lastname"].removeprefix("User ")
+        assert len(suffix) == 10 and all(char in "0123456789abcdef" for char in suffix)
+        assert fallback["name"] == f"First User {suffix}"
+        client.update("HumanUser", user["id"], {
+            "name": " Alpha   Beta Gamma ", "firstname": "ignored",
+        })
+        row = client.find_one("HumanUser", [["id", "is", user["id"]]], fields)
+        assert (row["name"], row["firstname"], row["lastname"]) == ("Alpha   Beta Gamma", "Alpha Beta", "Gamma")
+        assert row["cached_display_name"] == row["name"]
+        client.update("HumanUser", user["id"], {"firstname": "", "lastname": ""})
+        row = client.find_one("HumanUser", [["id", "is", user["id"]]], fields)
+        assert row["name"] == f"Anonymous User #{user['id']}"
+        assert row["firstname"] is None and row["lastname"] is None
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute("UPDATE HumanUser SET updated_at = '2000-01-01T00:00:00Z' WHERE id = ?", (user["id"],))
+        client.update("HumanUser", user["id"], {"firstname": " ", "cached_display_name": "ignored"})
+        assert client.find_one("HumanUser", [["id", "is", user["id"]]], fields)["updated_at"].year == 2000
+        with pytest.raises(Fault, match="undefined method 'split' for nil"):
+            client.update("HumanUser", user["id"], {"name": None})
+        assert client.find_one("HumanUser", [["id", "is", user["id"]]], ["name"])["name"] == row["name"]
+        with pytest.raises(Fault, match="undefined method 'split' for nil"):
+            client.create("HumanUser", {"name": ""})
+    finally:
+        client.delete("HumanUser", user["id"])
+        client.delete("HumanUser", fallback["id"])
 
 
 def test_batch_atomicity(client, snapshot):

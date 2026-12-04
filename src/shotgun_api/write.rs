@@ -891,6 +891,7 @@ fn create(
             && default.is_none()
             && !supplied.contains(field_name.as_str())
             && generated_identifier(name) != Some(field_name.as_str())
+            && !(name == "HumanUser" && field_name == "name")
         {
             return Err(fault(format!(
                 "Required field {name}.{field_name} is missing"
@@ -1051,6 +1052,129 @@ fn recalculate_rule_tasks(
     Ok(())
 }
 
+/// Normalize source-compatible HumanUser names before comparing or storing them.
+fn human_user_names(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+    fields: &[Value],
+    creating: bool,
+) -> Result<Option<Vec<(&'static str, SqlValue)>>, ReadError> {
+    let input = |name| -> Result<Option<&Value>, ReadError> {
+        fields
+            .iter()
+            .find(|entry| entry.get("field_name").and_then(Value::as_str) == Some(name))
+            .map(|entry| {
+                entry
+                    .get("value")
+                    .ok_or_else(|| fault("Mutation field value is missing"))
+            })
+            .transpose()
+    };
+    let provided_name = input("name")?;
+    let provided_first = input("firstname")?;
+    let provided_last = input("lastname")?;
+    if !creating && provided_name.is_none() && provided_first.is_none() && provided_last.is_none() {
+        return Ok(None);
+    }
+    let method = if creating { "create" } else { "update" };
+    for (name, value) in [
+        ("name", provided_name),
+        ("firstname", provided_first),
+        ("lastname", provided_last),
+    ] {
+        if let Some(value) = value {
+            let field = entity
+                .fields
+                .get(name)
+                .ok_or_else(|| fault(format!("HumanUser.{name} is unavailable")))?;
+            validate_scalar_input(method, "HumanUser", name, &field.data_type, value)?;
+        }
+    }
+    let column = |name: &str| {
+        entity
+            .fields
+            .get(name)
+            .and_then(|field| field.storage.scalar_column())
+            .map(schema::quote)
+            .ok_or_else(|| fault(format!("HumanUser.{name} storage is unavailable")))
+    };
+    let (existing_first, existing_last): (Option<String>, Option<String>) = transaction.query_row(
+        &format!(
+            "SELECT {}, {} FROM {} WHERE id = ?1",
+            column("firstname")?,
+            column("lastname")?,
+            schema::quote("HumanUser")
+        ),
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let normalized = |value: &Value| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let (name, first, last) = if let Some(value) = provided_name {
+        let Some(name) = normalized(value) else {
+            return Err(fault(if creating {
+                "API create() CRUD ERROR #6: Create failed for [HumanUser]: undefined method 'split' for nil".to_owned()
+            } else {
+                "API update() CRUD ERROR #5: Update failed for [HumanUser.name]: undefined method 'split' for nil".to_owned()
+            }));
+        };
+        let parts: Vec<_> = name.split_whitespace().collect();
+        let (first, last) = if parts.len() == 1 {
+            (Some(parts[0].to_owned()), None)
+        } else {
+            (
+                Some(parts[..parts.len() - 1].join(" ")),
+                Some(parts[parts.len() - 1].to_owned()),
+            )
+        };
+        (name, first, last)
+    } else {
+        let first = match provided_first {
+            Some(value) => normalized(value),
+            None if creating => Some("New".to_owned()),
+            None => existing_first,
+        };
+        let last = match provided_last {
+            Some(value) => normalized(value),
+            None if creating => {
+                let mut random = [0_u8; 5];
+                getrandom::fill(&mut random)
+                    .map_err(|error| ReadError::Internal(Box::new(error)))?;
+                let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+                Some(format!("User {suffix}"))
+            }
+            None => existing_last,
+        };
+        let name = match (&first, &last) {
+            (Some(first), Some(last)) => format!("{first} {last}"),
+            (Some(first), None) => first.clone(),
+            (None, Some(last)) => last.clone(),
+            (None, None) => format!("Anonymous User #{id}"),
+        };
+        (name, first, last)
+    };
+    let mut result = vec![
+        ("name", SqlValue::Text(name.clone())),
+        ("firstname", first.map_or(SqlValue::Null, SqlValue::Text)),
+        ("lastname", last.map_or(SqlValue::Null, SqlValue::Text)),
+    ];
+    if entity
+        .fields
+        .get("cached_display_name")
+        .and_then(|field| field.storage.scalar_column())
+        .is_some()
+    {
+        result.push(("cached_display_name", SqlValue::Text(name)));
+    }
+    Ok(Some(result))
+}
+
 /// Update supported scalar and single-entity fields and return their stored values.
 fn update(
     schema: &Schema,
@@ -1089,6 +1213,11 @@ fn update(
         .get("fields")
         .and_then(Value::as_array)
         .ok_or_else(|| fault("Mutation fields must be a list"))?;
+    let human_names = if name == "HumanUser" {
+        human_user_names(entity, transaction, id, fields, creating)?
+    } else {
+        None
+    };
     let task_schedule = if name == "Task" {
         super::schedule::snapshot(entity, transaction, id, fields)?
     } else {
@@ -1266,6 +1395,15 @@ fn update(
                 )));
             }
             validate_scalar_input(method, name, field_name, &field.data_type, value)?;
+            if human_names.is_some()
+                && matches!(
+                    field_name,
+                    "name" | "firstname" | "lastname" | "cached_display_name"
+                )
+            {
+                return_fields.push(field_name.to_owned());
+                continue;
+            }
             if let (FieldType::List(metadata), Some(text)) = (&field.data_type, value.as_str())
                 && let Some(choices) = metadata.valid_values()?
                 && !choices.contains(&text)
@@ -1455,6 +1593,18 @@ fn update(
             }
         }
         return_fields.push(field_name.to_owned());
+    }
+    if let Some(names) = human_names {
+        for (field_name, value) in names {
+            let column = entity
+                .fields
+                .get(field_name)
+                .and_then(|field| field.storage.scalar_column())
+                .ok_or_else(|| fault(format!("HumanUser.{field_name} storage is unavailable")))?;
+            assignments.push(format!("{} = ?", schema::quote(column)));
+            changed_columns.push(schema::quote(column));
+            values.push(value);
+        }
     }
     if !assignments.is_empty() {
         let comparison_values = values.clone();

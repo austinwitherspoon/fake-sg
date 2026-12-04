@@ -78,7 +78,8 @@ clear existing splits.
 Asset, Shot, Version, and Task identifiers receive source-style
 defaults when omitted; those types and Note require a project. Stored checkbox
 fields without a schema default start as false, and Task colors default to
-`pipeline_step`. Routed
+`pipeline_step`. HumanUser names are derived from first and last names or split
+from an explicit name, with source-style defaults for omitted components. Routed
 multi-entity `set`, `add`, and `remove` updates preserve
 unchanged Connection rows, including symmetric links. Unambiguous single-entity
 reverse links can also be updated. Newly allocated record and Connection IDs are not reused after
