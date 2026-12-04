@@ -1917,6 +1917,92 @@ def test_calendar_precedence_reference_mutations(client, snapshot):
                 database.execute("DELETE FROM WorkDayRule WHERE id IN (-100, -99)")
 
 
+def test_site_workday_rule_reschedules_tasks_across_projects(client, snapshot):
+    """Match the isolated reference's site-wide rule creation, retirement, and revival."""
+    projects = [snapshot["seed"]["project"], snapshot["seed"]["entities"]["secondary_project"]]
+    tasks = []
+    rule = None
+    try:
+        for project in projects:
+            tasks.append(client.create("Task", {
+                "project": project, "content": "site calendar lifecycle",
+                "start_date": "2031-02-03", "duration": 1440,
+            }))
+
+        def due_dates():
+            """Read the dates affected by the temporary site-wide exception."""
+            return [
+                client.find_one("Task", [["id", "is", task["id"]]], ["due_date"])["due_date"]
+                for task in tasks
+            ]
+
+        assert due_dates() == ["2031-02-05", "2031-02-05"]
+        rule = client.create("WorkDayRule", {
+            "day_of_week": 3, "working": False, "precedence": 1,
+            "start_date": "2031-02-05", "end_date": "2031-02-05",
+        })
+        assert due_dates() == ["2031-02-06", "2031-02-06"]
+        assert client.delete("WorkDayRule", rule["id"])
+        assert due_dates() == ["2031-02-05", "2031-02-05"]
+        assert client.revive("WorkDayRule", rule["id"])
+        assert due_dates() == ["2031-02-06", "2031-02-06"]
+    finally:
+        for task in tasks:
+            client.delete("Task", task["id"])
+        if rule is not None:
+            client.delete("WorkDayRule", rule["id"])
+
+
+def test_site_workday_rule_missing_calendar_entry_rolls_back(client):
+    """Keep the rule active when its cloned calendar entry is unexpectedly missing."""
+    rule = client.create("WorkDayRule", {
+        "day_of_week": 3, "working": False, "precedence": 11,
+        "start_date": "2031-02-05", "end_date": "2031-02-05",
+    })
+    try:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute("DELETE FROM _fake_sg_global_workday_rules WHERE precedence = 11")
+        with pytest.raises(Fault, match="missing from the cloned calendar"):
+            client.delete("WorkDayRule", rule["id"])
+        assert client.find_one("WorkDayRule", [["id", "is", rule["id"]]]) is not None
+    finally:
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute(
+                "INSERT INTO _fake_sg_global_workday_rules VALUES (3, 0, '2031-02-05', '2031-02-05', 11)"
+            )
+        client.delete("WorkDayRule", rule["id"])
+
+
+def test_site_workday_rule_precedence_and_duplicates(client, snapshot):
+    """Keep scoped tie precedence and retain an identical remaining site rule."""
+    projects = [snapshot["seed"]["project"], snapshot["seed"]["entities"]["secondary_project"]]
+    tasks = []
+    rules = []
+    try:
+        for project in projects:
+            tasks.append(client.create("Task", {
+                "project": project, "content": "site calendar precedence",
+                "start_date": "2031-02-03", "duration": 1440,
+            }))
+        date_rule = {
+            "day_of_week": 3, "precedence": 1,
+            "start_date": "2031-02-05", "end_date": "2031-02-05",
+        }
+        rules.append(client.create("WorkDayRule", {**date_rule, "project": projects[0], "working": True}))
+        rules.append(client.create("WorkDayRule", {**date_rule, "working": False}))
+        rules.append(client.create("WorkDayRule", {**date_rule, "working": False}))
+        assert client.delete("WorkDayRule", rules[1]["id"])
+        assert [
+            client.find_one("Task", [["id", "is", task["id"]]], ["due_date"])["due_date"]
+            for task in tasks
+        ] == ["2031-02-05", "2031-02-06"]
+    finally:
+        for task in tasks:
+            client.delete("Task", task["id"])
+        for rule in reversed(rules):
+            client.delete("WorkDayRule", rule["id"])
+
+
 def test_workday_rule_reference_mutations(client, snapshot):
     """Replay scheduling side effects of creating, deleting, and reviving scoped rules."""
     project = snapshot["seed"]["project"]

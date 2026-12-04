@@ -426,6 +426,7 @@ pub(super) fn recalculate_rule(
     schema: &Schema,
     transaction: &Transaction<'_>,
     rule_id: i64,
+    active: bool,
 ) -> Result<Vec<i64>, ReadError> {
     let rule = schema
         .entities
@@ -447,34 +448,73 @@ pub(super) fn recalculate_rule(
             .and_then(|field| field.storage.scalar_column())
             .ok_or_else(|| fault(&format!("WorkDayRule {name} storage is unavailable")))
     };
-    let (project_id, user_id, weekday, rule_start, rule_end): (
-        Option<i64>,
-        Option<i64>,
-        i64,
-        Option<String>,
-        Option<String>,
-    ) = transaction.query_row(
-        &format!(
-            "SELECT {}, {}, {}, {}, {} FROM \"WorkDayRule\" WHERE id = ?1",
-            schema::quote(project),
-            schema::quote(user),
-            schema::quote(rule_column("day_of_week")?),
-            schema::quote(rule_column("start_date")?),
-            schema::quote(rule_column("end_date")?),
-        ),
-        [rule_id],
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        },
-    )?;
+    let (project_id, user_id, weekday, working, precedence, rule_start, rule_end) = transaction
+        .query_row(
+            &format!(
+                "SELECT {}, {}, {}, {}, {}, {}, {} FROM \"WorkDayRule\" WHERE id = ?1",
+                schema::quote(project),
+                schema::quote(user),
+                schema::quote(rule_column("day_of_week")?),
+                schema::quote(rule_column("working")?),
+                schema::quote(rule_column("precedence")?),
+                schema::quote(rule_column("start_date")?),
+                schema::quote(rule_column("end_date")?),
+            ),
+            [rule_id],
+            |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            },
+        )?;
     if project_id.is_none() && user_id.is_none() {
-        return Err(fault("Mutating site-wide workday rules is not implemented"));
+        let has_settings: bool = transaction.query_row(
+            "SELECT COUNT(*) = 2 FROM sqlite_master WHERE type = 'table' AND name IN \
+             ('_fake_sg_site_preferences', '_fake_sg_global_workday_rules')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_settings {
+            return Err(fault("Task scheduling requires cloned workday settings"));
+        }
+        let complete: bool = transaction
+            .query_row(
+                "SELECT value = 1 FROM _fake_sg_site_preferences WHERE name = 'workday_rules_complete'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| fault("Task scheduling requires complete workday settings"))?;
+        if !complete {
+            return Err(fault(
+                "Task scheduling requires a full-data clone of workday rules",
+            ));
+        }
+        if active {
+            transaction.execute(
+                "INSERT INTO _fake_sg_global_workday_rules (day_of_week, working, start_date, end_date, precedence) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![weekday, working, rule_start, rule_end, precedence],
+            )?;
+        } else {
+            let removed = transaction.execute(
+                "DELETE FROM _fake_sg_global_workday_rules WHERE rowid = \
+                 (SELECT rowid FROM _fake_sg_global_workday_rules WHERE day_of_week = ?1 \
+                  AND working = ?2 AND start_date IS ?3 AND end_date IS ?4 AND precedence = ?5 \
+                  ORDER BY rowid LIMIT 1)",
+                params![weekday, working, rule_start, rule_end, precedence],
+            )?;
+            if removed != 1 {
+                return Err(fault(
+                    "Site-wide workday rule is missing from the cloned calendar",
+                ));
+            }
+        }
     }
     let task = schema
         .entities

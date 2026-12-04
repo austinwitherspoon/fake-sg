@@ -912,7 +912,7 @@ fn create(
         true,
     )?;
     if name == "WorkDayRule" {
-        recalculate_rule_tasks(schema, transaction, id)?;
+        recalculate_rule_tasks(schema, transaction, id, true)?;
     }
     project(schema, transaction, name, id, return_fields, false)
 }
@@ -922,12 +922,13 @@ fn recalculate_rule_tasks(
     schema: &Schema,
     transaction: &Transaction<'_>,
     rule_id: i64,
+    active: bool,
 ) -> Result<(), ReadError> {
     let task = schema
         .entities
         .get("Task")
         .ok_or_else(|| fault("Task schema is unavailable"))?;
-    for task_id in super::schedule::recalculate_rule(schema, transaction, rule_id)? {
+    for task_id in super::schedule::recalculate_rule(schema, transaction, rule_id, active)? {
         touch_updated_at(task, transaction, "Task", task_id)?;
     }
     Ok(())
@@ -2251,7 +2252,7 @@ fn retire(
         } else if name == "Project" {
             retire_project_entities(schema, transaction, id, method == "delete", retired_at)?;
         } else if name == "WorkDayRule" {
-            recalculate_rule_tasks(schema, transaction, id)?;
+            recalculate_rule_tasks(schema, transaction, id, method == "revive")?;
         }
         if method == "revive" {
             transaction.execute(

@@ -61,8 +61,8 @@ objects and arrays. Task dates and durations use the cloned site-wide workday
 calendar, project and assigned-user rules (including combined project-user,
 recurring, and date-bounded rules), and workday length. A day is working if any assigned user can work.
 Calculations require a full-data clone. Creating, retiring, or reviving scoped
-workday rules reschedules affected tasks, including splits; mutations of
-site-wide rules return faults. Single-day site exceptions are checked against
+and site-wide workday rules reschedules affected tasks, including splits.
+Single-day site exceptions are checked against
 the source calendar during cloning; recurring scoped rules whose retired owners
 read as null, and matching rules on real site exceptions, can still affect
 site-wide precedence. Explicit split segments can be set or cleared;
