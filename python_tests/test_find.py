@@ -108,10 +108,14 @@ def client(snapshot, tmp_path_factory):
             );
             CREATE TABLE Version (
                 id INTEGER PRIMARY KEY, code TEXT, entity__type TEXT, entity__id INTEGER,
-                project__type TEXT, project__id INTEGER
+                project__type TEXT, project__id INTEGER, cached_display_name TEXT
             );
             CREATE TABLE Note (
-                id INTEGER PRIMARY KEY, subject TEXT, project__type TEXT, project__id INTEGER
+                id INTEGER PRIMARY KEY, subject TEXT, project__type TEXT, project__id INTEGER,
+                cached_display_name TEXT
+            );
+            CREATE TABLE Reply (
+                id INTEGER PRIMARY KEY, content TEXT, entity__type TEXT, entity__id INTEGER
             );
             CREATE TABLE NoteLink (
                 id INTEGER PRIMARY KEY, source__type TEXT, source__id INTEGER,
@@ -142,6 +146,7 @@ def client(snapshot, tmp_path_factory):
             INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('SavedFilter', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Note', '{}'), ('NoteLink', NULL);
+            INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('Reply', '{}');
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Group', '{}'), ('HumanUser', '{}'), ('NoteAddressing', NULL);
             INSERT INTO _fake_sg_entities (name, official_schema)
@@ -189,6 +194,7 @@ def client(snapshot, tmp_path_factory):
                        ('Task', 'splits', 'serializable', 'splits', NULL, NULL),
                        ('Task', 'split_durations', 'serializable', 'split_durations', NULL, NULL),
                        ('Version', 'code', 'text', 'code', NULL, NULL),
+                       ('Version', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
                        ('Version', 'entity', 'entity', NULL, 'entity__type', 'entity__id'),
                        ('Version', 'project', 'entity', NULL, 'project__type', 'project__id');
             INSERT INTO _fake_sg_display_columns
@@ -232,10 +238,13 @@ def client(snapshot, tmp_path_factory):
                 (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
                 VALUES ('Note', 'id', 'number', 'id', NULL, NULL),
                        ('Note', 'subject', 'text', 'subject', NULL, NULL),
+                       ('Note', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
                        ('Note', 'project', 'entity', NULL, 'project__type', 'project__id'),
                        ('Note', 'note_links', 'multi_entity', NULL, NULL, NULL),
                        ('NoteLink', 'source', 'entity', NULL, 'source__type', 'source__id'),
-                       ('NoteLink', 'target', 'entity', NULL, 'target__type', 'target__id');
+                       ('NoteLink', 'target', 'entity', NULL, 'target__type', 'target__id'),
+                       ('Reply', 'content', 'text', 'content', NULL, NULL),
+                       ('Reply', 'entity', 'entity', NULL, 'entity__type', 'entity__id');
             INSERT INTO _fake_sg_display_columns
                 (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
                 VALUES ('Group', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
@@ -251,7 +260,7 @@ def client(snapshot, tmp_path_factory):
                        ('Tagging', 'source', 'entity', NULL, 'source__type', 'source__id'),
                        ('Tagging', 'target', 'entity', NULL, 'target__type', 'target__id');
             UPDATE _fake_sg_display_columns
-                SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot"]}}}',
+                SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot","Version"]}}}',
                     inferred_schema = '{"through_join_entity_type":"NoteLink",
                         "fake_sg_source_field":"source","fake_sg_target_field":"target"}'
                 WHERE entity_type = 'Note' AND name = 'note_links';
@@ -1437,6 +1446,88 @@ def test_asset_retirement_restores_only_automatically_retired_dependents(client,
         client.revive("Asset", second["id"])
         for kind, row in [("Note", note), ("Note", shared), ("Task", task), ("Task", moved),
                           ("Task", manual), ("Version", version), ("Asset", first), ("Asset", second)]:
+            client.delete(kind, row["id"])
+
+
+def test_version_and_note_retirement_cascades_to_replies(client, snapshot):
+    """Restore replies only when their parent Note automatically becomes active."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "reply cascade"})
+    first = client.create("Version", {"project": project, "code": "first", "entity": asset})
+    second = client.create("Version", {"project": project, "code": "second"})
+    note = client.create("Note", {"project": project, "subject": "shared", "note_links": [first, second]})
+    reply = client.create("Reply", {"entity": note, "content": "active"})
+    manual = client.create("Reply", {"entity": note, "content": "independently retired"})
+
+    def is_retired(kind, row):
+        """Check the retirement state without relying on hidden references."""
+        return client.find_one(kind, [["id", "is", row["id"]]], retired_only=True) is not None
+
+    try:
+        assert client.delete("Reply", manual["id"])
+        assert client.delete("Asset", asset["id"])
+        assert is_retired("Version", first)
+        assert not is_retired("Note", note)
+        assert client.delete("Version", second["id"])
+        assert is_retired("Note", note)
+        assert is_retired("Reply", reply)
+        assert client.revive("Asset", asset["id"])
+        assert not is_retired("Note", note)
+        assert not is_retired("Reply", reply)
+        assert is_retired("Reply", manual)
+        assert client.delete("Note", note["id"])
+        assert is_retired("Reply", reply)
+        assert client.revive("Note", note["id"])
+        assert not is_retired("Reply", reply)
+        assert is_retired("Reply", manual)
+    finally:
+        client.revive("Asset", asset["id"])
+        client.revive("Version", second["id"])
+        client.revive("Note", note["id"])
+        for kind, row in [("Reply", reply), ("Reply", manual), ("Note", note),
+                          ("Version", first), ("Version", second), ("Asset", asset)]:
+            client.delete(kind, row["id"])
+
+
+def test_note_reply_retirement_rolls_back_with_batch(client, snapshot):
+    """A later batch fault rolls back cascaded Note and Reply retirements."""
+    project = snapshot["seed"]["project"]
+    version = client.create("Version", {"project": project, "code": "batch cascade"})
+    note = client.create("Note", {"project": project, "subject": "batch", "note_links": [version]})
+    reply = client.create("Reply", {"entity": note, "content": "batch"})
+    try:
+        with pytest.raises(Fault):
+            client.batch([
+                {"request_type": "delete", "entity_type": "Version", "entity_id": version["id"]},
+                {"request_type": "delete", "entity_type": "Version", "entity_id": 2_000_000_000},
+            ])
+        for kind, row in [("Version", version), ("Note", note), ("Reply", reply)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]])
+    finally:
+        for kind, row in [("Reply", reply), ("Note", note), ("Version", version)]:
+            client.delete(kind, row["id"])
+
+
+@pytest.mark.parametrize("parent_kind", ["Asset", "Project"])
+def test_nested_retirement_cascades_through_version_and_note(client, parent_kind):
+    """Cascade an Asset or Project lifecycle through a Version, Note, and Reply."""
+    project = client.create("Project", {"name": "nested retirement"})
+    asset = client.create("Asset", {"project": project, "code": "nested retirement"})
+    version = client.create("Version", {"project": project, "code": "nested", "entity": asset})
+    note = client.create("Note", {"project": project, "subject": "nested", "note_links": [version]})
+    reply = client.create("Reply", {"entity": note, "content": "nested"})
+    parent = asset if parent_kind == "Asset" else project
+    try:
+        assert client.delete(parent_kind, parent["id"])
+        for kind, row in [("Version", version), ("Note", note), ("Reply", reply)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]], retired_only=True)
+        assert client.revive(parent_kind, parent["id"])
+        for kind, row in [("Version", version), ("Note", note), ("Reply", reply)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]])
+    finally:
+        client.revive(parent_kind, parent["id"])
+        for kind, row in [("Reply", reply), ("Note", note), ("Version", version),
+                          ("Asset", asset), ("Project", project)]:
             client.delete(kind, row["id"])
 
 

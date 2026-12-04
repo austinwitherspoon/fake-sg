@@ -2389,8 +2389,10 @@ fn retire(
                 (name, id),
             )?;
         }
-        if matches!(name, "Asset" | "Shot") {
+        if matches!(name, "Asset" | "Shot" | "Version") {
             retire_dependents(schema, transaction, name, id, method == "delete")?;
+        } else if name == "Note" {
+            retire_note_replies(schema, transaction, id, method == "delete")?;
         } else if name == "Project" {
             retire_project_entities(schema, transaction, id, method == "delete", retired_at)?;
         } else if name == "WorkDayRule" {
@@ -2509,8 +2511,10 @@ fn retire_project_entities(
             };
             if changed {
                 touch_updated_at(entity, transaction, kind, id)?;
-                if matches!(kind, "Asset" | "Shot") {
+                if matches!(kind, "Asset" | "Shot" | "Version") {
                     retire_dependents(schema, transaction, kind, id, deleting)?;
+                } else if kind == "Note" {
+                    retire_note_replies(schema, transaction, id, deleting)?;
                 }
             }
         }
@@ -2518,7 +2522,7 @@ fn retire_project_entities(
     Ok(())
 }
 
-/// Reconcile observed Asset and Shot retirement effects without reviving manually retired rows.
+/// Reconcile observed parent retirement effects without reviving manually retired rows.
 fn retire_dependents(
     schema: &Schema,
     transaction: &Transaction<'_>,
@@ -2526,35 +2530,40 @@ fn retire_dependents(
     parent_id: i64,
     deleting: bool,
 ) -> Result<(), ReadError> {
-    for kind in ["Task", "Version"] {
-        let Some(entity) = schema.entities.get(kind) else {
-            continue;
-        };
-        let Some((type_column, id_column)) = entity
-            .fields
-            .get("entity")
-            .and_then(|field| field.storage.entity_columns())
-        else {
-            continue;
-        };
-        let mut statement = transaction.prepare(&format!(
-            "SELECT id FROM {} WHERE {} = ?1 AND {} = ?2",
-            schema::quote(kind),
-            schema::quote(type_column),
-            schema::quote(id_column),
-        ))?;
-        let ids = statement
-            .query_map((parent, parent_id), |row| row.get::<_, i64>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(statement);
-        for id in ids {
-            let changed = if deleting {
-                mark_automatic_retirement(transaction, kind, id, parent, parent_id)?
-            } else {
-                restore_automatic_retirement(transaction, kind, id, Some((parent, parent_id)))?
+    if parent != "Version" {
+        for kind in ["Task", "Version"] {
+            let Some(entity) = schema.entities.get(kind) else {
+                continue;
             };
-            if changed {
-                touch_updated_at(entity, transaction, kind, id)?;
+            let Some((type_column, id_column)) = entity
+                .fields
+                .get("entity")
+                .and_then(|field| field.storage.entity_columns())
+            else {
+                continue;
+            };
+            let mut statement = transaction.prepare(&format!(
+                "SELECT id FROM {} WHERE {} = ?1 AND {} = ?2",
+                schema::quote(kind),
+                schema::quote(type_column),
+                schema::quote(id_column),
+            ))?;
+            let ids = statement
+                .query_map((parent, parent_id), |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(statement);
+            for id in ids {
+                let changed = if deleting {
+                    mark_automatic_retirement(transaction, kind, id, parent, parent_id)?
+                } else {
+                    restore_automatic_retirement(transaction, kind, id, Some((parent, parent_id)))?
+                };
+                if changed {
+                    touch_updated_at(entity, transaction, kind, id)?;
+                    if kind == "Version" {
+                        retire_dependents(schema, transaction, kind, id, deleting)?;
+                    }
+                }
             }
         }
     }
@@ -2603,6 +2612,47 @@ fn retire_dependents(
         };
         if changed {
             touch_updated_at(note, transaction, "Note", id)?;
+            retire_note_replies(schema, transaction, id, deleting)?;
+        }
+    }
+    Ok(())
+}
+
+/// Retire or restore replies whose parent Note changed state.
+fn retire_note_replies(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    note_id: i64,
+    deleting: bool,
+) -> Result<(), ReadError> {
+    let Some(reply) = schema.entities.get("Reply") else {
+        return Ok(());
+    };
+    let Some((type_column, id_column)) = reply
+        .fields
+        .get("entity")
+        .and_then(|field| field.storage.entity_columns())
+    else {
+        return Ok(());
+    };
+    let mut statement = transaction.prepare(&format!(
+        "SELECT id FROM {} WHERE {} = 'Note' AND {} = ?1",
+        schema::quote("Reply"),
+        schema::quote(type_column),
+        schema::quote(id_column),
+    ))?;
+    let ids = statement
+        .query_map([note_id], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    for id in ids {
+        let changed = if deleting {
+            mark_automatic_retirement(transaction, "Reply", id, "Note", note_id)?
+        } else {
+            restore_automatic_retirement(transaction, "Reply", id, Some(("Note", note_id)))?
+        };
+        if changed {
+            touch_updated_at(reply, transaction, "Reply", id)?;
         }
     }
     Ok(())
