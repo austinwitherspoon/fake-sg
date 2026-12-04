@@ -2619,6 +2619,52 @@ def test_list_mutations_clear_blank_values(client, snapshot, field, valid):
         client.delete("Asset", asset["id"])
 
 
+@pytest.mark.parametrize("field", [
+    "sg_fake_sg_number", "sg_fake_sg_percent", "sg_fake_sg_duration", "sg_fake_sg_timecode",
+])
+def test_integer_mutations_enforce_source_storage_bounds(client, snapshot, field):
+    """Reject values outside the source's signed 32-bit storage without partial writes."""
+    project = snapshot["seed"]["project"]
+    asset = client.create("Asset", {"project": project, "code": "integer bounds", field: 0})
+    try:
+        for value in (-(2**31), 2**31 - 1):
+            assert client.update("Asset", asset["id"], {field: value})[field] == value
+        for value in (-(2**31) - 1, 2**31):
+            with pytest.raises(Fault) as error:
+                client.update("Asset", asset["id"], {"sg_fake_sg_text": "rolled back", field: value})
+            assert str(error.value) == f"API update() CRUD ERROR #5: Update failed for [Asset.{field}]: Invalid statement."
+            with pytest.raises(Fault) as error:
+                client.create("Asset", {"project": project, "code": "overflow", field: value})
+            assert str(error.value) == (
+                "API create() CRUD ERROR #6: Create failed for [Asset]: "
+                "PG::NumericValueOutOfRange: ERROR:  integer out of range\n"
+            )
+        for value in (-(2**63) - 1, 2**63, 2**64):
+            with pytest.raises(Fault) as error:
+                client.update("Asset", asset["id"], {field: value})
+            assert str(error.value) == (
+                f"API update() CRUD ERROR #5: Update failed for [Asset.{field}]: "
+                "            Provided value outside of the range of a signed 64bit integer.\n\n"
+                "            PostgreSQL will treat the column type in question as a numeric.\n"
+                "            This may result in a slow sequential scan due to a comparison\n"
+                "            being performed between an integer or bigint value and a numeric value.\n\n"
+                "            To allow for this potentially unwanted behavior, set\n"
+                "            ActiveRecord::Base.raise_int_wider_than_64bit to false.\n"
+            )
+            with pytest.raises(Fault) as error:
+                client.create("Asset", {"project": project, "code": "overflow", field: value})
+            assert str(error.value) == (
+                "API create() CRUD ERROR #6: Create failed for [Asset]: "
+                "            Provided value outside of the range of a signed 64bit integer.\n"
+            )
+        assert client.find_one("Asset", [["id", "is", asset["id"]]], ["sg_fake_sg_text"])["sg_fake_sg_text"] is None
+        if field == "sg_fake_sg_duration":
+            assert client.update("Asset", asset["id"], {field: -2147483648.9})[field] == -(2**31)
+            assert client.update("Asset", asset["id"], {field: 2147483647.9})[field] == 2**31 - 1
+    finally:
+        client.delete("Asset", asset["id"])
+
+
 def test_datetime_mutations_normalize_to_utc(client, snapshot):
     """Return source-style update strings while storing normalized UTC datetimes."""
     project = snapshot["seed"]["project"]

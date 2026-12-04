@@ -1501,6 +1501,7 @@ fn update(
                 )));
             }
             validate_scalar_input(method, name, field_name, &field.data_type, value)?;
+            validate_integer_storage_range(creating, name, field_name, &field.data_type, value)?;
             if (generated_identifier(name).is_some() || matches!(name, "Department" | "Note"))
                 && field_name == "cached_display_name"
             {
@@ -1911,7 +1912,7 @@ fn validate_scalar_input(
     }
     let expected = match kind {
         FieldType::Number(_) | FieldType::Percent(_) | FieldType::Timecode(_) => {
-            (!value.is_i64()).then_some("Integer, NilClass")
+            (!json_integer(value)).then_some("Integer, NilClass")
         }
         FieldType::Duration(_) => (!value.is_number()).then_some("Integer, NilClass, Float"),
         FieldType::Float(_) | FieldType::Currency(_) => {
@@ -1941,6 +1942,70 @@ fn validate_scalar_input(
         )));
     }
     Ok(())
+}
+
+/// Enforce the source's signed 32-bit storage for integer-like scalar fields.
+fn validate_integer_storage_range(
+    creating: bool,
+    entity: &str,
+    field: &str,
+    kind: &FieldType,
+    value: &Value,
+) -> Result<(), ReadError> {
+    if value.is_null()
+        || !matches!(
+            kind,
+            FieldType::Number(_)
+                | FieldType::Percent(_)
+                | FieldType::Duration(_)
+                | FieldType::Timecode(_)
+        )
+    {
+        return Ok(());
+    }
+    let exceeds_i64 = if json_integer(value) {
+        value.to_string().parse::<i64>().is_err()
+    } else {
+        let number = value
+            .as_f64()
+            .ok_or_else(|| fault(format!("Invalid value for {} field", kind.as_str())))?
+            .trunc();
+        number < i64::MIN as f64 || number >= -(i64::MIN as f64)
+    };
+    if exceeds_i64 {
+        let detail = "            Provided value outside of the range of a signed 64bit integer.\n";
+        return Err(fault(if creating {
+            format!("API create() CRUD ERROR #6: Create failed for [{entity}]: {detail}")
+        } else {
+            format!(
+                "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: {detail}\n            PostgreSQL will treat the column type in question as a numeric.\n            This may result in a slow sequential scan due to a comparison\n            being performed between an integer or bigint value and a numeric value.\n\n            To allow for this potentially unwanted behavior, set\n            ActiveRecord::Base.raise_int_wider_than_64bit to false.\n"
+            )
+        }));
+    }
+    let number = value
+        .as_f64()
+        .ok_or_else(|| fault(format!("Invalid value for {} field", kind.as_str())))?
+        .trunc();
+    if number < f64::from(i32::MIN) || number > f64::from(i32::MAX) {
+        return Err(fault(if creating {
+            format!(
+                "API create() CRUD ERROR #6: Create failed for [{entity}]: PG::NumericValueOutOfRange: ERROR:  integer out of range\n"
+            )
+        } else {
+            format!(
+                "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: Invalid statement."
+            )
+        }));
+    }
+    Ok(())
+}
+
+/// Distinguish JSON integer tokens from floating-point tokens, including oversized integers.
+fn json_integer(value: &Value) -> bool {
+    match value {
+        Value::Number(number) => !number.to_string().contains(['.', 'e', 'E']),
+        _ => false,
+    }
 }
 
 /// Normalize source-compatible second-precision datetimes and offsets to UTC storage.
@@ -2113,7 +2178,7 @@ pub(super) fn ruby_class(value: &Value) -> &'static str {
         Value::Null => "NilClass",
         Value::Bool(true) => "TrueClass",
         Value::Bool(false) => "FalseClass",
-        Value::Number(number) if number.is_i64() || number.is_u64() => "Integer",
+        Value::Number(_) if json_integer(value) => "Integer",
         Value::Number(_) => "Float",
         Value::String(_) => "String",
         Value::Array(_) => "Array",
