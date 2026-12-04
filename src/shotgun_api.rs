@@ -19,7 +19,7 @@ use axum::{
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-use crate::{preferences::SitePreferences, schema::Schema};
+use crate::{SharedSchema, preferences::SitePreferences};
 
 mod computed;
 mod decimal;
@@ -29,6 +29,7 @@ mod identity;
 mod read;
 mod ruby;
 mod schedule;
+mod schema_ops;
 mod smart_cut;
 mod upload;
 mod url;
@@ -96,6 +97,12 @@ enum RpcMethod {
     PreferencesRead,
     WorkScheduleRead,
     WorkScheduleUpdate,
+    SchemaRead,
+    SchemaEntityRead,
+    SchemaFieldRead,
+    SchemaFieldCreate,
+    SchemaFieldUpdate,
+    SchemaFieldDelete,
 }
 
 impl RpcMethod {
@@ -113,6 +120,12 @@ impl RpcMethod {
             "preferences_read" => Some(Self::PreferencesRead),
             "work_schedule_read" => Some(Self::WorkScheduleRead),
             "work_schedule_update" => Some(Self::WorkScheduleUpdate),
+            "schema_read" => Some(Self::SchemaRead),
+            "schema_entity_read" => Some(Self::SchemaEntityRead),
+            "schema_field_read" => Some(Self::SchemaFieldRead),
+            "schema_field_create" => Some(Self::SchemaFieldCreate),
+            "schema_field_update" => Some(Self::SchemaFieldUpdate),
+            "schema_field_delete" => Some(Self::SchemaFieldDelete),
             _ => None,
         }
     }
@@ -161,7 +174,7 @@ fn request_claim(
 /// Attachment authentication and thumbnail uploads can also trigger
 /// `get_session_token`, `find_one`, or other calls indirectly.
 async fn json_rpc(
-    Extension(schema): Extension<Arc<Schema>>,
+    Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
     Extension(sessions): Extension<Arc<identity::Sessions>>,
     headers: HeaderMap,
@@ -238,6 +251,7 @@ async fn json_rpc(
             };
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
+                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
                 read::read(&schema, &database, params.as_ref(), claim.as_ref())
             })
             .await;
@@ -283,6 +297,7 @@ async fn json_rpc(
             };
             let write_origin = origin.clone();
             let result = tokio::task::spawn_blocking(move || {
+                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
                 write::write(
                     &schema,
                     &database,
@@ -315,6 +330,7 @@ async fn json_rpc(
         Some(RpcMethod::WorkScheduleRead) => {
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
+                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
                 schedule::work_schedule_read(&schema, &database, params.as_ref())
             })
             .await;
@@ -343,6 +359,7 @@ async fn json_rpc(
             };
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
+                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
                 write::work_schedule_update(&schema, &database, params.as_ref(), claim.as_ref())
             })
             .await;
@@ -358,6 +375,84 @@ async fn json_rpc(
                 }
                 Err(error) => {
                     eprintln!("Shotgun work_schedule_update task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(RpcMethod::SchemaRead | RpcMethod::SchemaEntityRead | RpcMethod::SchemaFieldRead) => {
+            let params = read_params(&payload).cloned();
+            let method_kind = method.expect("matched schema read method");
+            let method_name = match method_kind {
+                RpcMethod::SchemaRead => "schema_read",
+                RpcMethod::SchemaEntityRead => "schema_entity_read",
+                _ => "schema_field_read",
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+                match method_kind {
+                    RpcMethod::SchemaRead => {
+                        schema_ops::schema_read(&schema, &database, params.as_ref())
+                    }
+                    RpcMethod::SchemaEntityRead => {
+                        schema_ops::schema_entity_read(&schema, &database, params.as_ref())
+                    }
+                    _ => schema_ops::schema_field_read(&schema, &database, params.as_ref()),
+                }
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 104, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun {method_name} internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun {method_name} task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(
+            RpcMethod::SchemaFieldCreate
+            | RpcMethod::SchemaFieldUpdate
+            | RpcMethod::SchemaFieldDelete,
+        ) => {
+            let params = read_params(&payload).cloned();
+            let method_kind = method.expect("matched schema change method");
+            let method_name = match method_kind {
+                RpcMethod::SchemaFieldCreate => "schema_field_create",
+                RpcMethod::SchemaFieldUpdate => "schema_field_update",
+                _ => "schema_field_delete",
+            };
+            let result = tokio::task::spawn_blocking(move || {
+                let mut schema = schema.write().unwrap_or_else(|e| e.into_inner());
+                match method_kind {
+                    RpcMethod::SchemaFieldCreate => {
+                        schema_ops::schema_field_create(&mut schema, &database, params.as_ref())
+                    }
+                    RpcMethod::SchemaFieldUpdate => {
+                        schema_ops::schema_field_update(&mut schema, &database, params.as_ref())
+                    }
+                    _ => schema_ops::schema_field_delete(&mut schema, &database, params.as_ref()),
+                }
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 104, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun {method_name} internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun {method_name} task failed: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
             }
@@ -433,7 +528,7 @@ async fn update_prefs(Extension(database): Extension<PathBuf>, body: Bytes) -> R
 async fn prefixed_json_rpc(
     method: Method,
     uri: Uri,
-    schema: Extension<Arc<Schema>>,
+    schema: Extension<SharedSchema>,
     database: Extension<PathBuf>,
     sessions: Extension<Arc<identity::Sessions>>,
     headers: HeaderMap,
@@ -538,8 +633,8 @@ mod tests {
     /// Return HTTP 500 for internal database failures instead of a Shotgun API client fault.
     #[tokio::test]
     async fn json_rpc_returns_500_for_internal_database_errors() {
-        use crate::schema::{Entity, Field, FieldStorage, FieldType, Metadata};
-        use std::collections::BTreeMap;
+        use crate::schema::{Entity, Field, FieldStorage, FieldType, Metadata, Schema};
+        use std::{collections::BTreeMap, sync::RwLock};
 
         let mut schema = Schema::default();
         schema.entities.insert(
@@ -580,7 +675,7 @@ mod tests {
         }))
         .unwrap();
         let response = json_rpc(
-            Extension(Arc::new(schema)),
+            Extension(Arc::new(RwLock::new(schema))),
             Extension(missing_db),
             Extension(Arc::new(identity::Sessions::default())),
             HeaderMap::new(),

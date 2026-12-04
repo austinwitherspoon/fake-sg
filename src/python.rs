@@ -5,7 +5,7 @@
 
 use std::{
     io,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
     thread::{self, JoinHandle},
 };
 
@@ -62,10 +62,10 @@ static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 #[pyo3(signature = (database, port=None))]
 fn start_server(py: Python<'_>, database: String, port: Option<u16>) -> PyResult<u16> {
     py.detach(|| -> PyResult<u16> {
-        let schema = Arc::new(
+        let schema = Arc::new(RwLock::new(
             Schema::load(std::path::Path::new(&database))
                 .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
-        );
+        ));
         let database = std::path::Path::new(&database).canonicalize()?;
         let mut servers = SERVERS
             .lock()

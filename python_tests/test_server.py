@@ -110,7 +110,7 @@ def test_shotgun_client_receives_rpc_error(server_url: str) -> None:
     client = Shotgun(server_url, login="test", password="test", connect=False)
     try:
         with pytest.raises(ProtocolError) as error:
-            client.schema_read()
+            client.following({"type": "HumanUser", "id": 1})
         assert error.value.errcode == 501
     finally:
         client.close()

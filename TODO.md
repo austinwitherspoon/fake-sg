@@ -185,9 +185,8 @@ Remaining preference-related items that depend on unimplemented features:
 - [ ] `generate_events_on_join_model_deletion`: adds Connection change and
   retirement EventLogEntries when a multi-entity link is removed. This only
   matters once writes generate event log entries.
-- [ ] `display_name_<entity>` and `has_tasks` / `has_notes` / `has_versions` /
-  `has_publishes` effects on `schema_*_read` once schema read methods are
-  implemented.
+- [ ] `has_tasks` / `has_notes` / `has_versions` / `has_publishes` effects on
+  `schema_*_read` (`display_name_<entity>` and `use_<entity>s` are applied).
 - [ ] `permissions` payload on `POST /preferences/update_prefs` once the
   permissions engine is implemented.
 
@@ -238,10 +237,6 @@ These preferences had no API effect in the tests:
 
 Each of these returns `501` today.
 
-- [ ] Schema reads: `schema_read`, `schema_entity_read`, `schema_field_read`,
-  `entity_types`, `schema`. The cloned metadata already holds the data.
-- [ ] Schema changes: `schema_field_create`, `schema_field_update`,
-  `schema_field_delete`. These need SQLite schema migrations.
 - [ ] Aggregation and search: `summarize`, `text_search`.
 - [ ] Notes and activity: `note_thread_read`, `activity_stream_read`. These need
   event log and activity records generated on writes.

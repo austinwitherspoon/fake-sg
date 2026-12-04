@@ -2,7 +2,10 @@
 //!
 //! Start the shared Axum server on port 3000 with a cloned SQLite schema.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, RwLock},
+};
 
 use clap::{Parser, Subcommand};
 use fake_sg_core::{app, schema::Schema, schema_clone};
@@ -85,7 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         None => {
             let path = arguments.database.ok_or("a schema database is required")?;
-            let schema = Arc::new(Schema::load(&path)?);
+            let schema = Arc::new(RwLock::new(Schema::load(&path)?));
             let path = path.canonicalize()?;
             tokio::runtime::Runtime::new()?.block_on(async {
                 let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;

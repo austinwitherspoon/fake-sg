@@ -665,6 +665,14 @@ impl SitePreferences {
         true
     }
 
+    /// Return a custom entity display name from `display_name_<snake>` if configured and non-empty.
+    pub fn entity_display_name(&self, entity_type: &str) -> Option<&str> {
+        let key = format!("display_name_{}", pascal_to_snake(entity_type));
+        self.raw_value(&key)
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+    }
+
     /// Return the comma-separated list of API-visible whitelisted preference names.
     pub fn api_visible_whitelisted_prefs(&self) -> Vec<String> {
         parse_csv_list(self.str_pref("api_visible_whitelisted_prefs", DEFAULT_VISIBLE_WHITELIST))

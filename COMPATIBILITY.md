@@ -56,8 +56,9 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `schema_read`, `schema_entity_read`, `schema_field_read`, `entity_types`, `schema` | Not supported | Returns `501`. |
-| `schema_field_create`, `schema_field_update`, `schema_field_delete` | Not supported | Returns `501`. |
+| `schema_read`, `schema_entity_read`, `schema_field_read` | Supported | Returns cloned and dynamically modified entity and field schemas, including per-project field visibility overrides and `use_<entity>s` / `display_name_<entity>` site preferences. |
+| `entity_types`, `schema` | Supported | Deprecated in `shotgun_api3`, which raises `ShotgunError` locally without calling the server. |
+| `schema_field_create`, `schema_field_update`, `schema_field_delete` | Supported | Updates both SQLite tables/columns and schema metadata atomically, including custom `entity` reverse fields, `multi_entity` Connection tables, retired-field name tombstones, and per-project `visible` overrides. |
 | `work_schedule_read`, `work_schedule_update` | Supported | Project and user queries, and all updates, need a full-data clone. See [Task scheduling and workday calendars](#task-scheduling-and-workday-calendars). |
 | `preferences_read` | Supported | Returns API-visible and hidden whitelisted site preferences matching Shotgun's whitelists and yes/no boolean coercion. |
 | `follow`, `unfollow`, `followers`, `following` | Not supported | Returns `501`. |
@@ -189,7 +190,9 @@ API behaviors dynamically follow the stored preferences: `hours_per_day`,
 `enforce_type_validation_polymorphic_multi_entities_fields`,
 `enable_projects_checks_on_entity_field_updates`,
 `bookings_link_people_to_projects`, `user_default_permission_rule_set_id`,
-`script_default_permission_rule_set_id`, and `use_<entity>s` (on reads and writes).
+`script_default_permission_rule_set_id`, `display_name_<entity>` (in
+`schema_entity_read`), and `use_<entity>s` (on reads, writes, and schema
+methods).
 
 Differences:
 - `enable_ssl_urls` and `media_expiration` are stored but not applied: `fake-sg`
@@ -197,8 +200,8 @@ Differences:
   downloads work without TLS.
 - `generate_events_on_join_model_deletion` is stored but has no effect until
   writes generate event log entries.
-- `display_name_<entity>` and `has_*` schema effects depend on `schema_*_read`,
-  which is not yet implemented.
+- `has_tasks` / `has_notes` / `has_versions` / `has_publishes` schema effects
+  are not yet applied.
 
 ---
 

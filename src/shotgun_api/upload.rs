@@ -13,7 +13,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 
 use super::{identity, read::ReadError, write};
-use crate::schema::Schema;
+use crate::SharedSchema;
 
 const STORED_URL_PREFIX: &str = "/_fake_sg/upload/";
 const THUMBNAIL_PREFIX: &str = "/_fake_sg/thumbnail/";
@@ -119,7 +119,7 @@ pub(super) fn expand_urls(value: &mut Value, origin: Option<&str>) -> Result<(),
 
 /// Parse a direct upload form and create its Attachment in one transaction.
 pub(super) async fn upload_file(
-    Extension(schema): Extension<Arc<Schema>>,
+    Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
     Extension(sessions): Extension<Arc<identity::Sessions>>,
     multipart: Multipart,
@@ -164,6 +164,7 @@ pub(super) async fn upload_file(
         Err(message) => return format!("0:{message}").into_response(),
     };
     match tokio::task::spawn_blocking(move || {
+        let schema = schema.read().unwrap_or_else(|e| e.into_inner());
         write::upload(&schema, &database, upload, claim.as_ref())
     })
     .await
@@ -237,7 +238,7 @@ async fn parse_form(mut multipart: Multipart, file_field: &str) -> Result<Upload
 
 /// Publish a directly uploaded image or filmstrip for the requested entity.
 pub(super) async fn publish_thumbnail(
-    Extension(schema): Extension<Arc<Schema>>,
+    Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
     Extension(sessions): Extension<Arc<identity::Sessions>>,
     multipart: Multipart,
@@ -285,6 +286,7 @@ pub(super) async fn publish_thumbnail(
         } else {
             ("image/jpeg".to_owned(), render_thumbnail(image)?)
         };
+        let schema = schema.read().unwrap_or_else(|e| e.into_inner());
         write::upload_thumbnail(
             &schema,
             &database,
@@ -347,7 +349,7 @@ fn render_thumbnail(image: image::DynamicImage) -> Result<Vec<u8>, ReadError> {
 
 /// Share an existing thumbnail using the form submitted by `Shotgun.share_thumbnail`.
 pub(super) async fn share_thumbnail(
-    Extension(schema): Extension<Arc<Schema>>,
+    Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
     Extension(sessions): Extension<Arc<identity::Sessions>>,
     Form(form): Form<BTreeMap<String, String>>,
@@ -379,6 +381,7 @@ pub(super) async fn share_thumbnail(
         .get("filmstrip_thumbnail")
         .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1");
     match tokio::task::spawn_blocking(move || {
+        let schema = schema.read().unwrap_or_else(|e| e.into_inner());
         write::share_thumbnail(
             &schema,
             &database,
@@ -465,7 +468,7 @@ pub(super) async fn thumbnail_image(
 
 /// Serve the current filmstrip associated with a specific entity.
 pub(super) async fn thumbnail_filmstrip(
-    Extension(schema): Extension<Arc<Schema>>,
+    Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
     Path((entity_type, id)): Path<(String, i64)>,
 ) -> Response {
@@ -475,7 +478,7 @@ pub(super) async fn thumbnail_filmstrip(
 /// Look up thumbnail bytes without exposing SQL errors as missing images.
 async fn thumbnail_response(
     database: PathBuf,
-    entity_type: Option<(Arc<Schema>, String)>,
+    entity_type: Option<(SharedSchema, String)>,
     id: i64,
 ) -> Response {
     let result = tokio::task::spawn_blocking(move || -> Result<_, ReadError> {
@@ -490,6 +493,7 @@ async fn thumbnail_response(
                 return Ok(None);
             }
             let row: Option<(String, Vec<u8>)> = if let Some((schema, entity_type)) = entity_type {
+                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
                 let Some(column) = schema.entities.get(&entity_type)
                     .and_then(|entity| entity.fields.get("filmstrip_image"))
                     .filter(|field| matches!(field.data_type, crate::schema::FieldType::Image(_)))
