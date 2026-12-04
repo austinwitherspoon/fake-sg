@@ -23,9 +23,12 @@ use crate::schema::Schema;
 mod decimal;
 mod identity;
 mod read;
+mod ruby;
 mod schedule;
+mod smart_cut;
 mod upload;
 mod url;
+mod user_state;
 mod write;
 
 /// Register the client's fixed server routes so both server entry points share them.
@@ -181,9 +184,15 @@ async fn json_rpc(
             }
         }
         Some(RpcMethod::Read) => {
+            let claim = match request_claim(&sessions, &payload) {
+                Ok(claim) => claim,
+                Err(message) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+                }
+            };
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
-                read::read(&schema, &database, params.as_ref())
+                read::read(&schema, &database, params.as_ref(), claim.as_ref())
             })
             .await;
             match result {

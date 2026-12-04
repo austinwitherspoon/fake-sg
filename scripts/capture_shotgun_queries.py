@@ -19,6 +19,7 @@ import argparse
 import base64
 import os
 import pickle
+import re
 from datetime import datetime, timedelta, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -30,6 +31,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+import shotgun_api3.shotgun as shotgun_module
 from dotenv import load_dotenv
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
 
@@ -2242,6 +2244,358 @@ def capture_actor_mutations(
                 session.close()
 
 
+class NoteMutationRecorder:
+    """Record Note mutation outcomes with portable placeholders instead of site IDs.
+
+    Created records become ``<Type#n>`` tokens in creation order, the caller's
+    links and name become ``<caller>`` placeholders, timestamps become
+    ``<datetime>``, random names become ``<uuid>``, and the site-specific list of
+    valid entity types is elided so the same steps can be replayed elsewhere.
+    """
+
+    def __init__(self, client: Shotgun) -> None:
+        """Start an empty record for one client."""
+        self.client = client
+        self.tokens: dict[tuple[str, int], str] = {}
+        self.caller: dict[str, Any] | None = None
+        self.steps: list[dict[str, Any]] = []
+
+    def remember(self, value: Any) -> None:
+        """Assign placeholders to records returned by create calls."""
+        if isinstance(value, dict) and "type" in value and "id" in value:
+            key = (value["type"], value["id"])
+            self.tokens.setdefault(key, f"<{value['type']}#{len(self.tokens)}>")
+        elif isinstance(value, list):
+            for item in value:
+                self.remember(item)
+
+    def create(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Create a setup record and remember its placeholder."""
+        result = self.client.create(*args, **kwargs)
+        self.remember(result)
+        return result
+
+    def normalize(self, value: Any) -> Any:
+        """Replace site-specific IDs, caller details, and times in one value."""
+        if isinstance(value, dict):
+            if self.caller and value.get("type") == self.caller["type"] and value.get("id") == self.caller["id"]:
+                return "<caller>"
+            normalized = {
+                key: "<datetime>" if isinstance(item, datetime) else self.normalize(item)
+                for key, item in value.items()
+            }
+            if (value.get("type"), value.get("id")) in self.tokens:
+                normalized["id"] = self.tokens[(value["type"], value["id"])]
+            return normalized
+        if isinstance(value, list):
+            return [self.normalize(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(self.normalize(item) for item in value)
+        if isinstance(value, datetime):
+            return "<datetime>"
+        if isinstance(value, str):
+            ids = {record_id: token for (_, record_id), token in self.tokens.items()}
+            if self.caller:
+                ids[self.caller["id"]] = "<caller>"
+                if self.caller.get("name"):
+                    value = value.replace(self.caller["name"], "<caller name>")
+            value = re.sub(r"[0-9a-f]{32}", "<uuid>", value)
+            value = re.sub(
+                r"(?<=[A-Za-z] )(\d+)\b",
+                lambda match: ids.get(int(match.group(1)), match.group(1)),
+                value,
+            )
+            value = re.sub(r"Valid entity types:\n\[.*\]\Z", "Valid entity types:\n<entity types>", value, flags=re.S)
+            return re.sub(
+                r'(id=|"id" => "?)(\d+)',
+                lambda match: match.group(1) + ids.get(int(match.group(2)), "<id>"),
+                value,
+            )
+        return value
+
+    def run(self, label: str, call: Any, creates: bool = False) -> Any:
+        """Record one result or explicit API fault and return the raw result.
+
+        Set ``creates`` when the call returns new records, such as a batch, so
+        they receive placeholders before the result is normalized.
+        """
+        try:
+            result = call()
+        except AuthenticationFault:
+            raise
+        except Fault as error:
+            self.steps.append({"label": label, "outcome": "error", "message": self.normalize(str(error))})
+            return None
+        if creates:
+            self.remember(result)
+        self.steps.append({"label": label, "outcome": "result", "result": self.normalize(result)})
+        return result
+
+
+def capture_note_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture Note and Reply create, update, delete, revive, and batch behavior.
+
+    The capture creates its own disposable projects so it can be replayed
+    against any server with the standard Note schema. It turns off the
+    client's entity-hash trimming, which sends keys in a random set order, so
+    echoed request values are reproducible.
+    """
+    previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
+    shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
+    try:
+        return _capture_note_mutations(client, private_values)
+    finally:
+        shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
+
+
+def _capture_note_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Run the Note capture steps with client entity trimming already disabled."""
+    recorder = NoteMutationRecorder(client)
+    run = recorder.run
+    project = recorder.create("Project", {"name": f"fake-sg note capture {uuid4().hex}"})
+    retired_project = recorder.create("Project", {"name": f"fake-sg retired note capture {uuid4().hex}"})
+    retired = False
+    try:
+        shot = recorder.create("Shot", {"project": project, "code": "b note shot"})
+        asset = recorder.create("Asset", {"project": project, "code": "a note asset"})
+        group = recorder.create("Group", {"code": f"note group {uuid4().hex}"})
+        task = recorder.create("Task", {"project": project, "content": "note task", "entity": shot})
+        note = recorder.create("Note", {
+            "project": project, "subject": "hello", "content": "body",
+            "note_links": [shot], "addressings_cc": [group], "tasks": [task],
+        }, ["created_by"])
+        recorder.caller = note["created_by"]
+        note_fields = [
+            "cached_display_name", "user", "created_by", "updated_by", "publish_status", "reply_content",
+            "read_by_current_user", "replies", "note_links", "tasks", "addressings_cc", "client_note",
+            "sg_status_list", "nope",
+        ]
+        run("find_created", lambda: client.find_one("Note", [["id", "is", note["id"]]], note_fields))
+        run("create_key_order", lambda: list(recorder.create("Note", {
+            "content": "ordered", "project": project,
+        }, ["sg_status_list", "type", "id", "subject"]).keys()))
+        run("update_content", lambda: client.update("Note", note["id"], {"content": "new body"}))
+        run("update_display_name", lambda: client.update("Note", note["id"], {"cached_display_name": "ignored"}))
+        run("update_subject_none", lambda: client.update("Note", note["id"], {"subject": None}))
+        run("find_display_name", lambda: client.find_one("Note", [["id", "is", note["id"]]], ["cached_display_name"]))
+        run("update_links", lambda: client.update("Note", note["id"], {"note_links": [shot, asset, asset]}))
+        run("update_links_remove", lambda: client.update(
+            "Note", note["id"], {"note_links": [shot]}, multi_entity_update_modes={"note_links": "remove"},
+        ))
+        run("mark_unread", lambda: client.update("Note", note["id"], {"read_by_current_user": "unread"}))
+        run("filter_unread", lambda: client.find(
+            "Note", [["id", "is", note["id"]], ["read_by_current_user", "is", "unread"]], ["read_by_current_user"],
+        ))
+        run("links_keep_unread", lambda: client.update("Note", note["id"], {"note_links": [shot]}))
+        run("read_after_links", lambda: client.find_one("Note", [["id", "is", note["id"]]], ["read_by_current_user"]))
+        run("edit_marks_read", lambda: client.update("Note", note["id"], {"content": "body", "read_by_current_user": "unread"}))
+        run("read_after_edit", lambda: client.find_one("Note", [["id", "is", note["id"]]], ["read_by_current_user"]))
+        run("invalid_read_state", lambda: client.update("Note", note["id"], {"read_by_current_user": "bogus"}))
+        run("polymorphic_user", lambda: client.update("Note", note["id"], {"user": shot}))
+        run("user_integer", lambda: client.update("Note", note["id"], {"user": 1}))
+        run("user_unknown_type", lambda: client.update("Note", note["id"], {"user": {"type": "Nope", "id": 987654321}}))
+        run("user_string_id", lambda: client.update("Note", note["id"], {"user": {"type": "Shot", "id": str(shot["id"])}}))
+        run("link_not_hash", lambda: client.update("Note", note["id"], {"note_links": [1]}))
+        run("addressing_shot", lambda: client.update("Note", note["id"], {"addressings_to": [shot]}))
+        run("tags_shot", lambda: client.update("Note", note["id"], {"tags": [shot]}))
+        run("replies_shot", lambda: client.update("Note", note["id"], {"replies": [shot]}))
+        run("project_shot", lambda: client.update("Note", note["id"], {"project": shot}))
+        run("mode_on_text", lambda: client.update(
+            "Note", note["id"], {"subject": "x"}, multi_entity_update_modes={"subject": "add"},
+        ))
+        run("mode_invalid", lambda: client.update(
+            "Note", note["id"], {"note_links": [shot]}, multi_entity_update_modes={"note_links": "bogus"},
+        ))
+        run("validation_before_crud", lambda: client.update(
+            "Note", note["id"], {"sg_status_list": "bogus", "subject": 5},
+        ))
+        run("publish_status_draft", lambda: client.update("Note", note["id"], {"publish_status": "draft"}))
+        run("updated_by_on_update", lambda: client.update("Note", note["id"], {"updated_by": None}))
+        run("missing_record", lambda: client.update("Note", 999999999, {"subject": "x"}))
+        run("string_record_id", lambda: client.update("Note", str(note["id"]), {"subject": "x"}))
+        run("delete_string_id", lambda: client.delete("Note", str(note["id"])))
+        run("client_note", lambda: client.create("Note", {"project": project, "client_note": True}))
+        run("missing_project", lambda: client.create("Note", {"subject": "no project"}))
+        run("unknown_field", lambda: client.create("Note", {"project": project, "nope": 1}))
+        run("unknown_type", lambda: client.create("Nope", {"subject": "x"}))
+        run("create_tasks_link_parent", lambda: recorder.create("Note", {
+            "project": project, "tasks": [task], "note_links": [asset],
+        }, ["note_links", "tasks", "cached_display_name"]))
+        run("create_reply", lambda: recorder.create("Reply", {"entity": note, "content": "zz reply"}, [
+            "cached_display_name", "user", "publish_status", "entity",
+        ]))
+        run("create_empty_reply", lambda: recorder.create("Reply", {"entity": note}, ["cached_display_name", "content"]))
+        reply = recorder.create("Reply", {"entity": note, "content": "aa reply"})
+        run("find_replies", lambda: client.find_one("Note", [["id", "is", note["id"]]], ["replies", "read_by_current_user"]))
+        run("update_reply_display", lambda: client.update("Reply", reply["id"], {"cached_display_name": "x"}))
+        run("update_reply_content", lambda: client.update("Reply", reply["id"], {"content": "mm reply"}))
+        run("find_reply_display", lambda: client.find_one("Reply", [["id", "is", reply["id"]]], ["cached_display_name"]))
+        run("batch_failure", lambda: client.batch([
+            {"request_type": "update", "entity_type": "Note", "entity_id": note["id"], "data": {"subject": "batch"}},
+            {"request_type": "delete", "entity_type": "Nope", "entity_id": 987654321},
+        ]))
+        run("batch_empty_update", lambda: client.batch([
+            {"request_type": "update", "entity_type": "Note", "entity_id": note["id"], "data": {}},
+        ]))
+        run("batch_success", lambda: client.batch([
+            {"request_type": "update", "entity_type": "Note", "entity_id": note["id"], "data": {"note_links": [asset]}},
+            {"request_type": "create", "entity_type": "Note", "data": {"project": project, "subject": "batch note"}},
+        ]), creates=True)
+        run("delete_note", lambda: client.delete("Note", note["id"]))
+        run("retired_replies", lambda: client.find("Reply", [["id", "is", reply["id"]]], ["content"]))
+        run("revive_note", lambda: client.revive("Note", note["id"]))
+        run("revived_replies", lambda: client.find_one("Note", [["id", "is", note["id"]]], ["replies"]))
+        retired = client.delete("Project", retired_project["id"])
+        run("retired_project_create", lambda: recorder.create(
+            "Note", {"project": retired_project, "subject": "retired project"}, ["project"],
+        ))
+        check_public_data(recorder.steps, private_values)
+        return recorder.steps
+    finally:
+        try:
+            client.delete("Project", project["id"])
+        finally:
+            # The source refuses to retire an already retired Project again.
+            if not retired:
+                client.delete("Project", retired_project["id"])
+
+
+# Smart cut writes, including mixed raw and smart fields in one request.
+SMART_CUT_WRITES: tuple[dict[str, int | None], ...] = (
+    {"cut_duration": 502}, {"smart_tail_in": None, "smart_head_in": 979},
+    {"cut_in": 997, "smart_head_duration": 1}, {"smart_head_in": 1385}, {"smart_tail_out": 434},
+    {"tail_out": 1366, "smart_cut_duration": None, "smart_tail_duration": None}, {"smart_cut_in": 1000},
+    {"cut_out": 477, "smart_tail_in": 1}, {"smart_cut_duration": None, "cut_duration": 995, "smart_head_duration": 1},
+    {"cut_in": 999, "smart_tail_in": 1194}, {"head_duration": None}, {"smart_tail_out": 1, "smart_cut_duration": 998},
+    {"cut_in": 0, "smart_head_in": 852, "head_out": 1001}, {"tail_in": 973, "smart_tail_out": 990, "smart_head_out": 1009},
+    {"smart_head_duration": 0}, {"smart_tail_duration": None}, {"smart_cut_duration": 0},
+    {"smart_head_duration": 1418}, {"smart_head_out": 0, "cut_in": 52, "tail_out": 1423},
+    {"tail_out": None, "smart_tail_out": 1, "smart_head_duration": 1331}, {"smart_cut_in": None},
+    {"smart_head_in": None}, {"smart_head_out": 1191}, {"smart_head_in": 586}, {"smart_cut_out": 1},
+)
+SMART_CUT_FIELDS = [
+    f"{prefix}{segment}_{part}" for prefix in ("", "smart_") for segment in ("head", "cut", "tail")
+    for part in ("in", "out", "duration")
+] + ["smart_working_duration", "smart_cut_summary_display", "smart_duration_summary_display"]
+
+
+def capture_entity_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture create, update, and delete rules that apply beyond Notes.
+
+    This covers Shot smart cut fields, publish status transitions, per-user
+    fields, locked Playlists, computed display names and identifiers,
+    Connection entities, and retired SavedFilters, all on disposable records.
+    """
+    previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
+    shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
+    try:
+        return _capture_entity_mutations(client, private_values)
+    finally:
+        shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
+
+
+def _capture_entity_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Run the cross-entity capture steps with client entity trimming already disabled."""
+    recorder = NoteMutationRecorder(client)
+    run = recorder.run
+    site_records: list[dict[str, Any]] = []
+    project = recorder.create("Project", {"name": f"fake-sg entity capture {uuid4().hex}"})
+    try:
+        shot = recorder.create("Shot", {"project": project, "code": "smart cut"}, ["created_by"] + SMART_CUT_FIELDS)
+        recorder.caller = shot["created_by"]
+        run("shot_create_cut_fields", lambda: {field: shot[field] for field in SMART_CUT_FIELDS})
+        for index, data in enumerate(SMART_CUT_WRITES):
+            run(f"smart_cut_{index}", lambda data=data: client.update("Shot", shot["id"], dict(data)))
+            run(f"smart_cut_{index}_state", lambda: client.find_one("Shot", [["id", "is", shot["id"]]], SMART_CUT_FIELDS))
+        run("shot_create_smart", lambda: recorder.create("Shot", {
+            "project": project, "code": "created smart", "smart_cut_in": 10, "smart_cut_out": 20,
+            "smart_head_in": 5, "smart_tail_out": 30,
+        }, SMART_CUT_FIELDS))
+        for start in ("draft", "pending_publication", "published"):
+            for target in ("draft", "pending_publication", "published", None, "bogus"):
+                note = recorder.create("Note", {"project": project, "publish_status": start})
+                run(f"publish_{start}_to_{target}", lambda: client.update("Note", note["id"], {"publish_status": target}))
+                run(f"publish_{start}_to_{target}_visible", lambda: client.find_one(
+                    "Note", [["id", "is", note["id"]]], ["publish_status"],
+                ))
+        run("publish_create_invalid", lambda: client.create("Note", {"project": project, "publish_status": "bogus"}))
+        run("publish_create_none", lambda: client.create("Note", {"project": project, "publish_status": None}))
+        playlist = recorder.create("Playlist", {"project": project, "code": "locked playlist", "locked": True}, [
+            "current_user_favorite", "media_center_viewed_by_current_user", "locked",
+        ])
+        version = recorder.create("Version", {"project": project, "code": "viewed version"}, ["viewed_by_current_user"])
+        run("playlist_created", lambda: client.find_one("Playlist", [["id", "is", playlist["id"]]], [
+            "current_user_favorite", "media_center_viewed_by_current_user", "locked",
+        ]))
+        run("version_created", lambda: client.find_one("Version", [["id", "is", version["id"]]], ["viewed_by_current_user"]))
+        run("locked_edit", lambda: client.update("Playlist", playlist["id"], {"description": "x"}))
+        run("locked_link", lambda: client.update("Version", version["id"], {"playlists": [playlist]}))
+        run("locked_favorite", lambda: client.update("Playlist", playlist["id"], {"current_user_favorite": True}))
+        run("locked_unviewed", lambda: client.update("Playlist", playlist["id"], {"media_center_viewed_by_current_user": "unread"}))
+        run("unlock_after_edit", lambda: client.update("Playlist", playlist["id"], {"description": "y", "locked": False}))
+        run("unlock_before_edit", lambda: client.update("Playlist", playlist["id"], {"locked": False, "description": "y"}))
+        run("edit_then_lock", lambda: client.update("Playlist", playlist["id"], {"description": "z", "locked": True}))
+        run("favorite_filter", lambda: client.find("Playlist", [
+            ["id", "is", playlist["id"]], ["current_user_favorite", "is", True],
+        ], ["current_user_favorite", "media_center_viewed_by_current_user"]))
+        run("favorite_none", lambda: client.update("Project", project["id"], {"current_user_favorite": None}))
+        run("project_favorite", lambda: client.update("Project", project["id"], {"current_user_favorite": True}))
+        run("last_accessed", lambda: client.update("Project", project["id"], {
+            "last_accessed_by_current_user": "2026-01-02T03:04:05Z",
+        }))
+        run("last_accessed_none", lambda: client.update("Project", project["id"], {"last_accessed_by_current_user": None}))
+        run("version_unviewed", lambda: client.update("Version", version["id"], {"viewed_by_current_user": "unread"}))
+        run("version_edit_keeps_unviewed", lambda: (
+            client.update("Version", version["id"], {"description": "edited"}),
+            client.find_one("Version", [["id", "is", version["id"]]], ["viewed_by_current_user"]),
+        )[1])
+        run("version_viewed_none", lambda: client.update("Version", version["id"], {"viewed_by_current_user": None}))
+        attachment = recorder.create("Attachment", {"project": project}, ["cached_display_name", "display_name"])
+        run("attachment_original_name", lambda: client.update("Attachment", attachment["id"], {"original_fname": "file.txt"}))
+        run("attachment_display", lambda: client.find_one("Attachment", [["id", "is", attachment["id"]]], [
+            "cached_display_name", "display_name",
+        ]))
+        run("attachment_display_echo", lambda: client.update("Attachment", attachment["id"], {"cached_display_name": "x"}))
+        run("attachment_clear_name", lambda: client.update("Attachment", attachment["id"], {"display_name": None}))
+        run("attachment_empty_echo", lambda: client.update("Attachment", attachment["id"], {"cached_display_name": "x"}))
+        run("attachment_named", lambda: recorder.create("Attachment", {
+            "project": project, "display_name": "named", "original_fname": "other.txt",
+        }, ["cached_display_name"]))
+        run("booking_display", lambda: recorder.create("Booking", {
+            "project": project, "vacation": False, "start_date": "2026-01-05", "end_date": "2026-01-06",
+        }, ["cached_display_name"]))
+        run("timelog_default", lambda: recorder.create("TimeLog", {"project": project}, ["cached_display_name", "description"]))
+        run("timelog_explicit_none", lambda: recorder.create(
+            "TimeLog", {"project": project, "description": None}, ["cached_display_name", "description"],
+        ))
+        saved_filter = run("saved_filter", lambda: recorder.create("SavedFilter", {"entity_type": "Shot"}, [
+            "cached_display_name", "code",
+        ]))
+        if saved_filter:
+            site_records.append(saved_filter)
+            run("saved_filter_blank", lambda: client.update("SavedFilter", saved_filter["id"], {"code": None}))
+            run("saved_filter_delete", lambda: client.delete("SavedFilter", saved_filter["id"]))
+            run("saved_filter_delete_again", lambda: client.delete("SavedFilter", saved_filter["id"]))
+            run("saved_filter_update_retired", lambda: client.update("SavedFilter", saved_filter["id"], {"code": "x"}))
+            run("saved_filter_revive", lambda: client.revive("SavedFilter", saved_filter["id"]))
+        file_type = run("published_file_type", lambda: recorder.create("PublishedFileType", {"short_name": "probe"}, [
+            "cached_display_name", "code",
+        ]))
+        if file_type:
+            site_records.append(file_type)
+        task = recorder.create("Task", {"project": project, "content": "upstream"})
+        run("connection_missing_link", lambda: client.create("TaskDependency", {"task": task}))
+        run("list_without_choices", lambda: client.update("Version", version["id"], {"sg_version_type": "probe"}))
+        check_public_data(recorder.steps, private_values)
+        return recorder.steps
+    finally:
+        try:
+            client.delete("Project", project["id"])
+        finally:
+            for record in site_records:
+                client.delete(record["type"], record["id"])
+
+
 def capture_mutation_defaults(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
 ) -> list[dict[str, Any]]:
@@ -2647,6 +3001,8 @@ def main() -> None:
         query_results["mutation_defaults"] = capture_mutation_defaults(
             client, query_results["seed"], private_values,
         )
+        query_results["note_mutations"] = capture_note_mutations(client, private_values)
+        query_results["entity_mutations"] = capture_entity_mutations(client, private_values)
         query_results["actor_mutations"] = capture_actor_mutations(
             client, query_results["seed"], settings, private_values,
         )

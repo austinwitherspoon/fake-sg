@@ -1003,7 +1003,7 @@ fn filter(
                     true,
                     relation,
                     values,
-                    None,
+                    super::user_state::expression(entity_name, name).map(SqlExpr::raw),
                 ),
                 FieldType::EntityType(_) => {
                     entity_type_filter(entity, name, relation, values, None)
@@ -1037,9 +1037,15 @@ fn filter(
                 FieldType::Date(_) => {
                     date_filter(entity, name, false, relation, values, clock, None)
                 }
-                FieldType::DateTime(_) => {
-                    date_filter(entity, name, true, relation, values, clock, None)
-                }
+                FieldType::DateTime(_) => date_filter(
+                    entity,
+                    name,
+                    true,
+                    relation,
+                    values,
+                    clock,
+                    super::user_state::expression(entity_name, name).map(SqlExpr::raw),
+                ),
                 FieldType::Entity(_) => {
                     entity_filter(schema, target_field, relation, values, has_retired_table)
                 }
@@ -1052,7 +1058,13 @@ fn filter(
                     values,
                     has_retired_table,
                 ),
-                FieldType::Checkbox(_) => checkbox_filter(entity, name, relation, values, None),
+                FieldType::Checkbox(_) => checkbox_filter(
+                    entity,
+                    name,
+                    relation,
+                    values,
+                    super::user_state::expression(entity_name, name).map(SqlExpr::raw),
+                ),
                 FieldType::Url(_)
                 | FieldType::Serializable(_)
                 | FieldType::Uuid(_)
@@ -1742,37 +1754,9 @@ fn multi_filter(
     ))
 }
 
-/// Format JSON values like the source's Ruby-style relation fault messages.
+/// Format JSON values like the source's Ruby `pp` output in fault messages.
 pub(super) fn ruby_value(value: &Value) -> String {
-    match value {
-        Value::Null => "nil".into(),
-        Value::Array(values) => format!(
-            "[{}]",
-            values.iter().map(ruby_value).collect::<Vec<_>>().join(", ")
-        ),
-        Value::Object(object) => {
-            let mut keys = Vec::new();
-            for name in ["type", "id"] {
-                if object.contains_key(name) {
-                    keys.push(name);
-                }
-            }
-            keys.extend(
-                object
-                    .keys()
-                    .map(String::as_str)
-                    .filter(|key| !matches!(*key, "type" | "id")),
-            );
-            format!(
-                "{{{}}}",
-                keys.into_iter()
-                    .map(|key| format!("{key:?} => {}", ruby_value(&object[key])))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        }
-        _ => value.to_string(),
-    }
+    super::ruby::pretty(value)
 }
 
 /// Render a source filter condition using its compact or multiline Ruby layout.
@@ -2852,7 +2836,34 @@ fn lookup_display_name(
             |row| row.get(0),
         )
         .optional()?;
+    // Reply links name an empty reply with an empty string, unlike its null display field.
+    if kind == "Reply" {
+        return Ok(display.map(Option::unwrap_or_default));
+    }
     Ok(display.flatten())
+}
+
+/// Read the template Task ID of a linked Task, if the schema stores one.
+fn template_task_id(schema: &Schema, database: &Connection, id: i64) -> ReadResult<Option<i64>> {
+    let Some((_, id_column)) = schema
+        .entities
+        .get("Task")
+        .and_then(|task| task.fields.get("template_task"))
+        .and_then(|field| field.storage.entity_columns())
+    else {
+        return Ok(None);
+    };
+    let template: Option<Option<i64>> = database
+        .query_row(
+            &format!(
+                "SELECT {} FROM \"Task\" WHERE id = ?1",
+                schema::quote(id_column)
+            ),
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(template.flatten())
 }
 
 /// Read connection endpoints and their display names for one multi-entity value.
@@ -2890,9 +2901,31 @@ fn multi_values(
     let mut values = Vec::new();
     for (kind, id) in links {
         let display = lookup_display_name(schema, database, &kind, id)?;
-        values.push(json!({"type": kind, "id": id, "name": display}));
+        values.push((kind, id, display));
     }
-    Ok(Value::Array(values))
+    // The source orders linked entities by case-insensitive display name, then ID.
+    values.sort_by_cached_key(|(_, id, display)| {
+        (
+            display.as_deref().unwrap_or_default().to_ascii_lowercase(),
+            *id,
+        )
+    });
+    let mut results = Vec::with_capacity(values.len());
+    for (kind, id, display) in values {
+        let mut link = serde_json::Map::new();
+        link.insert("id".to_owned(), json!(id));
+        // Connection-backed Task links also expose the Task's template.
+        if kind == "Task" && route.reverse_columns.is_none() {
+            link.insert(
+                "template_task_id".to_owned(),
+                template_task_id(schema, database, id)?.map_or(Value::Null, Value::from),
+            );
+        }
+        link.insert("name".to_owned(), json!(display));
+        link.insert("type".to_owned(), json!(kind));
+        results.push(Value::Object(link));
+    }
+    Ok(Value::Array(results))
 }
 
 /// Decode a SQLite scalar value according to its schema `FieldType`.
@@ -3114,9 +3147,16 @@ fn latest_preset_filter(
 }
 
 /// Read a page of records, returning paging information expected by shotgun_api3.
-pub(super) fn read(schema: &Schema, path: &Path, params: Option<&Value>) -> ReadResult<Value> {
+pub(super) fn read(
+    schema: &Schema,
+    path: &Path,
+    params: Option<&Value>,
+    claim: Option<&super::identity::Claim>,
+) -> ReadResult<Value> {
     let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let transaction = database.transaction()?;
+    super::write::initialize_actor(schema, &transaction, claim)?;
+    super::user_state::initialize(&transaction)?;
     let result = read_in_transaction(schema, &transaction, params)?;
     transaction.commit()?;
     Ok(result)
@@ -3170,13 +3210,17 @@ pub(super) fn read_in_transaction(
             },
         )?;
     }
-    let request = ReadRequest::parse(params)?;
+    let mut request = ReadRequest::parse(params)?;
     let name = request.entity_type;
     let entity = schema
         .entities
         .get(name)
         .filter(|entity| entity.official_schema.is_some())
         .ok_or_else(|| fault(format!("Unknown entity type {name:?}")))?;
+    // The source silently omits plain return fields that the entity does not have.
+    request.return_fields.retain(|field_name| {
+        field_name.contains('.') || *field_name == "id" || entity.fields.contains_key(*field_name)
+    });
     let has_retired_table: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
         [],
@@ -3227,6 +3271,17 @@ pub(super) fn read_in_transaction(
                     fields.push(Projection::Multi {
                         name: field_name,
                         field: target_field,
+                    });
+                }
+                _ if super::user_state::kind(name, field_name).is_some() => {
+                    let column_index = select_columns.len();
+                    select_columns.push(SqlExpr::raw(
+                        super::user_state::expression(name, field_name)
+                            .ok_or_else(|| fault("Per-user field has no expression"))?,
+                    ));
+                    fields.push(Projection::Scalar {
+                        name: field_name,
+                        column_index,
                     });
                 }
                 _ => {
@@ -3301,6 +3356,17 @@ pub(super) fn read_in_transaction(
     predicate.push_sql(") AND (");
     predicate.push_expr(archived);
     predicate.push_sql(")");
+    // The source hides draft Notes from searches, including their author's.
+    if name == "Note"
+        && params.and_then(|params| params.get("_fake_sg_include_drafts"))
+            != Some(&Value::Bool(true))
+        && let Some(column) = entity
+            .fields
+            .get("publish_status")
+            .and_then(|field| field.storage.scalar_column())
+    {
+        predicate.push_sql(&format!(" AND t.{} IS NOT 'draft'", schema::quote(column)));
+    }
     if let Some(cut_id) = request.cut_shot_versions {
         predicate.push_sql(" AND (");
         predicate.push_expr(cut_shot_versions_filter(
@@ -3427,7 +3493,7 @@ pub(super) fn read_in_transaction(
                                 } else {
                                     let display =
                                         lookup_display_name(schema, transaction, &kind, id)?;
-                                    json!({"type": kind, "id": id, "name": display})
+                                    json!({"id": id, "name": display, "type": kind})
                                 }
                             }
                             _ => {
@@ -3859,7 +3925,7 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        assert!(read(&schema, &path, Some(&params)).is_err());
+        assert!(read(&schema, &path, Some(&params), None).is_err());
     }
 
     /// Reject non-boolean values for include_archived_projects instead of ignoring them.
@@ -3874,7 +3940,7 @@ mod tests {
             "include_archived_projects": "false",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        assert!(read(&schema, &path, Some(&params)).is_err());
+        assert!(read(&schema, &path, Some(&params), None).is_err());
     }
 
     /// Compute paging_info without overflowing when entities_per_page is i64::MAX.
@@ -3888,7 +3954,7 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": i64::MAX, "current_page": 1}
         });
-        let result = read(&schema, &path, Some(&params)).unwrap();
+        let result = read(&schema, &path, Some(&params), None).unwrap();
         assert_eq!(result["paging_info"]["page_count"], 1);
         assert_eq!(result["paging_info"]["has_next_page"], false);
     }
@@ -3907,7 +3973,7 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        let tc_result = read(&schema, &path, Some(&tc_params)).unwrap();
+        let tc_result = read(&schema, &path, Some(&tc_params), None).unwrap();
         assert_eq!(tc_result["entities"].as_array().unwrap().len(), 2);
 
         let bad_cb_params = json!({
@@ -3920,7 +3986,7 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        let err = read(&schema, &path, Some(&bad_cb_params))
+        let err = read(&schema, &path, Some(&bad_cb_params), None)
             .unwrap_err()
             .to_string();
         assert!(
@@ -3943,7 +4009,7 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        let result = read(&schema, &path, Some(&params)).unwrap();
+        let result = read(&schema, &path, Some(&params), None).unwrap();
         assert_eq!(result["entities"].as_array().unwrap().len(), 1);
     }
 
@@ -3967,7 +4033,7 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        let result = read(&schema, &path, Some(&params)).unwrap();
+        let result = read(&schema, &path, Some(&params), None).unwrap();
         let row = &result["entities"][0];
         assert_eq!(
             row["parent"],

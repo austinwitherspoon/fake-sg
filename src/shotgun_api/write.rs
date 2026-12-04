@@ -23,6 +23,650 @@ fn illegal_link(owner: &str, field_name: &str) -> ReadError {
     ))
 }
 
+/// Ruby classes the source accepts for single-entity field values.
+const ENTITY_VALUE_CLASSES: [&str; 5] = [
+    "Hash",
+    "ActiveSupport::HashWithIndifferentAccess",
+    "ActionDispatch::Http::Parameters",
+    "ActionDispatch::Http::ParamsHashWithIndifferentAccess",
+    "NilClass",
+];
+
+/// Check whether a request names an API-visible entity type.
+fn is_api_entity(schema: &Schema, name: &str) -> bool {
+    schema
+        .entities
+        .get(name)
+        .is_some_and(|entity| entity.official_schema.is_some())
+}
+
+/// Render the source's sorted list of valid entity types for type faults.
+fn valid_entity_types(schema: &Schema) -> String {
+    let mut names = schema
+        .entities
+        .iter()
+        .filter(|(_, entity)| entity.official_schema.is_some())
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    super::ruby::pretty_strings(names)
+}
+
+/// Resolve the entity type named by a mutation request, or return the source fault.
+fn request_entity<'a>(
+    schema: &'a Schema,
+    method: &str,
+    params: &Value,
+) -> Result<(&'a str, &'a schema::Entity), ReadError> {
+    params
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(|name| schema.entities.get_key_value(name))
+        .filter(|(_, entity)| entity.official_schema.is_some())
+        .map(|(name, entity)| (name.as_str(), entity))
+        .ok_or_else(|| {
+            fault(format!(
+                "API {method}() invalid/missing string entity 'type':\n{}\nValid entity types:\n{}",
+                super::read::ruby_value(params),
+                valid_entity_types(schema)
+            ))
+        })
+}
+
+/// Read the integer record ID of a mutation request, or return the source fault.
+fn request_id(method: &str, params: &Value) -> Result<i64, ReadError> {
+    params
+        .get("id")
+        .filter(|id| json_integer(id))
+        .and_then(Value::as_i64)
+        .ok_or_else(|| {
+            fault(format!(
+                "API {method}() invalid/missing integer entity 'id':\n{}",
+                super::read::ruby_value(params)
+            ))
+        })
+}
+
+/// Validate the shape of one entity hash and return its type and ID.
+fn entity_hash<'a>(
+    schema: &Schema,
+    method: &str,
+    value: &'a Value,
+) -> Result<(&'a str, i64), ReadError> {
+    let Value::Object(object) = value else {
+        return Err(fault(format!(
+            "API {method}() invalid/missing entity hash:\n{}",
+            super::read::ruby_value(value)
+        )));
+    };
+    let kind = object
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|kind| is_api_entity(schema, kind))
+        .ok_or_else(|| {
+            fault(format!(
+                "API {method}() invalid/missing entity hash string 'type':\n{}\nValid entity types:\n{}",
+                super::read::ruby_value(value),
+                valid_entity_types(schema)
+            ))
+        })?;
+    let id = object
+        .get("id")
+        .filter(|id| json_integer(id))
+        .and_then(Value::as_i64)
+        .ok_or_else(|| {
+            fault(format!(
+                "API {method}() invalid/missing entity hash integer 'id':\n{}",
+                super::read::ruby_value(value)
+            ))
+        })?;
+    Ok((kind, id))
+}
+
+/// Run the source's request validation pass over every field before any CRUD checks.
+///
+/// The source reports unknown fields, read-only fields, update-mode keys, value
+/// classes, and malformed entity hashes in field order before it looks up the
+/// record or validates values against stored data.
+fn validate_fields(
+    schema: &Schema,
+    method: &str,
+    name: &str,
+    entity: &schema::Entity,
+    fields: &[Value],
+) -> Result<(), ReadError> {
+    let creating = method == "create";
+    for entry in fields {
+        let field_name = entry
+            .get("field_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fault("Mutation field name must be a string"))?;
+        let value = entry
+            .get("value")
+            .ok_or_else(|| fault("Mutation field value is missing"))?;
+        let field = entity.fields.get(field_name).ok_or_else(|| {
+            fault(format!(
+                "API {method}() {name}.{field_name} doesn't exist:\n{}",
+                super::read::ruby_value(entry)
+            ))
+        })?;
+        let create_only = field
+            .javascript_schema()
+            .and_then(|schema| schema.get("create_only"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if create_only && !creating {
+            return Err(fault(format!(
+                "API update() {name}.{field_name} is editable on create only:\n{}",
+                super::read::ruby_value(entry)
+            )));
+        }
+        if !(creating && create_only)
+            && field
+                .official_schema()
+                .and_then(|schema| schema.get("editable"))
+                .and_then(|editable| editable.get("value"))
+                .and_then(Value::as_bool)
+                == Some(false)
+        {
+            return Err(fault(format!(
+                "API {method}() {name}.{field_name} is read only:\n{}",
+                super::read::ruby_value(entry)
+            )));
+        }
+        if let Some(mode) = entry.get("multi_entity_update_mode") {
+            if !matches!(field.data_type, FieldType::MultiEntity(_)) {
+                return Err(fault(format!(
+                    "API {method}() unrecognized 'multi_entity_update_mode' key:\n{}",
+                    super::read::ruby_value(entry)
+                )));
+            }
+            if !mode
+                .as_str()
+                .is_some_and(|mode| matches!(mode, "set" | "add" | "remove"))
+            {
+                return Err(fault(format!(
+                    "API {method}() invalid/missing string 'multi_entity_update_mode':\n{}",
+                    super::read::ruby_value(entry)
+                )));
+            }
+        }
+        match &field.data_type {
+            FieldType::MultiEntity(_) => {
+                let links = value.as_array().ok_or_else(|| {
+                    fault(format!(
+                        "API {method}() {name}.{field_name} expected [Array] data type(s) but got {}:\n{}",
+                        ruby_class(value),
+                        super::read::ruby_value(value)
+                    ))
+                })?;
+                for link in links {
+                    entity_hash(schema, method, link)?;
+                }
+            }
+            FieldType::Entity(_) if !value.is_null() => {
+                if !value.is_object() {
+                    return Err(fault(format!(
+                        "API {method}() {name}.{field_name} expected {} data type(s) but got {}:\n{}",
+                        super::ruby::pretty_names(&ENTITY_VALUE_CLASSES),
+                        ruby_class(value),
+                        super::read::ruby_value(value)
+                    )));
+                }
+                entity_hash(schema, method, value)?;
+            }
+            FieldType::Checkbox(_) if !value.is_boolean() => {
+                return Err(fault(format!(
+                    "API {method}() {name}.{field_name} expected [FalseClass, TrueClass] data type(s) but got {}:\n{}",
+                    ruby_class(value),
+                    super::read::ruby_value(value)
+                )));
+            }
+            kind => scalar_class(method, name, field_name, kind, value)?,
+        }
+    }
+    Ok(())
+}
+
+/// Describe why a well-formed link target has the wrong entity type for its field.
+///
+/// Polymorphic fields accept any existing entity. Single-type fields report the
+/// expected type unless the source skips the check for that field, and
+/// Connection-backed multi-entity fields report the rejected type instead.
+fn link_type_error(
+    method: &str,
+    owner: &str,
+    field_name: &str,
+    field: &schema::Field,
+    kind: &str,
+) -> Result<Option<String>, ReadError> {
+    // Only updates check that Note recipients are users or groups.
+    if method == "update"
+        && owner == "Note"
+        && matches!(field_name, "addressings_to" | "addressings_cc")
+        && !matches!(kind, "HumanUser" | "Group" | "ClientUser" | "ApiUser")
+    {
+        return Ok(Some(format!(
+            "undefined method 'can_see_all?' for an instance of {kind}"
+        )));
+    }
+    let (allowed, inverse, single) = match &field.data_type {
+        FieldType::Entity(metadata) => (
+            metadata.allowed_types()?,
+            metadata.javascript_inverse_associations()?,
+            true,
+        ),
+        FieldType::MultiEntity(metadata) => (
+            metadata.allowed_types()?,
+            metadata.javascript_inverse_associations()?,
+            false,
+        ),
+        _ => return Ok(None),
+    };
+    let Some(allowed) = allowed else {
+        return Ok(None);
+    };
+    let [expected] = allowed.as_slice() else {
+        return Ok(None);
+    };
+    if *expected == kind {
+        return Ok(None);
+    }
+    let javascript = field.javascript_schema();
+    let has_inverse = inverse.is_some_and(|inverse| !inverse.is_empty());
+    if single {
+        if *expected == "LocalStorage" {
+            return Ok(Some("Value is not legal.".to_owned()));
+        }
+        let system_owned = javascript
+            .and_then(|schema| schema.get("field_type"))
+            .and_then(Value::as_str)
+            == Some("system_owned");
+        if system_owned && has_inverse {
+            return Ok(None);
+        }
+        return Ok(Some(format!("{expected} expected, got {kind}")));
+    }
+    let through_join = javascript
+        .and_then(|schema| schema.get("through_join_entity_type"))
+        .is_some();
+    Ok(Some(if has_inverse && !through_join {
+        format!("{expected} expected, got {kind}")
+    } else {
+        format!("Invalid entity type: {kind}")
+    }))
+}
+
+/// Give an unnamed Attachment the name of its file.
+///
+/// After every write the source fills an empty `display_name` from the stored
+/// `original_fname`, or else from the name of the stored `this_file` value,
+/// and displays the Attachment by that name.
+fn fill_attachment_display_name(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<(), ReadError> {
+    let column = |name| {
+        entity
+            .fields
+            .get(name)
+            .and_then(|field| field.storage.scalar_column())
+    };
+    let (Some(display_name), Some(display)) =
+        (column("display_name"), column("cached_display_name"))
+    else {
+        return Ok(());
+    };
+    let stored = |name| -> Result<Option<String>, ReadError> {
+        let Some(column) = column(name) else {
+            return Ok(None);
+        };
+        Ok(transaction.query_row(
+            &format!(
+                "SELECT {} FROM \"Attachment\" WHERE id = ?1",
+                schema::quote(column)
+            ),
+            [id],
+            |row| row.get(0),
+        )?)
+    };
+    if stored("display_name")?.is_some() {
+        return Ok(());
+    }
+    let file_name = stored("this_file")?
+        .and_then(|file| serde_json::from_str::<Value>(&file).ok())
+        .and_then(|file| file.get("name").and_then(Value::as_str).map(str::to_owned));
+    let candidate = stored("original_fname")?
+        .or(file_name)
+        .filter(|name| normalized_text(name).is_some());
+    let Some(candidate) = candidate else {
+        return Ok(());
+    };
+    transaction.execute(
+        &format!(
+            "UPDATE \"Attachment\" SET {0} = ?1, {1} = ?1 WHERE id = ?2 AND {0} IS NULL",
+            schema::quote(display_name),
+            schema::quote(display)
+        ),
+        (candidate, id),
+    )?;
+    Ok(())
+}
+
+/// Check whether a record is currently retired.
+fn is_retired(transaction: &Transaction<'_>, name: &str, id: i64) -> Result<bool, ReadError> {
+    let table: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(table
+        && transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2)",
+            (name, id),
+            |row| row.get(0),
+        )?)
+}
+
+/// Require both endpoints of a directly created Connection entity, like the source.
+///
+/// An entity is a Connection when some multi-entity field stores its links
+/// through it. Its two endpoint columns come from that field's route.
+fn validate_connection_links(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    name: &str,
+    id: i64,
+) -> Result<(), ReadError> {
+    for (owner, entity) in &schema.entities {
+        for (field_name, field) in &entity.fields {
+            if !matches!(field.data_type, FieldType::MultiEntity(_)) {
+                continue;
+            }
+            let joins_here = [field.javascript_schema(), field.inferred_schema()]
+                .into_iter()
+                .flatten()
+                .any(|metadata| {
+                    metadata
+                        .get("through_join_entity_type")
+                        .and_then(Value::as_str)
+                        == Some(name)
+                });
+            if !joins_here {
+                continue;
+            }
+            let Ok(route) = super::read::multi_route(schema, owner, field_name, field) else {
+                continue;
+            };
+            if route.join != name || route.reverse_columns.is_some() {
+                continue;
+            }
+            let complete: bool = transaction.query_row(
+                &format!(
+                    "SELECT {} IS NOT NULL AND {} IS NOT NULL FROM {} WHERE id = ?1",
+                    schema::quote(route.source_id),
+                    schema::quote(route.target_id),
+                    schema::quote(name)
+                ),
+                [id],
+                |row| row.get(0),
+            )?;
+            if !complete {
+                return Err(fault(format!(
+                    "API create() CRUD ERROR #10: Create failed for entity type [{name}]: Connection entity must have valid entities on both links."
+                )));
+            }
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// Enforce the source's publish status values and one-way transitions.
+///
+/// A status may stay the same or move from `pending_publication` to
+/// `published`. New records start as `published` but may be created as
+/// `draft` or `pending_publication`.
+fn validate_publish_status(
+    transaction: &Transaction<'_>,
+    creating: bool,
+    name: &str,
+    column: &str,
+    id: i64,
+    value: &Value,
+) -> Result<(), ReadError> {
+    const STATUSES: [&str; 3] = ["draft", "pending_publication", "published"];
+    let requested = value.as_str().and_then(normalized_text).unwrap_or_default();
+    let invalid = !requested.is_empty() && !STATUSES.contains(&requested);
+    let invalid_message = format!(
+        "Publish status publish_status '{requested}' is invalid, accepted values are: draft, pending_publication, published."
+    );
+    if creating {
+        return if invalid {
+            Err(fault(format!(
+                "API create() CRUD ERROR #2: Create failed for [{name}]: Validation failed: {invalid_message}"
+            )))
+        } else if requested.is_empty() {
+            Err(fault(format!(
+                "API create() CRUD ERROR #6: Create failed for [{name}]: Validation failed: Publish status can't go from published to "
+            )))
+        } else {
+            Ok(())
+        };
+    }
+    let current: Option<String> = transaction.query_row(
+        &format!(
+            "SELECT {} FROM {} WHERE id = ?1",
+            schema::quote(column),
+            schema::quote(name)
+        ),
+        [id],
+        |row| row.get(0),
+    )?;
+    let current = current.unwrap_or_default();
+    let allowed =
+        requested == current || current == "pending_publication" && requested == "published";
+    if allowed && !invalid {
+        return Ok(());
+    }
+    let mut message = String::new();
+    if invalid {
+        message.push_str(&invalid_message);
+        message.push('\n');
+    }
+    message.push_str(&format!(
+        "Publish status can't go from {current} to {requested}"
+    ));
+    Err(fault(format!(
+        "API update() CRUD ERROR #5: Update failed for [{name}.publish_status]: {message}"
+    )))
+}
+
+/// Read whether a Playlist is locked and the code used in lock faults.
+fn playlist_lock_state(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<Option<(bool, String)>, ReadError> {
+    let column = |name| {
+        entity
+            .fields
+            .get(name)
+            .and_then(|field| field.storage.scalar_column())
+    };
+    let (Some(locked), Some(code)) = (column("locked"), column("code")) else {
+        return Ok(None);
+    };
+    let (locked, code): (Option<bool>, Option<String>) = transaction.query_row(
+        &format!(
+            "SELECT {}, {} FROM \"Playlist\" WHERE id = ?1",
+            schema::quote(locked),
+            schema::quote(code)
+        ),
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(Some((locked == Some(true), code.unwrap_or_default())))
+}
+
+/// Quote list choices like the source, which renders an empty list as `''`.
+fn quoted_choices(choices: &[&str]) -> String {
+    format!("'{}'", choices.join("', '"))
+}
+
+/// The fixed text the source returns for every Note's `reply_content` field.
+const NOTE_REPLY_CONTENT: &str = "Warning: If you see this displayed in the UI, it means the widget is not respecting grid_column = false.";
+
+/// Recompute a Note's display name from its subject and content like the source.
+///
+/// The source joins the non-empty subject and content with ` - ` and uses an
+/// empty string when both are empty.
+fn update_note_display_name(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<(), ReadError> {
+    let column = |name| {
+        entity
+            .fields
+            .get(name)
+            .and_then(|field| field.storage.scalar_column())
+    };
+    let Some(display) = column("cached_display_name") else {
+        return Ok(());
+    };
+    let source = |name| column(name).map_or_else(|| "NULL".to_owned(), schema::quote);
+    let (subject, content): (Option<String>, Option<String>) = transaction.query_row(
+        &format!(
+            "SELECT {}, {} FROM \"Note\" WHERE id = ?1",
+            source("subject"),
+            source("content")
+        ),
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let name = [subject, content]
+        .into_iter()
+        .flatten()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" - ");
+    transaction.execute(
+        &format!(
+            "UPDATE \"Note\" SET {0} = ?1 WHERE id = ?2 AND {0} IS NOT ?1",
+            schema::quote(display)
+        ),
+        (name, id),
+    )?;
+    Ok(())
+}
+
+/// Add the parent entities of newly linked Tasks to a Note's `note_links`.
+///
+/// The source keeps a Note attached to the Shot, Asset, or other entity of every
+/// Task it is linked to. Removing Tasks leaves existing links in place.
+fn link_note_task_parents(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    note_id: i64,
+    fields: &[Value],
+    method: &str,
+) -> Result<bool, ReadError> {
+    let Some(entry) = fields
+        .iter()
+        .find(|entry| entry.get("field_name").and_then(Value::as_str) == Some("tasks"))
+    else {
+        return Ok(false);
+    };
+    if entry
+        .get("multi_entity_update_mode")
+        .and_then(Value::as_str)
+        == Some("remove")
+    {
+        return Ok(false);
+    }
+    let (Some(note), Some(task)) = (schema.entities.get("Note"), schema.entities.get("Task"))
+    else {
+        return Ok(false);
+    };
+    let (Some(links), Some((kind_column, id_column))) = (
+        note.fields.get("note_links"),
+        task.fields
+            .get("entity")
+            .and_then(|field| field.storage.entity_columns()),
+    ) else {
+        return Ok(false);
+    };
+    let mut parents = Vec::new();
+    for link in entry
+        .get("value")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(task_id) = link.get("id").and_then(Value::as_i64) else {
+            continue;
+        };
+        let parent: Option<(Option<String>, Option<i64>)> = transaction
+            .query_row(
+                &format!(
+                    "SELECT {}, {} FROM \"Task\" WHERE id = ?1",
+                    schema::quote(kind_column),
+                    schema::quote(id_column)
+                ),
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((Some(kind), Some(parent_id))) = parent else {
+            continue;
+        };
+        let retired: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2)",
+            (&kind, parent_id),
+            |row| row.get(0),
+        )?;
+        if !retired {
+            parents.push(json!({"type": kind, "id": parent_id}));
+        }
+    }
+    if parents.is_empty() {
+        return Ok(false);
+    }
+    let entry = json!({
+        "field_name": "note_links", "value": parents, "multi_entity_update_mode": "add",
+    });
+    update_multi(schema, transaction, "Note", note_id, links, &entry, method)
+}
+
+/// Rewrite returned entity links in the `name`, `type`, `id` layout of update results.
+///
+/// Update responses list link keys in a different order than reads and omit the
+/// extra `template_task_id` key that reads include for connected Tasks.
+fn reorder_update_links(value: &mut Value) {
+    match value {
+        Value::Array(values) => values.iter_mut().for_each(reorder_update_links),
+        Value::Object(object)
+            if object.len() >= 3
+                && object.contains_key("type")
+                && object.contains_key("id")
+                && object.contains_key("name") =>
+        {
+            let mut link = serde_json::Map::new();
+            for key in ["name", "type", "id"] {
+                if let Some(item) = object.remove(key) {
+                    link.insert(key.to_owned(), item);
+                }
+            }
+            object.remove("template_task_id");
+            link.append(object);
+            *object = link;
+        }
+        _ => {}
+    }
+}
+
 /// Return the identifier field and label used by source-generated ID-based defaults.
 fn generated_identifier(entity_type: &str) -> Option<(&'static str, &str)> {
     match entity_type {
@@ -38,6 +682,8 @@ fn generated_identifier(entity_type: &str) -> Option<(&'static str, &str)> {
         "MocapTake" => Some(("code", "Mocap Take")),
         "MocapTakeRange" => Some(("code", "Mocap Take Range")),
         "Routine" => Some(("code", "Mocap Routine")),
+        "SavedFilter" => Some(("code", entity_type)),
+        "PublishedFileType" => Some(("code", "Published File Type")),
         "Task" => Some(("content", entity_type)),
         _ => None,
     }
@@ -109,10 +755,10 @@ fn next_id(transaction: &Transaction<'_>, name: &str) -> Result<i64, ReadError> 
     Ok(id)
 }
 
-/// Resolve one unverified claim into connection-local context for all nested writes.
-fn initialize_actor(
+/// Resolve one unverified claim into connection-local context for reads and writes.
+pub(super) fn initialize_actor(
     schema: &Schema,
-    transaction: &Transaction<'_>,
+    transaction: &Connection,
     claim: Option<&Claim>,
 ) -> Result<(), ReadError> {
     transaction.execute_batch(
@@ -138,10 +784,19 @@ fn initialize_actor(
     } else {
         ""
     };
+    let has_retirement: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
+        [],
+        |row| row.get(0),
+    )?;
+    let active = if has_retirement {
+        " AND NOT EXISTS \
+         (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?2 AND r.entity_id = u.id)"
+    } else {
+        " AND ?2 IS NOT NULL"
+    };
     let mut statement = transaction.prepare(&format!(
-        "SELECT id FROM {} u WHERE {} = ?1{collation} AND NOT EXISTS \
-         (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?2 AND r.entity_id = u.id) \
-         ORDER BY id LIMIT 2",
+        "SELECT id FROM {} u WHERE {} = ?1{collation}{active} ORDER BY id LIMIT 2",
         schema::quote(kind),
         schema::quote(column),
     ))?;
@@ -153,6 +808,36 @@ fn initialize_actor(
     }
     if let Some(id) = ids.first() {
         transaction.execute("INSERT INTO _fake_sg_actor VALUES (?1, ?2)", (kind, id))?;
+    }
+    Ok(())
+}
+
+/// Mark a Reply's parent Note read for the caller after the Reply is written.
+fn mark_reply_note_read(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    reply_id: i64,
+) -> Result<(), ReadError> {
+    let Some((kind_column, id_column)) = entity
+        .fields
+        .get("entity")
+        .and_then(|field| field.storage.entity_columns())
+    else {
+        return Ok(());
+    };
+    let parent: (Option<String>, Option<i64>) = transaction.query_row(
+        &format!(
+            "SELECT {}, {} FROM \"Reply\" WHERE id = ?1",
+            schema::quote(kind_column),
+            schema::quote(id_column)
+        ),
+        [reply_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if let (Some(kind), Some(note_id)) = parent
+        && kind == "Note"
+    {
+        super::user_state::set(transaction, "Note", note_id, "read_by_current_user", true)?;
     }
     Ok(())
 }
@@ -185,6 +870,8 @@ pub(super) fn write(
     let result = crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)
         .map_err(ReadError::from)
         .and_then(|()| initialize_actor(schema, &transaction, claim))
+        .and_then(|()| super::user_state::ensure_table(&transaction))
+        .and_then(|()| super::user_state::initialize(&transaction))
         .and_then(|()| mutate(schema, &transaction, method, params, origin));
     match result {
         Ok(result) => {
@@ -969,7 +1656,12 @@ fn batch(
             .and_then(Value::as_str)
             .filter(|method| matches!(*method, "create" | "update" | "delete"))
             .ok_or_else(|| fault("Invalid batch request type"))?;
-        match mutate(schema, transaction, method, call, origin) {
+        // Faults echo each request without its batch-only request type.
+        let mut request = call.clone();
+        if let Some(object) = request.as_object_mut() {
+            object.shift_remove("request_type");
+        }
+        match mutate(schema, transaction, method, &request, origin) {
             Ok(result) => results.push(result),
             Err(ReadError::Fault(message)) => {
                 return Err(fault(format!(
@@ -1003,19 +1695,28 @@ fn create_with_schedule_mode(
     params: &Value,
     schedule_mode: super::schedule::RecalculateMode,
 ) -> Result<Value, ReadError> {
-    let name = params
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| fault("Missing entity type"))?;
-    let entity = schema
-        .entities
-        .get(name)
-        .filter(|entity| entity.official_schema.is_some())
-        .ok_or_else(|| fault(format!("Unknown entity type {name:?}")))?;
+    let (name, entity) = request_entity(schema, "create", params)?;
     let fields = params
         .get("fields")
         .and_then(Value::as_array)
-        .ok_or_else(|| fault("Mutation fields must be a list"))?;
+        .filter(|fields| !fields.is_empty())
+        .ok_or_else(|| {
+            fault(format!(
+                "API create() invalid/missing array 'fields':\n{}",
+                super::read::ruby_value(params)
+            ))
+        })?;
+    validate_fields(schema, "create", name, entity, fields)?;
+    if name == "Note"
+        && fields.iter().any(|entry| {
+            entry.get("field_name").and_then(Value::as_str) == Some("client_note")
+                && entry.get("value") == Some(&Value::Bool(true))
+        })
+    {
+        return Err(fault(
+            "API create() Client Notes can not be created through the API",
+        ));
+    }
     let requested = params
         .get("return_fields")
         .and_then(Value::as_array)
@@ -1103,6 +1804,7 @@ fn create_with_schedule_mode(
                 != Some(field_name.as_str())
             && !(name == "HumanUser" && field_name == "name")
             && !(name == "Note" && field_name == "subject")
+            && !(name == "Reply" && field_name == "content")
         {
             return Err(fault(format!(
                 "Required field {name}.{field_name} is missing"
@@ -1175,6 +1877,47 @@ fn create_with_schedule_mode(
         let today: String = transaction.query_row("SELECT date('now')", [], |row| row.get(0))?;
         defaults.push((column, SqlValue::Text(today)));
     }
+    // A TimeLog without a description is described, and displayed, as a new log.
+    if name == "TimeLog" && !supplied.contains("description") {
+        for field_name in ["description", "cached_display_name"] {
+            if let Some(column) = entity
+                .fields
+                .get(field_name)
+                .and_then(|field| field.storage.scalar_column())
+                && !defaults.iter().any(|(existing, _)| *existing == column)
+            {
+                defaults.push((column, SqlValue::Text("New Time Log".to_owned())));
+            }
+        }
+    }
+    if name == "Booking"
+        && let Some(column) = entity
+            .fields
+            .get("cached_display_name")
+            .and_then(|field| field.storage.scalar_column())
+        && !defaults.iter().any(|(existing, _)| *existing == column)
+    {
+        defaults.push((column, SqlValue::Text(format!("Booking {id}"))));
+    }
+    if matches!(name, "Note" | "Reply")
+        && !supplied.contains("publish_status")
+        && let Some(column) = entity
+            .fields
+            .get("publish_status")
+            .and_then(|field| field.storage.scalar_column())
+        && !defaults.iter().any(|(existing, _)| *existing == column)
+    {
+        defaults.push((column, SqlValue::Text("published".to_owned())));
+    }
+    if name == "Note"
+        && let Some(column) = entity
+            .fields
+            .get("reply_content")
+            .and_then(|field| field.storage.scalar_column())
+        && !defaults.iter().any(|(existing, _)| *existing == column)
+    {
+        defaults.push((column, SqlValue::Text(NOTE_REPLY_CONTENT.to_owned())));
+    }
     if name == "WorkDayRule" {
         if let Some(column) = entity
             .fields
@@ -1199,7 +1942,7 @@ fn create_with_schedule_mode(
     if let Some((kind, actor_id)) = current_actor(transaction)? {
         for field_name in ["created_by", "updated_by", "user"] {
             if field_name == "user"
-                && name != "Version"
+                && !matches!(name, "Version" | "Note" | "Reply")
                 && !(name == "TimeLog" && kind == "HumanUser")
             {
                 continue;
@@ -1253,6 +1996,7 @@ fn create_with_schedule_mode(
         ),
         params_from_iter(&values),
     )?;
+    super::user_state::mark_created(transaction, name, id)?;
     update(
         schema,
         transaction,
@@ -1271,13 +2015,44 @@ fn create_with_schedule_mode(
         }
         other => other,
     })?;
+    // The source records the caller as the updater even when a create supplies one.
+    if supplied.contains("updated_by")
+        && let Some((kind, actor_id)) = current_actor(transaction)?
+        && let Some((type_column, id_column)) = entity
+            .fields
+            .get("updated_by")
+            .and_then(|field| field.storage.entity_columns())
+    {
+        transaction.execute(
+            &format!(
+                "UPDATE {table} SET {} = ?1, {} = ?2 WHERE id = ?3",
+                schema::quote(type_column),
+                schema::quote(id_column)
+            ),
+            (kind, actor_id, id),
+        )?;
+    }
+    validate_connection_links(schema, transaction, name, id)?;
     if name == "Booking" {
         validate_booking_create(entity, transaction, id)?;
     }
     if name == "WorkDayRule" {
         recalculate_rule_tasks_with_mode(schema, transaction, id, true, schedule_mode)?;
     }
-    project(schema, transaction, name, id, return_fields, false)
+    let result = project(schema, transaction, name, id, return_fields.clone(), false)?;
+    // The source lists the new ID first, then requested and supplied fields, then the type.
+    let mut ordered = serde_json::Map::new();
+    ordered.insert("id".to_owned(), json!(id));
+    for field_name in return_fields
+        .iter()
+        .filter(|name| !matches!(name.as_str(), "id" | "type"))
+    {
+        if let Some(value) = result.get(field_name.as_str()) {
+            ordered.insert(field_name.clone(), value.clone());
+        }
+    }
+    ordered.insert("type".to_owned(), json!(name));
+    Ok(Value::Object(ordered))
 }
 
 /// Update affected task schedules and timestamps after a workday rule changes.
@@ -1458,19 +2233,21 @@ fn update(
     creating: bool,
 ) -> Result<Value, ReadError> {
     let method = if creating { "create" } else { "update" };
-    let name = params
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| fault("Missing entity type"))?;
-    let entity = schema
-        .entities
-        .get(name)
-        .filter(|entity| entity.official_schema.is_some())
-        .ok_or_else(|| fault(format!("Unknown entity type {name:?}")))?;
-    let id = params
-        .get("id")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| fault("Invalid entity ID"))?;
+    let (name, entity) = request_entity(schema, method, params)?;
+    let id = request_id(method, params)?;
+    let fields = params
+        .get("fields")
+        .and_then(Value::as_array)
+        .filter(|fields| creating || !fields.is_empty())
+        .ok_or_else(|| {
+            fault(format!(
+                "API {method}() invalid/missing array 'fields':\n{}",
+                super::read::ruby_value(params)
+            ))
+        })?;
+    if !creating {
+        validate_fields(schema, method, name, entity, fields)?;
+    }
     let exists: bool = transaction.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM {} WHERE id = ?1)",
@@ -1484,10 +2261,11 @@ fn update(
             "API update() CRUD ERROR #3: Entity of type [{name}] with id={id} does not exist."
         )));
     }
-    let fields = params
-        .get("fields")
-        .and_then(Value::as_array)
-        .ok_or_else(|| fault("Mutation fields must be a list"))?;
+    if !creating && name == "SavedFilter" && is_retired(transaction, name, id)? {
+        return Err(fault(
+            "API update() CRUD ERROR #18: Entity can not be accessed by this user.",
+        ));
+    }
     let human_names = if name == "HumanUser" {
         human_user_names(entity, transaction, id, fields, creating)?
     } else {
@@ -1510,6 +2288,18 @@ fn update(
     } else {
         None
     };
+    let smart_cut = if name == "Shot"
+        && (creating
+            || fields.iter().any(|entry| {
+                entry
+                    .get("field_name")
+                    .and_then(Value::as_str)
+                    .is_some_and(super::smart_cut::is_cut_field)
+            })) {
+        super::smart_cut::snapshot(entity, transaction, id)?
+    } else {
+        None
+    };
     let task_schedule = if name == "Task" {
         super::schedule::snapshot(entity, transaction, id, fields)?
     } else {
@@ -1526,6 +2316,11 @@ fn update(
     let mut return_fields = Vec::new();
     let mut changed = false;
     let mut recalculate_assignees = false;
+    let mut playlist_lock = if name == "Playlist" && !creating {
+        playlist_lock_state(entity, transaction, id)?
+    } else {
+        None
+    };
     for entry in fields {
         let field_name = entry
             .get("field_name")
@@ -1575,39 +2370,58 @@ fn update(
         {
             return Err(fault(format!("WorkDayRule.{field_name} cannot be null")));
         }
-        let create_only = field
-            .javascript_schema()
-            .and_then(|schema| schema.get("create_only"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        if create_only && !creating {
-            return Err(fault(format!(
-                "API update() {name}.{field_name} is editable on create only:\n{}",
-                super::read::ruby_value(entry)
-            )));
-        }
-        if !(creating && create_only)
-            && field
-                .official_schema()
-                .and_then(|schema| schema.get("editable"))
-                .and_then(|editable| editable.get("value"))
-                .and_then(Value::as_bool)
-                == Some(false)
-        {
-            return Err(fault(format!(
-                "API {method}() {name}.{field_name} is read only:\n{}",
-                super::read::ruby_value(entry)
-            )));
+        // A locked Playlist only accepts lock changes and per-user fields, in field order.
+        if let Some((locked, code)) = playlist_lock.as_mut() {
+            if field_name == "locked" {
+                *locked = value.as_bool().unwrap_or(false);
+            } else if *locked && super::user_state::kind(name, field_name).is_none() {
+                return Err(fault(format!(
+                    "API update() CRUD ERROR #105: The Playlist {code} is locked, so it can not be changed."
+                )));
+            }
         }
         if name == "Task" && field_name == "splits" {
             return_fields.push(field_name.to_owned());
             continue;
         }
+        if let Some(kind) = super::user_state::kind(name, field_name) {
+            let flagged = match kind {
+                super::user_state::Kind::ReadState => {
+                    if let Some(text) = value.as_str()
+                        && !matches!(text, "read" | "unread")
+                    {
+                        return Err(invalid_choice(
+                            creating,
+                            name,
+                            field_name,
+                            &format!(
+                                "'{text}' is not a valid list value. Valid list values: 'read', 'unread'."
+                            ),
+                        ));
+                    }
+                    Some(value.as_str() != Some("unread"))
+                }
+                super::user_state::Kind::Favorite => value.as_bool(),
+                super::user_state::Kind::LastAccessed if value.is_null() => None,
+                super::user_state::Kind::LastAccessed => {
+                    return Err(illegal_link(name, field_name));
+                }
+            };
+            if let Some(flagged) = flagged {
+                super::user_state::set(transaction, name, id, field_name, flagged)?;
+            }
+            return_fields.push(field_name.to_owned());
+            continue;
+        }
+        if name == "Note" && !creating && !matches!(field.data_type, FieldType::MultiEntity(_)) {
+            // Saving a Note's own columns marks it read for the editor.
+            super::user_state::set(transaction, name, id, "read_by_current_user", true)?;
+        }
         if matches!(field.data_type, FieldType::MultiEntity(_)) {
             let field_changed = update_multi(schema, transaction, name, id, field, entry, method)?;
             changed |= field_changed;
             recalculate_assignees |= name == "Task" && field_name == "task_assignees";
-        } else if let FieldType::Entity(metadata) = &field.data_type {
+        } else if matches!(field.data_type, FieldType::Entity(_)) {
             if creating
                 && name == "Attachment"
                 && field_name == "local_storage"
@@ -1630,27 +2444,13 @@ fn update(
             let (kind, target_id) = if value.is_null() {
                 (SqlValue::Null, SqlValue::Null)
             } else {
-                let kind = value
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| fault("Entity reference requires a type"))?;
-                let target_id = value
-                    .get("id")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| fault("Entity reference requires a valid ID"))?;
+                let (kind, target_id) = entity_hash(schema, method, value)?;
+                if let Some(detail) = link_type_error(method, name, field_name, field, kind)? {
+                    return Err(fault(format!(
+                        "API update() CRUD ERROR #5: Update failed for [{name}.{field_name}]: {detail}"
+                    )));
+                }
                 if target_id <= 0 {
-                    return Err(illegal_link(name, field_name));
-                }
-                let polymorphic_parent =
-                    matches!(name, "Task" | "Version") && field_name == "entity";
-                if !polymorphic_parent
-                    && metadata
-                        .allowed_types()?
-                        .is_some_and(|types| !types.contains(&kind))
-                {
-                    return Err(illegal_link(name, field_name));
-                }
-                if !schema.entities.contains_key(kind) {
                     return Err(illegal_link(name, field_name));
                 }
                 let exists: bool = transaction.query_row(
@@ -1666,7 +2466,8 @@ fn update(
                     (kind, target_id),
                     |row| row.get(0),
                 )?;
-                if !exists || retired {
+                // Creation accepts a retired project, which then reads as empty.
+                if !exists || retired && !(creating && field_name == "project") {
                     return Err(illegal_link(name, field_name));
                 }
                 (
@@ -1685,28 +2486,18 @@ fn update(
                 .storage
                 .scalar_column()
                 .ok_or_else(|| fault(format!("Updating {name}.{field_name} is not implemented")))?;
-            if matches!(field.data_type, FieldType::Checkbox(_)) && !value.is_boolean() {
-                let class = match value {
-                    Value::Null => "NilClass",
-                    Value::Number(number) if number.is_i64() || number.is_u64() => "Integer",
-                    Value::Number(_) => "Float",
-                    Value::String(_) => "String",
-                    Value::Array(_) => "Array",
-                    Value::Object(_) => "Hash",
-                    Value::Bool(_) => unreachable!("boolean values were already accepted"),
-                };
-                return Err(fault(format!(
-                    "API {method}() {name}.{field_name} expected [FalseClass, TrueClass] data type(s) but got {class}:\n{}",
-                    super::read::ruby_value(value)
-                )));
-            }
             validate_scalar_input(method, name, field_name, &field.data_type, value)?;
             validate_integer_storage_range(creating, name, field_name, &field.data_type, value)?;
-            if (generated_identifier(name).is_some() || matches!(name, "Department" | "Note"))
-                && field_name == "cached_display_name"
+            // Display names are computed, so the source ignores supplied values.
+            if field_name == "cached_display_name"
+                || name == "Note" && field_name == "reply_content"
+                || smart_cut.is_some() && super::smart_cut::is_smart_field(field_name)
             {
                 return_fields.push(field_name.to_owned());
                 continue;
+            }
+            if matches!(name, "Note" | "Reply") && field_name == "publish_status" {
+                validate_publish_status(transaction, creating, name, column, id, value)?;
             }
             if !creating
                 && name == "Booking"
@@ -1731,11 +2522,7 @@ fn update(
                 && let Some(choices) = metadata.valid_values()?
                 && !choices.contains(&text)
             {
-                let choices = choices
-                    .iter()
-                    .map(|choice| format!("'{choice}'"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let choices = quoted_choices(&choices);
                 return Err(invalid_choice(
                     creating,
                     name,
@@ -1750,11 +2537,7 @@ fn update(
             {
                 let hidden = metadata.hidden_values()?.unwrap_or_default();
                 if !choices.contains(&text) && !hidden.contains(&text) {
-                    let choices = choices
-                        .iter()
-                        .map(|choice| format!("'{choice}'"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let choices = quoted_choices(&choices);
                     return Err(invalid_choice(
                         creating,
                         name,
@@ -1933,7 +2716,9 @@ fn update(
             }
             let display_source = match name {
                 "Tag" | "Department" => Some("name"),
-                "Note" => Some("subject"),
+                "Reply" => Some("content"),
+                "TimeLog" => Some("description"),
+                "Attachment" => Some("display_name"),
                 "LocalStorage" => Some("code"),
                 "WorkDayRule" => Some("description"),
                 _ => generated_identifier(name).map(|(field, _)| field),
@@ -1949,13 +2734,15 @@ fn update(
                 let display_value = scalar_value(&field.data_type, value)?;
                 values.push(match (name, display_value) {
                     ("Task", SqlValue::Null) => SqlValue::Text("-".to_owned()),
-                    ("Note", SqlValue::Null) => SqlValue::Text(String::new()),
                     ("WorkDayRule", SqlValue::Null) => SqlValue::Text("Work Day Rule".to_owned()),
                     (_, value) => value,
                 });
             }
         }
         return_fields.push(field_name.to_owned());
+    }
+    if name == "Note" {
+        changed |= link_note_task_parents(schema, transaction, id, fields, method)?;
     }
     if let Some(names) = human_names {
         for (field_name, value) in names {
@@ -1986,6 +2773,18 @@ fn update(
             ),
             params_from_iter(&values),
         )? != 0;
+    }
+    if let Some(state) = smart_cut {
+        super::smart_cut::apply(entity, transaction, id, fields, state)?;
+    }
+    if name == "Note" {
+        update_note_display_name(entity, transaction, id)?;
+    }
+    if name == "Reply" {
+        mark_reply_note_read(entity, transaction, id)?;
+    }
+    if name == "Attachment" {
+        fill_attachment_display_name(entity, transaction, id)?;
     }
     if let Some(before) = contract_before {
         validate_contract_write(entity, transaction, id, fields, &before, creating)?;
@@ -2043,6 +2842,29 @@ fn update(
             let Some(field_name) = entry.get("field_name").and_then(Value::as_str) else {
                 continue;
             };
+            // The source wraps a non-empty current display name and returns null otherwise.
+            if field_name == "cached_display_name"
+                && let Some(value) = result.get_mut(field_name)
+            {
+                *value = match value.take() {
+                    Value::String(text) if !text.is_empty() => json!({"wrapped_string": text}),
+                    _ => Value::Null,
+                };
+            }
+            if let Some(value) = result.get_mut(field_name) {
+                reorder_update_links(value);
+            }
+            // Cut fields echo the value each write set, before later writes moved it.
+            if name == "Shot"
+                && super::smart_cut::is_cut_field(field_name)
+                && let (Some(value), Some(input)) = (result.get_mut(field_name), entry.get("value"))
+            {
+                *value = if input.is_null() && super::smart_cut::is_smart_field(field_name) {
+                    json!(0)
+                } else {
+                    input.clone()
+                };
+            }
             if name == "Booking"
                 && matches!(field_name, "start_date" | "end_date")
                 && let (Some(value), Some(input)) = (result.get_mut(field_name), entry.get("value"))
@@ -2143,6 +2965,26 @@ fn validate_scalar_input(
     kind: &FieldType,
     value: &Value,
 ) -> Result<(), ReadError> {
+    scalar_class(method, entity, field, kind, value)?;
+    if let Some(text) = value.as_str()
+        && matches!(kind, FieldType::Date(_))
+        && !super::read::valid_date(text)
+    {
+        return Err(fault(format!(
+            "Invalid date format: {text}. Correct format is: 2011-01-21"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject scalar values whose JSON class the source does not accept for the field type.
+fn scalar_class(
+    method: &str,
+    entity: &str,
+    field: &str,
+    kind: &FieldType,
+    value: &Value,
+) -> Result<(), ReadError> {
     if value.is_null() {
         return Ok(());
     }
@@ -2167,14 +3009,6 @@ fn validate_scalar_input(
             "API {method}() {entity}.{field} expected [{expected}] data type(s) but got {}:\n{}",
             ruby_class(value),
             super::read::ruby_value(value)
-        )));
-    }
-    if let Some(text) = value.as_str()
-        && matches!(kind, FieldType::Date(_))
-        && !super::read::valid_date(text)
-    {
-        return Err(fault(format!(
-            "Invalid date format: {text}. Correct format is: 2011-01-21"
         )));
     }
     Ok(())
@@ -2518,14 +3352,19 @@ fn update_multi(
         .get("field_name")
         .and_then(Value::as_str)
         .ok_or_else(|| fault("Mutation field name must be a string"))?;
-    let FieldType::MultiEntity(metadata) = &field.data_type else {
+    if !matches!(field.data_type, FieldType::MultiEntity(_)) {
         return Err(fault("Not a multi-entity field"));
-    };
+    }
     let mode = entry
         .get("multi_entity_update_mode")
         .map_or(Some("set"), Value::as_str)
         .filter(|mode| matches!(*mode, "set" | "add" | "remove"))
-        .ok_or_else(|| fault("Invalid multi-entity update mode"))?;
+        .ok_or_else(|| {
+            fault(format!(
+                "API {method}() invalid/missing string 'multi_entity_update_mode':\n{}",
+                super::read::ruby_value(entry)
+            ))
+        })?;
     let value = entry
         .get("value")
         .ok_or_else(|| fault("Mutation field value is missing"))?;
@@ -2536,7 +3375,6 @@ fn update_multi(
             super::read::ruby_value(value)
         ))
     })?;
-    let allowed = metadata.allowed_types()?;
     let has_retirement: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
         [],
@@ -2544,20 +3382,13 @@ fn update_multi(
     )?;
     let mut desired = std::collections::BTreeSet::new();
     for link in links {
-        let kind = link
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or_else(|| fault("Entity reference requires a type"))?;
-        let id = link
-            .get("id")
-            .and_then(Value::as_i64)
-            .filter(|id| *id > 0)
-            .ok_or_else(|| illegal_link(owner, field_name))?;
-        // These links accept entities outside the source schema's UI type list.
-        let polymorphic_note_link = owner == "Note" && field_name == "note_links";
-        if (allowed.as_ref().is_some_and(|types| !types.contains(&kind)) && !polymorphic_note_link)
-            || !schema.entities.contains_key(kind)
-        {
+        let (kind, id) = entity_hash(schema, method, link)?;
+        if let Some(detail) = link_type_error(method, owner, field_name, field, kind)? {
+            return Err(fault(format!(
+                "API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: {detail}"
+            )));
+        }
+        if id <= 0 {
             return Err(illegal_link(owner, field_name));
         }
         let exists: bool = transaction.query_row(
@@ -2653,6 +3484,15 @@ fn update_multi(
             if existing.contains_key(&(kind.clone(), *id)) {
                 continue;
             }
+            if owner == "Version"
+                && kind == "Playlist"
+                && let Some(playlist) = schema.entities.get("Playlist")
+                && let Some((true, code)) = playlist_lock_state(playlist, transaction, *id)?
+            {
+                return Err(fault(format!(
+                    "API {method}() CRUD ERROR #104: The Playlist {code} is locked, so no new Version can be connected to it."
+                )));
+            }
             if let Some((kind_column, id_column)) = route.reverse_columns {
                 transaction.execute(
                     &format!(
@@ -2690,6 +3530,7 @@ fn project(
         "filters": {"path":"id", "relation":"is", "values":[id]},
         "return_only": if retired { "retired" } else { "active" },
         "include_archived_projects": true,
+        "_fake_sg_include_drafts": true,
         "paging":{"entities_per_page":1,"current_page":1}
     });
     let result = super::read::read_in_transaction(schema, transaction, Some(&read))?;
@@ -2949,19 +3790,8 @@ fn retire(
     method: &str,
     params: &Value,
 ) -> Result<Value, ReadError> {
-    let name = params
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| fault("Missing entity type"))?;
-    let entity = schema
-        .entities
-        .get(name)
-        .filter(|entity| entity.official_schema.is_some())
-        .ok_or_else(|| fault(format!("Unknown entity type {name:?}")))?;
-    let id = params
-        .get("id")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| fault("Invalid entity ID"))?;
+    let (name, entity) = request_entity(schema, method, params)?;
+    let id = request_id(method, params)?;
     let exists: Option<i64> = transaction
         .query_row(
             &format!("SELECT id FROM {} WHERE id = ?1", schema::quote(name)),
@@ -3015,6 +3845,12 @@ fn retire(
             |row| row.get(0),
         )
         .optional()?;
+    // Retired saved filters are hidden from their owner, so deleting one again is refused.
+    if method == "delete" && name == "SavedFilter" && is_retired(transaction, name, id)? {
+        return Err(fault(
+            "API delete() CRUD ERROR #181: Entity can not be accessed by this user.",
+        ));
+    }
     let changed = if method == "delete" {
         transaction.execute(
             "INSERT OR IGNORE INTO _fake_sg_retired_entities (entity_type, entity_id) VALUES (?1, ?2)",

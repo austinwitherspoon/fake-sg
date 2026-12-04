@@ -54,7 +54,11 @@ planned features as already implemented.
 ## Layout and entry points
 
 - `src/lib.rs`: shared Axum routes.
-- `src/shotgun_api.rs` and `src/shotgun_api/`: Shotgun HTTP endpoints and read implementation.
+- `src/shotgun_api.rs` and `src/shotgun_api/`: Shotgun HTTP endpoints and read
+  implementation. `src/shotgun_api/ruby.rs` ports Ruby's `pp` layout so faults
+  echo request values exactly like the source server, `smart_cut.rs` keeps Shot
+  smart cut fields consistent, and `user_state.rs` stores per-caller fields
+  such as `read_by_current_user` and `current_user_favorite`.
 - `src/schema.rs` and `src/schema/field_type.rs`: typed in-memory schema and lossless SQLite serialization and loading.
 - `src/schema_clone.rs` and `src/schema_clone/`: isolated site schema and record cloning to SQLite.
 - `src/main.rs`: standalone `fake-sg` server and `clone-schema` command.
@@ -67,9 +71,16 @@ planned features as already implemented.
 - `_build_backend.py`: generates stubs before Maturin wheel and editable builds.
   Included in source distributions so their installs use the same build process.
 - `python_tests/`: pytest integration tests.
-- `scripts/`: combined synthetic Shotgun seeding and reference-query capture.
+- `scripts/`: combined synthetic Shotgun seeding and reference-query capture, plus
+  `export_test_schema.py`, which exports standard (non-custom) field metadata
+  from a clone for test fixtures without any records or descriptions.
 - `python_tests/test_data/shotgun_queries.pkl`: tracked, trusted query/results
   snapshot with timings, timestamps, the operator matrix, and replay inputs.
+  Its `note_mutations` and `entity_mutations` steps use placeholders instead of
+  site IDs and caller details.
+- `python_tests/test_data/standard_schema.json`: standard-field schema subset for
+  common entity types, used by `python_tests/test_standard_mutations.py` to replay
+  the snapshot's `note_mutations` and `entity_mutations`.
 - `Cargo.toml`: Rust dependencies and build targets. The internal library is
   named `fake_sg_core` to avoid Windows debug-symbol collisions with the binary.
 - `pyproject.toml`: Maturin extension build and uv test dependencies. Python

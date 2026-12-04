@@ -24,7 +24,7 @@ worked.
 
 | Method | Status | Notes |
 | --- | --- | --- |
-| `create`, `update` | Partial | Most common fields, links, defaults, and validations work. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
+| `create`, `update` | Partial | Fields, links, defaults, validation order, and fault text match Shotgun across entity types, including Shot smart cut fields, per-user fields, Notes, Replies, and locked Playlists. Site permission rules, Task dependency scheduling, and a few field types are not emulated. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
 | `delete`, `revive` | Supported | Soft-deletes and restores records, matching Shotgun's cascades, non-retireable errors, unique-field checks, and Connection rules. See [Deleting and reviving records](#deleting-and-reviving-records). |
 | `batch` | Partial | Runs supported `create`, `update`, and `delete` operations together in one atomic transaction. |
 
@@ -85,28 +85,46 @@ worked.
 
 ### General behavior
 
-- **Fields and timestamps:** Basic scalar fields, single-entity links, and multi-entity links (`set`, `add`, `remove`) are supported; unsupported fields return an error. `created_at` and `updated_at` are maintained automatically when present in the schema.
-- **Batching:** `batch()` runs all supported `create`, `update`, and `delete` operations in one atomic transaction—if any step fails, the whole batch is rolled back.
+- **Fields and timestamps:** Basic scalar fields, single-entity links, and multi-entity links (`set`, `add`, `remove`) are supported; unsupported fields return an error. `created_at` and `updated_at` are maintained automatically when present in the schema. On `create`, `updated_by` is always the caller, even when a value is supplied.
+- **Request validation:** Like Shotgun, every field is checked first, in order—unknown fields, read-only and create-only fields, `multi_entity_update_mode` keys and values, value classes, and malformed entity hashes—before the record is looked up or values are compared with stored data. Unknown entity types, non-integer record IDs, and empty `fields` arrays return Shotgun's faults.
+- **Fault text:** Faults echo request values in Shotgun's Ruby `pp` layout (wrapped at 79 columns, keys in the order sent), including the sorted list of valid entity types.
+- **Results:** `create()` returns `id`, then the requested fields, then the supplied fields, then `type`. Unknown return fields are ignored, as they are in `find()`. Update results list link keys as `name`, `type`, `id`; reads list them as `id`, `name`, `type`. Multi-entity values are ordered by case-insensitive display name, then ID, and Connection-backed Task links also include `template_task_id`.
+- **Display names:** `cached_display_name` is always computed. Supplied values are ignored, and `update()` returns the current value as `{"wrapped_string": ...}`, or `None` when it is empty.
+- **Connection entities:** Creating a Connection entity (such as `AssetShotConnection` or `TaskDependency`) directly requires both of its links.
+- **Batching:** `batch()` runs all supported `create`, `update`, and `delete` operations in one atomic transaction—if any step fails, the whole batch is rolled back. Batch faults echo each request without its `request_type`.
 - **IDs:** Record and Connection IDs are never reused after a deletion or a rolled-back write.
 
 ### How field values are validated and normalized
 
-- **Text, lists, and statuses:** Text writes trim leading/trailing ASCII whitespace and store blank text as `None`. Blank list and status values clear the field; non-blank values are not trimmed.
+- **Text, lists, and statuses:** Text writes trim leading/trailing ASCII whitespace and store blank text as `None`. Blank list and status values clear the field; non-blank values are not trimmed. A list with no choices rejects every non-blank value.
 - **Numbers and money:** Integer fields enforce signed 32-bit bounds (fractional durations are truncated before checking). `float` and `currency` values round to 6 and 2 decimal places respectively (half away from zero), and decimal fields enforce Shotgun's storage bounds.
 - **Datetimes:** Timestamps normalize to second precision with UTC offsets.
-- **Links and reverse links:** Updating a multi-entity field (`set`, `add`, `remove`) preserves unchanged Connection rows, including symmetric links. Unambiguous single-entity reverse links can be updated. `Task.entity`, `Version.entity`, and `Note.note_links` accept existing entity types even if they are outside the schema's `valid_types`.
+- **Links and reverse links:** Updating a multi-entity field (`set`, `add`, `remove`) preserves unchanged Connection rows, including symmetric links. Unambiguous single-entity reverse links can be updated.
+- **Link target types:** Fields with several allowed types (such as `Note.user`, `Task.entity`, and `Note.note_links`) accept any existing entity. Single-type fields reject other types with Shotgun's `<Type> expected, got <Type>` fault, or `Invalid entity type: <Type>` for Connection-backed multi-entity fields; system-owned single-entity fields with an inverse (such as `Shot.sg_sequence`) accept any type. Missing or retired targets are not legal, except that `create()` accepts a retired `project`, which then reads as `None`.
 - **Colors, entity types, and JSON fields:** `Task` colors follow Shotgun's separate color rules from `Project`, `Department`, and `Step`. Entity-type fields validate against schema entity names (though error messages omit Shotgun's ordered list of valid types). `Project.tracking_settings` accepts JSON objects; `SavedFilter.filters` accepts JSON objects and arrays.
 
 ### Entity defaults and special rules
 
-- **Required projects and auto-generated names:** Common project-scoped types (`Asset`, `Shot`, `Version`, `Task`, `Sequence`, `Episode`, `Playlist`, `Level`, `Cut`, `CutItem`, `PublishedFile`, `Composition`, `Performer`, `Mocap*`, `Routine`, `FilesystemLocation`) require a `project` and generate a Shotgun-style default code/name when omitted. `Note` and `TimeLog` also require a `project`. `Project`, `Group`, `Tag`, `TaskTemplate`, `Contract`, and `PipelineConfiguration` also generate default names/codes and keep their display names in sync.
+- **Required projects and auto-generated names:** Common project-scoped types (`Asset`, `Shot`, `Version`, `Task`, `Sequence`, `Episode`, `Playlist`, `Level`, `Cut`, `CutItem`, `PublishedFile`, `Composition`, `Performer`, `Mocap*`, `Routine`, `FilesystemLocation`) require a `project` and generate a Shotgun-style default code/name when omitted. `Note` and `TimeLog` also require a `project`. `Project`, `Group`, `Tag`, `TaskTemplate`, `Contract`, `PipelineConfiguration`, `SavedFilter`, and `PublishedFileType` also generate default names/codes and keep their display names in sync.
+- **Other display names:** A `Booking` displays as `Booking <id>`. A `TimeLog` displays as its `description`, which defaults to `New Time Log` when omitted. An `Attachment` displays as its `display_name`; an empty `display_name` is filled from `original_fname`, or else from the linked file's name.
+- **Shot smart cut fields:** `smart_*` cut fields read the same as the raw `head_*`, `cut_*`, and `tail_*` fields. Writing a raw field stores just that value. Writing a smart field moves related values in request order: a new in-point or duration moves that range's out-point and shifts later ranges while keeping their durations, a new out-point recomputes the range's duration, and a new in-point ends the previous range one frame earlier. Writing `None` to a smart field writes `0`. `smart_working_duration` and the two summary fields are computed, and `update()` echoes each written cut value before later writes in the same request moved it.
+- **Per-user fields:** `Version.viewed_by_current_user`, `Playlist.media_center_viewed_by_current_user`, and `Note.read_by_current_user` are tracked per caller (the author starts as `read`; writing `None` marks it `read`). `current_user_favorite` on `Project` and `Playlist` is a per-caller checkbox. `Project.last_accessed_by_current_user` cannot be set through `create`/`update` and reads as `None`. Unknown callers see `unread` and `False`.
+- **Publish status (`Note`, `Reply`):** Values must be `draft`, `pending_publication`, or `published`. Records start as `published` but can be created as `draft` or `pending_publication`; afterwards the status may only stay the same or move from `pending_publication` to `published`. Draft Notes are hidden from `find()`.
+- **Locked Playlists:** While a Playlist is locked, `update()` rejects every field except `locked` and per-user fields, in request order, and Versions cannot be newly linked to it.
+- **Saved filters:** A retired `SavedFilter` cannot be deleted again or updated, but can be revived.
 - **Other defaults:**
   - Checkboxes without a schema default start as `False`.
   - `Task.color` defaults to `pipeline_step`; empty `Task.content` displays as `-`.
-  - A `Note` without a `subject` uses an empty display name.
   - `Department` requires a `name`, generates `code` when omitted, and syncs its display name with `name`.
   - `HumanUser` `name`, `firstname`, and `lastname` stay in sync with Shotgun-style defaults, replacing unsupported characters with hyphens.
   - `TimeLog` defaults its date to today (UTC) and its `user` to the matched human caller when omitted.
+- **Notes and Replies:**
+  - A Note's display name joins its non-empty `subject` and `content` with ` - ` (empty when both are empty). A Reply's display name is its `content`; links to an empty Reply use an empty name.
+  - `user` defaults to the caller. `Note.reply_content` always returns Shotgun's fixed placeholder text.
+  - `read_by_current_user` is tracked per caller. The author starts as `read`; editing the Note's own fields or writing one of its Replies marks it `read` (in field order), while link-only edits do not. Callers can set it to `read` or `unread`, and unknown callers see `unread`.
+  - Linking Tasks adds each Task's parent entity to `note_links`.
+  - Client Notes (`client_note: True`) cannot be created through the API, and `update()` only accepts users and groups as `addressings_to`/`addressings_cc` recipients.
+  - A Reply's `content` is optional.
 - **Unique names:** Active `Tag` names must be unique (Unicode case-insensitive), and active `Project` names must be unique (case-sensitive). Retired names can be reused, but conflicting retired Tags or Projects cannot be revived.
 - **Bookings:** New `Booking` records require ordered start/end dates and either a `project` or a `vacation` flag (not both). Existing dates cannot be cleared and adjust the opposite date if the range reverses.
 - **Contracts:** `Contract` writes enforce date order and prevent overlapping contracts for the same user; reviving a Contract requires an active linked user.
@@ -129,6 +147,12 @@ worked.
   - `revive()` restores records that `fake-sg` automatically retired, not records retired independently. (Shotgun's API does not expose automatic-retirement causes for records that were already retired before cloning.)
   - Exception: reviving a `Project` also restores project-owned records retired in the same second as the Project, including independently retired ones (matching Shotgun).
 - **Connection records:** Direct Connection records can be deleted and replaced. Reviving a retired duplicate on a unique-indexed Connection (including `TaskDependency`) returns Shotgun's `CRUD ERROR #10` with the matching `sgcu_*` index name; Connection types without a unique index (`AssetEpisodeConnection`, `AssetLevelConnection`, `ProjectTaskTemplateConnection`, `PipelineConfigurationUserConnection`, `PublishedFileDependency`, `ApiUserProjectConnection`) allow duplicates on both `create()` and `revive()`.
+
+### Limitations
+
+- Site permission rules are not emulated. For example, Shotgun refuses `EventLogEntry` creation by human users and retiring an already retired Project (with a fault naming the site's own rule), while `fake-sg` applies only the schema's editability.
+- `TaskDependency` loop checks and dependency-driven Task rescheduling are not implemented.
+- `password` fields and serializable fields other than `Project.tracking_settings`, `SavedFilter.filters`, and `Task.splits` cannot be written.
 
 ---
 
@@ -155,7 +179,7 @@ worked.
 
 - **No real authentication:** Passwords, API keys, and tokens are **not verified**. Any credentials let `shotgun_api3` connect.
 - **Sessions:** `get_session_token()` returns a server-local placeholder token that remembers the caller's claimed identity, not proof of identity.
-- **Author fields (`created_by`, `updated_by`, `Version.user`, `TimeLog.user`):** `fake-sg` matches the caller's `login` (ASCII case-insensitive) or `script_name` (case-sensitive) against active cloned `HumanUser` or `ApiUser` records. Unknown callers leave author fields unset or unchanged; ambiguous names return an error. `Version.user` defaults to the matched caller.
+- **Author and per-user fields (`created_by`, `updated_by`, `Version.user`, `TimeLog.user`, `Note.user`, `Reply.user`, and `*_current_user` fields):** `fake-sg` matches the caller's `login` (ASCII case-insensitive) or `script_name` (case-sensitive) against active cloned `HumanUser` or `ApiUser` records. Unknown callers leave author fields unset or unchanged; ambiguous names return an error. `Version.user`, `Note.user`, and `Reply.user` default to the matched caller. Reads use the same claimed identity for per-user fields.
 
 ---
 
