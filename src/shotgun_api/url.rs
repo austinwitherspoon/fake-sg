@@ -191,7 +191,12 @@ pub(super) fn local_value(
             let Some(root) = root.filter(|root| !root.is_empty()) else {
                 continue;
             };
-            let root = normalized_path(&root).trim_end_matches('/').to_owned();
+            let root = normalized_path(&root);
+            let root = if root == "/" {
+                root
+            } else {
+                root.trim_end_matches('/').to_owned()
+            };
             if root.is_empty() || path_normalized.len() <= root.len() {
                 continue;
             }
@@ -203,13 +208,20 @@ pub(super) fn local_value(
             } else {
                 prefix == root
             };
+            let boundary = if root == "/" {
+                Some(root.len())
+            } else if path_normalized.as_bytes().get(root.len()) == Some(&b'/') {
+                Some(root.len() + 1)
+            } else {
+                None
+            };
             if matches
-                && path_normalized.as_bytes().get(root.len()) == Some(&b'/')
+                && let Some(relative_start) = boundary
                 && selected
                     .as_ref()
                     .is_none_or(|(length, _, _)| root.len() > *length)
             {
-                selected = Some((root.len(), id, path_normalized[root.len() + 1..].to_owned()));
+                selected = Some((root.len(), id, path_normalized[relative_start..].to_owned()));
             }
         }
     }

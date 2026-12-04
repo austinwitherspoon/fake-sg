@@ -2181,6 +2181,27 @@ def test_direct_attachment_local_storage_override(client, snapshot):
         client.delete("LocalStorage", storage["id"])
 
 
+def test_local_url_unix_root_storage(client, snapshot):
+    """Match paths below a Unix root while rejecting the root itself."""
+    project = snapshot["seed"]["project"]
+    storage = client.create("LocalStorage", {"code": "root storage", "linux_path": "/"})
+    asset = client.create("Asset", {"project": project, "code": "root storage URL"})
+    try:
+        value = client.update("Asset", asset["id"], {
+            "sg_creative_brief": {"local_path": "/synthetic/file.txt"},
+        })["sg_creative_brief"]
+        assert value["local_storage"]["id"] == storage["id"]
+        assert value["relative_path"] == "synthetic/file.txt"
+        assert value["local_path_linux"] == "/synthetic/file.txt"
+        with pytest.raises(Fault, match="doesn't match any defined Local Storage"):
+            client.update("Asset", asset["id"], {"sg_creative_brief": {"local_path": "/"}})
+    finally:
+        for attachment in client.find("Attachment", [["attachment_links", "is", asset]]):
+            client.delete("Attachment", attachment["id"])
+        client.delete("Asset", asset["id"])
+        client.delete("LocalStorage", storage["id"])
+
+
 def test_web_url_attachment_reference_mutations(client, snapshot):
     """Replay web URL writes and their Attachment records and owner links."""
     project = snapshot["seed"]["project"]
