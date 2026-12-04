@@ -2374,6 +2374,9 @@ fn retire(
         )?
     };
     if changed != 0 {
+        if method == "revive" && name == "Contract" {
+            validate_contract_revival(entity, transaction, id)?;
+        }
         if method == "delete" {
             record_retirement_time(transaction, name, id)?;
         }
@@ -2408,6 +2411,49 @@ fn retire(
         }
     }
     Ok(json!(changed != 0))
+}
+
+/// Match the source's Contract revival checks before restoring dependent records.
+fn validate_contract_revival(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<(), ReadError> {
+    let (type_column, id_column) = entity
+        .fields
+        .get("user")
+        .and_then(|field| field.storage.entity_columns())
+        .ok_or_else(|| fault("Contract user storage is unavailable"))?;
+    let owner: Option<(String, i64)> = transaction.query_row(
+        &format!(
+            "SELECT {}, {} FROM {} WHERE id = ?1",
+            schema::quote(type_column),
+            schema::quote(id_column),
+            schema::quote("Contract")
+        ),
+        [id],
+        |row| {
+            let kind: Option<String> = row.get(0)?;
+            let id: Option<i64> = row.get(1)?;
+            Ok(kind.zip(id))
+        },
+    )?;
+    let message = if let Some((kind, owner_id)) = owner {
+        let retired: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2)",
+            (kind, owner_id),
+            |row| row.get(0),
+        )?;
+        if !retired {
+            return Ok(());
+        }
+        "Revive the user from the trash prior to reviving the contract."
+    } else {
+        "undefined method 'retired?' for nil"
+    };
+    Err(fault(format!(
+        "API revive() CRUD ERROR #10: Revive failed for [Contract with id={id}]: {message}"
+    )))
 }
 
 /// Record the whole-second retirement time used to match project revival behavior.
@@ -2535,6 +2581,7 @@ fn has_note_retirement_cascade(kind: &str) -> bool {
             | "Group"
             | "TaskTemplate"
             | "Booking"
+            | "Contract"
             | "Sequence"
             | "Episode"
             | "Playlist"

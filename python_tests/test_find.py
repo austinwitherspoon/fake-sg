@@ -261,7 +261,7 @@ def client(snapshot, tmp_path_factory):
                        ('Tagging', 'source', 'entity', NULL, 'source__type', 'source__id'),
                        ('Tagging', 'target', 'entity', NULL, 'target__type', 'target__id');
             UPDATE _fake_sg_display_columns
-                SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot","Version","Sequence","Department","Booking"]}}}',
+                SET official_schema = '{"properties":{"valid_types":{"value":["Asset","Shot","Version","Sequence","Department","Booking","Contract"]}}}',
                     inferred_schema = '{"through_join_entity_type":"NoteLink",
                         "fake_sg_source_field":"source","fake_sg_target_field":"target"}'
                 WHERE entity_type = 'Note' AND name = 'note_links';
@@ -443,7 +443,7 @@ def client(snapshot, tmp_path_factory):
         for kind in (
             "Sequence", "Episode", "Playlist", "PublishedFile", "Composition", "Cut", "CutItem",
             "Level", "MocapPass", "MocapSetup", "MocapTake", "MocapTakeRange",
-            "Performer", "Routine", "TimeLog", "WorkDayRule", "Booking", "Attachment", "LocalStorage",
+            "Performer", "Routine", "TimeLog", "WorkDayRule", "Booking", "Contract", "Attachment", "LocalStorage",
             "FilesystemLocation", "PipelineConfiguration",
         ):
             database.execute(
@@ -459,12 +459,26 @@ def client(snapshot, tmp_path_factory):
                 "VALUES (?, 'code', 'text', 'code', NULL, NULL), "
                 "(?, 'project', 'entity', NULL, 'project__type', 'project__id')", (kind, kind),
             )
-            if kind in ("Sequence", "Booking"):
+            if kind in ("Sequence", "Booking", "Contract"):
                 database.execute(f'ALTER TABLE "{kind}" ADD COLUMN cached_display_name TEXT')
                 database.execute(
                     "INSERT INTO _fake_sg_display_columns "
                     "(entity_type, name, data_type, value_column) "
                     "VALUES (?, 'cached_display_name', 'text', 'cached_display_name')", (kind,)
+                )
+            if kind == "Contract":
+                database.execute('ALTER TABLE "Contract" ADD COLUMN user__type TEXT')
+                database.execute('ALTER TABLE "Contract" ADD COLUMN user__id INTEGER')
+                database.execute('ALTER TABLE "Contract" ADD COLUMN start_date TEXT')
+                database.execute(
+                    "INSERT INTO _fake_sg_display_columns "
+                    "(entity_type, name, data_type, entity_type_column, entity_id_column) "
+                    "VALUES ('Contract', 'user', 'entity', 'user__type', 'user__id')"
+                )
+                database.execute(
+                    "INSERT INTO _fake_sg_display_columns "
+                    "(entity_type, name, data_type, value_column) "
+                    "VALUES ('Contract', 'start_date', 'date', 'start_date')"
                 )
             if kind == "WorkDayRule":
                 database.execute('ALTER TABLE "WorkDayRule" ADD COLUMN user__type TEXT')
@@ -1602,6 +1616,36 @@ def test_linked_owner_retirement_cascades_to_note_and_reply(client, snapshot, ki
         client.revive(owner["type"], owner["id"])
         for child_kind, row in [("Reply", reply), ("Note", note), (owner["type"], owner)]:
             client.delete(child_kind, row["id"])
+
+
+def test_contract_revival_requires_active_user_and_restores_notes(client, snapshot):
+    """Keep the Contract and its dependents retired until its user can be revived."""
+    project = snapshot["seed"]["project"]
+    user = client.create("HumanUser", {"cached_display_name": "contract owner"})
+    contract = client.create("Contract", {"code": "owned", "user": user, "start_date": "2031-02-01"})
+    orphan = client.create("Contract", {"code": "ownerless"})
+    note = client.create("Note", {"project": project, "subject": "contract", "note_links": [contract]})
+    reply = client.create("Reply", {"entity": note, "content": "contract"})
+    try:
+        assert client.revive("Contract", orphan["id"]) is False
+        assert client.delete("Contract", orphan["id"])
+        with pytest.raises(Fault, match="undefined method 'retired\\?' for nil"):
+            client.revive("Contract", orphan["id"])
+        assert client.delete("Contract", contract["id"])
+        assert client.delete("HumanUser", user["id"])
+        with pytest.raises(Fault, match="Revive the user from the trash prior to reviving the contract"):
+            client.revive("Contract", contract["id"])
+        for kind, row in [("Contract", contract), ("Note", note), ("Reply", reply)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]], retired_only=True)
+        assert client.revive("HumanUser", user["id"])
+        assert client.revive("Contract", contract["id"])
+        for kind, row in [("Contract", contract), ("Note", note), ("Reply", reply)]:
+            assert client.find_one(kind, [["id", "is", row["id"]]])
+    finally:
+        client.revive("HumanUser", user["id"])
+        for kind, row in [("Reply", reply), ("Note", note), ("Contract", contract),
+                          ("Contract", orphan), ("HumanUser", user)]:
+            client.delete(kind, row["id"])
 
 
 def test_batch_atomicity(client, snapshot):
