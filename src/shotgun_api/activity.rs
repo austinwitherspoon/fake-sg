@@ -4,12 +4,15 @@
 //! streams that showed them when the update was created. Stream reads apply
 //! retirement and paging rules, then add current entity details to each row.
 
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value, json};
 
-use crate::schema::{self, Schema};
+use crate::{
+    database::Database,
+    schema::{self, Schema},
+};
 
 use super::{
     event_log,
@@ -395,7 +398,7 @@ fn fault_body(message: impl Into<String>, code: Option<u8>) -> Value {
 /// Handle `activity_stream` and return its complete JSON response body.
 pub(super) fn activity_stream(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
 ) -> ReadResult<Value> {
@@ -451,7 +454,7 @@ pub(super) fn activity_stream(
         Err(message) => return Ok(fault_body(message, None)),
     };
 
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     let exists = transaction.query_row(

@@ -110,10 +110,21 @@ Like the reference server, a site without subscription management,
 `Not Found`. Pass `user_subscriptions=True` (or `--user-subscriptions`) to store
 subscriptions locally instead, following `shotgun_api3`'s documented contract.
 
+By default, mutations write directly to the on-disk SQLite file. Pass
+`in_memory=True` to `start_server` (or `--in-memory` on the command line) to
+load the on-disk database into an isolated, ephemeral in-memory copy instead.
+This leaves the source file untouched, which is useful when unit tests reuse
+one shared schema database and each test wants a fresh copy:
+
+```python
+port = start_server("schema.sqlite", in_memory=True)
+```
+
 #### From the command line
 
 ```sh
 cargo run -- schema.sqlite
+cargo run -- schema.sqlite --in-memory  # Run against an ephemeral in-memory copy
 cargo run -- schema.sqlite --authentication  # Check passwords and keys
 cargo run -- schema.sqlite --file-storage uploads  # Store file bytes outside SQLite
 cargo run -- schema.sqlite --user-subscriptions  # Store user subscriptions locally

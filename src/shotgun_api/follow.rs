@@ -6,14 +6,15 @@
 //! CRUD hooks in `write.rs` maintain Shotgun's automatic follows for Task
 //! assignees, Notes, and Replies.
 
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
 
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
-use crate::schema::{self, Schema};
+use crate::{
+    database::{Database, DatabaseConnection},
+    schema::{self, Schema},
+};
 
 use super::read::ReadError;
 
@@ -211,8 +212,8 @@ pub(super) fn on_retire_or_revive(
 /// Like ordinary mutations, the connection waits up to five seconds for a
 /// competing writer instead of failing at once, so callers can then start an
 /// immediate transaction that takes the write lock before reading records.
-fn open_write_connection(database: &Path) -> Result<Connection, ReadError> {
-    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+fn open_write_connection(database: &Database) -> Result<DatabaseConnection<'_>, ReadError> {
+    let connection = database.open_read_write()?;
     connection.busy_timeout(Duration::from_secs(5))?;
     Ok(connection)
 }
@@ -246,7 +247,7 @@ fn parse_entity_hash<'a>(
 /// Handle Shotgun's `follow` JSON-RPC method.
 pub(super) fn follow(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     params: Option<&Value>,
 ) -> Result<Value, ReadError> {
     let user_id = parse_user_hash(schema, "follow", params)?;
@@ -284,7 +285,7 @@ pub(super) fn follow(
 /// Handle Shotgun's `unfollow` JSON-RPC method.
 pub(super) fn unfollow(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     params: Option<&Value>,
 ) -> Result<Value, ReadError> {
     let user_id = parse_user_hash(schema, "unfollow", params)?;
@@ -313,11 +314,11 @@ pub(super) fn unfollow(
 /// Handle Shotgun's `followers` JSON-RPC method.
 pub(super) fn followers(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     params: Option<&Value>,
 ) -> Result<Value, ReadError> {
     let (entity_type, entity_id) = parse_entity_hash(schema, "followers", params)?;
-    let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = database.open_read_only()?;
     if !record_exists(&conn, entity_type, entity_id)? {
         return Err(fault(format!(
             "API followers() entity not found: {entity_type}"
@@ -394,7 +395,7 @@ pub(super) fn followers(
 /// Handle Shotgun's `following` JSON-RPC method.
 pub(super) fn following(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     params: Option<&Value>,
 ) -> Result<Value, ReadError> {
     let user_id = parse_user_hash(schema, "following", params)?;
@@ -426,7 +427,7 @@ pub(super) fn following(
             Some(id)
         }
     };
-    let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = database.open_read_only()?;
     if !record_exists(&conn, "HumanUser", user_id)? {
         return Err(fault(format!(
             "API following() user not found: HumanUser {user_id}"
@@ -597,6 +598,7 @@ mod tests {
         )
         .unwrap();
         drop(conn);
+        let db = Database::file(db);
 
         let res = follow(
             &schema,

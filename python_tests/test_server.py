@@ -288,9 +288,87 @@ def test_python_api_has_editor_metadata() -> None:
         "authentication": bool,
         "file_storage": str | None,
         "user_subscriptions": bool,
+        "in_memory": bool,
         "return": int,
     }
     assert ast.unparse(function.args.defaults[0]) == "None"
     docstring = ast.get_docstring(function)
     assert docstring
     assert docstring == inspect.getdoc(start_server)
+
+
+def test_in_memory_server_does_not_modify_database_file(tmp_path, schema_database):
+    """Verify in_memory=True isolates mutations from the on-disk file and other servers."""
+    from fake_sg import start_server
+
+    database = tmp_path / "shared.sqlite"
+    shutil.copyfile(schema_database, database)
+    original_bytes = database.read_bytes()
+
+    port_one = start_server(str(database), in_memory=True)
+    port_two = start_server(str(database), in_memory=True)
+
+    client_one = Shotgun(f"http://127.0.0.1:{port_one}", script_name="test", api_key="test")
+    client_two = Shotgun(f"http://127.0.0.1:{port_two}", script_name="test", api_key="test")
+    try:
+        created = client_one.create("Project", {"name": "Ephemeral Project"})
+        client_one.update("Project", 1, {"name": "Renamed In Memory"})
+
+        projects_one = client_one.find("Project", [], ["name"], order=[{"field_name": "id", "direction": "asc"}])
+        assert [row["name"] for row in projects_one] == [
+            "Renamed In Memory",
+            "No thumbnail",
+            "Ephemeral Project",
+        ]
+        assert created["id"] == projects_one[2]["id"]
+
+        # A second in-memory server from the same file must still see the untouched initial state.
+        projects_two = client_two.find("Project", [], ["name"], order=[{"field_name": "id", "direction": "asc"}])
+        assert [row["name"] for row in projects_two] == [
+            "Thumbnail test",
+            "No thumbnail",
+        ]
+
+        # The on-disk file must remain completely untouched, and deleting it must not affect the server.
+        assert database.read_bytes() == original_bytes
+        database.unlink()
+        after_unlink = client_one.create("Project", {"name": "Created After Unlink"})
+        assert client_one.find_one("Project", [["id", "is", after_unlink["id"]]], ["name"]) == {
+            "type": "Project",
+            "id": after_unlink["id"],
+            "name": "Created After Unlink",
+        }
+    finally:
+        client_one.close()
+        client_two.close()
+
+
+def test_default_server_writes_mutations_to_database_file(tmp_path, schema_database):
+    """Confirm the default mode persists mutations to the on-disk SQLite file."""
+    from fake_sg import start_server
+
+    database = tmp_path / "persistent.sqlite"
+    shutil.copyfile(schema_database, database)
+
+    port = start_server(str(database))
+    client = Shotgun(f"http://127.0.0.1:{port}", script_name="test", api_key="test")
+    try:
+        created = client.create("Project", {"name": "Persisted Project"})
+    finally:
+        client.close()
+
+    with sqlite3.connect(database) as conn:
+        row = conn.execute("SELECT name FROM Project WHERE id = ?", (created["id"],)).fetchone()
+    assert row == ("Persisted Project",)
+
+
+def test_standalone_help_documents_in_memory_flag():
+    """Ensure the standalone CLI exposes the --in-memory flag."""
+    result = subprocess.run(
+        ["cargo", "run", "--quiet", "--bin", "fake-sg", "--", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--in-memory" in result.stdout

@@ -15,16 +15,14 @@
 //! cloned role must have an allowing `sudo` rule (when permission data was
 //! cloned), and the target must be an active `HumanUser`.
 
-use std::{
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Map, Value, json};
 
 use crate::{
     credentials,
+    database::{Database, DatabaseConnection},
     preferences::SitePreferences,
     schema::{self, Schema},
 };
@@ -111,8 +109,8 @@ fn now() -> i64 {
 }
 
 /// Open the database for credential checks, waiting briefly for concurrent writers.
-fn open(database: &Path) -> Result<Connection, AuthError> {
-    let connection = Connection::open(database)?;
+fn open(database: &Database) -> Result<DatabaseConnection<'_>, AuthError> {
+    let connection = database.open_read_write()?;
     connection.busy_timeout(Duration::from_secs(5))?;
     Ok(connection)
 }
@@ -212,7 +210,7 @@ fn find_account(
 /// With authentication off, the secret is ignored and unknown names are allowed.
 fn check_secret(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     authentication: bool,
     claim: &Claim,
     secret: &str,
@@ -288,7 +286,7 @@ const SESSION_REFRESH_SECONDS: i64 = 5 * 60;
 /// recorded use, not after a fixed age, as on the source.
 fn check_session(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     authentication: bool,
     token: &str,
 ) -> Result<Caller, AuthError> {
@@ -363,7 +361,7 @@ fn check_session(
 /// and are rechecked exactly like JSON-RPC session tokens.
 pub(super) fn authenticate_session(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     authentication: bool,
     token: &str,
 ) -> Result<Caller, AuthError> {
@@ -373,7 +371,7 @@ pub(super) fn authenticate_session(
 /// Authenticate one credential, returning the caller it identifies.
 fn authenticate(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     authentication: bool,
     credential: Credential<'_>,
 ) -> Result<Caller, AuthError> {
@@ -415,7 +413,7 @@ fn ruby_class(value: &Value) -> &'static str {
 /// claimed login.
 fn sudo(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     authentication: bool,
     from_session: bool,
     caller: Caller,
@@ -481,7 +479,7 @@ fn sudo(
 /// Authenticate one credential, then apply any `sudo_as_login` request.
 fn authenticate_as(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     authentication: bool,
     credential: Credential<'_>,
     sudo_target: Option<&Value>,
@@ -507,7 +505,7 @@ fn authenticate_as(
 /// authentication keys, except `get_session_token`, which reports error 102.
 pub(super) fn authenticate_rpc(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     authentication: bool,
     method: &str,
     payload: &Value,
@@ -541,7 +539,7 @@ pub(super) fn authenticate_rpc(
 /// Authenticate a multipart upload form, whose fields carry the same credentials.
 pub(super) fn authenticate_form(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     authentication: bool,
     fields: &std::collections::BTreeMap<String, String>,
 ) -> Result<Caller, AuthError> {
@@ -567,7 +565,7 @@ pub(super) fn authenticate_form(
 /// `null` for names with no active record.
 pub(super) fn issue_session(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     caller: &Caller,
 ) -> Result<Value, AuthError> {
     let connection = open(database)?;
@@ -637,9 +635,9 @@ mod tests {
     #[test]
     fn missing_credentials_report_submitted_keys() {
         let schema = Schema::default();
-        let path = Path::new("unused.sqlite");
+        let database = Database::file(std::path::PathBuf::from("unused.sqlite"));
         let fault = |payload: Value, method: &str| match authenticate_rpc(
-            &schema, path, false, method, &payload,
+            &schema, &database, false, method, &payload,
         ) {
             Err(AuthError::Missing(message) | AuthError::Denied(message)) => message,
             other => panic!("unexpected {other:?}"),

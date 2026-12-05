@@ -1,14 +1,13 @@
 //! Calculate Task schedules and explicit splits using cloned site calendar settings.
 
-use std::path::Path;
-
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, params, types::Value as SqlValue,
-};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, types::Value as SqlValue};
 use serde_json::{Map, Value, json};
 
 use super::read::{ReadError, ruby_value, valid_date};
-use crate::schema::{self, Entity, Schema};
+use crate::{
+    database::Database,
+    schema::{self, Entity, Schema},
+};
 
 /// A task's scheduling values before an update applies its supplied fields.
 pub(super) struct Snapshot {
@@ -2068,7 +2067,7 @@ fn parse_schedule_entity(
 /// Evaluate the effective workday schedule over an inclusive date range.
 pub(super) fn work_schedule_read(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     params: Option<&Value>,
 ) -> Result<Value, ReadError> {
     let params = params.ok_or_else(|| fault("Missing work_schedule_read parameters"))?;
@@ -2077,7 +2076,7 @@ pub(super) fn work_schedule_read(
     let project_id = parse_schedule_entity(params, "work_schedule_read", "project", "Project")?;
     let user_id = parse_schedule_entity(params, "work_schedule_read", "user", "HumanUser")?;
 
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let connection = database.open_read_only()?;
     let start_day = day_number(&connection, start_text)?;
     let end_day = day_number(&connection, end_text)?;
     if end_day < start_day {

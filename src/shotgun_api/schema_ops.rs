@@ -7,13 +7,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
     time::Duration,
 };
 
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -21,6 +18,7 @@ use super::{
     read::{ReadResult, fault, ruby_value},
 };
 use crate::{
+    database::Database,
     preferences::SitePreferences,
     schema::{self, Entity, Field, FieldStorage, FieldType, Metadata, Schema},
 };
@@ -452,10 +450,10 @@ fn build_entity_fields_schema(
 /// Handle `schema_entity_read`: return all enabled API-visible entity types and display names.
 pub(super) fn schema_entity_read(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     _params: Option<&Value>,
 ) -> ReadResult<Value> {
-    let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = database.open_read_only()?;
     let prefs = SitePreferences::load(&conn)?;
     let mut result = Map::new();
     for (name, entity) in &schema.entities {
@@ -479,10 +477,10 @@ pub(super) fn schema_entity_read(
 /// Handle `schema_read`: return official field schemas for all enabled API-visible entity types.
 pub(super) fn schema_read(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     params: Option<&Value>,
 ) -> ReadResult<Value> {
-    let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = database.open_read_only()?;
     let prefs = SitePreferences::load(&conn)?;
     let visibility = resolve_project_id(&conn, params)
         .map(|pid| load_project_field_visibility(&conn, pid, None))
@@ -502,10 +500,10 @@ pub(super) fn schema_read(
 /// Handle `schema_field_read`: return official field schema(s) for one entity type.
 pub(super) fn schema_field_read(
     schema: &Schema,
-    database: &Path,
+    database: &Database,
     params: Option<&Value>,
 ) -> ReadResult<Value> {
-    let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = database.open_read_only()?;
     let prefs = SitePreferences::load(&conn)?;
     let empty = json!({});
     let params = params.unwrap_or(&empty);
@@ -1104,12 +1102,12 @@ fn check_field_permission(
 /// Handle `schema_field_create`: validate parameters, alter SQLite, and update schema metadata.
 pub(super) fn schema_field_create(
     schema: &mut Schema,
-    database: &Path,
+    database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
     session_uuid: Option<&str>,
 ) -> ReadResult<Value> {
-    let mut conn = Connection::open(database)?;
+    let mut conn = database.open_read_write()?;
     conn.busy_timeout(Duration::from_secs(5))?;
     let prefs = SitePreferences::load(&conn)?;
     let empty = json!({});
@@ -1818,12 +1816,12 @@ fn is_custom_field(field: &Field) -> bool {
 /// Handle `schema_field_update`: validate property edits, persist to SQLite, and update schema.
 pub(super) fn schema_field_update(
     schema: &mut Schema,
-    database: &Path,
+    database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
     session_uuid: Option<&str>,
 ) -> ReadResult<Value> {
-    let mut conn = Connection::open(database)?;
+    let mut conn = database.open_read_write()?;
     conn.busy_timeout(Duration::from_secs(5))?;
     let prefs = SitePreferences::load(&conn)?;
     let empty = json!({});
@@ -2334,12 +2332,12 @@ fn collect_single_entity_reverses(
 /// Handle `schema_field_delete`: retire a custom field, drop its SQLite column(s), and clean up metadata.
 pub(super) fn schema_field_delete(
     schema: &mut Schema,
-    database: &Path,
+    database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
     session_uuid: Option<&str>,
 ) -> ReadResult<Value> {
-    let mut conn = Connection::open(database)?;
+    let mut conn = database.open_read_write()?;
     conn.busy_timeout(Duration::from_secs(5))?;
     let prefs = SitePreferences::load(&conn)?;
     let empty = json!({});

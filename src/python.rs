@@ -16,8 +16,8 @@ use pyo3::{
 use tokio::sync::oneshot;
 
 use crate::{
-    ServerOptions, app, credentials::AccountPasswords, file_storage::FileStorage, schema::Schema,
-    schema_clone,
+    ServerOptions, app, credentials::AccountPasswords, database::Database,
+    file_storage::FileStorage, schema::Schema, schema_clone,
 };
 
 /// Shared Python usage documentation for runtime help and generated typing stubs.
@@ -41,6 +41,7 @@ Usage:
     from fake_sg import start_server
 
     port = start_server("schema.sqlite")
+    ephemeral_port = start_server("schema.sqlite", in_memory=True)
     directory_port = start_server("schema.sqlite", file_storage="uploads")
     url = f"http://127.0.0.1:{port}/"
     secure_port = start_server("schema.sqlite", authentication=True)
@@ -91,9 +92,11 @@ static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 /// "Not Found", as on a site without subscription management. Set
 /// user_subscriptions=True to store subscriptions locally instead, following
 /// shotgun_api3's documented contract.
+/// Set in_memory=True to load the on-disk database into an isolated, ephemeral
+/// in-memory copy so mutations never modify the source file.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
-#[pyo3(signature = (database, port=None, *, authentication=false, file_storage=None, user_subscriptions=false))]
+#[pyo3(signature = (database, port=None, *, authentication=false, file_storage=None, user_subscriptions=false, in_memory=false))]
 fn start_server(
     py: Python<'_>,
     database: String,
@@ -101,13 +104,20 @@ fn start_server(
     authentication: bool,
     file_storage: Option<String>,
     user_subscriptions: bool,
+    in_memory: bool,
 ) -> PyResult<u16> {
     py.detach(|| -> PyResult<u16> {
+        let database_path = std::path::Path::new(&database);
         let schema = Arc::new(RwLock::new(
-            Schema::load(std::path::Path::new(&database))
+            Schema::load(database_path)
                 .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
         ));
-        let database = std::path::Path::new(&database).canonicalize()?;
+        let database = if in_memory {
+            Database::in_memory(database_path)
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+        } else {
+            Database::file(database_path.canonicalize()?)
+        };
         let file_storage = match file_storage {
             Some(path) => FileStorage::directory(std::path::Path::new(&path))
                 .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,

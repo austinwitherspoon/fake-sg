@@ -6,8 +6,6 @@
 //! The Python client sends all fixed `/upload` POST requests through
 //! `Shotgun._send_form`.
 
-use std::path::PathBuf;
-
 use axum::{
     Extension, Json, Router,
     body::Bytes,
@@ -16,10 +14,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-use crate::{ServerOptions, SharedSchema, preferences::SitePreferences};
+use crate::{ServerOptions, SharedSchema, database::Database, preferences::SitePreferences};
 
 mod activity;
 mod computed;
@@ -228,9 +225,9 @@ fn auth_fault(error: identity::AuthError) -> Response {
 /// supports: no S3 uploads, no browser or app-session-launcher login flows,
 /// and only the default (password) authentication method. The page limit
 /// comes from the cloned `api_max_entities_per_page` preference.
-async fn server_info(database: PathBuf) -> Response {
+async fn server_info(database: Database) -> Response {
     let result = tokio::task::spawn_blocking(move || -> Result<i64, rusqlite::Error> {
-        let conn = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let conn = database.open_read_only()?;
         Ok(SitePreferences::load(&conn)?.api_max_entities_per_page())
     })
     .await;
@@ -300,7 +297,7 @@ fn request_session_uuid(payload: &Value) -> Option<String> {
 /// `get_session_token`, `find_one`, or other calls indirectly.
 async fn json_rpc(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(options): Extension<ServerOptions>,
     headers: HeaderMap,
     body: Bytes,
@@ -399,13 +396,13 @@ async fn json_rpc(
 async fn argument_fault_or_denied(
     rpc_method: RpcMethod,
     schema: SharedSchema,
-    database: PathBuf,
+    database: Database,
     payload: Value,
     origin: Option<String>,
     denied: String,
 ) -> Response {
     let copy = tokio::task::spawn_blocking(move || scratch_copy(&schema, &database)).await;
-    let (directory, scratch_schema, scratch_database) = match copy {
+    let (scratch_schema, scratch_database) = match copy {
         Ok(Ok(copy)) => copy,
         Ok(Err(error)) => {
             eprintln!("Shotgun argument check copy failed: {error}");
@@ -430,7 +427,6 @@ async fn argument_fault_or_denied(
         origin,
     )
     .await;
-    drop(directory);
     let (parts, body) = response.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
         return auth_fault(identity::AuthError::Denied(denied));
@@ -450,34 +446,26 @@ async fn argument_fault_or_denied(
     }
 }
 
-/// Copy the database and schema so a request can run without lasting effects.
+/// Copy the database and schema into memory so a request can run without lasting effects.
 ///
 /// The copy drops cloned permission data, because the request runs without a
-/// caller whose role could be checked. The returned directory removes the copy
-/// when dropped.
+/// caller whose role could be checked.
 fn scratch_copy(
     schema: &SharedSchema,
-    database: &std::path::Path,
-) -> Result<(tempfile::TempDir, SharedSchema, PathBuf), Box<dyn std::error::Error + Send + Sync>> {
-    let directory = tempfile::tempdir()?;
-    let copy = directory.path().join("scratch.sqlite");
-    let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    source.execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;
-    drop(source);
-    let scratch = Connection::open(&copy)?;
-    scratch.execute_batch(
-        "DROP TABLE IF EXISTS _fake_sg_permission_data;
-         DROP TABLE IF EXISTS _fake_sg_permission_roles;
-         DROP TABLE IF EXISTS _fake_sg_permission_rules;
-         DROP TABLE IF EXISTS _fake_sg_permission_rule_types;",
-    )?;
-    drop(scratch);
+    database: &Database,
+) -> Result<(SharedSchema, Database), Box<dyn std::error::Error + Send + Sync>> {
+    let copy = database.copy_in_memory()?;
+    {
+        let scratch = copy.open_read_write()?;
+        scratch.execute_batch(
+            "DROP TABLE IF EXISTS _fake_sg_permission_data;
+             DROP TABLE IF EXISTS _fake_sg_permission_roles;
+             DROP TABLE IF EXISTS _fake_sg_permission_rules;
+             DROP TABLE IF EXISTS _fake_sg_permission_rule_types;",
+        )?;
+    }
     let schema = schema.read().unwrap_or_else(|e| e.into_inner()).clone();
-    Ok((
-        directory,
-        std::sync::Arc::new(std::sync::RwLock::new(schema)),
-        copy,
-    ))
+    Ok((std::sync::Arc::new(std::sync::RwLock::new(schema)), copy))
 }
 
 /// Tell whether a fault comes from the source server's parameter checks.
@@ -498,7 +486,7 @@ fn is_argument_fault(method: &str, message: &str) -> bool {
 async fn dispatch(
     rpc_method: RpcMethod,
     schema: SharedSchema,
-    database: PathBuf,
+    database: Database,
     payload: Value,
     claim: Option<identity::Claim>,
     origin: Option<String>,
@@ -525,8 +513,7 @@ async fn dispatch(
                 .map(str::to_owned)
                 .collect();
             let result = tokio::task::spawn_blocking(move || -> Result<Value, rusqlite::Error> {
-                let conn =
-                    Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                let conn = database.open_read_only()?;
                 let prefs = SitePreferences::load(&conn)?;
                 Ok(Value::Object(prefs.preferences_read(&requested)))
             })
@@ -1187,7 +1174,7 @@ mod tests {
         .unwrap();
         let response = json_rpc(
             Extension(Arc::new(RwLock::new(schema))),
-            Extension(missing_db),
+            Extension(Database::file(missing_db)),
             Extension(ServerOptions::default()),
             HeaderMap::new(),
             Bytes::from(body),

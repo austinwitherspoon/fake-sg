@@ -1,9 +1,9 @@
 //! Apply Shotgun mutations atomically to the cloned SQLite database.
 
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params_from_iter,
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params_from_iter,
     types::Value as SqlValue,
 };
 use serde_json::{Value, json};
@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{identity::Claim, read::ReadError};
 use crate::{
+    database::Database,
     file_storage::{Contents, FileStorage},
     preferences::SitePreferences,
     schema::{self, FieldType, Schema},
@@ -933,14 +934,14 @@ fn current_actor(transaction: &Transaction<'_>) -> Result<Option<(String, i64)>,
 /// Execute a mutation in an immediate transaction so concurrent writes serialize.
 pub(super) fn write(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     method: &str,
     params: Option<&Value>,
     origin: Option<&str>,
     claim: Option<&Claim>,
     session_uuid: Option<&str>,
 ) -> Result<Value, ReadError> {
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut database = database.open_read_write()?;
     database.busy_timeout(Duration::from_secs(5))?;
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let params = params.ok_or_else(|| fault("Missing mutation parameters"))?;
@@ -996,12 +997,12 @@ pub(super) fn write(
 /// Update a studio, project, or user work schedule for one date in an immediate transaction.
 pub(super) fn work_schedule_update(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
     session_uuid: Option<&str>,
 ) -> Result<Value, ReadError> {
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut database = database.open_read_write()?;
     database.busy_timeout(Duration::from_secs(5))?;
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let params = params.ok_or_else(|| fault("Missing work_schedule_update parameters"))?;
@@ -1158,12 +1159,12 @@ fn apply_work_schedule_update(
 /// Create an uploaded Attachment and its optional owner field atomically.
 pub(super) fn upload(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     upload: super::upload::Upload,
     claim: Option<&Claim>,
     storage: &FileStorage,
 ) -> Result<i64, ReadError> {
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut database = database.open_read_write()?;
     database.busy_timeout(Duration::from_secs(5))?;
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)?;
@@ -1329,12 +1330,12 @@ pub(super) fn upload(
 /// Store a thumbnail and atomically set its entity image field.
 pub(super) fn upload_thumbnail(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     thumbnail: super::upload::Thumbnail,
     claim: Option<&Claim>,
     storage: &FileStorage,
 ) -> Result<i64, ReadError> {
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut database = database.open_read_write()?;
     database.busy_timeout(Duration::from_secs(5))?;
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)?;
@@ -1470,14 +1471,14 @@ fn thumbnail_owner<'a>(
 /// Share a thumbnail atomically, retaining filmstrip bytes and the original thumbnail ID.
 pub(super) fn share_thumbnail(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     source: (String, i64),
     targets: Vec<(String, i64)>,
     filmstrip: bool,
     claim: Option<&Claim>,
     storage: &FileStorage,
 ) -> Result<Option<i64>, ReadError> {
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut database = database.open_read_write()?;
     database.busy_timeout(Duration::from_secs(5))?;
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)?;

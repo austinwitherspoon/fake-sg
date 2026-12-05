@@ -19,12 +19,12 @@
 //!
 //! The response is a bare JSON array, not wrapped in `results`.
 
-use std::{cmp::Ordering, path::Path};
+use std::cmp::Ordering;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
-use crate::schema::Schema;
+use crate::{database::Database, schema::Schema};
 
 use super::{
     identity::Claim,
@@ -48,7 +48,7 @@ fn fault_body(message: impl Into<String>, code: Option<u8>) -> Value {
 /// Handle `note_thread_contents` and return the whole response body.
 pub(super) fn note_thread_contents(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
 ) -> ReadResult<Value> {
@@ -82,7 +82,7 @@ pub(super) fn note_thread_contents(
         Ok(requested) => requested,
         Err(message) => return Ok(fault_body(message, None)),
     };
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     super::user_state::initialize(&transaction)?;

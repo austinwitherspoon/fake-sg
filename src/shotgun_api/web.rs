@@ -7,8 +7,6 @@
 //! fields. Pages that change the site also check the caller's role when the
 //! database has cloned permission data.
 
-use std::path::PathBuf;
-
 use axum::{
     Extension, Json, Router,
     body::Bytes,
@@ -18,13 +16,13 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{MethodRouter, get, post},
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 use super::{identity, not_implemented, permissions::ReadPermissions, read::ReadError};
 use crate::{
-    ServerOptions, SharedSchema, permissions as permission_store, preferences::SitePreferences,
-    schema::Schema,
+    ServerOptions, SharedSchema, database::Database, permissions as permission_store,
+    preferences::SitePreferences, schema::Schema,
 };
 
 mod roles;
@@ -160,7 +158,7 @@ pub(super) fn login_redirect(headers: &HeaderMap, uri: &Uri) -> Response {
 /// authentication on, the session's user must also still be active.
 async fn require_session(mut request: Request, next: Next) -> Response {
     let schema = request.extensions().get::<SharedSchema>().cloned();
-    let database = request.extensions().get::<PathBuf>().cloned();
+    let database = request.extensions().get::<Database>().cloned();
     let options = request
         .extensions()
         .get::<ServerOptions>()
@@ -228,12 +226,12 @@ pub(super) fn caller_allows(
 /// Returns the internal-error response when the check itself fails.
 async fn check_rule(
     schema: SharedSchema,
-    database: PathBuf,
+    database: Database,
     caller: WebCaller,
     rule_type: &'static str,
 ) -> Result<bool, Response> {
     let result = tokio::task::spawn_blocking(move || {
-        let connection = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let connection = database.open_read_only()?;
         let schema = schema.read().unwrap_or_else(|error| error.into_inner());
         caller_allows(&schema, &connection, &caller, rule_type)
     })
@@ -288,14 +286,14 @@ async fn reload_schema(Extension(schema): Extension<SharedSchema>) -> Response {
 
 /// Serve the preserved role data used by the permissions page and the cloner.
 async fn permission_data(
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Path(entity_type): Path<String>,
 ) -> Response {
     if !matches!(entity_type.as_str(), "HumanUser" | "ApiUser") {
         return Json(json!({})).into_response();
     }
     let result = tokio::task::spawn_blocking(move || {
-        let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let connection = database.open_read_only()?;
         permission_store::load(&connection, &entity_type)
     })
     .await;
@@ -320,7 +318,7 @@ async fn permission_data(
 /// use another role's layout.
 async fn permission_fields_data(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Path(entity_type): Path<String>,
     uri: Uri,
 ) -> Response {
@@ -344,7 +342,7 @@ async fn permission_fields_data(
         .filter_map(|value| value.parse().ok())
         .collect();
     let result = tokio::task::spawn_blocking(move || -> crate::schema::Result<Option<Value>> {
-        let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let connection = database.open_read_only()?;
         let catalog = permission_store::load(&connection, &entity_type)?;
         let fields = permission_store::load_fields(&connection, &entity_type)?;
         let (Some(catalog), Some(fields)) = (catalog, fields) else {
@@ -400,7 +398,7 @@ async fn permission_fields_data(
 
 /// Return cloned advanced and app permissions for human or script roles.
 async fn simple_global_permissions(
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     uri: Uri,
     body: Bytes,
 ) -> Response {
@@ -419,7 +417,7 @@ async fn simple_global_permissions(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let result = tokio::task::spawn_blocking(move || -> crate::schema::Result<Option<Value>> {
-        let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let connection = database.open_read_only()?;
         permission_store::load(&connection, &entity_type)?
             .map(|data| permission_store::simple_global(&data))
             .transpose()
@@ -440,7 +438,7 @@ async fn simple_global_permissions(
 }
 
 /// Return raw cloned permission rules selected by ID, preserving the requested order.
-async fn get_permissions(Extension(database): Extension<PathBuf>, body: Bytes) -> Response {
+async fn get_permissions(Extension(database): Extension<Database>, body: Bytes) -> Response {
     let Ok(body) = std::str::from_utf8(&body) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -480,7 +478,7 @@ async fn get_permissions(Extension(database): Extension<PathBuf>, body: Bytes) -
             .into_response();
     };
     let result = tokio::task::spawn_blocking(move || -> crate::schema::Result<Option<Value>> {
-        let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let connection = database.open_read_only()?;
         let human = permission_store::load(&connection, "HumanUser")?;
         let script = permission_store::load(&connection, "ApiUser")?;
         match (human, script) {
@@ -509,7 +507,7 @@ async fn get_permissions(Extension(database): Extension<PathBuf>, body: Bytes) -
 /// Apply permission editor changes to the stored rules (see `permissions::set_permissions`).
 async fn set_permissions(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(caller): Extension<WebCaller>,
     body: Bytes,
 ) -> Response {
@@ -534,7 +532,7 @@ async fn set_permissions(
     };
     let result = tokio::task::spawn_blocking(
         move || -> crate::schema::Result<Result<Option<Value>, String>> {
-            let mut connection = Connection::open(&database)?;
+            let mut connection = database.open_read_write()?;
             if !permission_store::has_data(&connection)? {
                 return Ok(Ok(None));
             }
@@ -564,7 +562,7 @@ async fn set_permissions(
 /// Return human-role permission summaries for one enabled entity type.
 async fn permissions_for_entity_type(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     body: Bytes,
 ) -> Response {
     let Ok(body) = std::str::from_utf8(&body) else {
@@ -579,8 +577,7 @@ async fn permissions_for_entity_type(
         .map_or_else(String::new, |(_, value)| value.into_owned());
     let result =
         tokio::task::spawn_blocking(move || -> crate::schema::Result<Option<(bool, Value)>> {
-            let connection =
-                Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let connection = database.open_read_only()?;
             let prefs = SitePreferences::load(&connection)?;
             let schema = schema.read().unwrap_or_else(|error| error.into_inner());
             let valid = prefs.is_entity_enabled(&entity)
@@ -623,7 +620,7 @@ async fn permissions_for_entity_type(
 /// Callers without `admin_ui_access` are redirected to the source's forbidden page.
 async fn get_prefs(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(caller): Extension<WebCaller>,
     headers: HeaderMap,
 ) -> Response {
@@ -641,7 +638,7 @@ async fn get_prefs(
         Err(response) => return response,
     }
     let result = tokio::task::spawn_blocking(move || -> Result<Value, rusqlite::Error> {
-        let conn = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let conn = database.open_read_only()?;
         Ok(SitePreferences::load(&conn)?.to_get_prefs_json())
     })
     .await;
@@ -670,7 +667,7 @@ async fn get_prefs(
 /// Callers without `admin_ui_access` get the source's `401` with a blank page.
 async fn update_prefs(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(caller): Extension<WebCaller>,
     body: Bytes,
 ) -> Response {
@@ -722,7 +719,7 @@ async fn update_prefs(
         .filter(|(key, _)| !matches!(key.as_str(), "pref_type" | "csrf_token" | "permissions"))
         .collect();
     let result = tokio::task::spawn_blocking(move || -> crate::schema::Result<bool> {
-        let mut conn = Connection::open(&database)?;
+        let mut conn = database.open_read_write()?;
         if let Some(permissions) = permissions {
             // Like the source, entries before a failure stay applied.
             let transaction = conn.transaction()?;
@@ -756,7 +753,7 @@ async fn update_prefs(
 ///
 /// The real endpoint does not validate the Page ID or CSV specification. It
 /// returns `201` for the first layout and `200` when that layout is updated.
-async fn set_page_exportable(Extension(database): Extension<PathBuf>, body: Bytes) -> Response {
+async fn set_page_exportable(Extension(database): Extension<Database>, body: Bytes) -> Response {
     let Ok(body_str) = std::str::from_utf8(&body) else {
         return (StatusCode::BAD_REQUEST, "Invalid form body").into_response();
     };
@@ -774,7 +771,7 @@ async fn set_page_exportable(Extension(database): Extension<PathBuf>, body: Byte
         .get("exportable")
         .is_some_and(|value| value.eq_ignore_ascii_case("true"));
     let result = tokio::task::spawn_blocking(move || -> crate::schema::Result<bool> {
-        let connection = Connection::open(&database)?;
+        let connection = database.open_read_write()?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS _fake_sg_page_exports (
                 page_id TEXT NOT NULL,

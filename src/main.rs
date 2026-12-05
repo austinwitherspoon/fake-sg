@@ -9,8 +9,8 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use fake_sg_core::{
-    ServerOptions, app, credentials::AccountPasswords, file_storage::FileStorage, schema::Schema,
-    schema_clone,
+    ServerOptions, app, credentials::AccountPasswords, database::Database,
+    file_storage::FileStorage, schema::Schema, schema_clone,
 };
 
 /// Parse the optional standalone command without changing the default server behavior.
@@ -34,6 +34,9 @@ struct Arguments {
     /// a site without subscription management).
     #[arg(long)]
     user_subscriptions: bool,
+    /// Load the database into an ephemeral in-memory copy without writing to the on-disk file.
+    #[arg(long)]
+    in_memory: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -124,7 +127,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         None => {
             let path = arguments.database.ok_or("a schema database is required")?;
             let schema = Arc::new(RwLock::new(Schema::load(&path)?));
-            let path = path.canonicalize()?;
+            let database = if arguments.in_memory {
+                Database::in_memory(&path)?
+            } else {
+                Database::file(path.canonicalize()?)
+            };
             tokio::runtime::Runtime::new()?.block_on(async {
                 let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
                 println!("fake-sg listening on {}", listener.local_addr()?);
@@ -136,9 +143,27 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     },
                     user_subscriptions: arguments.user_subscriptions,
                 };
-                axum::serve(listener, app(schema, path, options)).await
+                axum::serve(listener, app(schema, database, options)).await
             })?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Verify CLI flag parsing for the standalone server.
+
+    use super::*;
+
+    /// Parse `--in-memory` and confirm it defaults to false.
+    #[test]
+    fn parses_in_memory_flag() {
+        let default_args = Arguments::try_parse_from(["fake-sg", "schema.sqlite"]).unwrap();
+        assert!(!default_args.in_memory);
+
+        let in_memory_args =
+            Arguments::try_parse_from(["fake-sg", "schema.sqlite", "--in-memory"]).unwrap();
+        assert!(in_memory_args.in_memory);
+    }
 }

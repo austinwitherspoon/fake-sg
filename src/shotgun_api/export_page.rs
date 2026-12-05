@@ -4,13 +4,12 @@
 //! layout, applies its read filters and sort order, and formats the result as
 //! Shotgun's BOM-prefixed CSV response.
 
-use std::path::Path;
-
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
 use crate::{
+    database::Database,
     preferences::SitePreferences,
     schema::{self, Field, FieldType, Schema},
 };
@@ -39,7 +38,7 @@ fn fault_body(message: impl Into<String>, code: Option<u8>) -> Value {
 /// Handle `export_page` and return its complete response body.
 pub(super) fn export_page(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
 ) -> ReadResult<Value> {
@@ -87,7 +86,7 @@ pub(super) fn export_page(
         ));
     }
 
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     if !SitePreferences::load(&transaction)?.bool_pref("enable_export_csv_api", false) {

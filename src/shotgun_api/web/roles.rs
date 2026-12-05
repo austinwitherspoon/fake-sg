@@ -5,8 +5,6 @@
 //! site (see `UNOFFICIAL_APIS.md`). They keep each role's `PermissionRuleSet`
 //! record and its users' role links in step with the permission tables.
 
-use std::path::{Path, PathBuf};
-
 use axum::{
     Extension, Json, Router,
     body::Bytes,
@@ -14,12 +12,13 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::post,
 };
-use rusqlite::{Connection, OpenFlags, Transaction, types::Value as SqlValue};
+use rusqlite::{Transaction, types::Value as SqlValue};
 use serde_json::{Map, Value, json};
 
 use super::{NO_SET_PERMISSIONS, WebCaller, check_rule, page};
 use crate::{
     SharedSchema,
+    database::Database,
     permissions::{self as permission_store, roles},
     schema::{self, Schema},
     shotgun_api::{not_implemented, permissions::assigned_role, write},
@@ -98,12 +97,12 @@ enum Outcome {
 ///
 /// The transaction is committed whenever the edit returns, including when it
 /// returns an error response, because the source keeps partial changes.
-async fn run_edit<F>(database: PathBuf, label: &'static str, edit: F) -> Response
+async fn run_edit<F>(database: Database, label: &'static str, edit: F) -> Response
 where
     F: FnOnce(&Transaction<'_>) -> schema::Result<Outcome> + Send + 'static,
 {
     let result = tokio::task::spawn_blocking(move || -> schema::Result<Outcome> {
-        let mut connection = Connection::open(&database)?;
+        let mut connection = database.open_read_write()?;
         if !permission_store::has_data(&connection)? {
             return Ok(Outcome::Unavailable);
         }
@@ -130,19 +129,12 @@ where
 /// Check the caller's rule for a role edit, returning the denial response if refused.
 async fn require(
     schema: &SharedSchema,
-    database: &Path,
+    database: &Database,
     caller: &WebCaller,
     rule_type: &'static str,
     denied: fn() -> Response,
 ) -> Option<Response> {
-    match check_rule(
-        schema.clone(),
-        database.to_path_buf(),
-        caller.clone(),
-        rule_type,
-    )
-    .await
-    {
+    match check_rule(schema.clone(), database.clone(), caller.clone(), rule_type).await {
         Ok(true) => None,
         Ok(false) => Some(denied()),
         Err(response) => Some(response),
@@ -173,7 +165,7 @@ fn role_by_raw_id(
 /// stops with `Permission Rule not found`, keeping earlier deletions.
 async fn delete_permission_rule(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(caller): Extension<WebCaller>,
     body: Bytes,
 ) -> Response {
@@ -262,7 +254,7 @@ fn ruby_class(value: &Value) -> &'static str {
 /// Create a role by copying another and return it with every permission section.
 async fn new_group(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(caller): Extension<WebCaller>,
     body: Bytes,
 ) -> Response {
@@ -286,7 +278,7 @@ async fn new_group(
 /// `new_group` needs, so fake-sg also requires the caller's role to be `admin`.
 async fn new_permission_group(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(caller): Extension<WebCaller>,
     body: Bytes,
 ) -> Response {
@@ -299,7 +291,7 @@ async fn new_permission_group(
 /// Refuse the legacy role pages unless the caller has `set_permissions` and the `admin` role.
 async fn require_legacy(
     schema: &SharedSchema,
-    database: &Path,
+    database: &Database,
     caller: &WebCaller,
 ) -> Option<Response> {
     if let Some(response) = require(
@@ -313,9 +305,9 @@ async fn require_legacy(
     {
         return Some(response);
     }
-    let (schema, database, caller) = (schema.clone(), database.to_path_buf(), caller.clone());
+    let (schema, database, caller) = (schema.clone(), database.clone(), caller.clone());
     let result = tokio::task::spawn_blocking(move || -> schema::Result<bool> {
-        let connection = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let connection = database.open_read_only()?;
         if !permission_store::has_data(&connection)? {
             return Ok(true);
         }
@@ -350,7 +342,7 @@ async fn require_legacy(
 /// empty name is refused rather than creating the source's unusable role.
 async fn create_role(
     schema: SharedSchema,
-    database: PathBuf,
+    database: Database,
     caller: WebCaller,
     pairs: Vec<(String, String)>,
     sections: bool,
@@ -683,7 +675,7 @@ fn role_sections(
 /// name clears the display name, as on the source.
 async fn rename_permission_group(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(caller): Extension<WebCaller>,
     body: Bytes,
 ) -> Response {
@@ -745,7 +737,7 @@ fn html_escape(text: &str) -> String {
 /// Replace a role's rules with copies of another role's rules and return every section.
 async fn reset_group(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(caller): Extension<WebCaller>,
     body: Bytes,
 ) -> Response {
@@ -766,7 +758,7 @@ async fn reset_group(
 /// Reset a role like `reset_group`, returning only the rule set (the legacy page).
 async fn reset_permission_group(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(caller): Extension<WebCaller>,
     body: Bytes,
 ) -> Response {
@@ -782,7 +774,7 @@ async fn reset_permission_group(
 /// template; the reset role keeps its name and parent.
 async fn reset_role(
     schema: SharedSchema,
-    database: PathBuf,
+    database: Database,
     caller: WebCaller,
     pairs: Vec<(String, String)>,
     sections: bool,
@@ -822,7 +814,7 @@ async fn reset_role(
 /// `PermissionRuleSet` record is retired and its rules are removed.
 async fn retire_permission_group(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(caller): Extension<WebCaller>,
     body: Bytes,
 ) -> Response {

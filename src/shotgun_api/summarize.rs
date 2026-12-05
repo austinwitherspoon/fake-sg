@@ -7,16 +7,14 @@
 //! buckets, duration buckets, calendar date buckets, `clustered_date`, and
 //! `entitytype`) over records matching Shotgun filters.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
-use rusqlite::{Connection, OpenFlags, params_from_iter, types::Value as SqlValue};
+use rusqlite::{Connection, params_from_iter, types::Value as SqlValue};
 use serde_json::{Map, Value, json};
 
 use crate::{
+    database::Database,
     preferences::SitePreferences,
     schema::{self, Entity, Field, FieldType, Schema},
 };
@@ -407,11 +405,11 @@ impl SortKey {
 /// Execute a Shotgun `summarize` RPC request against the SQLite database.
 pub(super) fn summarize(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
 ) -> ReadResult<Value> {
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     super::user_state::initialize(&transaction)?;

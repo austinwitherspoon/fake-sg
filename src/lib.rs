@@ -2,14 +2,11 @@
 //!
 //! Keeping the router here gives both entry points the same server behavior.
 
-use std::{
-    path::PathBuf,
-    sync::{Arc, RwLock},
-};
+use std::sync::{Arc, RwLock};
 
 use axum::{Extension, Router, routing::get};
 
-use crate::schema::Schema;
+use crate::{database::Database, schema::Schema};
 
 /// Thread-safe shared schema that schema-change RPCs can update in place.
 pub type SharedSchema = Arc<RwLock<Schema>>;
@@ -18,6 +15,7 @@ mod shotgun_api;
 mod thumbnail;
 
 pub mod credentials;
+pub mod database;
 pub mod file_storage;
 mod permissions;
 pub mod preferences;
@@ -51,7 +49,7 @@ pub struct ServerOptions {
 }
 
 /// Build shared web routes using the loaded schema and its SQLite database.
-pub fn app(schema: SharedSchema, database: PathBuf, options: ServerOptions) -> Router {
+pub fn app(schema: SharedSchema, database: Database, options: ServerOptions) -> Router {
     Router::new()
         .route("/", get(|| async { "Server running" }))
         .merge(shotgun_api::routes(&options.file_storage))
@@ -72,6 +70,8 @@ pub fn python_stub_info() -> pyo3_stub_gen::Result<pyo3_stub_gen::StubInfo> {
 mod tests {
     //! Verify that the application keeps the schema available to its routes.
 
+    use std::path::PathBuf;
+
     use super::*;
 
     /// Retain the schema until the router is dropped so handlers can use it later.
@@ -81,7 +81,7 @@ mod tests {
         let weak = Arc::downgrade(&schema);
         let router = app(
             schema,
-            PathBuf::from("unused.sqlite"),
+            Database::file(PathBuf::from("unused.sqlite")),
             ServerOptions::default(),
         );
         assert!(weak.upgrade().is_some());

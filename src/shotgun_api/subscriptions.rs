@@ -10,10 +10,10 @@
 //! has been observed storing subscriptions, so that mode's validation faults
 //! are fake-sg's own.
 
-use std::path::Path;
-
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+
+use crate::database::Database;
 
 use super::read::ReadError;
 
@@ -76,8 +76,8 @@ fn is_valid_subscription(value: &Value) -> bool {
 /// Returns an array of `{"humanUserId": <id>, "subscription": <value>}` objects
 /// for active `HumanUser` records that have stored subscriptions, ordered by
 /// `humanUserId`.
-pub(super) fn user_subscriptions_read(database: &Path) -> Result<Value, ReadError> {
-    let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+pub(super) fn user_subscriptions_read(database: &Database) -> Result<Value, ReadError> {
+    let conn = database.open_read_only()?;
     if !has_subscriptions_table(&conn)? {
         return Ok(json!([]));
     }
@@ -118,7 +118,7 @@ pub(super) fn user_subscriptions_read(database: &Path) -> Result<Value, ReadErro
 /// exists as a `HumanUser`, upserts all subscriptions in one transaction, and
 /// returns `{"status": "success"}` as expected by `shotgun_api3`.
 pub(super) fn user_subscriptions_create(
-    database: &Path,
+    database: &Database,
     params: Option<&Value>,
 ) -> Result<Value, ReadError> {
     let Some(users) = params
@@ -156,7 +156,7 @@ pub(super) fn user_subscriptions_create(
         }
         parsed.push((user_id, subscription.clone()));
     }
-    let mut conn = Connection::open(database)?;
+    let mut conn = database.open_read_write()?;
     let transaction = conn.transaction()?;
     ensure_table(&transaction)?;
     for (user_id, _) in &parsed {
@@ -212,6 +212,7 @@ mod tests {
         )
         .unwrap();
         drop(conn);
+        let db = Database::file(db);
 
         assert_eq!(user_subscriptions_read(&db).unwrap(), json!([]));
         let created = user_subscriptions_create(

@@ -37,7 +37,7 @@ pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 pyo3 = { version = "0.27", optional = true }
 pyo3-stub-gen = { version = "0.17", optional = true, default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls", "system-proxy"] }
-rusqlite = { version = "0.43.0", features = ["bundled", "functions"] }
+rusqlite = { version = "0.43.0", features = ["backup", "bundled", "functions"] }
 serde_json = { version = "1.0.154", features = ["arbitrary_precision", "preserve_order"] }
 sha2 = "0.10"
 tempfile = "3.27.0"

@@ -144,14 +144,16 @@ planned features as already implemented.
   imports the extension as `fake_sg`; there is no separate Python implementation.
 
 `fake_sg.start_server(database, port=None, *, authentication=False,
-file_storage=None, user_subscriptions=False)` loads an existing schema database and returns the bound
+file_storage=None, user_subscriptions=False, in_memory=False)` loads an existing schema database and returns the bound
 port. Omitted ports and port 0 choose a free port. Servers bind on all
 interfaces and shut down through `atexit` on normal Python exit. Forced
 termination bypasses these hooks. Files default to SQLite with a 64 MiB limit;
 `file_storage` selects a directory with no per-file limit. User subscription
 methods return the reference server's `Not Found` fault unless
 `user_subscriptions=True` / `--user-subscriptions` stores them locally
-(`src/shotgun_api/subscriptions.rs`).
+(`src/shotgun_api/subscriptions.rs`). By default mutations write to the on-disk
+SQLite file; `in_memory=True` / `--in-memory` loads the on-disk database into an
+ephemeral in-memory SQLite copy without modifying the source file.
 `fake_sg.clone_schema` creates a new SQLite database with the full schema.
 It copies no records by default; `all_data=True` copies all API-visible active
 and retired records, and `entity_types` selects types. The CLI uses `--all-data`

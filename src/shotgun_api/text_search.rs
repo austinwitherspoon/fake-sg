@@ -6,15 +6,13 @@
 //! requested), and draft Notes, and ranks matches using Shotgun's
 //! `display_name_caches` ordering.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{Connection, OpenFlags, params_from_iter, types::Value as SqlValue};
+use rusqlite::{Connection, params_from_iter, types::Value as SqlValue};
 use serde_json::{Map, Value, json};
 
 use crate::{
+    database::Database,
     preferences::SitePreferences,
     schema::{self, Entity, Schema},
 };
@@ -33,11 +31,11 @@ const DEFAULT_MAX_RESULTS: usize = 25;
 /// Execute a Shotgun `query_display_name_cache` (`text_search`) RPC request.
 pub(super) fn text_search(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
 ) -> ReadResult<Value> {
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     super::user_state::initialize(&transaction)?;

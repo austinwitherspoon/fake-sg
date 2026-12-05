@@ -3,18 +3,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    path::Path,
     str::FromStr,
 };
 
 use bigdecimal::BigDecimal;
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, functions::FunctionFlags, params_from_iter,
+    Connection, OptionalExtension, functions::FunctionFlags, params_from_iter,
     types::Value as SqlValue,
 };
 use serde_json::{Map, Value, json};
 
 use crate::{
+    database::Database,
     preferences::SitePreferences,
     schema::{self, Entity, Field, FieldType, Schema},
 };
@@ -3969,11 +3969,11 @@ fn latest_preset_filter(
 /// Read a page of records, returning paging information expected by shotgun_api3.
 pub(super) fn read(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     params: Option<&Value>,
     claim: Option<&super::identity::Claim>,
 ) -> ReadResult<Value> {
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     super::user_state::initialize(&transaction)?;
@@ -5617,7 +5617,7 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        assert!(read(&schema, &path, Some(&params), None).is_err());
+        assert!(read(&schema, &Database::file(path.clone()), Some(&params), None).is_err());
     }
 
     /// Treat any include_archived_projects value except `false` as true, like Shotgun.
@@ -5632,7 +5632,7 @@ mod tests {
             "include_archived_projects": "false",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        assert!(read(&schema, &path, Some(&params), None).is_ok());
+        assert!(read(&schema, &Database::file(path.clone()), Some(&params), None).is_ok());
     }
 
     /// Compute paging_info without overflowing when entities_per_page is i64::MAX.
@@ -5663,7 +5663,7 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": i64::MAX, "current_page": 1}
         });
-        let result = read(&schema, &path, Some(&params), None).unwrap();
+        let result = read(&schema, &Database::file(path.clone()), Some(&params), None).unwrap();
         assert_eq!(result["paging_info"]["page_count"], 1);
         assert_eq!(result["paging_info"]["has_next_page"], false);
     }
@@ -5682,7 +5682,13 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        let tc_result = read(&schema, &path, Some(&tc_params), None).unwrap();
+        let tc_result = read(
+            &schema,
+            &Database::file(path.clone()),
+            Some(&tc_params),
+            None,
+        )
+        .unwrap();
         assert_eq!(tc_result["entities"].as_array().unwrap().len(), 2);
 
         let bad_cb_params = json!({
@@ -5695,9 +5701,14 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        let err = read(&schema, &path, Some(&bad_cb_params), None)
-            .unwrap_err()
-            .to_string();
+        let err = read(
+            &schema,
+            &Database::file(path.clone()),
+            Some(&bad_cb_params),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             !err.contains("Dotted field type is not implemented"),
             "unexpected error: {err}"
@@ -5718,7 +5729,7 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        let result = read(&schema, &path, Some(&params), None).unwrap();
+        let result = read(&schema, &Database::file(path.clone()), Some(&params), None).unwrap();
         assert_eq!(result["entities"].as_array().unwrap().len(), 1);
     }
 
@@ -5742,7 +5753,7 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        let result = read(&schema, &path, Some(&params), None).unwrap();
+        let result = read(&schema, &Database::file(path.clone()), Some(&params), None).unwrap();
         let row = &result["entities"][0];
         assert_eq!(
             row["parent"],

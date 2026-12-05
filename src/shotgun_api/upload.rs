@@ -6,7 +6,6 @@
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -17,7 +16,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -25,6 +24,7 @@ use tokio::io::AsyncWriteExt;
 use super::{identity, permissions::ReadPermissions, read::ReadError, write};
 use crate::{
     ServerOptions, SharedSchema,
+    database::Database,
     file_storage::{Contents, FileStorage, SQLITE_FILE_LIMIT, StoredFile},
     preferences::SitePreferences,
 };
@@ -48,8 +48,8 @@ impl UrlOptions {
     ///
     /// Opening the database or loading its preferences can fail; those errors
     /// are returned so responses never use silently substituted URL options.
-    pub(super) fn load(database: &std::path::Path) -> rusqlite::Result<Self> {
-        let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    pub(super) fn load(database: &Database) -> rusqlite::Result<Self> {
+        let conn = database.open_read_only()?;
         let prefs = SitePreferences::load(&conn)?;
         Ok(Self {
             enable_ssl_urls: prefs.enable_ssl_urls(),
@@ -137,7 +137,7 @@ fn too_large() -> Response {
 /// `"0\nnot authorized\n"` before the form's other fields are checked.
 async fn form_claim(
     schema: &SharedSchema,
-    database: &std::path::Path,
+    database: &Database,
     authentication: bool,
     fields: &BTreeMap<String, String>,
 ) -> Result<Option<identity::Claim>, Response> {
@@ -173,7 +173,7 @@ async fn form_claim(
 /// and reads either URL-encoded query parameters or a URL-encoded request body.
 pub(super) async fn get_thumbnail_url(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(options): Extension<ServerOptions>,
     method: Method,
     uri: Uri,
@@ -228,7 +228,7 @@ pub(super) async fn get_thumbnail_url(
         let Some(entity) = schema.entities.get(&entity_type) else {
             return Ok(None);
         };
-        let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let connection = database.open_read_only()?;
         connection.busy_timeout(Duration::from_secs(5))?;
         let table = crate::schema::quote(&entity_type);
         let image_column = entity
@@ -373,7 +373,7 @@ pub(super) fn expand_urls(
 /// Parse a direct upload form and create its Attachment in one transaction.
 pub(super) async fn upload_file(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(options): Extension<ServerOptions>,
     multipart: Multipart,
 ) -> Response {
@@ -533,7 +533,7 @@ async fn parse_form(
 /// keep the uploaded bytes; static images are rendered like the source.
 pub(super) async fn publish_thumbnail(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(options): Extension<ServerOptions>,
     multipart: Multipart,
 ) -> Response {
@@ -622,7 +622,7 @@ Error(s) in creating thumbnail: {message}
 /// Share an existing thumbnail using the form submitted by `Shotgun.share_thumbnail`.
 pub(super) async fn share_thumbnail(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(options): Extension<ServerOptions>,
     Form(form): Form<BTreeMap<String, String>>,
 ) -> Response {
@@ -702,7 +702,7 @@ enum Unavailable {
 /// the login page, and a caller who can't see the Attachment gets `403`.
 pub(super) async fn download_attachment(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(options): Extension<ServerOptions>,
     headers: HeaderMap,
     uri: Uri,
@@ -727,7 +727,7 @@ pub(super) async fn download_attachment(
                 Err(_) => return Ok(Err(None)),
             },
         };
-        let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let connection = database.open_read_only()?;
         connection.busy_timeout(Duration::from_secs(5))?;
         let table_exists = |name: &str| -> rusqlite::Result<bool> {
             connection.query_row(
@@ -881,7 +881,7 @@ fn verify_thumbnail_signature(
 
 /// Serve a thumbnail by its generated ID after validating its signed URL parameters.
 pub(super) async fn thumbnail_image(
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(options): Extension<ServerOptions>,
     Path(id): Path<i64>,
     Query(query): Query<BTreeMap<String, String>>,
@@ -896,7 +896,7 @@ pub(super) async fn thumbnail_image(
 /// Serve the current filmstrip associated with a specific entity.
 pub(super) async fn thumbnail_filmstrip(
     Extension(schema): Extension<SharedSchema>,
-    Extension(database): Extension<PathBuf>,
+    Extension(database): Extension<Database>,
     Extension(options): Extension<ServerOptions>,
     Path((entity_type, id)): Path<(String, i64)>,
 ) -> Response {
@@ -915,13 +915,13 @@ pub(super) async fn thumbnail_filmstrip(
 /// source: `404 File not found`. Thumbnails are served as `image/jpeg`, which
 /// the source also reports for filmstrips whatever their format.
 async fn thumbnail_response(
-    database: PathBuf,
+    database: Database,
     storage: FileStorage,
     entity_type: Option<(SharedSchema, String)>,
     id: i64,
 ) -> Response {
     let result = tokio::task::spawn_blocking(move || -> Result<_, ReadError> {
-            let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let connection = database.open_read_only()?;
             connection.busy_timeout(Duration::from_secs(5))?;
             let exists: bool = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_fake_sg_thumbnails')",

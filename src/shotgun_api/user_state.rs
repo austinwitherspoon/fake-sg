@@ -13,12 +13,15 @@
 //! times in `_fake_sg_project_accesses`, which `last_accessed_by_current_user`
 //! reads through a second temporary view.
 
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde_json::{Value, json};
 
-use crate::schema::{self, Schema};
+use crate::{
+    database::Database,
+    schema::{self, Schema},
+};
 
 use super::{
     identity::Claim,
@@ -178,7 +181,7 @@ fn coded_fault(message: String, code: u8) -> Value {
 /// `updated_at` and the event log are left alone.
 pub(super) fn update_project_last_accessed(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
 ) -> ReadResult<Value> {
@@ -229,7 +232,7 @@ pub(super) fn update_project_last_accessed(
             103,
         ));
     }
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut database = database.open_read_write()?;
     database.busy_timeout(Duration::from_secs(5))?;
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let exists: bool = transaction.query_row(

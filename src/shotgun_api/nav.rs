@@ -4,12 +4,15 @@
 //! groups follow the configured flat, list, or single-entity chain, while
 //! seed fields restrict which categories can appear in the tree.
 
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 
-use crate::schema::{FieldType, Schema};
+use crate::{
+    database::Database,
+    schema::{FieldType, Schema},
+};
 
 use super::{
     identity::Claim,
@@ -145,7 +148,7 @@ fn fault_body(message: impl Into<String>, code: Option<u8>) -> Value {
 /// Handle `nav_expand` and return the complete navigation node response.
 pub(super) fn nav_expand(
     schema: &Schema,
-    path: &std::path::Path,
+    database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
 ) -> ReadResult<Value> {
@@ -176,7 +179,7 @@ pub(super) fn nav_expand(
     };
     let path_value = object.get("path").and_then(Value::as_str);
     if path_value.is_none_or(|value| value.is_empty() || value.ends_with('/')) {
-        return open_and_build_root(schema, path, claim, &seed, &fields);
+        return open_and_build_root(schema, database, claim, &seed, &fields);
     }
     let path_value = path_value.unwrap_or_default();
     let parts: Vec<&str> = path_value
@@ -195,7 +198,7 @@ pub(super) fn nav_expand(
             Some(107),
         ));
     };
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     let Some(project) = load_project(schema, &transaction, project_id, false)? else {
@@ -216,12 +219,12 @@ pub(super) fn nav_expand(
 /// Open the database and build the root node with eligible Projects.
 fn open_and_build_root(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     claim: Option<&Claim>,
     seed: &Seed,
     fields: &BTreeMap<String, Vec<String>>,
 ) -> ReadResult<Value> {
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     let projects = load_projects(schema, &transaction, false)?;
@@ -1124,7 +1127,7 @@ fn title_case(value: &str) -> String {
 /// Handle `nav_search` for either a string query or an entity reference.
 pub(super) fn nav_search(
     schema: &Schema,
-    path: &Path,
+    database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
 ) -> ReadResult<Value> {
@@ -1171,7 +1174,7 @@ pub(super) fn nav_search(
         Ok(seed) => seed,
         Err(message) => return Ok(fault_body(message, Some(107))),
     };
-    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     let mut projects = load_projects(schema, &transaction, root == "/")?;
