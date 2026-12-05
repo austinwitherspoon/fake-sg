@@ -47,9 +47,9 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `info` | Partial | Returns only `{"version": [7, 10, 0]}`. Shotgun also returns `full_version`, S3 upload flags, authentication settings, and other site details. |
-| `get_session_token` | Partial | Returns a local placeholder token that records the caller's claimed identity. It does not prove that identity. |
-| `authenticate_human_user` | Partial | **Does not check passwords.** Returns any active `HumanUser` with a matching login if the password is not empty. |
+| `info` | Supported | Returns the source's keys in its order. Values describe `fake-sg`: version `8.87.0`, no S3 uploads, no browser, unified, or app-session-launcher login flows, the `default` authentication method, no analytics site, and the cloned `api_max_entities_per_page`. |
+| `get_session_token` | Supported | Issues a real session (`session_id`, `user_type`, `user_id`). Tokens are checked on later requests and expire; see [Authentication](#authentication-sessions-and-user-attribution). |
+| `authenticate_human_user` | Supported | Checks the password when the server is started with authentication. Otherwise any password is accepted, as described below. |
 | `connect`, `close`, `set_session_uuid`, `add_user_agent`, `reset_user_agent` | Supported | These run inside the `shotgun_api3` client and need no server support. |
 
 ### Schema, schedules, and other APIs
@@ -156,14 +156,15 @@ fails with `CRUD ERROR #10`, like Shotgun.
   observed on the tested site. A numeric `logged_in_user_token.id` condition
   resolves a sole zero value to the caller's ID; other condition-level field
   tokens fault. Other advanced visibility rules and inheritance edge cases are
-  not yet emulated. `sudo_as_login` is rejected.
+  not yet emulated. With `sudo_as_login`, the target user's role applies.
   Summaries enforce entity, record, and field visibility, ignoring hidden-field
   filters and blanking inaccessible single- and multi-link group names while
   retaining link IDs. Text search excludes inaccessible entities and records,
   but still evaluates hidden-field filters and searches supported linked names.
   Multi-link user names alone do not produce text-search matches, as observed.
   Other summary and search cases remain unverified.
-  **Caller identities and credentials are not authenticated.**
+  Caller identities are only authenticated when the server is started with
+  authentication.
   `POST /page/set_permissions` can upsert entity-level `see`, `create`, and
   `retire` checkbox rules for cloned roles, and API permission checks use the
   updated catalogs immediately. Field, conditional, and advanced permission
@@ -196,6 +197,9 @@ Booking and Contract date rules, and `url` writes that create linked Attachments
 
 ### Differences
 
+- **Creates without fields:** The source creates a record with default values
+  when a raw `create` request has no `fields` key (seen for `Tag`). `fake-sg`
+  faults with `invalid/missing array 'fields'`.
 - **Site permission rules:** When cloned catalogs are available, standalone and
   batch creates check the claimed caller's entity visibility and create-entity
   rules. For project-scoped types, they also check the supplied Project's
@@ -217,10 +221,15 @@ Booking and Contract date rules, and `url` writes that create linked Attachments
   `tag_list` is not verified. Other update side effects and remaining
   transition and precedence cases are not verified.
   Delete and revive check entity and record visibility and retirement rules.
-- **Passwords:** Passwords are stored as written so authentication can check
-  them later, but `fake-sg` doesn't check them yet (see
-  [Authentication](#authentication-sessions-and-user-attribution)). Cloned users
-  have no password, because Shotgun only returns `"*******"`.
+- **Passwords and script keys:** `password` fields and `ApiUser.salted_password`
+  are stored as salted PBKDF2-SHA256 hashes. Reads return `"*******"`, or `""`
+  for a script without a key. Like the source, creating a script without a key
+  leaves it unable to log in, and updating a key returns a 64-character salted
+  digest. Invalid updated keys all report `Password is too long (maximum is 40
+  characters)`, as observed. Unlike the source, which then rejects every later
+  key update on that script, `fake-sg` allows them. Cloned users and scripts
+  have no password, because Shotgun only returns `"*******"`; see
+  [Authentication](#authentication-sessions-and-user-attribution).
 
 ### Deleting and reviving
 
@@ -327,9 +336,53 @@ Such a rule may affect site-wide precedence if the calendar can't tell it apart.
 
 ## Authentication, sessions, and user attribution
 
-- **No real authentication:** Passwords, API keys, and session tokens are **not
-  checked**. Any credentials let `shotgun_api3` connect, but reads against a
-  database with cloned permission catalogs require a matching caller and role.
+- **Authentication is optional:** By default any password or script key is
+  accepted for any login or script name, including names with no record, so
+  tests can connect without stored credentials. Reads against a database with
+  cloned permission catalogs still require a matching caller and role. With
+  authentication on (`start_server(..., authentication=True)` or
+  `--authentication`), the password or key must match the stored hash of an
+  active, non-retired account, with the source's faults: `Can't authenticate
+  user '<login>'.`, `... because the account is disabled.` (checked before the
+  password), and `Can't authenticate script '<name>'`. Accounts without a
+  stored password or key can't log in.
+- **Credential shapes:** As on the source, a request uses a script name and key,
+  then a login and password, then a session token; a lone login or script name
+  is ignored. Requests without a usable credential fault with error 103 naming
+  the submitted authentication keys (`get_session_token` reports `Can't
+  authenticate request.`), and uploads answer `0\nnot authorized`. These checks
+  apply in both modes.
+- **Fault precedence:** A missing credential is reported before anything else.
+  A supplied but rejected credential (including a refused `sudo_as_login`)
+  loses to the method's parameter faults, as on the source: `fake-sg` runs the
+  request without a caller against a throwaway copy of the database and
+  returns its fault if it is a parameter fault (`API <method>() ...`, not a
+  CRUD error or a failed nested batch request). Schema and entity reads, user
+  subscriptions, `get_session_token`, and uploads check the credential first.
+  Copying the database makes rejected requests slower on large clones.
+- **Sessions:** `get_session_token` issues a new 32-character token each time,
+  including when called with a session. Tokens are stored as SHA-256 digests in
+  the database's `_fake_sg_sessions` table, so every server using the database
+  accepts them and they survive restarts. Unknown and expired tokens fault with
+  `Can't authenticate session token ending with '<last 4>'` in both modes. A
+  session expires after the `session_expiry` site preference (`24 hours` by
+  default) without use; whether the source measures idle time or session age
+  is not verified. With authentication on, a session for a user who was since
+  disabled or retired faults with `User associated with session token
+  '<token> no longer authorized.'`; password changes don't end sessions.
+- **`sudo_as_login`:** A script or user credential may act as another active
+  `HumanUser`, matched case-insensitively; writes are attributed to the target
+  and the target's role applies, and `get_session_token` returns a session for
+  the target. Checks follow the source's order and faults: session tokens
+  can't sudo (`The 'sudo_as_login' option can only be used with script
+  authentication.`); then, with authentication on, the caller's cloned role
+  must have an allowing `sudo` rule (`The user does not have permission to
+  'sudo': <caller>`); then the target must exist (`Cannot 'sudo' - unknown or
+  retired user: '<login>'`, also for an empty or `null` login) and be active
+  (`Cannot 'sudo' - inactive user account: '<login>'`). A non-string login
+  reproduces the source's uncaught Ruby error. With authentication off, only
+  the session and empty-login checks apply. Script roles without a `sudo` rule
+  are refused like human roles, which is not verified on the source.
 - **Caller identity:** Author and per-user fields use the claimed `login` (ASCII
   case-insensitive) or `script_name` (case-sensitive), matched against active
   `HumanUser` or `ApiUser` records. Unknown callers leave author fields unset and

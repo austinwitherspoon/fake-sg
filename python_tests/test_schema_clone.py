@@ -720,6 +720,61 @@ def test_clone_callers_and_roles_from_fake_server(shotgun_site, tmp_path):
         ).fetchone() == ("PermissionRuleSet", 41)
 
 
+def test_clone_account_passwords_allow_authenticated_logins(shotgun_site, tmp_path, capfd):
+    """Store hashed replacement passwords for cloned users and scripts, which otherwise have none."""
+    import fake_sg
+    from shotgun_api3 import Shotgun
+    from shotgun_api3.shotgun import AuthenticationFault
+
+    source, _, state = shotgun_site
+    state["official"]["HumanUser"].update({
+        "id": api_field("number"), "login": api_field("text"), "password_proxy": api_field("password"),
+        "sg_status_list": api_field("status_list"),
+    })
+    state["official"]["ApiUser"] = {
+        "id": api_field("number"), "firstname": api_field("text"), "salted_password": api_field("text"),
+    }
+    state["records"][("HumanUser", "active")] = [
+        {"type": "HumanUser", "id": login_id, "login": login, "projects": [],
+         "password_proxy": "*******", "sg_status_list": "act"}
+        for login_id, login in ((51, "alice"), (52, "bob"))
+    ]
+    state["records"][("ApiUser", "active")] = [
+        {"type": "ApiUser", "id": 61, "firstname": "pipeline", "salted_password": "*******"},
+    ]
+    output = tmp_path / "passwords.sqlite"
+    fake_sg.clone_schema(
+        source, str(output), login="tester", password="secret", entity_types=["HumanUser", "ApiUser"],
+        account_passwords={"*": "shared-pw", "ALICE": "alice-pw", "nobody": "unused"},
+    )
+    assert 'account password for "nobody" matched no copied HumanUser or ApiUser' in capfd.readouterr().err
+    with sqlite3.connect(output) as database:
+        stored = dict(database.execute("SELECT login, password_proxy FROM HumanUser"))
+        key = database.execute("SELECT salted_password FROM ApiUser").fetchone()[0]
+    assert all(value.startswith("pbkdf2-sha256$") for value in [*stored.values(), key])
+    assert "alice-pw" not in stored["alice"]
+    url = f"http://127.0.0.1:{fake_sg.start_server(str(output), authentication=True)}"
+    for settings, user in (
+        ({"login": "alice", "password": "alice-pw"}, ("HumanUser", 51)),
+        ({"login": "bob", "password": "shared-pw"}, ("HumanUser", 52)),
+        ({"script_name": "pipeline", "api_key": "shared-pw"}, ("ApiUser", 61)),
+    ):
+        client = Shotgun(url, **settings)
+        assert client.find_one(user[0], [["id", "is", user[1]]])["id"] == user[1]
+    with pytest.raises(AuthenticationFault, match="Can't authenticate user 'alice'."):
+        Shotgun(url, login="alice", password="shared-pw").find_one("HumanUser", [])
+    plain = tmp_path / "no-passwords.sqlite"
+    fake_sg.clone_schema(source, str(plain), login="tester", password="secret", entity_types=["HumanUser"])
+    plain_url = f"http://127.0.0.1:{fake_sg.start_server(str(plain), authentication=True)}"
+    with pytest.raises(AuthenticationFault, match="Can't authenticate user 'alice'."):
+        Shotgun(plain_url, login="alice", password="*******").find_one("HumanUser", [])
+    with pytest.raises(ValueError, match="account passwords must not be empty"):
+        fake_sg.clone_schema(
+            source, str(tmp_path / "empty.sqlite"), login="tester", password="secret", all_data=True,
+            account_passwords={"alice": ""},
+        )
+
+
 def test_clone_assigned_projects_from_fake_server(shotgun_site, tmp_path):
     """Reclone assigned projects and their caller relationship through fake-sg."""
     import fake_sg

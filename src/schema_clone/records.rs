@@ -953,8 +953,16 @@ fn insert_record(
                     FieldType::Jsonb(_) | FieldType::Serializable(_) => {
                         SqlValue::Text(serde_json::to_string(value)?)
                     }
-                    // The API only returns a mask, so cloned users have no password.
-                    FieldType::Password(_) => SqlValue::Null,
+                    // The API only returns a mask, so cloned users and scripts have no password.
+                    data_type
+                        if crate::credentials::is_credential_field(
+                            entity_name,
+                            name,
+                            data_type,
+                        ) =>
+                    {
+                        SqlValue::Null
+                    }
                     FieldType::Footage(_) => {
                         let prefs = crate::preferences::SitePreferences::load(database);
                         let fmt = prefs.format_footage_fields();

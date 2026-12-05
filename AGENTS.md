@@ -45,7 +45,17 @@ TaskDependency loop checks and live dependency rescheduling, including pinning
 and `dependency_violation`, follow the real server (`src/shotgun_api/dependency.rs`).
 Clones record the source's JavaScript entity order (`javascript_position`),
 which Shotgun uses when it lists valid entity types in `entity_type` write faults.
-Authentication and other server-side data updates are not implemented. Do not describe
+`info()` returns the source's keys with values describing fake-sg. Requests
+need a script key, login/password, or session credential in Shotgun's order.
+Authentication is off by default (any password works); `authentication=True` /
+`--authentication` checks salted PBKDF2 hashes in `HumanUser.password_proxy` and
+`ApiUser.salted_password` (`src/credentials.rs`). Sessions are stored as token
+digests in `_fake_sg_sessions` and expire per `session_expiry`
+(`src/shotgun_api/identity.rs`). Clones have no passwords unless
+`--account-password` / `account_passwords` supplies them. `sudo_as_login` switches
+to the target HumanUser (`identity::sudo`). A rejected credential loses to
+parameter faults: `json_rpc` reruns the request without a caller on a scratch
+database copy to find them. Do not describe
 planned features as already implemented.
 
 ## Shotgun relationship behavior
@@ -75,6 +85,8 @@ planned features as already implemented.
   such as `read_by_current_user` and `current_user_favorite`.
 - `src/shotgun_api/footage.rs`: Ruby-compatible footage parsing and formatting
   shared by writes, filters, and cloning.
+- `src/credentials.rs`: password and script key hashing, and clone-time
+  account password replacement.
 - `src/schema.rs` and `src/schema/field_type.rs`: typed in-memory schema and lossless SQLite serialization and loading.
 - `src/schema_clone.rs` and `src/schema_clone/`: isolated site schema and record cloning to SQLite.
 - `src/main.rs`: standalone `fake-sg` server and `clone-schema` command.
@@ -97,7 +109,8 @@ planned features as already implemented.
 - `python_tests/test_data/standard_schema.json`: standard-field schema subset for
   common entity types, used by `python_tests/test_standard_mutations.py` to replay
   the snapshot's `note_mutations`, `entity_mutations`, `task_dependency_mutations`,
-  `dotted_queries`, `field_type_mutations`, `summarize_queries`, and `text_search_queries`. Recapture these standalone
+  `dotted_queries`, `field_type_mutations`, `summarize_queries`, and `text_search_queries`;
+  `python_tests/test_authentication.py` replays `authentication_queries`. Recapture these standalone
   sections with `uv run --script scripts/capture_shotgun_queries.py --section <name>`.
 - `UNOFFICIAL_APIS.md`: observed web-app-only endpoints (permissions, site
   preferences) that `shotgun_api3` does not expose; none are implemented yet.
@@ -106,8 +119,8 @@ planned features as already implemented.
 - `pyproject.toml`: Maturin extension build and uv test dependencies. Python
   imports the extension as `fake_sg`; there is no separate Python implementation.
 
-`fake_sg.start_server(database, port=None)` loads an existing schema database
-and returns the bound port. Omitted ports and port 0 choose a free port. Servers
+`fake_sg.start_server(database, port=None, *, authentication=False)` loads an
+existing schema database and returns the bound port. Omitted ports and port 0 choose a free port. Servers
 bind on all interfaces and shut down through `atexit` on normal Python exit.
 Forced termination bypasses these hooks.
 `fake_sg.clone_schema` creates a new SQLite database with the full schema.

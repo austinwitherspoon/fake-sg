@@ -3160,11 +3160,12 @@ def test_claimed_user_and_script_attribution(identity_clients, snapshot):
             session_token=human.get_session_token(), convert_datetimes_to_utc=False,
         )
         sessions.append(other_server)
+        # Sessions live in the database, so every server sharing it accepts the token.
         entity = other_server.create(
-            "Asset", {"project": project, "code": "server-local token"}, return_fields=["created_by"],
+            "Asset", {"project": project, "code": "shared session token"}, return_fields=["created_by"],
         )
         created.append(entity)
-        assert entity["created_by"] is None
+        assert_actor(entity["created_by"], human_actor)
         with sqlite3.connect(path) as database:
             duplicate_id = database.execute("SELECT MAX(id) + 1 FROM HumanUser").fetchone()[0]
             database.execute(

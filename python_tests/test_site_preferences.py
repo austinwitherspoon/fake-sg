@@ -404,9 +404,10 @@ def test_http_get_and_update_prefs_and_preferences_read(pref_env) -> None:
     assert named == {"timecode_framerate": 23.976, "language": "en"}
 
     # Missing prefs faults with Shotgun's exact message.
+    auth = {"script_name": "test", "script_key": "key"}
     rpc_req = Request(
         f"{url}/api3/json",
-        data=json.dumps({"method_name": "preferences_read", "params": [{}, {}]}).encode("utf-8"),
+        data=json.dumps({"method_name": "preferences_read", "params": [auth, {}]}).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
     )

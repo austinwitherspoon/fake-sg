@@ -8,7 +8,9 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use fake_sg_core::{app, schema::Schema, schema_clone};
+use fake_sg_core::{
+    ServerOptions, app, credentials::AccountPasswords, schema::Schema, schema_clone,
+};
 
 /// Parse the optional standalone command without changing the default server behavior.
 #[derive(Parser)]
@@ -20,6 +22,10 @@ struct Arguments {
     /// Existing SQLite schema database to load for the server.
     #[arg(required = true)]
     database: Option<PathBuf>,
+    /// Check passwords and script keys against the stored salted hashes
+    /// (default: accept any password or key).
+    #[arg(long)]
+    authentication: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -53,6 +59,11 @@ enum Command {
         /// Copy records for this entity type; repeat for more types (default: schema only).
         #[arg(long = "entity-type")]
         entity_types: Vec<String>,
+        /// Store a login password or script key as ACCOUNT=PASSWORD; repeat for
+        /// more accounts. ACCOUNT is a HumanUser login or ApiUser script name,
+        /// or `*` for every copied account. Clones otherwise have no passwords.
+        #[arg(long = "account-password", value_name = "ACCOUNT=PASSWORD")]
+        account_passwords: Vec<String>,
     },
 }
 
@@ -71,17 +82,23 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             password,
             all_data,
             entity_types,
+            account_passwords,
         }) => {
             let credentials = schema_clone::credentials(script_name, api_key, login, password)?;
+            let account_passwords = AccountPasswords::parse(account_passwords)?;
             let entity_types = if entity_types.is_empty() {
                 None
             } else {
                 Some(entity_types)
             };
             let selection = schema_clone::DataSelection::from_options(all_data, entity_types)?;
-            for warning in
-                schema_clone::clone_schema_with_data(&server, &output, &credentials, &selection)?
-            {
+            for warning in schema_clone::clone_schema_with_data(
+                &server,
+                &output,
+                &credentials,
+                &selection,
+                &account_passwords,
+            )? {
                 eprintln!("Warning: {warning}");
             }
             println!("Created clone database: {}", output.display());
@@ -93,7 +110,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             tokio::runtime::Runtime::new()?.block_on(async {
                 let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
                 println!("fake-sg listening on {}", listener.local_addr()?);
-                axum::serve(listener, app(schema, path)).await
+                let options = ServerOptions {
+                    authentication: arguments.authentication,
+                };
+                axum::serve(listener, app(schema, path, options)).await
             })?;
         }
     }

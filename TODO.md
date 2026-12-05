@@ -6,6 +6,10 @@ item is finished, remove it here and update that file.
 
 ## Fault text
 
+- [ ] Create a record with default values when a raw `create` request has no
+  `fields` key, as the source does for `Tag`, instead of faulting. Check whether
+  an empty `fields` array behaves the same.
+
 - [ ] Check the remaining `... is not implemented` faults against Shotgun and use
   its text wherever Shotgun also rejects the request.
 
@@ -138,9 +142,10 @@ field visibility denials do not change schema-read metadata.
   One known format is
   `API {method}() CRUD ERROR #4: Entity of type X can not be {verb} by this user. Rule: <Role> -- PermissionRule <id>: DENY <rule_type> FOR <params>`.
 - [ ] Script (`ApiUser`) permissions: capture the observed read behavior and
-  investigate remaining rules and `sudo_as_login` authorization.
+  investigate remaining rules, including whether script roles without a `sudo`
+  rule are refused `sudo_as_login`.
 - [ ] Advanced rules that affect the API: `api_access` (refusing API logins),
-  `sudo`, `create_toolkit_events`, `bulk_import`, `export_csv`. Rules that only
+  `create_toolkit_events`, `bulk_import`, `export_csv`. Rules that only
   affect the UI can be stored without being enforced.
 - [ ] Capture the observed immediate effect of rule edits on existing sessions
   and investigate caching of role assignments and inherited rules.
@@ -184,9 +189,9 @@ token. It also checks entity and field rules using the observed precedence.
 The engine needs a trustworthy caller. This depends on
 [Server info and authentication](#server-info-and-authentication).
 
-- [ ] Extend claimed-caller enforcement beyond supported reads and implement
-  `sudo_as_login`, which is currently rejected. Claimed identities are not
-  authenticated.
+- [ ] Extend claimed-caller enforcement beyond supported reads. Identities
+  (including `sudo_as_login` targets) are authenticated only when the server is
+  started with authentication.
 - [ ] Decide which identity is used by direct HTTP routes (uploads, thumbnails,
   web endpoints) and by `_session_id` cookies.
 
@@ -374,13 +379,7 @@ These preferences had no API effect in the tests:
 
 ## Server info and authentication
 
-- [ ] Return Shotgun's full `info()` payload (`full_version`, S3 flags,
-  authentication settings, and the other site details), with values that match
-  what `fake-sg` actually supports.
-- [ ] Check passwords in `authenticate_human_user` and password logins. This needs
-  test passwords stored per user, because clones can't copy real ones.
-- [ ] Check script API keys.
-- [ ] Issue real session tokens that are checked on later requests and expire.
+- [ ] Find out whether `session_expiry` measures idle time or session age.
 
 ## Schema reads
 

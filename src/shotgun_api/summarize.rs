@@ -466,9 +466,12 @@ fn summarize_in_transaction(
         .unwrap_or(true);
 
     // Compile filters, rewriting `API read()` fault prefix to `API summarize()`.
-    let raw_filters = params_obj
-        .get("filters")
-        .ok_or_else(|| fault("API summarize() missing 'filters' parameter"))?;
+    let raw_filters = params_obj.get("filters").ok_or_else(|| {
+        fault(format!(
+            "API summarize() invalid/missing hash 'filters' (general condition):\n{}",
+            ruby_value(params_val)
+        ))
+    })?;
     let filter_expr = compile_visible_filter_value(
         schema,
         entity_name,
@@ -484,10 +487,16 @@ fn summarize_in_transaction(
     })?;
 
     // Parse and validate summaries and grouping, collecting SQL projections.
-    let raw_summaries = params_obj
-        .get("summaries")
-        .and_then(Value::as_array)
-        .ok_or_else(|| fault("API summarize() invalid/missing 'summaries' array"))?;
+    let raw_summaries = match params_obj.get("summaries") {
+        Some(Value::Array(summaries)) => summaries,
+        None => {
+            return Err(fault(format!(
+                "API summarize() missing 'summaries' hash:\n{}",
+                ruby_value(params_val)
+            )));
+        }
+        Some(_) => return Err(fault("API summarize() invalid/missing 'summaries' array")),
+    };
     let raw_grouping = match params_obj.get("grouping") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items.clone(),

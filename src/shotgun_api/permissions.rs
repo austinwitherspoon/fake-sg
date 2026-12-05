@@ -1,4 +1,4 @@
-//! Resolve cloned permission rules for the caller's unverified identity.
+//! Resolve cloned permission rules for the authenticated (or, by default, claimed) caller.
 
 use rusqlite::{Connection, OptionalExtension, types::Value as SqlValue};
 use serde_json::Value;
@@ -8,6 +8,15 @@ use super::read::{
     route_source,
 };
 use crate::{permissions, schema};
+
+/// Tell whether the database has cloned permission data to enforce.
+fn has_permission_data(database: &Connection) -> ReadResult<bool> {
+    Ok(database.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_permission_data')",
+        [],
+        |row| row.get(0),
+    )?)
+}
 
 /// One caller's cloned rule set, shared by human and script permission checks.
 pub(super) struct ReadPermissions {
@@ -19,12 +28,7 @@ pub(super) struct ReadPermissions {
 impl ReadPermissions {
     /// Resolve the caller's role when permission metadata is present.
     pub(super) fn load(schema: &schema::Schema, database: &Connection) -> ReadResult<Option<Self>> {
-        let has_data: bool = database.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_permission_data')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_data {
+        if !has_permission_data(database)? {
             return Ok(None);
         }
         let actor: Option<(String, i64)> = database
@@ -37,6 +41,22 @@ impl ReadPermissions {
         let (kind, id) = actor.ok_or_else(|| {
             fault("Cannot evaluate permissions: caller is not present in the cloned database")
         })?;
+        Self::for_actor(schema, database, &kind, id)
+    }
+
+    /// Resolve a known user's role when permission metadata is present.
+    ///
+    /// `kind` is `HumanUser` or `ApiUser`, and `id` the user's record ID.
+    pub(super) fn for_actor(
+        schema: &schema::Schema,
+        database: &Connection,
+        kind: &str,
+        id: i64,
+    ) -> ReadResult<Option<Self>> {
+        if !has_permission_data(database)? {
+            return Ok(None);
+        }
+        let kind = kind.to_owned();
         let (type_column, id_column) = schema
             .entities
             .get(&kind)
@@ -162,6 +182,18 @@ impl ReadPermissions {
             }
         }
         Ok(selected.map(|(_, rule)| rule))
+    }
+
+    /// Tell whether the role may act as another user through `sudo_as_login`.
+    ///
+    /// Roles without an allowing `sudo` rule can't; on the source server only
+    /// the admin and API admin roles have one by default.
+    pub(super) fn allows_sudo(&self) -> ReadResult<bool> {
+        Ok(self
+            .rule("sudo", "", None)?
+            .and_then(|rule| rule.get("allow"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
     }
 
     /// Check the entity visibility rule and return its denial, if any.

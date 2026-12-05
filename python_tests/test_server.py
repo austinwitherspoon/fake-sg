@@ -225,13 +225,14 @@ def test_python_api_has_editor_metadata() -> None:
         for node in stub.body
         if isinstance(node, ast.FunctionDef) and node.name == "start_server"
     )
-    assert [arg.arg for arg in function.args.args] == list(
+    assert [arg.arg for arg in function.args.args + function.args.kwonlyargs] == list(
         inspect.signature(start_server).parameters
     )
     stub_namespace = runpy.run_path(str(package.joinpath("__init__.pyi")))
     assert get_type_hints(stub_namespace["start_server"]) == {
         "database": str,
         "port": int | None,
+        "authentication": bool,
         "return": int,
     }
     assert ast.unparse(function.args.defaults[0]) == "None"

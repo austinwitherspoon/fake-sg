@@ -1,68 +1,637 @@
-//! Track unverified caller identities for mutation attribution, not authentication.
+//! Authenticate callers and keep their sessions, matching the source server's faults.
+//!
+//! Requests carry one of three credentials, checked in Shotgun's order: a
+//! script name and key, a user login and password, or a session token. With
+//! authentication off (the default), any password or key is accepted for any
+//! name, including names with no matching record. With it on, passwords and
+//! keys must match the salted hashes stored in `HumanUser.password_proxy` and
+//! `ApiUser.salted_password`, and the user must be active. Session tokens are
+//! always checked: they are stored as SHA-256 digests in `_fake_sg_sessions`,
+//! so servers sharing a database share sessions, and they expire after the
+//! site's `session_expiry` preference (24 hours by default) without use.
+//!
+//! A script or user credential may add `sudo_as_login` to act as another
+//! human user. Session tokens can't. With authentication on, the caller's
+//! cloned role must have an allowing `sudo` rule (when permission data was
+//! cloned), and the target must be an active `HumanUser`.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-/// A caller-supplied identity that may match a user in the cloned database.
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    credentials,
+    preferences::SitePreferences,
+    schema::{self, Schema},
+};
+
+/// A caller's identity, matched to user records by name for attribution and permissions.
 #[derive(Clone, Debug)]
 pub(super) enum Claim {
     Human(String),
     Script(String),
 }
 
-/// Keep placeholder session tokens and their unverified identity claims in memory.
-#[derive(Default)]
-pub(super) struct Sessions {
-    state: Mutex<SessionState>,
+impl Claim {
+    /// Return the entity type, name field, and name this claim refers to.
+    fn parts(&self) -> (&'static str, &'static str, &str) {
+        match self {
+            Self::Human(login) => ("HumanUser", "login", login),
+            Self::Script(name) => ("ApiUser", "firstname", name),
+        }
+    }
 }
 
-/// Store per-server tokens without retaining passwords or API keys.
-#[derive(Default)]
-struct SessionState {
-    claims: HashMap<String, Option<Claim>>,
+/// Why a request could not be authenticated.
+#[derive(Debug)]
+pub(super) enum AuthError {
+    /// Shotgun error 103: the request has no usable credential.
+    Missing(String),
+    /// Shotgun error 102: the credential was rejected.
+    Denied(String),
+    /// A source-server crash reported without an error code, such as a
+    /// `sudo_as_login` value that is not a string.
+    Uncaught(String),
+    /// A database or system failure while checking credentials.
+    Internal(String),
 }
 
-impl Sessions {
-    /// Resolve a caller's asserted name or a previously issued placeholder token.
-    pub(super) fn resolve(
-        &self,
-        login: Option<&str>,
-        script: Option<&str>,
-        token: Option<&str>,
-    ) -> Result<Option<Claim>, &'static str> {
-        if let Some(login) = login.filter(|value| !value.is_empty()) {
-            return Ok(Some(Claim::Human(login.to_owned())));
+impl From<rusqlite::Error> for AuthError {
+    /// Report database failures as internal errors, not authentication faults.
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Internal(error.to_string())
+    }
+}
+
+impl From<std::io::Error> for AuthError {
+    /// Report system failures, such as random-number errors, as internal errors.
+    fn from(error: std::io::Error) -> Self {
+        Self::Internal(error.to_string())
+    }
+}
+
+/// One credential taken from a request's authentication parameters.
+enum Credential<'a> {
+    Script { name: &'a str, key: &'a str },
+    User { login: &'a str, password: &'a str },
+    Session(&'a str),
+}
+
+/// Pick the credential Shotgun would use: a script pair, then a user pair, then a session.
+///
+/// A lone login or script name is not a credential; the source server skips it.
+fn credential(auth: &Map<String, Value>) -> Option<Credential<'_>> {
+    let text = |name: &str| auth.get(name).and_then(Value::as_str);
+    if let (Some(name), Some(key)) = (text("script_name"), text("script_key")) {
+        return Some(Credential::Script { name, key });
+    }
+    if let (Some(login), Some(password)) = (text("user_login"), text("user_password")) {
+        return Some(Credential::User { login, password });
+    }
+    text("session_token").map(Credential::Session)
+}
+
+/// Return the current Unix time in whole seconds.
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_secs()
+        .try_into()
+        .unwrap_or(i64::MAX)
+}
+
+/// Open the database for credential checks, waiting briefly for concurrent writers.
+fn open(database: &Path) -> Result<Connection, AuthError> {
+    let connection = Connection::open(database)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    Ok(connection)
+}
+
+/// Return the SQL condition that excludes retired records aliased as `u`.
+fn active_condition(database: &Connection, entity: &str) -> rusqlite::Result<String> {
+    let has_retirement: bool = database.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(if has_retirement {
+        format!(
+            "NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = '{entity}' AND r.entity_id = u.id)"
+        )
+    } else {
+        "1".to_owned()
+    })
+}
+
+/// Return whether a table exists in the database.
+fn table_exists(database: &Connection, name: &str) -> rusqlite::Result<bool> {
+    database.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
+/// One active user record matched by a claim, with the columns needed to check it.
+struct Account {
+    id: i64,
+    secret: Option<String>,
+    disabled: bool,
+}
+
+/// Find the first active (non-retired) record for a claim.
+///
+/// Logins match case-insensitively and script names exactly, as on the source.
+fn find_account(
+    schema: &Schema,
+    database: &Connection,
+    claim: &Claim,
+) -> rusqlite::Result<Option<Account>> {
+    let (entity, name_field, name) = claim.parts();
+    let Some(entity_schema) = schema.entities.get(entity) else {
+        return Ok(None);
+    };
+    let column = |field: &str| {
+        entity_schema
+            .fields
+            .get(field)
+            .and_then(|field| field.storage.scalar_column())
+            .map(schema::quote)
+    };
+    let Some(name_column) = column(name_field) else {
+        return Ok(None);
+    };
+    if !table_exists(database, entity)? {
+        return Ok(None);
+    }
+    let secret_field = match claim {
+        Claim::Human(_) => "password_proxy",
+        Claim::Script(_) => credentials::SCRIPT_KEY_FIELD,
+    };
+    let secret = column(secret_field).unwrap_or_else(|| "NULL".to_owned());
+    let status = match claim {
+        Claim::Human(_) => column("sg_status_list").unwrap_or_else(|| "'act'".to_owned()),
+        Claim::Script(_) => "'act'".to_owned(),
+    };
+    let collation = if matches!(claim, Claim::Human(_)) {
+        " COLLATE NOCASE"
+    } else {
+        ""
+    };
+    let active = active_condition(database, entity)?;
+    database
+        .query_row(
+            &format!(
+                "SELECT u.id, {secret}, {status} FROM {} u WHERE {name_column} = ?1{collation} AND {active} ORDER BY u.id LIMIT 1",
+                schema::quote(entity)
+            ),
+            [name],
+            |row| {
+                Ok(Account {
+                    id: row.get(0)?,
+                    secret: row.get(1)?,
+                    disabled: row.get::<_, Option<String>>(2)?.as_deref() != Some("act"),
+                })
+            },
+        )
+        .optional()
+}
+
+/// Check a name and secret against the stored hash, returning the record ID.
+///
+/// With authentication off, the secret is ignored and unknown names are allowed.
+fn check_secret(
+    schema: &Schema,
+    database: &Path,
+    authentication: bool,
+    claim: &Claim,
+    secret: &str,
+) -> Result<Option<i64>, AuthError> {
+    if !authentication {
+        return Ok(None);
+    }
+    let connection = open(database)?;
+    let account = find_account(schema, &connection, claim)?;
+    let denied = || {
+        AuthError::Denied(match claim {
+            Claim::Human(login) => format!("Can't authenticate user '{login}'."),
+            Claim::Script(name) => format!("Can't authenticate script '{name}'"),
+        })
+    };
+    let account = account.ok_or_else(denied)?;
+    if let (Claim::Human(login), true) = (claim, account.disabled) {
+        return Err(AuthError::Denied(format!(
+            "Can't authenticate user '{login}' because the account is disabled."
+        )));
+    }
+    if credentials::verify_secret(secret, account.secret.as_deref()) {
+        Ok(Some(account.id))
+    } else {
+        Err(denied())
+    }
+}
+
+/// An authenticated caller.
+#[derive(Clone, Debug)]
+pub(super) struct Caller {
+    /// The identity used to attribute writes and apply permissions.
+    pub claim: Claim,
+    /// The matching record's ID, when known.
+    pub user_id: Option<i64>,
+}
+
+/// Convert the site's `session_expiry` preference, such as `"24 hours"`, to seconds.
+fn session_lifetime(database: &Connection) -> i64 {
+    const DEFAULT: i64 = 24 * 60 * 60;
+    let preferences = SitePreferences::load(database);
+    let text = preferences.str_pref("session_expiry", "24 hours");
+    let mut words = text.split_whitespace();
+    let (Some(Ok(count)), Some(unit)) = (words.next().map(str::parse::<i64>), words.next()) else {
+        return DEFAULT;
+    };
+    let unit = match unit.trim_end_matches('s') {
+        "minute" => 60,
+        "hour" => 60 * 60,
+        "day" => 24 * 60 * 60,
+        "week" => 7 * 24 * 60 * 60,
+        _ => return DEFAULT,
+    };
+    count
+        .checked_mul(unit)
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(DEFAULT)
+}
+
+/// Resolve a session token, refreshing its last use, or explain why it is invalid.
+fn check_session(
+    schema: &Schema,
+    database: &Path,
+    authentication: bool,
+    token: &str,
+) -> Result<Caller, AuthError> {
+    let invalid = || {
+        let suffix: String = {
+            let characters: Vec<char> = token.chars().collect();
+            characters[characters.len().saturating_sub(4)..]
+                .iter()
+                .collect()
+        };
+        AuthError::Denied(format!(
+            "Can't authenticate session token ending with '{suffix}'"
+        ))
+    };
+    let connection = open(database)?;
+    if !table_exists(&connection, "_fake_sg_sessions")? {
+        return Err(invalid());
+    }
+    let digest = credentials::token_digest(token);
+    let Some((user_type, user_name, user_id, last_used)) = connection
+        .query_row(
+            "SELECT user_type, user_name, user_id, last_used_at FROM _fake_sg_sessions WHERE token_digest = ?1",
+            [&digest],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Err(invalid());
+    };
+    let current = now();
+    if current.saturating_sub(last_used) > session_lifetime(&connection) {
+        connection.execute(
+            "DELETE FROM _fake_sg_sessions WHERE token_digest = ?1",
+            [&digest],
+        )?;
+        return Err(invalid());
+    }
+    let claim = match user_type.as_str() {
+        "ApiUser" => Claim::Script(user_name),
+        _ => Claim::Human(user_name),
+    };
+    if authentication {
+        let still_active = match (find_account(schema, &connection, &claim)?, user_id) {
+            (Some(account), Some(id)) => account.id == id && !account.disabled,
+            _ => false,
+        };
+        if !still_active {
+            return Err(AuthError::Denied(format!(
+                "User associated with session token '{token} no longer authorized.'"
+            )));
         }
-        if let Some(script) = script.filter(|value| !value.is_empty()) {
-            return Ok(Some(Claim::Script(script.to_owned())));
+    }
+    if current - last_used >= 60 {
+        connection.execute(
+            "UPDATE _fake_sg_sessions SET last_used_at = ?1 WHERE token_digest = ?2",
+            (current, &digest),
+        )?;
+    }
+    Ok(Caller { claim, user_id })
+}
+
+/// Authenticate one credential, returning the caller it identifies.
+fn authenticate(
+    schema: &Schema,
+    database: &Path,
+    authentication: bool,
+    credential: Credential<'_>,
+) -> Result<Caller, AuthError> {
+    match credential {
+        Credential::Script { name, key } => {
+            let claim = Claim::Script(name.to_owned());
+            let user_id = check_secret(schema, database, authentication, &claim, key)?;
+            Ok(Caller { claim, user_id })
         }
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "Session state is unavailable")?;
-        Ok(token
-            .and_then(|token| state.claims.get(token))
-            .cloned()
-            .flatten())
+        Credential::User { login, password } => {
+            let claim = Claim::Human(login.to_owned());
+            let user_id = check_secret(schema, database, authentication, &claim, password)?;
+            Ok(Caller { claim, user_id })
+        }
+        Credential::Session(token) => check_session(schema, database, authentication, token),
+    }
+}
+
+/// Name the Ruby class the source server reports for a JSON value.
+fn ruby_class(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NilClass",
+        Value::Bool(true) => "TrueClass",
+        Value::Bool(false) => "FalseClass",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "Integer",
+        Value::Number(_) => "Float",
+        Value::String(_) => "String",
+        Value::Array(_) => "Array",
+        Value::Object(_) => "Hash",
+    }
+}
+
+/// Switch an authenticated caller to the human user named by `sudo_as_login`.
+///
+/// Checks run in the source server's order: session tokens can't sudo, then
+/// (with authentication on) the caller's role must allow it, then the target
+/// must be a known, active human user. A `null` target is treated as an empty
+/// login. With authentication off, any nonempty login is accepted, like any
+/// claimed login.
+fn sudo(
+    schema: &Schema,
+    database: &Path,
+    authentication: bool,
+    from_session: bool,
+    caller: Caller,
+    target: &Value,
+) -> Result<Caller, AuthError> {
+    if from_session {
+        return Err(AuthError::Denied(
+            "The 'sudo_as_login' option can only be used with script authentication.".to_owned(),
+        ));
+    }
+    let connection = open(database)?;
+    if authentication && let Some(id) = caller.user_id {
+        let (kind, _, name) = caller.claim.parts();
+        let allowed = super::permissions::ReadPermissions::for_actor(schema, &connection, kind, id)
+            .and_then(|role| role.map_or(Ok(true), |role| role.allows_sudo()))
+            .map_err(|error| AuthError::Internal(format!("{error:?}")))?;
+        if !allowed {
+            return Err(AuthError::Denied(format!(
+                "The user does not have permission to 'sudo': {name}"
+            )));
+        }
+    }
+    let login = match target {
+        Value::Null => "",
+        Value::String(login) => login.as_str(),
+        other => {
+            return Err(AuthError::Uncaught(format!(
+                "Uncaught exception! undefined method 'downcase' for an instance of {}",
+                ruby_class(other)
+            )));
+        }
+    };
+    let unknown = || {
+        AuthError::Denied(format!(
+            "Cannot 'sudo' - unknown or retired user: '{login}'"
+        ))
+    };
+    if login.is_empty() {
+        return Err(unknown());
+    }
+    let claim = Claim::Human(login.to_owned());
+    if !authentication {
+        return Ok(Caller {
+            claim,
+            user_id: None,
+        });
+    }
+    let account = find_account(schema, &connection, &claim)?.ok_or_else(unknown)?;
+    if account.disabled {
+        return Err(AuthError::Denied(format!(
+            "Cannot 'sudo' - inactive user account: '{login}'"
+        )));
+    }
+    Ok(Caller {
+        claim,
+        user_id: Some(account.id),
+    })
+}
+
+/// Authenticate one credential, then apply any `sudo_as_login` request.
+fn authenticate_as(
+    schema: &Schema,
+    database: &Path,
+    authentication: bool,
+    credential: Credential<'_>,
+    sudo_target: Option<&Value>,
+) -> Result<Caller, AuthError> {
+    let from_session = matches!(credential, Credential::Session(_));
+    let caller = authenticate(schema, database, authentication, credential)?;
+    match sudo_target {
+        Some(target) => sudo(
+            schema,
+            database,
+            authentication,
+            from_session,
+            caller,
+            target,
+        ),
+        None => Ok(caller),
+    }
+}
+
+/// Authenticate a JSON-RPC request from its first parameter, as the source server does.
+///
+/// A request with no usable credential is error 103 naming the submitted
+/// authentication keys, except `get_session_token`, which reports error 102.
+pub(super) fn authenticate_rpc(
+    schema: &Schema,
+    database: &Path,
+    authentication: bool,
+    method: &str,
+    payload: &Value,
+) -> Result<Caller, AuthError> {
+    let first = payload
+        .get("params")
+        .and_then(Value::as_array)
+        .and_then(|params| params.first());
+    let auth = first.and_then(Value::as_object);
+    let Some(credential) = auth.and_then(credential) else {
+        if method == "get_session_token" {
+            return Err(AuthError::Denied("Can't authenticate request.".to_owned()));
+        }
+        let prefix = format!("API {method}() invalid/missing hash authentication argument.");
+        return Err(AuthError::Missing(match first {
+            Some(Value::Object(auth)) => {
+                let keys: Vec<&str> = auth.keys().map(String::as_str).collect();
+                format!(
+                    "{prefix} The submitted authentication args: {}",
+                    keys.join(", ")
+                )
+            }
+            Some(_) => prefix,
+            None => format!("{prefix} The submitted authentication args: "),
+        }));
+    };
+    let sudo_target = auth.and_then(|auth| auth.get("sudo_as_login"));
+    authenticate_as(schema, database, authentication, credential, sudo_target)
+}
+
+/// Authenticate a multipart upload form, whose fields carry the same credentials.
+pub(super) fn authenticate_form(
+    schema: &Schema,
+    database: &Path,
+    authentication: bool,
+    fields: &std::collections::BTreeMap<String, String>,
+) -> Result<Caller, AuthError> {
+    let auth: Map<String, Value> = fields
+        .iter()
+        .map(|(name, value)| (name.clone(), Value::String(value.clone())))
+        .collect();
+    let credential =
+        credential(&auth).ok_or_else(|| AuthError::Denied("not authorized".to_owned()))?;
+    authenticate_as(
+        schema,
+        database,
+        authentication,
+        credential,
+        auth.get("sudo_as_login"),
+    )
+}
+
+/// Create a new session for an authenticated caller and return `get_session_token`'s result.
+///
+/// The result has the source's top-level shape: `session_id`, `user_type`, and
+/// `user_id`. Without authentication, the user ID is looked up by name and is
+/// `null` for names with no active record.
+pub(super) fn issue_session(
+    schema: &Schema,
+    database: &Path,
+    caller: &Caller,
+) -> Result<Value, AuthError> {
+    let connection = open(database)?;
+    let (user_type, _, user_name) = caller.claim.parts();
+    let user_id = match caller.user_id {
+        Some(id) => Some(id),
+        None => find_account(schema, &connection, &caller.claim)?.map(|account| account.id),
+    };
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _fake_sg_sessions (
+            token_digest TEXT PRIMARY KEY,
+            user_type TEXT NOT NULL,
+            user_name TEXT NOT NULL,
+            user_id INTEGER,
+            created_at INTEGER NOT NULL,
+            last_used_at INTEGER NOT NULL
+        )",
+    )?;
+    let current = now();
+    loop {
+        let token = credentials::random_token()?;
+        let inserted = connection.execute(
+            "INSERT OR IGNORE INTO _fake_sg_sessions VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            (
+                credentials::token_digest(&token),
+                user_type,
+                user_name,
+                user_id,
+                current,
+            ),
+        )?;
+        if inserted == 1 {
+            return Ok(json!({"session_id": token, "user_type": user_type, "user_id": user_id}));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Verify credential precedence and the faults for missing credentials.
+
+    use super::*;
+
+    /// Prefer script keys, then user passwords, then session tokens, like the source.
+    #[test]
+    fn credential_precedence_matches_source() {
+        let auth = json!({
+            "user_login": "u", "user_password": "p",
+            "script_name": "s", "script_key": "k", "session_token": "t"
+        });
+        assert!(matches!(
+            credential(auth.as_object().unwrap()),
+            Some(Credential::Script {
+                name: "s",
+                key: "k"
+            })
+        ));
+        let auth = json!({"user_login": "u", "session_token": "t"});
+        assert!(matches!(
+            credential(auth.as_object().unwrap()),
+            Some(Credential::Session("t"))
+        ));
+        assert!(credential(json!({"script_name": "s"}).as_object().unwrap()).is_none());
     }
 
-    /// Issue a server-local token that preserves a claim but grants no authentication.
-    pub(super) fn issue(&self, claim: Option<Claim>) -> Result<String, &'static str> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "Session state is unavailable")?;
-        loop {
-            let mut random = [0_u8; 16];
-            getrandom::fill(&mut random).map_err(|_| "Session token generation failed")?;
-            let suffix = random
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>();
-            let token = format!("fake-sg-unauthenticated-{suffix}");
-            if !state.claims.contains_key(&token) {
-                state.claims.insert(token.clone(), claim);
-                return Ok(token);
-            }
-        }
+    /// Name the submitted keys when a request has no usable credential.
+    #[test]
+    fn missing_credentials_report_submitted_keys() {
+        let schema = Schema::default();
+        let path = Path::new("unused.sqlite");
+        let fault = |payload: Value, method: &str| match authenticate_rpc(
+            &schema, path, false, method, &payload,
+        ) {
+            Err(AuthError::Missing(message) | AuthError::Denied(message)) => message,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            fault(json!({"params": [{"user_login": "u"}, {}]}), "read"),
+            "API read() invalid/missing hash authentication argument. The submitted authentication args: user_login"
+        );
+        assert_eq!(
+            fault(json!({"params": []}), "read"),
+            "API read() invalid/missing hash authentication argument. The submitted authentication args: "
+        );
+        assert_eq!(
+            fault(json!({"params": ["text"]}), "read"),
+            "API read() invalid/missing hash authentication argument."
+        );
+        assert_eq!(
+            fault(json!({"params": [{}]}), "get_session_token"),
+            "Can't authenticate request."
+        );
+    }
+
+    /// Parse each `session_expiry` choice and fall back to 24 hours.
+    #[test]
+    fn session_lifetime_reads_site_preference() {
+        let connection = Connection::open_in_memory().unwrap();
+        assert_eq!(session_lifetime(&connection), 24 * 60 * 60);
     }
 }

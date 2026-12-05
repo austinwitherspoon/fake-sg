@@ -4179,8 +4179,315 @@ def _capture_text_search_queries(client: Shotgun, private_values: list[str | Non
         client.delete("Project", proj1["id"])
 
 
+def capture_authentication_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture info(), credential checks, fault order, sudo_as_login, sessions, and stored secrets.
+
+    Failed logins only use synthetic accounts created here or names that do not
+    exist, so no real account receives a failed attempt. Session tokens are
+    reduced to their shape, record IDs become placeholders, and site-specific
+    info() values are recorded by type only. The client must log in with a
+    password, which the capture reuses for session, precedence, and sudo checks,
+    so it must be allowed to sudo (an admin role).
+    """
+    steps: list[dict[str, Any]] = []
+    prefix = f"fsgauth{uuid4().hex}"
+    ids: dict[int, str] = {}
+    tokens: list[str] = []
+    created: list[dict[str, Any]] = []
+
+    def normalize(value: Any) -> Any:
+        """Replace synthetic names, tokens, and IDs with portable placeholders."""
+        if isinstance(value, dict):
+            return {
+                key: (
+                    ids.get(item, "<id>") if key in {"id", "user_id"} and isinstance(item, int)
+                    else normalize(item)
+                )
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [normalize(item) for item in value]
+        if isinstance(value, str):
+            for token in tokens:
+                value = value.replace(token, "<token>")
+            value = value.replace(prefix, "<synthetic>").replace(prefix.upper(), "<SYNTHETIC>")
+            # Argument faults list every entity type on the site, which test schemas don't share.
+            value = re.sub(r"Valid entity types:\n\[.*\]\Z", "Valid entity types:\n<entity types>", value, flags=re.S)
+            if re.fullmatch(r"[0-9a-f]{32}|[0-9a-f]{64}", value):
+                return f"<hex{len(value)}>"
+        return value
+
+    def connect(**settings: Any) -> Shotgun:
+        """Open an unconnected client that reuses the main client's server details."""
+        other = Shotgun(client.base_url, connect=False, convert_datetimes_to_utc=False, **settings)
+        other._server_caps = client.server_caps
+        return other
+
+    def run(label: str, call: Any) -> Any:
+        """Record one result or fault, including authentication faults."""
+        try:
+            result = call()
+        except Fault as error:
+            steps.append({
+                "label": label, "outcome": "error",
+                "fault": type(error).__name__, "message": normalize(str(error)),
+            })
+            return None
+        steps.append({"label": label, "outcome": "result", "result": normalize(result)})
+        return result
+
+    def rpc(auth: Any, method: str, params: Any = None, with_params: bool = True) -> Any:
+        """Send one JSON-RPC call with an exact authentication argument."""
+        caller = connect(session_token="unused")
+        payload = {"method_name": method, "params": [] if auth is None else [auth]}
+        if with_params and params is not None:
+            payload["params"].append(params)
+        response = caller._decode_response(*caller._make_call(
+            "POST", caller.config.api_path, caller._encode_payload(payload),
+            {"content-type": "application/json; charset=utf-8"},
+        )[1:])
+        caller._response_errors(response)
+        return response.get("results", response) if isinstance(response, dict) else response
+
+    def session(auth: dict[str, Any]) -> Any:
+        """Issue a session token, remembering it so later faults can hide it."""
+        result = rpc(auth, "get_session_token")
+        if isinstance(result, dict) and isinstance(result.get("session_id"), str):
+            tokens.append(result["session_id"])
+        return result
+
+    def lookup(other: Shotgun, entity_type: str, record: dict[str, Any]) -> Any:
+        """Read one synthetic record by ID to prove a login worked."""
+        return other.find_one(entity_type, [["id", "is", record["id"]]], ["id"])
+
+    login, password = client.config.user_login, client.config.user_password
+    if not (login and password):
+        raise ValueError("The authentication capture needs a user login and password")
+    caller_auth = {"user_login": login, "user_password": password}
+    read = {
+        "type": "HumanUser", "filters": {"logical_operator": "and", "conditions": []},
+        "return_fields": ["id"], "paging": {"entities_per_page": 1, "current_page": 1},
+        "return_only": "active",
+    }
+    stable_info = {
+        "version", "s3_uploads_enabled", "s3_direct_uploads_enabled", "user_authentication_method",
+        "analytics_site_id",
+    }
+    # A local reference server's host name also appears in one info key, so mask it there.
+    run("info", lambda: {
+        key.replace("localhost", "<host>"): value if key in stable_info else f"<{type(value).__name__}>"
+        for key, value in rpc(None, "info").items()
+    })
+    run("missing/empty_params", lambda: rpc(None, "read"))
+    run("missing/empty_auth", lambda: rpc({}, "read", read))
+    run("missing/login_only", lambda: rpc({"user_login": prefix}, "read", read))
+    run("missing/script_only", lambda: rpc({"script_name": prefix}, "read", read))
+    run("missing/not_a_hash", lambda: rpc("text", "read", read))
+    run("missing/params_as_auth", lambda: rpc(read, "read"))
+    run("missing/session_request", lambda: rpc({}, "get_session_token"))
+    run("unknown/login", lambda: rpc({"user_login": prefix, "user_password": "synthetic"}, "read", read))
+    run("unknown/login_session", lambda: session({"user_login": prefix, "user_password": "synthetic"}))
+    run("unknown/script", lambda: rpc({"script_name": prefix, "script_key": "synthetic"}, "read", read))
+    run("unknown/session", lambda: rpc({"session_token": f"{prefix}tokn"}, "read", read))
+    run("unknown/session_rejected", lambda: rpc(
+        {"session_token": f"{prefix}tokn", "reject_if_expired": True}, "read", read,
+    ))
+    run("unknown/session_reissue", lambda: session({"session_token": f"{prefix}tokn"}))
+    caller_session = run("caller/session", lambda: session(caller_auth))
+    caller_token = caller_session["session_id"]
+    run("caller/session_reissue", lambda: session({"session_token": caller_token}))
+    run("caller/session_read", lambda: rpc({"session_token": caller_token}, "read", read) is not None)
+    run("precedence/script_over_user", lambda: rpc(
+        {**caller_auth, "script_name": prefix, "script_key": "synthetic"}, "read", read,
+    ))
+    run("precedence/user_over_session", lambda: rpc(
+        {"user_login": prefix, "user_password": "synthetic", "session_token": caller_token}, "read", read,
+    ))
+    run("precedence/lone_login_uses_session", lambda: rpc(
+        {"user_login": prefix, "session_token": caller_token}, "read", read,
+    ) is not None)
+    run("precedence/user_over_bad_session", lambda: rpc(
+        {**caller_auth, "session_token": f"{prefix}tokn"}, "read", read,
+    ) is not None)
+    # A rejected credential loses to argument faults, but not to CRUD errors or schema reads.
+    rejected_credentials = {
+        "user": {"user_login": prefix, "user_password": "synthetic"},
+        "script": {"script_name": prefix, "script_key": "synthetic"},
+        "session": {"session_token": f"{prefix}tokn"},
+    }
+    for kind, auth in rejected_credentials.items():
+        run(f"order/{kind}/read_arguments", lambda auth=auth: rpc(auth, "read", {"type": "HumanUser"}))
+        run(f"order/{kind}/read_valid", lambda auth=auth: rpc(auth, "read", read))
+    bad_user = rejected_credentials["user"]
+    missing_record = {"type": "HumanUser", "id": 2_000_000_000, "fields": [{"field_name": "firstname", "value": "x"}]}
+    for label, method, params in (
+        ("create_unknown_type", "create", {"type": f"{prefix}Type", "fields": []}),
+        ("update_arguments", "update", {"type": "HumanUser"}),
+        ("update_missing_record", "update", missing_record),
+        ("delete_arguments", "delete", {"type": "HumanUser"}),
+        ("revive_arguments", "revive", {"type": "HumanUser"}),
+        ("batch_arguments", "batch", "text"),
+        ("batch_nested", "batch", [{"request_type": "update", **missing_record}]),
+        ("summarize_arguments", "summarize", {"type": "HumanUser"}),
+        ("text_search_arguments", "query_display_name_cache", {}),
+        ("schema_read", "schema_read", {}),
+        ("schema_entity_read", "schema_entity_read", {}),
+        ("schema_field_read_arguments", "schema_field_read", {}),
+        ("schema_field_create_arguments", "schema_field_create", {}),
+        ("schema_field_update_arguments", "schema_field_update", {}),
+        ("schema_field_delete_arguments", "schema_field_delete", {}),
+        ("follow_arguments", "follow", {}),
+        ("unfollow_arguments", "unfollow", {}),
+        ("followers_arguments", "followers", {}),
+        ("following_arguments", "following", {}),
+        ("work_schedule_read_arguments", "work_schedule_read", {}),
+        ("work_schedule_update_arguments", "work_schedule_update", {}),
+        ("preferences_read_arguments", "preferences_read", {}),
+        ("user_subscriptions_read", "user_subscriptions_read", {}),
+    ):
+        run(f"order/user/{label}", lambda method=method, params=params: rpc(bad_user, method, params))
+    try:
+        human_login = f"{prefix}h"
+        human = run("human/create", lambda: client.create("HumanUser", {
+            "login": human_login, "firstname": "Synthetic", "lastname": "Login",
+            "email": f"{human_login}@example.com", "password_proxy": "first-pw",
+        }, ["password_proxy", "sg_status_list"]))
+        created.append(human)
+        ids[human["id"]] = "<HumanUser>"
+        run("human/create_short_password", lambda: client.create("HumanUser", {
+            "login": f"{prefix}s", "firstname": "Synthetic", "lastname": "Short",
+            "email": f"{prefix}s@example.com", "password_proxy": "ab",
+        }))
+        run("human/read_password", lambda: client.find_one(
+            "HumanUser", [["id", "is", human["id"]]], ["password_proxy"],
+        ))
+        run("human/login", lambda: lookup(connect(login=human_login, password="first-pw"), "HumanUser", human))
+        run("human/login_upper", lambda: lookup(
+            connect(login=human_login.upper(), password="first-pw"), "HumanUser", human,
+        ))
+        run("human/wrong_password", lambda: lookup(
+            connect(login=human_login, password="wrong-pw"), "HumanUser", human,
+        ))
+        run("human/empty_password", lambda: rpc(
+            {"user_login": human_login, "user_password": ""}, "read", read,
+        ))
+        run("human/authenticate", lambda: client.authenticate_human_user(human_login, "first-pw"))
+        try:
+            # The default (Artist) role can't create Tags, so let the sudo target act as an admin.
+            # Schemas without roles, such as fake-sg test fixtures, enforce no permissions anyway.
+            admin_role = client.find_one(
+                "PermissionRuleSet", [["entity_type", "is", "HumanUser"], ["code", "is", "admin"]],
+            )
+        except Fault:
+            admin_role = None
+        if admin_role:
+            client.update("HumanUser", human["id"], {"permission_rule_set": admin_role})
+        sudo_tag = run("sudo/create", lambda: connect(login=login, password=password, sudo_as_login=human_login).create(
+            "Tag", {"name": f"{prefix}tag"}, ["created_by", "updated_by"],
+        ))
+        if sudo_tag:
+            created.append(sudo_tag)
+            ids[sudo_tag["id"]] = "<Tag>"
+        run("sudo/session_upper", lambda: session({**caller_auth, "sudo_as_login": human_login.upper()}))
+        for label, target in (("unknown", f"{prefix}x"), ("empty", ""), ("null", None), ("integer", 5)):
+            run(f"sudo/{label}", lambda target=target: rpc({**caller_auth, "sudo_as_login": target}, "read", read))
+        run("sudo/session_token", lambda: rpc({"session_token": caller_token, "sudo_as_login": human_login}, "read", read))
+        run("sudo/session_token_unknown", lambda: rpc(
+            {"session_token": caller_token, "sudo_as_login": f"{prefix}x"}, "read", read,
+        ))
+        run("sudo/rejected_password", lambda: rpc({**bad_user, "sudo_as_login": human_login}, "read", read))
+        run("sudo/missing_credential", lambda: rpc({"user_login": prefix, "sudo_as_login": human_login}, "read", read))
+        run("sudo/unknown_read_arguments", lambda: rpc(
+            {**caller_auth, "sudo_as_login": f"{prefix}x"}, "read", {"type": "HumanUser"},
+        ))
+        run("sudo/unknown_missing_record", lambda: rpc(
+            {**caller_auth, "sudo_as_login": f"{prefix}x"}, "update", missing_record,
+        ))
+        run("sudo/unknown_schema_read", lambda: rpc({**caller_auth, "sudo_as_login": f"{prefix}x"}, "schema_read", {}))
+        run("human/authenticate_wrong", lambda: client.authenticate_human_user(human_login, "wrong-pw"))
+        human_session = run("human/session", lambda: session({"user_login": human_login, "user_password": "first-pw"}))
+        human_token = human_session["session_id"]
+        run("human/update_password", lambda: client.update("HumanUser", human["id"], {"password_proxy": "second-pw"}))
+        run("human/session_after_change", lambda: lookup(connect(session_token=human_token), "HumanUser", human))
+        run("human/old_password", lambda: lookup(connect(login=human_login, password="first-pw"), "HumanUser", human))
+        run("human/new_password", lambda: lookup(connect(login=human_login, password="second-pw"), "HumanUser", human))
+        run("human/disable", lambda: client.update("HumanUser", human["id"], {"sg_status_list": "dis"}))
+        run("human/disabled_login", lambda: lookup(
+            connect(login=human_login, password="second-pw"), "HumanUser", human,
+        ))
+        run("human/disabled_wrong_password", lambda: lookup(
+            connect(login=human_login, password="wrong-pw"), "HumanUser", human,
+        ))
+        run("human/disabled_session", lambda: lookup(connect(session_token=human_token), "HumanUser", human))
+        run("human/disabled_new_session", lambda: session({"user_login": human_login, "user_password": "second-pw"}))
+        run("sudo/disabled_target", lambda: rpc({**caller_auth, "sudo_as_login": human_login}, "read", read))
+        run("human/retire", lambda: client.delete("HumanUser", human["id"]))
+        run("human/retired_login", lambda: rpc(
+            {"user_login": human_login, "user_password": "second-pw"}, "read", read,
+        ))
+        run("human/retired_session", lambda: rpc({"session_token": human_token}, "read", read))
+        run("sudo/retired_target", lambda: rpc({**caller_auth, "sudo_as_login": human_login}, "read", read))
+
+        script_name = f"{prefix}k"
+        keyless = run("script/create_without_key", lambda: client.create(
+            "ApiUser", {"firstname": f"{prefix}n"}, ["salted_password"],
+        ))
+        created.append(keyless)
+        ids[keyless["id"]] = "<ApiUser#0>"
+        run("script/read_without_key", lambda: client.find_one(
+            "ApiUser", [["id", "is", keyless["id"]]], ["salted_password"],
+        ))
+        run("script/empty_key_login", lambda: rpc(
+            {"script_name": f"{prefix}n", "script_key": ""}, "read", read,
+        ))
+        run("script/update_empty_key", lambda: client.update("ApiUser", keyless["id"], {"salted_password": ""}))
+        run("script/update_invalid_key", lambda: client.update("ApiUser", keyless["id"], {"salted_password": "a"}))
+        for label, key in (("short", "ab"), ("blank", "   "), ("long", "x" * 41), ("null", None), ("integer", 5)):
+            # Short names keep these faults about the key rather than the name's length.
+            run(f"script/create_{label}_key", lambda key=key, label=label: client.create(
+                "ApiUser", {"firstname": f"fsgauth{label}", "salted_password": key},
+            ))
+        script = run("script/create", lambda: client.create(
+            "ApiUser", {"firstname": script_name, "salted_password": "first-key"}, ["salted_password"],
+        ))
+        created.append(script)
+        ids[script["id"]] = "<ApiUser#1>"
+        run("script/read_key", lambda: client.find_one("ApiUser", [["id", "is", script["id"]]], ["salted_password"]))
+        run("script/filter_key", lambda: client.find("ApiUser", [["salted_password", "is", "first-key"]], ["id"]))
+        run("script/login", lambda: lookup(connect(script_name=script_name, api_key="first-key"), "ApiUser", script))
+        run("script/login_upper", lambda: lookup(
+            connect(script_name=script_name.upper(), api_key="first-key"), "ApiUser", script,
+        ))
+        run("script/wrong_key", lambda: lookup(connect(script_name=script_name, api_key="wrong-key"), "ApiUser", script))
+        script_session = run("script/session", lambda: session({"script_name": script_name, "script_key": "first-key"}))
+        script_token = script_session["session_id"]
+        run("script/session_read", lambda: lookup(connect(session_token=script_token), "ApiUser", script))
+        run("script/update_key", lambda: client.update("ApiUser", keyless["id"], {"salted_password": "second-key"}))
+        run("script/updated_key_login", lambda: lookup(
+            connect(script_name=f"{prefix}n", api_key="second-key"), "ApiUser", keyless,
+        ))
+        run("script/read_updated_key", lambda: client.find_one(
+            "ApiUser", [["id", "is", keyless["id"]]], ["salted_password"],
+        ))
+        run("script/retire", lambda: client.delete("ApiUser", script["id"]))
+        run("script/retired_login", lambda: rpc(
+            {"script_name": script_name, "script_key": "first-key"}, "read", read,
+        ))
+        run("script/retired_session", lambda: rpc({"session_token": script_token}, "read", read))
+    finally:
+        for record in created:
+            if record:
+                try:
+                    client.delete(record["type"], record["id"])
+                except Fault:
+                    pass  # Already retired by a capture step.
+    check_public_data(steps, private_values)
+    return steps
+
+
 # Captures that create their own records, so they can be refreshed on their own.
 STANDALONE_SECTIONS = {
+    "authentication_queries": capture_authentication_queries,
     "note_mutations": capture_note_mutations,
     "entity_mutations": capture_entity_mutations,
     "task_dependency_mutations": capture_task_dependency_mutations,

@@ -789,7 +789,7 @@ fn next_id(transaction: &Transaction<'_>, name: &str) -> Result<i64, ReadError> 
     Ok(id)
 }
 
-/// Resolve one unverified claim into connection-local context for reads and writes.
+/// Resolve the caller's identity into connection-local context for reads and writes.
 pub(super) fn initialize_actor(
     schema: &Schema,
     transaction: &Connection,
@@ -1710,9 +1710,12 @@ fn batch(
     params: &Value,
     origin: Option<&str>,
 ) -> Result<Value, ReadError> {
-    let calls = params
-        .as_array()
-        .ok_or_else(|| fault("Batch requests must be a list"))?;
+    let calls = params.as_array().ok_or_else(|| {
+        fault(format!(
+            "API batch() invalid/missing array method argument:\n{}",
+            super::read::ruby_value(params)
+        ))
+    })?;
     let mut results = Vec::with_capacity(calls.len());
     for (index, call) in calls.iter().enumerate() {
         let method = call
@@ -2563,6 +2566,7 @@ fn update_with(
     let mut return_fields = Vec::new();
     let mut changed = false;
     let mut recalculate_assignees = false;
+    let mut script_key_digest = None;
     let mut playlist_lock = if name == "Playlist" && !creating {
         playlist_lock_state(entity, transaction, id)?
     } else {
@@ -3006,6 +3010,13 @@ fn update_with(
                     continue;
                 };
                 password
+            } else if crate::credentials::is_script_key(name, field_name) {
+                let Some((key, digest)) = script_key_value(creating, value)? else {
+                    return_fields.push(field_name.to_owned());
+                    continue;
+                };
+                script_key_digest = digest;
+                key
             } else {
                 scalar_value(&field.data_type, value)?
             };
@@ -3235,6 +3246,13 @@ fn update_with(
             super::read::VisibilityMode::UpdateResult
         },
     )?;
+    // The source echoes a new script key's salted digest from an update.
+    if let (Some(digest), Some(value)) = (
+        script_key_digest,
+        result.get_mut(crate::credentials::SCRIPT_KEY_FIELD),
+    ) {
+        *value = Value::String(digest);
+    }
     // An update that pins a Task by moving it still echoes the requested pin state.
     if !creating
         && task_pinned
@@ -3907,8 +3925,8 @@ fn footage_value(
 ///
 /// Like the source, an empty password on update keeps the old one, while other
 /// passwords must not be blank and must have 3 to 40 characters. Create faults
-/// join the messages with commas and update faults with newlines. The text is
-/// stored as written so authentication can check it later.
+/// join the messages with commas and update faults with newlines. The password
+/// is stored as a salted hash so authentication can check it later.
 fn password_value(
     creating: bool,
     entity: &str,
@@ -3933,7 +3951,7 @@ fn password_value(
         problems.push("Password is too long (maximum is 40 characters)");
     }
     if problems.is_empty() {
-        return Ok(Some(SqlValue::Text(text.to_owned())));
+        return Ok(Some(SqlValue::Text(hash_credential(text)?.stored)));
     }
     Err(fault(if creating {
         format!(
@@ -3946,6 +3964,60 @@ fn password_value(
             problems.join("\n")
         )
     }))
+}
+
+/// Salt and hash a password or script key, reporting random-number failures as internal.
+fn hash_credential(secret: &str) -> Result<crate::credentials::HashedSecret, ReadError> {
+    crate::credentials::hash_secret(secret).map_err(|error| ReadError::Internal(Box::new(error)))
+}
+
+/// Validate and hash a new `ApiUser.salted_password` script key.
+///
+/// Returns `None` when an update leaves the key unchanged, and otherwise the
+/// stored hash plus the digest an update echoes. The source creates scripts
+/// with an empty key (no API login) unless one is given, validates created
+/// keys like passwords, and reports every invalid updated key as too long.
+fn script_key_value(
+    creating: bool,
+    value: &Value,
+) -> Result<Option<(SqlValue, Option<String>)>, ReadError> {
+    let field = crate::credentials::SCRIPT_KEY_FIELD;
+    let failed = |detail: &str| {
+        fault(if creating {
+            format!("API create() CRUD ERROR #6: Create failed for [ApiUser]: {detail}")
+        } else {
+            format!("API update() CRUD ERROR #5: Update failed for [ApiUser.{field}]: {detail}")
+        })
+    };
+    let Some(text) = value.as_str() else {
+        return Err(failed("no implicit conversion of nil into String"));
+    };
+    if text.is_empty() {
+        return Ok(creating.then_some((SqlValue::Null, None)));
+    }
+    let length = text.chars().count();
+    let mut problems = Vec::new();
+    if text.chars().all(char::is_whitespace) {
+        problems.push("Password can't be blank");
+    }
+    if length < 3 {
+        problems.push("Password is too short (minimum is 3 characters)");
+    }
+    if length > 40 {
+        problems.push("Password is too long (maximum is 40 characters)");
+    }
+    if !problems.is_empty() {
+        return Err(if creating {
+            failed(&format!("Validation failed: {}", problems.join(", ")))
+        } else {
+            failed("Password is too long (maximum is 40 characters)")
+        });
+    }
+    let hashed = hash_credential(text)?;
+    Ok(Some((
+        SqlValue::Text(hashed.stored),
+        (!creating).then_some(hashed.digest),
+    )))
 }
 
 /// Store a `jsonb` value the way PostgreSQL normalizes it.

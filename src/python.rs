@@ -15,7 +15,7 @@ use pyo3::{
 };
 use tokio::sync::oneshot;
 
-use crate::{app, schema::Schema, schema_clone};
+use crate::{ServerOptions, app, credentials::AccountPasswords, schema::Schema, schema_clone};
 
 /// Shared Python usage documentation for runtime help and generated typing stubs.
 const PYTHON_MODULE_DOC: &str = r#"Run shared fake-sg test servers from Python.
@@ -24,17 +24,24 @@ This module starts Rust web servers so Python tests and other containers can
 use the same test session. You can clone a Shotgun site's schema into a new
 SQLite file, optionally including all records or selected entity types. Servers
 load the schema into memory at startup; find/find_one support is partial.
-Cloned permission rules partially restrict reads when caller records are copied;
-credentials are not verified. See COMPATIBILITY.md for the limitations.
+Cloned permission rules partially restrict reads when caller records are copied.
+By default any password or script key is accepted; pass authentication=True to
+start_server to check them against stored salted hashes. Clones have no real
+passwords, so set them with clone_schema's account_passwords or through the API.
+Session tokens are always checked and expire. See COMPATIBILITY.md for the
+limitations.
 
 Usage:
     from fake_sg import start_server
 
     port = start_server("schema.sqlite")
     url = f"http://127.0.0.1:{port}/"
+    secure_port = start_server("schema.sqlite", authentication=True)
 
     from fake_sg import clone_schema
     clone_schema(server, "schema.sqlite", login=login, password=password)
+    clone_schema(server, "all.sqlite", login=login, password=password,
+                 all_data=True, account_passwords={"*": "test-password"})
 
 Pass port=3000 to use a specific port. Omitted ports and port 0 choose a free
 port. Servers listen on all network interfaces and run in background threads.
@@ -59,10 +66,20 @@ static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 /// use the requested port. Bind on all network interfaces before returning so
 /// callers can connect immediately. Raise a Python exception if loading or startup fails.
 /// Keep the server running until normal Python exit, when it is shut down.
+///
+/// By default any password or script key is accepted for any login or script
+/// name. Set authentication=True to require a password or key matching the
+/// salted hash stored for an active account. Session tokens from
+/// get_session_token() are checked and expire either way.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
-#[pyo3(signature = (database, port=None))]
-fn start_server(py: Python<'_>, database: String, port: Option<u16>) -> PyResult<u16> {
+#[pyo3(signature = (database, port=None, *, authentication=false))]
+fn start_server(
+    py: Python<'_>,
+    database: String,
+    port: Option<u16>,
+    authentication: bool,
+) -> PyResult<u16> {
     py.detach(|| -> PyResult<u16> {
         let schema = Arc::new(RwLock::new(
             Schema::load(std::path::Path::new(&database))
@@ -86,12 +103,15 @@ fn start_server(py: Python<'_>, database: String, port: Option<u16>) -> PyResult
             .name(format!("fake-sg-{port}"))
             .spawn(move || {
                 runtime.block_on(async {
-                    axum::serve(listener, app(schema, database))
-                        .with_graceful_shutdown(async {
-                            // Dropping the sender also requests shutdown.
-                            let _ = receiver.await;
-                        })
-                        .await
+                    axum::serve(
+                        listener,
+                        app(schema, database, ServerOptions { authentication }),
+                    )
+                    .with_graceful_shutdown(async {
+                        // Dropping the sender also requests shutdown.
+                        let _ = receiver.await;
+                    })
+                    .await
                 })
             })?;
         servers.push(Server { shutdown, thread });
@@ -113,11 +133,16 @@ fn start_server(py: Python<'_>, database: String, port: Option<u16>) -> PyResult
 /// Field-permission page summaries are cloned separately when available.
 /// Computed or unreadable fields emit warnings. Nonempty relationships without
 /// unambiguous routing fail the clone rather than discarding links.
+/// Real passwords and script keys can't be cloned, so copied accounts have none
+/// and can't log in when the server checks credentials. account_passwords maps
+/// a HumanUser login or ApiUser script name to a replacement password or key,
+/// or "*" to one for every copied account; named accounts take precedence.
+/// They are stored as salted hashes. Unmatched names print warnings.
 /// The file can contain sensitive site data; protect it accordingly. The server
 /// loads the schema; find/find_one and mutation support are partial.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
-#[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None, all_data=false, entity_types=None))]
+#[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None, all_data=false, entity_types=None, account_passwords=None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "The Python API exposes credentials and data selection as separate keywords"
@@ -132,8 +157,11 @@ fn clone_schema(
     password: Option<String>,
     all_data: bool,
     entity_types: Option<Vec<String>>,
+    account_passwords: Option<std::collections::BTreeMap<String, String>>,
 ) -> PyResult<()> {
     let credentials = schema_clone::credentials(script_name, api_key, login, password)
+        .map_err(PyValueError::new_err)?;
+    let account_passwords = AccountPasswords::new(account_passwords.unwrap_or_default())
         .map_err(PyValueError::new_err)?;
     let selection = schema_clone::DataSelection::from_options(all_data, entity_types)
         .map_err(PyValueError::new_err)?;
@@ -144,6 +172,7 @@ fn clone_schema(
                 std::path::Path::new(&output),
                 &credentials,
                 &selection,
+                &account_passwords,
             )
         })
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;

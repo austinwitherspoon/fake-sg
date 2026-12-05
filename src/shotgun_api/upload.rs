@@ -1,6 +1,6 @@
 //! Accept and serve uploaded Attachment files and thumbnails stored in SQLite.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use axum::{
     Extension,
@@ -13,7 +13,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 
 use super::{identity, read::ReadError, write};
-use crate::SharedSchema;
+use crate::{ServerOptions, SharedSchema};
 
 const STORED_URL_PREFIX: &str = "/_fake_sg/upload/";
 const THUMBNAIL_PREFIX: &str = "/_fake_sg/thumbnail/";
@@ -47,16 +47,40 @@ struct UploadForm {
     bytes: Vec<u8>,
 }
 
-/// Extract the same unverified identity claim used by JSON-RPC requests.
-fn form_claim(
-    sessions: &identity::Sessions,
+/// Authenticate an upload form with the same credentials as JSON-RPC requests.
+///
+/// Like the source server, a missing or rejected credential returns
+/// `"0\nnot authorized\n"` before the form's other fields are checked.
+async fn form_claim(
+    schema: &SharedSchema,
+    database: &std::path::Path,
+    options: ServerOptions,
     fields: &BTreeMap<String, String>,
-) -> Result<Option<identity::Claim>, &'static str> {
-    sessions.resolve(
-        fields.get("user_login").map(String::as_str),
-        fields.get("script_name").map(String::as_str),
-        fields.get("session_token").map(String::as_str),
-    )
+) -> Result<Option<identity::Claim>, Response> {
+    let schema = schema.clone();
+    let database = database.to_owned();
+    let fields = fields.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+        identity::authenticate_form(&schema, &database, options.authentication, &fields)
+    })
+    .await;
+    match result {
+        Ok(Ok(caller)) => Ok(Some(caller.claim)),
+        Ok(Err(
+            identity::AuthError::Missing(_)
+            | identity::AuthError::Denied(_)
+            | identity::AuthError::Uncaught(_),
+        )) => Err("0\nnot authorized\n".into_response()),
+        Ok(Err(identity::AuthError::Internal(error))) => {
+            eprintln!("Shotgun upload authentication internal error: {error}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+        Err(error) => {
+            eprintln!("Shotgun upload authentication task failed: {error}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    }
 }
 
 /// Return an internal URL that can be resolved against each server's current origin.
@@ -121,16 +145,16 @@ pub(super) fn expand_urls(value: &mut Value, origin: Option<&str>) -> Result<(),
 pub(super) async fn upload_file(
     Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
-    Extension(sessions): Extension<Arc<identity::Sessions>>,
+    Extension(options): Extension<ServerOptions>,
     multipart: Multipart,
 ) -> Response {
     let form = match parse_form(multipart, "file").await {
         Ok(form) => form,
         Err(response) => return response,
     };
-    let claim = match form_claim(&sessions, &form.fields) {
+    let claim = match form_claim(&schema, &database, options, &form.fields).await {
         Ok(claim) => claim,
-        Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
+        Err(response) => return response,
     };
     let parsed = || -> Result<Upload, &'static str> {
         let entity_type = form
@@ -240,16 +264,16 @@ async fn parse_form(mut multipart: Multipart, file_field: &str) -> Result<Upload
 pub(super) async fn publish_thumbnail(
     Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
-    Extension(sessions): Extension<Arc<identity::Sessions>>,
+    Extension(options): Extension<ServerOptions>,
     multipart: Multipart,
 ) -> Response {
     let form = match parse_form(multipart, "thumb_image").await {
         Ok(form) => form,
         Err(response) => return response,
     };
-    let claim = match form_claim(&sessions, &form.fields) {
+    let claim = match form_claim(&schema, &database, options, &form.fields).await {
         Ok(claim) => claim,
-        Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
+        Err(response) => return response,
     };
     let Some(entity_type) = form
         .fields
@@ -351,12 +375,12 @@ fn render_thumbnail(image: image::DynamicImage) -> Result<Vec<u8>, ReadError> {
 pub(super) async fn share_thumbnail(
     Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
-    Extension(sessions): Extension<Arc<identity::Sessions>>,
+    Extension(options): Extension<ServerOptions>,
     Form(form): Form<BTreeMap<String, String>>,
 ) -> Response {
-    let claim = match form_claim(&sessions, &form) {
+    let claim = match form_claim(&schema, &database, options, &form).await {
         Ok(claim) => claim,
-        Err(message) => return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
+        Err(response) => return response,
     };
     let parse_entity = |value: &str| {
         let (entity_type, id) = value.rsplit_once('_')?;

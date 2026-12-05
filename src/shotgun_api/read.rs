@@ -3693,6 +3693,15 @@ pub(super) fn multi_values(
     Ok(Value::Array(results))
 }
 
+/// Return a script key as the source reads it: empty when unset, otherwise a mask.
+fn script_key_mask(value: &SqlValue) -> Value {
+    match value {
+        SqlValue::Null => Value::String(String::new()),
+        SqlValue::Text(text) if text.is_empty() => Value::String(String::new()),
+        _ => Value::String("*******".to_owned()),
+    }
+}
+
 /// Decode a SQLite scalar value according to its schema `FieldType`.
 pub(super) fn decode_scalar_value(
     schema: &Schema,
@@ -4460,6 +4469,10 @@ pub(super) fn read_in_transaction(
                         column_index,
                     } => {
                         let value: SqlValue = row.get(*column_index)?;
+                        if crate::credentials::is_script_key(name, field_name) {
+                            record.insert((*field_name).into(), script_key_mask(&value));
+                            continue;
+                        }
                         let data_type = if *field_name == "id" {
                             None
                         } else {
@@ -4484,6 +4497,18 @@ pub(super) fn read_in_transaction(
                         column_index,
                     } => {
                         let value: SqlValue = row.get(*column_index)?;
+                        if schema
+                            .entities
+                            .get(crate::credentials::SCRIPT_KEY_ENTITY)
+                            .is_some_and(|scripts| std::ptr::eq(scripts, *target))
+                            && crate::credentials::is_script_key(
+                                crate::credentials::SCRIPT_KEY_ENTITY,
+                                leaf,
+                            )
+                        {
+                            record.insert((*field_name).into(), script_key_mask(&value));
+                            continue;
+                        }
                         let data_type = if *leaf == "id" {
                             None
                         } else {

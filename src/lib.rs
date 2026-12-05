@@ -16,6 +16,7 @@ pub type SharedSchema = Arc<RwLock<Schema>>;
 
 mod shotgun_api;
 
+pub mod credentials;
 mod permissions;
 pub mod preferences;
 pub mod schema;
@@ -24,13 +25,25 @@ pub mod schema_clone;
 #[cfg(feature = "python")]
 mod python;
 
+/// Settings chosen when a server starts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ServerOptions {
+    /// Check passwords and script keys against their stored salted hashes.
+    ///
+    /// Off by default: any password or key is accepted for any name, so test
+    /// clients can connect without credentials stored in the database. Session
+    /// tokens are always checked and expire either way.
+    pub authentication: bool,
+}
+
 /// Build shared web routes using the loaded schema and its SQLite database.
-pub fn app(schema: SharedSchema, database: PathBuf) -> Router {
+pub fn app(schema: SharedSchema, database: PathBuf, options: ServerOptions) -> Router {
     Router::new()
         .route("/", get(|| async { "Server running" }))
         .merge(shotgun_api::routes())
         .layer(Extension(schema))
         .layer(Extension(database))
+        .layer(Extension(options))
 }
 
 /// Gather the Python API metadata so the generator can write types and docs from Rust.
@@ -52,7 +65,11 @@ mod tests {
     fn router_retains_schema() {
         let schema = Arc::new(RwLock::new(Schema::default()));
         let weak = Arc::downgrade(&schema);
-        let router = app(schema, PathBuf::from("unused.sqlite"));
+        let router = app(
+            schema,
+            PathBuf::from("unused.sqlite"),
+            ServerOptions::default(),
+        );
         assert!(weak.upgrade().is_some());
         drop(router);
         assert!(weak.upgrade().is_none());

@@ -6,7 +6,7 @@
 //! The Python client sends all fixed `/upload` POST requests through
 //! `Shotgun._send_form`.
 
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 use axum::{
     Extension, Json, Router,
@@ -19,7 +19,9 @@ use axum::{
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-use crate::{SharedSchema, permissions as permission_store, preferences::SitePreferences};
+use crate::{
+    ServerOptions, SharedSchema, permissions as permission_store, preferences::SitePreferences,
+};
 
 mod computed;
 mod decimal;
@@ -93,7 +95,6 @@ pub fn routes() -> Router {
             get(permission_fields_data),
         )
         .fallback(prefixed_json_rpc)
-        .layer(Extension(Arc::new(identity::Sessions::default())))
 }
 
 /// Return an explicit HTTP error until a Shotgun endpoint is implemented.
@@ -135,6 +136,23 @@ enum RpcMethod {
 }
 
 impl RpcMethod {
+    /// Tell whether the source server checks this method's parameters before
+    /// it rejects a supplied credential.
+    ///
+    /// Observed on a real site: schema reads, user subscriptions, and session
+    /// requests check the credential first.
+    fn validates_first(self) -> bool {
+        !matches!(
+            self,
+            Self::Info
+                | Self::GetSessionToken
+                | Self::SchemaRead
+                | Self::SchemaEntityRead
+                | Self::UserSubscriptionsRead
+                | Self::UserSubscriptionsCreate
+        )
+    }
+
     /// Parse a JSON-RPC `method_name` into a supported method variant.
     fn parse(name: &str) -> Option<Self> {
         match name {
@@ -176,24 +194,64 @@ fn read_params(payload: &Value) -> Option<&Value> {
     Some(params)
 }
 
-/// Extract the unverified caller identity from the JSON-RPC authentication object.
-fn request_claim(
-    sessions: &identity::Sessions,
-    payload: &Value,
-) -> Result<Option<identity::Claim>, &'static str> {
-    let auth = payload
-        .get("params")
-        .and_then(Value::as_array)
-        .and_then(|params| params.first());
-    let value = |name| auth.and_then(|auth| auth.get(name)).and_then(Value::as_str);
-    if value("sudo_as_login").is_some_and(|value| !value.is_empty()) {
-        return Err("sudo_as_login is not implemented");
+/// Convert an authentication failure into the source server's JSON-RPC fault.
+fn auth_fault(error: identity::AuthError) -> Response {
+    match error {
+        identity::AuthError::Missing(message) => Json(json!({
+            "exception": true, "message": message, "error_code": 103
+        }))
+        .into_response(),
+        identity::AuthError::Denied(message) => Json(json!({
+            "exception": true, "message": message, "error_code": 102
+        }))
+        .into_response(),
+        identity::AuthError::Uncaught(message) => {
+            Json(json!({"exception": true, "message": message})).into_response()
+        }
+        identity::AuthError::Internal(error) => {
+            eprintln!("Shotgun authentication internal error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
-    sessions.resolve(
-        value("user_login"),
-        value("script_name"),
-        value("session_token"),
-    )
+}
+
+/// Return the `info()` payload, which needs no authentication.
+///
+/// Keys and order follow the source server. Values describe what `fake-sg`
+/// supports: no S3 uploads, no browser or app-session-launcher login flows,
+/// and only the default (password) authentication method. The page limit
+/// comes from the cloned `api_max_entities_per_page` preference.
+async fn server_info(database: PathBuf) -> Response {
+    let result = tokio::task::spawn_blocking(move || -> Result<i64, rusqlite::Error> {
+        let conn = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(SitePreferences::load(&conn).api_max_entities_per_page())
+    })
+    .await;
+    match result {
+        Ok(Ok(page_limit)) => Json(json!({
+            "version": [8, 87, 0],
+            "full_version": [8, 87, 0, 0],
+            "s3_uploads_enabled": false,
+            "s3_direct_uploads_enabled": false,
+            "s3_enabled_upload_types": {},
+            "shotgunlocalhost_browser_integration_enabled": false,
+            "unified_login_flow_enabled": false,
+            "authentication_app_session_launcher_enabled": false,
+            "analytics_site_id": null,
+            "analytics_site_name": null,
+            "user_authentication_method": "default",
+            "api_max_entities_per_page": page_limit,
+        }))
+        .into_response(),
+        Ok(Err(error)) => {
+            eprintln!("Shotgun info internal error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(error) => {
+            eprintln!("Shotgun info task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// Handle JSON-RPC requests carrying a `method_name` and parameters.
@@ -216,7 +274,7 @@ fn request_claim(
 async fn json_rpc(
     Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
-    Extension(sessions): Extension<Arc<identity::Sessions>>,
+    Extension(options): Extension<ServerOptions>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -236,14 +294,175 @@ async fn json_rpc(
         .and_then(|host| host.to_str().ok())
         .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
         .map(|authority| format!("http://{authority}"));
-    match method {
-        Some(RpcMethod::Info) => Json(json!({"results": {"version": [7, 10, 0]}})).into_response(),
-        Some(RpcMethod::GetSessionToken) => {
-            match request_claim(&sessions, &payload).and_then(|claim| sessions.issue(claim)) {
-                Ok(token) => Json(json!({"results": {"session_id": token}})).into_response(),
-                Err(message) => (StatusCode::INTERNAL_SERVER_ERROR, message).into_response(),
-            }
+    let Some(rpc_method) = method else {
+        return not_implemented().into_response();
+    };
+    if rpc_method == RpcMethod::Info {
+        return server_info(database).await;
+    }
+    let auth_schema = schema.clone();
+    let auth_database = database.clone();
+    let auth_payload = payload.clone();
+    let caller = tokio::task::spawn_blocking(move || {
+        let schema = auth_schema.read().unwrap_or_else(|e| e.into_inner());
+        let name = auth_payload
+            .get("method_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let caller = identity::authenticate_rpc(
+            &schema,
+            &auth_database,
+            options.authentication,
+            name,
+            &auth_payload,
+        )?;
+        if rpc_method == RpcMethod::GetSessionToken {
+            identity::issue_session(&schema, &auth_database, &caller)
+                .map(|session| (caller, Some(session)))
+        } else {
+            Ok((caller, None))
         }
+    })
+    .await;
+    let caller = match caller {
+        Ok(Ok((_, Some(session)))) => return Json(session).into_response(),
+        Ok(Ok((caller, None))) => caller,
+        Ok(Err(identity::AuthError::Denied(message))) if rpc_method.validates_first() => {
+            return argument_fault_or_denied(
+                rpc_method, schema, database, payload, origin, message,
+            )
+            .await;
+        }
+        Ok(Err(error)) => return auth_fault(error),
+        Err(error) => {
+            eprintln!("Shotgun authentication task failed: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    dispatch(
+        rpc_method,
+        schema,
+        database,
+        payload,
+        Some(caller.claim),
+        origin,
+    )
+    .await
+}
+
+/// Report a rejected credential, unless the request's parameters are invalid.
+///
+/// For most methods the source server validates parameters before it checks a
+/// credential that was supplied but rejected, so an argument fault wins over
+/// the authentication fault. Faults the source finds later, such as CRUD
+/// errors and failed nested batch requests, leave the authentication fault in
+/// place. To find out, the request runs without a caller or permissions
+/// against a throwaway copy of the database and schema, so nothing it does is
+/// kept or seen by anyone else.
+async fn argument_fault_or_denied(
+    rpc_method: RpcMethod,
+    schema: SharedSchema,
+    database: PathBuf,
+    payload: Value,
+    origin: Option<String>,
+    denied: String,
+) -> Response {
+    let copy = tokio::task::spawn_blocking(move || scratch_copy(&schema, &database)).await;
+    let (directory, scratch_schema, scratch_database) = match copy {
+        Ok(Ok(copy)) => copy,
+        Ok(Err(error)) => {
+            eprintln!("Shotgun argument check copy failed: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        Err(error) => {
+            eprintln!("Shotgun argument check task failed: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let name = payload
+        .get("method_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let response = dispatch(
+        rpc_method,
+        scratch_schema,
+        scratch_database,
+        payload,
+        None,
+        origin,
+    )
+    .await;
+    drop(directory);
+    let (parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return auth_fault(identity::AuthError::Denied(denied));
+    };
+    let message = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|value| {
+            (value.get("exception") == Some(&Value::Bool(true)))
+                .then(|| value.get("message")?.as_str().map(str::to_owned))
+                .flatten()
+        });
+    match message {
+        Some(message) if is_argument_fault(&name, &message) => {
+            Response::from_parts(parts, axum::body::Body::from(bytes))
+        }
+        _ => auth_fault(identity::AuthError::Denied(denied)),
+    }
+}
+
+/// Copy the database and schema so a request can run without lasting effects.
+///
+/// The copy drops cloned permission data, because the request runs without a
+/// caller whose role could be checked. The returned directory removes the copy
+/// when dropped.
+fn scratch_copy(
+    schema: &SharedSchema,
+    database: &std::path::Path,
+) -> Result<(tempfile::TempDir, SharedSchema, PathBuf), Box<dyn std::error::Error + Send + Sync>> {
+    let directory = tempfile::tempdir()?;
+    let copy = directory.path().join("scratch.sqlite");
+    let source = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    source.execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;
+    drop(source);
+    let scratch = Connection::open(&copy)?;
+    scratch.execute_batch("DROP TABLE IF EXISTS _fake_sg_permission_data")?;
+    drop(scratch);
+    let schema = schema.read().unwrap_or_else(|e| e.into_inner()).clone();
+    Ok((
+        directory,
+        std::sync::Arc::new(std::sync::RwLock::new(schema)),
+        copy,
+    ))
+}
+
+/// Tell whether a fault comes from the source server's parameter checks.
+///
+/// Those faults name the method (`API read() ...`) and are not CRUD errors,
+/// failed nested batch requests, or features `fake-sg` has not implemented.
+fn is_argument_fault(method: &str, message: &str) -> bool {
+    message.starts_with(&format!("API {method}() "))
+        && !message.contains("CRUD ERROR")
+        && !message.contains(" failed.  All requests rolled back.")
+        && !message.contains("is not implemented")
+}
+
+/// Run an authenticated JSON-RPC method and build its response.
+///
+/// `claim` is the caller writes are attributed to and whose permissions
+/// apply; `None` runs the method without a caller, as the argument check does.
+async fn dispatch(
+    rpc_method: RpcMethod,
+    schema: SharedSchema,
+    database: PathBuf,
+    payload: Value,
+    claim: Option<identity::Claim>,
+    origin: Option<String>,
+) -> Response {
+    let method = Some(rpc_method);
+    match method {
         Some(RpcMethod::PreferencesRead) => {
             let params = read_params(&payload).cloned();
             let Some(raw_prefs) = params
@@ -283,12 +502,6 @@ async fn json_rpc(
             }
         }
         Some(RpcMethod::Read) => {
-            let claim = match request_claim(&sessions, &payload) {
-                Ok(claim) => claim,
-                Err(message) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
-                }
-            };
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
                 let schema = schema.read().unwrap_or_else(|e| e.into_inner());
@@ -321,12 +534,6 @@ async fn json_rpc(
             | RpcMethod::Revive
             | RpcMethod::Batch,
         ) => {
-            let claim = match request_claim(&sessions, &payload) {
-                Ok(claim) => claim,
-                Err(message) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
-                }
-            };
             let params = read_params(&payload).cloned();
             let method = match method {
                 Some(RpcMethod::Create) => "create",
@@ -391,12 +598,6 @@ async fn json_rpc(
             }
         }
         Some(RpcMethod::WorkScheduleUpdate) => {
-            let claim = match request_claim(&sessions, &payload) {
-                Ok(claim) => claim,
-                Err(message) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
-                }
-            };
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
                 let schema = schema.read().unwrap_or_else(|e| e.into_inner());
@@ -421,7 +622,7 @@ async fn json_rpc(
         }
         Some(RpcMethod::SchemaRead | RpcMethod::SchemaEntityRead | RpcMethod::SchemaFieldRead) => {
             let params = read_params(&payload).cloned();
-            let method_kind = method.expect("matched schema read method");
+            let method_kind = rpc_method;
             let method_name = match method_kind {
                 RpcMethod::SchemaRead => "schema_read",
                 RpcMethod::SchemaEntityRead => "schema_entity_read",
@@ -462,7 +663,7 @@ async fn json_rpc(
             | RpcMethod::SchemaFieldDelete,
         ) => {
             let params = read_params(&payload).cloned();
-            let method_kind = method.expect("matched schema change method");
+            let method_kind = rpc_method;
             let method_name = match method_kind {
                 RpcMethod::SchemaFieldCreate => "schema_field_create",
                 RpcMethod::SchemaFieldUpdate => "schema_field_update",
@@ -498,12 +699,6 @@ async fn json_rpc(
             }
         }
         Some(RpcMethod::Summarize) => {
-            let claim = match request_claim(&sessions, &payload) {
-                Ok(claim) => claim,
-                Err(message) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
-                }
-            };
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
                 let schema = schema.read().unwrap_or_else(|e| e.into_inner());
@@ -527,12 +722,6 @@ async fn json_rpc(
             }
         }
         Some(RpcMethod::QueryDisplayNameCache) => {
-            let claim = match request_claim(&sessions, &payload) {
-                Ok(claim) => claim,
-                Err(message) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
-                }
-            };
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
                 let schema = schema.read().unwrap_or_else(|e| e.into_inner());
@@ -693,7 +882,10 @@ async fn json_rpc(
                 }
             }
         }
-        None => not_implemented().into_response(),
+        // These were answered before authentication, so this arm is never reached.
+        Some(RpcMethod::Info | RpcMethod::GetSessionToken) | None => {
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 
@@ -1122,13 +1314,13 @@ async fn prefixed_json_rpc(
     uri: Uri,
     schema: Extension<SharedSchema>,
     database: Extension<PathBuf>,
-    sessions: Extension<Arc<identity::Sessions>>,
+    options: Extension<ServerOptions>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     if uri.path().ends_with("/api3/json") {
         if method == Method::POST {
-            json_rpc(schema, database, sessions, headers, body).await
+            json_rpc(schema, database, options, headers, body).await
         } else {
             (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
         }
@@ -1258,6 +1450,27 @@ mod tests {
 
     use super::*;
 
+    /// Let only parameter faults win over a rejected credential, as on the source.
+    #[test]
+    fn argument_faults_exclude_crud_and_batch_failures() {
+        assert!(is_argument_fault(
+            "read",
+            "API read() invalid/missing hash 'paging':\n{}"
+        ));
+        assert!(!is_argument_fault(
+            "update",
+            "API update() CRUD ERROR #3: Entity HumanUser 1 not found."
+        ));
+        assert!(!is_argument_fault(
+            "batch",
+            "API batch() request with index 0 failed.  All requests rolled back."
+        ));
+        assert!(!is_argument_fault(
+            "create",
+            "API read() invalid/missing hash 'paging':\n{}"
+        ));
+    }
+
     /// Reject a read RPC call that omits the second read-parameters element.
     #[test]
     fn extract_read_params_rejects_auth_only_array() {
@@ -1272,7 +1485,10 @@ mod tests {
     #[tokio::test]
     async fn json_rpc_returns_500_for_internal_database_errors() {
         use crate::schema::{Entity, Field, FieldStorage, FieldType, Metadata, Schema};
-        use std::{collections::BTreeMap, sync::RwLock};
+        use std::{
+            collections::BTreeMap,
+            sync::{Arc, RwLock},
+        };
 
         let mut schema = Schema::default();
         schema.entities.insert(
@@ -1315,7 +1531,7 @@ mod tests {
         let response = json_rpc(
             Extension(Arc::new(RwLock::new(schema))),
             Extension(missing_db),
-            Extension(Arc::new(identity::Sessions::default())),
+            Extension(ServerOptions::default()),
             HeaderMap::new(),
             Bytes::from(body),
         )

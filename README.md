@@ -71,8 +71,27 @@ sg = Shotgun(f"http://127.0.0.1:{port}", script_name="test", api_key="test")
 If permission data was cloned, reads require a copied user or script with a
 matching name and an assigned cloned role. A schema-only clone has no users;
 use a full-data clone or copy the caller and its `PermissionRuleSet` when
-selecting entity types. Permission enforcement is incomplete, and credentials
-are not verified; see [COMPATIBILITY.md](COMPATIBILITY.md).
+selecting entity types. Permission enforcement is incomplete; see
+[COMPATIBILITY.md](COMPATIBILITY.md).
+
+By default the server accepts any password or script key for any login or
+script name, so tests can connect without stored credentials. Pass
+`authentication=True` (or `--authentication` on the command line) to require a
+password or key that matches the salted hash stored for an active account:
+
+```python
+port = start_server("schema.sqlite", authentication=True)
+sg = Shotgun(f"http://127.0.0.1:{port}", login="alice", password="alice-pw")
+```
+
+Set passwords and keys through the API (`HumanUser.password_proxy` and
+`ApiUser.salted_password`) or when cloning (see below). Either way,
+`get_session_token()` creates a real session, stored in the database so servers
+sharing it accept the same tokens; unknown or expired tokens are rejected.
+Sessions expire after the site's `session_expiry` preference (24 hours by
+default) without use. `sudo_as_login` acts as another user; with
+authentication on, the caller's role must allow it and the target must be an
+active user.
 
 `start_server` starts the server in the background and returns once it is ready
 to accept connections. The server shuts down automatically when Python exits
@@ -82,6 +101,7 @@ normally (forced exits like `os._exit` skip cleanup).
 
 ```sh
 cargo run -- schema.sqlite
+cargo run -- schema.sqlite --authentication  # Check passwords and keys
 ```
 
 This starts the server on port `3000`. Open <http://localhost:3000/> to confirm
@@ -108,6 +128,10 @@ cargo run -- clone-schema --output all.sqlite --all-data
 
 # Schema + records for specific entity types
 cargo run -- clone-schema --output selected.sqlite --entity-type Project --entity-type HumanUser
+
+# Give every copied user and script a password, and one user its own
+cargo run -- clone-schema --output all.sqlite --all-data \
+    --account-password '*=test-password' --account-password alice=alice-pw
 ```
 
 ### From Python
@@ -131,6 +155,16 @@ clone_schema(
     login=login,
     password=password,
     entity_types=["Project", "HumanUser"],
+)
+
+# Store passwords for copied accounts ("*" means every user and script)
+clone_schema(
+    server,
+    "all.sqlite",
+    login=login,
+    password=password,
+    all_data=True,
+    account_passwords={"*": "test-password", "alice": "alice-pw"},
 )
 ```
 
@@ -166,6 +200,13 @@ end up in your shell history.
   plus internal tables for schema metadata, workday calendars, retired records,
   and relationships. This is `fake-sg`'s own local format, not an exact copy of
   Shotgun's internal database.
+- **Account passwords:** Shotgun never returns real passwords or script keys,
+  so copied users and scripts have none and can't log in to a server started
+  with authentication. Use `--account-password ACCOUNT=PASSWORD` (repeatable) or
+  `account_passwords={...}` to store salted hashes of replacement passwords.
+  `ACCOUNT` is a `HumanUser` login (case-insensitive) or `ApiUser` script name;
+  `*` covers every copied account, and named accounts take precedence. Names
+  that match no copied account produce a warning.
 - **Keep clones private:** Cloned databases can contain real project data,
   accounts, and site settings. Store them safely and never commit them to git.
 

@@ -16,6 +16,7 @@ use reqwest::{Url, blocking::Client, header::COOKIE, redirect::Policy};
 use serde_json::{Map, Value, json};
 
 use crate::{
+    credentials::AccountPasswords,
     permissions,
     preferences::SitePreferences,
     schema::{self, Entity, Field, FieldStorage, FieldType, Metadata, Schema},
@@ -84,15 +85,27 @@ pub fn clone_schema(
     output: &Path,
     credentials: &Credentials,
 ) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
-    clone_schema_with_data(server, output, credentials, &DataSelection::SchemaOnly)
+    clone_schema_with_data(
+        server,
+        output,
+        credentials,
+        &DataSelection::SchemaOnly,
+        &AccountPasswords::default(),
+    )
 }
 
 /// Clone schema and the requested records into a new file without publishing partial output.
+///
+/// Real passwords and script keys can't be read from the source, so copied
+/// accounts have none and can't log in to a server with authentication on.
+/// `account_passwords` stores salted hashes of replacement passwords for named
+/// or all copied `HumanUser` and `ApiUser` records; unmatched names are warnings.
 pub fn clone_schema_with_data(
     server: &str,
     output: &Path,
     credentials: &Credentials,
     selection: &DataSelection,
+    account_passwords: &AccountPasswords,
 ) -> schema::Result<Vec<String>> {
     if output.exists() {
         return Err(
@@ -190,13 +203,21 @@ pub fn clone_schema_with_data(
         Ok(())
     };
     match selection {
-        DataSelection::SchemaOnly => schema.write_with(output, |database| {
-            store_preferences(database)?;
-            records::initialize_empty(&schema, database)
-        })?,
+        DataSelection::SchemaOnly => {
+            if !account_passwords.is_empty() {
+                warnings
+                    .push("account passwords were ignored because no records were copied".into());
+            }
+            schema.write_with(output, |database| {
+                store_preferences(database)?;
+                records::initialize_empty(&schema, database)
+            })?
+        }
         DataSelection::All => schema.write_with(output, |database| {
             store_preferences(database)?;
-            records::copy(&source, &schema, database, &mut warnings, None)
+            records::copy(&source, &schema, database, &mut warnings, None)?;
+            warnings.extend(account_passwords.apply(&schema, database)?);
+            Ok(())
         })?,
         DataSelection::Entities(entities) => {
             if entities.is_empty() || entities.iter().any(|name| name.is_empty()) {
@@ -216,7 +237,9 @@ pub fn clone_schema_with_data(
             }
             schema.write_with(output, |database| {
                 store_preferences(database)?;
-                records::copy(&source, &schema, database, &mut warnings, Some(entities))
+                records::copy(&source, &schema, database, &mut warnings, Some(entities))?;
+                warnings.extend(account_passwords.apply(&schema, database)?);
+                Ok(())
             })?;
         }
     }
