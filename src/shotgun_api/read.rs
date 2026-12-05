@@ -4453,6 +4453,7 @@ pub(super) fn read_in_transaction(
             name,
             entity,
             sort.field_name,
+            sort.direction,
             "t",
             0,
             has_retired_table,
@@ -4843,14 +4844,17 @@ pub(super) fn read_in_transaction(
 ///
 /// Shotgun ignores unknown fields and paths that don't resolve through
 /// single-entity links to allowed types, fails a query whose sort path hops
-/// through a multi-entity field, and orders entity fields by the linked
-/// entity's display name. Text compares case-insensitively, like the source's
-/// database collation.
+/// through a multi-entity field, orders entity fields by the linked entity's
+/// display name, and orders multi-entity fields by the minimum (ascending) or
+/// maximum (descending) active linked display name. Text compares
+/// case-insensitively, like the source's database collation.
+#[allow(clippy::too_many_arguments)]
 fn sort_expression(
     schema: &Schema,
     entity_name: &str,
     entity: &Entity,
     path: &str,
+    direction: SortDirection,
     alias: &str,
     depth: usize,
     has_retired_table: bool,
@@ -4894,9 +4898,49 @@ fn sort_expression(
                     " END)",
                 )))
             }
-            FieldType::MultiEntity(_) => Err(fault(format!(
-                "Sorting by multi-entity field {entity_name}.{name} is not implemented"
-            ))),
+            FieldType::MultiEntity(metadata) => {
+                let route = multi_route(schema, entity_name, name, link)?;
+                let mut choices = Vec::new();
+                let target_type_col = schema::quote(route.target_type);
+                let target_id_col = schema::quote(route.target_id);
+                for target in metadata.allowed_types()?.unwrap_or_default() {
+                    if !schema.entities.contains_key(target) {
+                        continue;
+                    }
+                    let display = schema::quote(display_column(schema, target)?);
+                    let mut choice = SqlExpr::raw(format!("WHEN c.{target_type_col} IS "));
+                    choice.push_param(SqlValue::Text(target.to_owned()));
+                    choice.push_sql(&format!(
+                        " THEN (SELECT fake_sg_lower(j.{display}) FROM {} j WHERE j.id = c.{target_id_col})",
+                        schema::quote(target),
+                    ));
+                    choices.push(choice);
+                }
+                if choices.is_empty() {
+                    return Ok(Some(SqlExpr::raw("NULL")));
+                }
+                let aggregate = match direction {
+                    SortDirection::Asc => "MIN",
+                    SortDirection::Desc => "MAX",
+                };
+                let mut expr = SqlExpr::raw(format!("(SELECT {aggregate}(CASE "));
+                expr.push_expr(SqlExpr::join(choices, " "));
+                expr.push_sql(&format!(
+                    " END) FROM {} c WHERE c.{} IS ",
+                    route_source(&route),
+                    schema::quote(route.source_type),
+                ));
+                expr.push_param(SqlValue::Text(entity_name.to_owned()));
+                expr.push_sql(&format!(
+                    " AND c.{} = {alias}.id",
+                    schema::quote(route.source_id),
+                ));
+                if has_retired_table {
+                    expr.push_sql(&connection_visibility(&route, "c"));
+                }
+                expr.push_sql(")");
+                Ok(Some(expr))
+            }
             // Values computed outside SQL can't be sorted through links.
             FieldType::Summary(_) | FieldType::Calculated(_) => Ok(None),
             FieldType::Timecode(_) => Ok(Some(SqlExpr::raw(format!(
@@ -4940,6 +4984,7 @@ fn sort_expression(
         target_name,
         target,
         rest,
+        direction,
         &child_alias,
         depth + 1,
         has_retired_table,

@@ -159,3 +159,80 @@ def test_empty_string_text_matching(client, records):
     assert ids(client, "Shot", [shots, [path, "contains", ""]]) == [shot, linked["id"]]
     assert ids(client, "Shot", [shots, [path, "starts_with", ""]]) == [linked["id"]]
     assert ids(client, "Shot", [shots, [path, "not_contains", ""]]) == []
+
+
+def test_sort_by_multi_entity_fields(client, records):
+    """Sort Connection-backed, reverse, and dotted multi-entity fields like Shotgun."""
+    project = records["project"]
+    a_b = client.create("Asset", {"project": project, "code": "me_B"})
+    a_a = client.create("Asset", {"project": project, "code": "me_A"})
+    a_c = client.create("Asset", {"project": project, "code": "me_C"})
+    a_ret = client.create("Asset", {"project": project, "code": "me_RET"})
+
+    s_none1 = client.create("Shot", {"project": project, "code": "s_none1", "assets": []})
+    s_b = client.create("Shot", {"project": project, "code": "s_B", "assets": [a_b]})
+    s_ac = client.create("Shot", {"project": project, "code": "s_AC", "assets": [a_a, a_c]})
+    s_none2 = client.create("Shot", {"project": project, "code": "s_none2", "assets": []})
+    s_c = client.create("Shot", {"project": project, "code": "s_C", "assets": [a_c]})
+    s_a = client.create("Shot", {"project": project, "code": "s_A", "assets": [a_a]})
+    s_ret = client.create("Shot", {"project": project, "code": "s_ret", "assets": [a_ret]})
+    client.delete("Asset", a_ret["id"])
+
+    shot_ids = [s["id"] for s in (s_none1, s_b, s_ac, s_none2, s_c, s_a, s_ret)]
+    scope = ["id", "in", shot_ids]
+
+    # Ascending sorts by MIN active linked display name; ties break by ascending ID; empty/retired last.
+    asc = client.find("Shot", [scope], ["code"], order=[{"field_name": "assets", "direction": "asc"}])
+    assert [r["code"] for r in asc] == ["s_AC", "s_A", "s_B", "s_C", "s_none1", "s_none2", "s_ret"]
+
+    # Descending sorts by MAX active linked display name; ties break by ascending ID; empty/retired last.
+    desc = client.find("Shot", [scope], ["code"], order=[{"field_name": "assets", "direction": "desc"}])
+    assert [r["code"] for r in desc] == ["s_AC", "s_C", "s_B", "s_A", "s_none1", "s_none2", "s_ret"]
+
+    # Secondary sort breaks multi-entity ties.
+    desc_tie = client.find(
+        "Shot",
+        [scope],
+        ["code"],
+        order=[
+            {"field_name": "assets", "direction": "desc"},
+            {"field_name": "code", "direction": "desc"},
+        ],
+    )
+    assert [r["code"] for r in desc_tie] == ["s_C", "s_AC", "s_B", "s_A", "s_ret", "s_none2", "s_none1"]
+
+    # Single-entity reverse multi-entity field (Asset.tasks).
+    t_none = client.create("Asset", {"project": project, "code": "rev_none"})
+    t_z = client.create("Asset", {"project": project, "code": "rev_Z"})
+    t_a = client.create("Asset", {"project": project, "code": "rev_A"})
+    t_az = client.create("Asset", {"project": project, "code": "rev_AZ"})
+    client.create("Task", {"project": project, "entity": t_z, "content": "Z_task"})
+    client.create("Task", {"project": project, "entity": t_a, "content": "A_task"})
+    client.create("Task", {"project": project, "entity": t_az, "content": "A_task2"})
+    client.create("Task", {"project": project, "entity": t_az, "content": "Z_task2"})
+
+    rev_scope = ["id", "in", [t_none["id"], t_z["id"], t_a["id"], t_az["id"]]]
+    rev_asc = client.find("Asset", [rev_scope], ["code"], order=[{"field_name": "tasks", "direction": "asc"}])
+    assert [r["code"] for r in rev_asc] == ["rev_A", "rev_AZ", "rev_Z", "rev_none"]
+    rev_desc = client.find("Asset", [rev_scope], ["code"], order=[{"field_name": "tasks", "direction": "desc"}])
+    assert [r["code"] for r in rev_desc] == ["rev_AZ", "rev_Z", "rev_A", "rev_none"]
+
+    # Dotted sort ending at a multi-entity field (Task -> entity.Shot.assets).
+    task_c = client.create("Task", {"project": project, "entity": s_c, "content": "task_c"})
+    task_a = client.create("Task", {"project": project, "entity": s_a, "content": "task_a"})
+    task_empty = client.create("Task", {"project": project, "entity": s_none1, "content": "task_empty"})
+    t_scope = ["id", "in", [task_c["id"], task_a["id"], task_empty["id"]]]
+    dot_asc = client.find(
+        "Task",
+        [t_scope],
+        ["content"],
+        order=[{"field_name": "entity.Shot.assets", "direction": "asc"}],
+    )
+    assert [r["content"] for r in dot_asc] == ["task_a", "task_c", "task_empty"]
+    dot_desc = client.find(
+        "Task",
+        [t_scope],
+        ["content"],
+        order=[{"field_name": "entity.Shot.assets", "direction": "desc"}],
+    )
+    assert [r["content"] for r in dot_desc] == ["task_c", "task_a", "task_empty"]

@@ -20,7 +20,7 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `find`, `find_one` | Partial | Cloned read permissions are enforced (Page visibility is approximated); some field types are unsupported, and multi-entity fields can't be sorted. See [Finding and filtering records](#finding-and-filtering-records). |
+| `find`, `find_one` | Partial | Cloned read permissions are enforced (Page visibility is approximated); some field types are unsupported. See [Finding and filtering records](#finding-and-filtering-records). |
 | `summarize` | Partial | Site read permissions are enforced; some linked and conditional cases remain unverified. Supports all summary types (`record_count`, `count`, `sum`, `minimum`, `maximum`, `average`, `earliest`, `latest`, `checked`, `unchecked`, `status_list`, `status_percentage`, `status_percentage_as_float`, `percentage`), nested grouping, multi-entity and dotted-field grouping/summaries, archived-project toggle, and Shotgun fault text. |
 | `text_search` | Partial | Site read permissions are enforced; some field and linked cases remain unverified. Searches display names and linked entity names (and `HumanUser` logins), applies per-entity filters, `project_ids`, archived-project exclusion, retired/draft filtering, ranking, `limit`, HTML term escaping, and Shotgun fault text. |
 | `note_thread_read` | Not supported | Returns `501`. |
@@ -122,16 +122,17 @@ rejects `in`, `not_in`, and `None` filters with `CRUD ERROR #10`.
 
 Sorting ignores unknown fields, `summary` fields, and paths that don't resolve
 to an allowed type, puts nulls last in both directions, breaks ties by
-ascending ID, sorts entity fields by the linked record's display name, and
-follows dotted single-entity paths. A sort path through a multi-entity hop
-fails with `CRUD ERROR #10`, like Shotgun.
+ascending ID, sorts entity fields by the linked record's display name, sorts
+multi-entity fields by the minimum (ascending) or maximum (descending) active
+linked display name, and follows dotted single-entity paths. A sort path
+through a multi-entity hop fails with `CRUD ERROR #10`, like Shotgun.
 
 ### Differences
 
-- **Sorting:** Sorting by a multi-entity field returns a fault. Shotgun accepts
-  it. Text sorts compare lowercase values, which approximates Shotgun's
-  database collation but may order punctuation and ties differently. When a
-  query also sorts by a `calculated` field, dotted sort paths are ignored.
+- **Sorting:** Text sorts compare lowercase values, which approximates
+  Shotgun's database collation but may order punctuation and ties differently.
+  When a query also sorts by a `calculated` field, dotted sort paths are
+  ignored.
 - **Site permission rules:** Cloning attempts to copy the human and script
   permission catalogs. If successful, reads resolve the claimed caller against
   copied `HumanUser` or `ApiUser` records and apply entity and field visibility

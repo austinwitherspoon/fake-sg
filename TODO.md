@@ -6,9 +6,6 @@ item is finished, remove it here and update that file.
 
 ## Filtering and sorting
 
-- [ ] Sort by multi-entity fields. Shotgun accepts these sorts, but the order
-  observed on a real site (links first, the same for both directions) needs more
-  research.
 - [ ] Match Shotgun's text sort collation exactly. `fake-sg` compares lowercase
   values.
 - [ ] Apply dotted sorts when a query also sorts by a `calculated` field.
