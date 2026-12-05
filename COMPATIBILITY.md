@@ -20,9 +20,9 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `find`, `find_one` | Partial | Cloned read permissions are partially enforced; some field types and permission rules are unsupported, and multi-entity fields can't be sorted. See [Finding and filtering records](#finding-and-filtering-records). |
-| `summarize` | Partial | Site read permissions are partially enforced; some linked and conditional cases remain unverified. Supports all summary types (`record_count`, `count`, `sum`, `minimum`, `maximum`, `average`, `earliest`, `latest`, `checked`, `unchecked`, `status_list`, `status_percentage`, `status_percentage_as_float`, `percentage`), nested grouping, multi-entity and dotted-field grouping/summaries, archived-project toggle, and Shotgun fault text. |
-| `text_search` | Partial | Site read permissions are partially enforced; some field and linked cases remain unverified. Searches display names and linked entity names (and `HumanUser` logins), applies per-entity filters, `project_ids`, archived-project exclusion, retired/draft filtering, ranking, `limit`, HTML term escaping, and Shotgun fault text. |
+| `find`, `find_one` | Partial | Cloned read permissions are enforced (Page visibility is approximated); some field types are unsupported, and multi-entity fields can't be sorted. See [Finding and filtering records](#finding-and-filtering-records). |
+| `summarize` | Partial | Site read permissions are enforced; some linked and conditional cases remain unverified. Supports all summary types (`record_count`, `count`, `sum`, `minimum`, `maximum`, `average`, `earliest`, `latest`, `checked`, `unchecked`, `status_list`, `status_percentage`, `status_percentage_as_float`, `percentage`), nested grouping, multi-entity and dotted-field grouping/summaries, archived-project toggle, and Shotgun fault text. |
+| `text_search` | Partial | Site read permissions are enforced; some field and linked cases remain unverified. Searches display names and linked entity names (and `HumanUser` logins), applies per-entity filters, `project_ids`, archived-project exclusion, retired/draft filtering, ranking, `limit`, HTML term escaping, and Shotgun fault text. |
 | `note_thread_read` | Not supported | Returns `501`. |
 | `activity_stream_read` | Not supported | Returns `501`. |
 
@@ -30,8 +30,8 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `create`, `update` | Partial | Create entity permissions and update-field permissions are partially enforced; other write rules are not. Some field types can't be written. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
-| `delete`, `revive` | Partial | Retirement permissions are partially enforced. `revive()` can't restore cascades for records that were already retired when the site was cloned. See [Deleting and reviving](#deleting-and-reviving). |
+| `create`, `update` | Partial | Create, update-field, value-specific, and conditional update permissions are enforced; `tag_list` Tag creation is unverified. Some field types can't be written. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
+| `delete`, `revive` | Partial | Retirement and conditional retirement permissions are enforced. `revive()` can't restore cascades for records that were already retired when the site was cloned. See [Deleting and reviving](#deleting-and-reviving). |
 | `batch` | Partial | Batching itself matches Shotgun: requests run in order in one transaction, any fault rolls back the whole batch, and faults use Shotgun's text. Each request has the same differences as a standalone `create`, `update`, or `delete`. |
 
 ### Files, URLs, and thumbnails

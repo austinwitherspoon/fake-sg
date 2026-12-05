@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use axum::{
     Extension, Json, Router,
     body::Bytes,
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::post,
 };
@@ -32,7 +32,7 @@ pub(super) fn routes() -> Router {
             "/page/delete_permission_rule",
             page(post(delete_permission_rule)),
         )
-        .route("/permissions/new_group", post(new_group))
+        .route("/permissions/new_group", post(new_group).fallback(to_index))
         .route(
             "/page/new_permission_group",
             page(post(new_permission_group)),
@@ -41,7 +41,10 @@ pub(super) fn routes() -> Router {
             "/page/rename_permission_group",
             page(post(rename_permission_group)),
         )
-        .route("/permissions/reset_group", post(reset_group))
+        .route(
+            "/permissions/reset_group",
+            post(reset_group).fallback(to_index),
+        )
         .route(
             "/page/reset_permission_group",
             page(post(reset_permission_group)),
@@ -50,6 +53,11 @@ pub(super) fn routes() -> Router {
             "/page/retire_permission_group",
             page(post(retire_permission_group)),
         )
+}
+
+/// Send other methods on the `/permissions` role pages to the home page, as observed.
+async fn to_index(headers: HeaderMap) -> Response {
+    super::redirect(&headers, "/page/index")
 }
 
 /// Parse a form body into key/value pairs; repeated keys keep every value.

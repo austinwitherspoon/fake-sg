@@ -26,18 +26,13 @@ item is finished, remove it here and update that file.
 ## Site permission rules
 
 `fake-sg` clones the human and script permission catalogs, including default
-templates, and serves the preserved responses for fake-to-fake cloning. Its
-generic data clone copies selected caller and role records and their links.
-Reads partially enforce entity, field, conditional, and assigned-project rules
-for the claimed caller, including linked values. Direct and batch creates also
-check entity visibility and `create_entity` rules, and validate visibility of
-the supplied Project for all project-scoped types. Direct and batch updates
-enforce verified field, value, and conditional update rules. Delete and revive
-enforce verified retirement and conditional retirement rules; `EventLogEntry`
-also retains a hard-coded non-retireable rule.
-[UNOFFICIAL_APIS.md](UNOFFICIAL_APIS.md) documents the web endpoints that read and
-write permissions and the stored rule format. The steps below are in dependency
-order.
+templates, and enforces them for the claimed caller of every request: entity,
+field, value-specific, and conditional rules for reads, creates, updates, and
+retirement, assigned projects, and the advanced rules that affect the API.
+The web permission pages edit them. [UNOFFICIAL_APIS.md](UNOFFICIAL_APIS.md)
+documents those endpoints and the stored rule format. The only open item is
+`tag_list` Tag creation, which needs a reference site with tag-list
+translation enabled.
 
 ### 1. Research on a real site
 
@@ -320,14 +315,15 @@ for the session's caller (`src/shotgun_api/web.rs`).
 
 ### 8. Tests and documentation
 
-- [ ] Add HTTP tests for remaining web endpoint shapes and error cases from
-  `UNOFFICIAL_APIS.md`; preference and cloned permission-data tests exist.
+- [x] Add HTTP tests for the web endpoint shapes and error cases in
+  `UNOFFICIAL_APIS.md`, including wrong methods on every page.
 - [x] Capture and replay reference denial faults for each rule type and the
   read-filtering results (`permission_queries`, replayed by
   `python_tests/test_permission_queries.py`).
-- [ ] Update `COMPATIBILITY.md`, `README.md`, and the Python module docs
-  (`PYTHON_MODULE_DOC`) with how to clone, enable, and edit permissions.
-- [ ] Mark each endpoint in `UNOFFICIAL_APIS.md` as implemented or not as it lands.
+- [x] Update `COMPATIBILITY.md`, `README.md` ("Site permissions"), and the
+  Python module docs (`PYTHON_MODULE_DOC`) with how to clone, enable, and edit
+  permissions.
+- [x] Mark each endpoint in `UNOFFICIAL_APIS.md` as implemented or not.
 
 ## Site preferences
 

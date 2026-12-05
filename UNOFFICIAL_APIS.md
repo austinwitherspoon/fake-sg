@@ -3,8 +3,9 @@
 This file documents backend HTTP endpoints that the Shotgun / ShotGrid / Flow
 Production Tracking web app calls but `shotgun_api3` does not expose. fake-sg
 already uses one of them (`/page/reload_schema`, the "JavaScript schema") during
-site cloning. The preferences endpoints, `/page/reload_schema`, and several
-permission read endpoints are partially implemented.
+site cloning. Each endpoint heading says whether fake-sg implements it: every
+permission and site preference endpoint below is implemented, and the related
+preference endpoints that were not exercised are not.
 
 Everything here was observed by reading the shipped 
 JavaScript bundles and calling the endpoints directly. It
@@ -57,7 +58,9 @@ cookies received `403` with the plain-text body `Please refresh the page`.
 - Most reads are `GET`. The browser adds a cache-busting `_dc=<ms>` query
   parameter, which the server ignores.
 - Wrong methods return `405` (`Method 'GET' is not allowed.`) for `/page/*`
-  routes and `404` for `/permissions/*` routes.
+  routes and `404` for the `/permissions/data` and `/permissions/fields_data`
+  reads. `GET /permissions/new_group` and `GET /permissions/reset_group`
+  redirect (`302`) to `/page/index`.
 - Responses are usually `application/json`. Several writes return
   `text/html` bodies such as `SUCCESS`, the new name, or a single space.
 - Validation errors are often HTTP `200` with `{"error_message": "..."}`; check
@@ -477,7 +480,7 @@ entity-wide `update_field_condition` (no field) stays as it is and is also
 prepended to the target conditions. With an empty `update_to`, only the
 denied `update_field` rule and the custom condition (as an `and` group) remain.
 
-### `POST /page/get_permissions` (observed, partially implemented)
+### `POST /page/get_permissions` (observed, implemented)
 
 Loads the raw rules being edited when the user clicks a rule row's edit button.
 
@@ -496,7 +499,7 @@ These rows have the same fields as the rules in `rule_groups`, plus
 `400 {"status":"error","error":"invalid ids"}`, and a bare integer returned
 `500`. `GET` returned `405`.
 fake-sg returns rules from both cloned catalogs, preserving request order and
-duplicate IDs, but does not yet authenticate web sessions.
+duplicate IDs, and reproduces these errors.
 
 To save an edit, the editor first deletes the old rule IDs with
 `delete_permission_rule`. It then sends the new rules with `set_permissions`.
@@ -739,7 +742,7 @@ A disabled or unknown entity type returns
 fake-sg recomputes the summaries from the current rules, as for
 `/permissions/data`.
 
-### Related preference endpoints (from source, not exercised)
+### Related preference endpoints (from source, not exercised, not implemented)
 
 - `POST /preferences/set_current_user_settings` with
   `current_user_settings=<JSON>`: per-user UI settings, such as

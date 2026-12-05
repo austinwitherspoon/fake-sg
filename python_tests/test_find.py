@@ -2429,6 +2429,47 @@ def test_web_pages_require_a_session(permission_clients):
             )
 
 
+@pytest.mark.parametrize(("method", "path", "expected"), [
+    *(("GET", path, (405, b"Method 'GET' is not allowed.")) for path in (
+        "/page/get_permissions", "/page/set_permissions", "/page/permissions_for_entity_type",
+        "/page/delete_permission_rule", "/page/new_permission_group", "/page/rename_permission_group",
+        "/page/reset_permission_group", "/page/retire_permission_group", "/preferences/update_prefs",
+    )),
+    ("POST", "/permissions/data/HumanUser", (404, b"")),
+    ("POST", "/permissions/fields_data/HumanUser?rs_ids[]=1", (404, b"")),
+    ("GET", "/permissions/new_group", (302, "/page/index")),
+    ("GET", "/permissions/reset_group", (302, "/page/index")),
+])
+def test_web_pages_reject_other_methods(permission_clients, method, path, expected):
+    """Answer the wrong method on each web page as the source does.
+
+    `/page` routes name the method, `/permissions` reads are not found, and the
+    `/permissions` role pages redirect to the home page.
+    """
+    clients, _ = permission_clients
+    sg = clients["HumanUser"]
+    request = Request(sg.base_url + path, data=b"" if method == "POST" else None, method=method)
+    request.add_header("Cookie", f"_session_id={sg.get_session_token()}")
+    with pytest.raises(HTTPError) as error:
+        build_opener(NoRedirect).open(request)
+    status, body = expected
+    assert error.value.code == status
+    if status == 302:
+        assert error.value.headers["Location"].endswith(body)
+    else:
+        assert error.value.read() == body
+
+
+def test_get_permissions_bare_integer_is_a_server_error(permission_clients):
+    """Fail a bare integer `ids` value with HTTP 500, as the source does."""
+    clients, _ = permission_clients
+    sg = clients["HumanUser"]
+    request = Request(sg.base_url + "/page/get_permissions", data=b"ids=5")
+    with pytest.raises(HTTPError) as error:
+        web_open(request, sg)
+    assert error.value.code == 500
+
+
 def test_web_pages_check_the_session_callers_role(permission_clients):
     """Refuse role edits and site preferences to callers whose role lacks the governing rule."""
     clients, path = permission_clients

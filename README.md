@@ -68,11 +68,9 @@ port = start_server("schema.sqlite")  # Picks a free port (or pass port=3000)
 sg = Shotgun(f"http://127.0.0.1:{port}", script_name="test", api_key="test")
 ```
 
-If permission data was cloned, reads require a copied user or script with a
-matching name and an assigned cloned role. A schema-only clone has no users;
-use a full-data clone or copy the caller and its `PermissionRuleSet` when
-selecting entity types. Permission enforcement is incomplete; see
-[COMPATIBILITY.md](COMPATIBILITY.md).
+If permission data was cloned, requests require a copied user or script with a
+matching name and an assigned cloned role; see
+[Site permissions](#site-permissions).
 
 By default the server accepts any password or script key for any login or
 script name, so tests can connect without stored credentials. Pass
@@ -209,6 +207,50 @@ end up in your shell history.
   that match no copied account produce a warning.
 - **Keep clones private:** Cloned databases can contain real project data,
   accounts, and site settings. Store them safely and never commit them to git.
+
+## Site permissions
+
+fake-sg enforces a cloned site's permission roles ("permission groups") for the
+caller of each request, like the real server: entity, field, value-specific,
+and conditional rules for reads, creates, updates, and retirement, assigned
+projects, and the advanced rules that affect the API, such as `sudo`. The
+exceptions are listed in [COMPATIBILITY.md](COMPATIBILITY.md).
+
+1. **Clone them.** Every clone copies both permission catalogs (people and
+   scripts), including the default templates, when the cloning account can
+   read the permission pages. Otherwise cloning warns and permissions are not
+   enforced. Callers must exist as records with a role, so use `--all-data`, or
+   include `HumanUser`, `ApiUser`, and `PermissionRuleSet` when selecting
+   entity types.
+2. **Use them.** Permissions are enforced as soon as the server starts from a
+   clone with catalogs. Connect as a copied user or script. Any password works
+   unless you start the server with `authentication=True` and give accounts
+   passwords (`account_passwords` when cloning, or through the API).
+3. **Edit them.** Use the same web endpoints as the site's permission pages,
+   with a session cookie from `get_session_token()` for a caller whose role
+   allows `set_permissions` (such as `admin`). Edits apply to the next request.
+   The endpoints and their change formats are documented in
+   [UNOFFICIAL_APIS.md](UNOFFICIAL_APIS.md).
+
+```python
+import json
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from shotgun_api3 import Shotgun
+
+url = f"http://127.0.0.1:{port}"
+admin = Shotgun(url, login="admin.user", password="any")  # A copied user with the admin role
+changes = [{"permission_rule_set_code": "artist", "rule_type": "see", "entity_type": "Asset", "allow": False}]
+request = Request(f"{url}/page/set_permissions", data=urlencode({"permission_changes": json.dumps(changes)}).encode())
+request.add_header("Cookie", f"_session_id={admin.get_session_token()}")
+urlopen(request)  # Artists can no longer read Assets.
+```
+
+`/permissions/new_group` copies a role, and `/page/rename_permission_group`,
+`/permissions/reset_group`, `/page/retire_permission_group`, and
+`/page/delete_permission_rule` manage roles and rules.
+`/permissions/data/HumanUser` returns every role and its rules.
 
 ## Editor support
 

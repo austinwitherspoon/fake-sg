@@ -107,7 +107,7 @@ fn cgi_escape(value: &str) -> String {
 }
 
 /// Build the source's `302` page, which names its target in both `Location` and the body.
-fn redirect(headers: &HeaderMap, target: &str) -> Response {
+pub(super) fn redirect(headers: &HeaderMap, target: &str) -> Response {
     let host = headers
         .get(header::HOST)
         .and_then(|host| host.to_str().ok())
