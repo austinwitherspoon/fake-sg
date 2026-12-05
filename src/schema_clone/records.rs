@@ -226,6 +226,133 @@ fn copy_retirement_times(
     Ok(())
 }
 
+/// Copy active follow relationships from the source via `following()` and `followers()`.
+///
+/// Shotgun exposes no Follow entity or field in its schema, so cloning queries
+/// `following()` for every copied `HumanUser` and calls `followers()` for each
+/// copied target entity that has multiple followers to recover exact follow
+/// order. Follows involving records retired before cloning are hidden by both
+/// RPCs and cannot be recovered on later revival. API faults from `following()`
+/// or `followers()` are reported as warnings rather than aborting the clone.
+fn copy_follows(
+    source: &Source,
+    schema: &Schema,
+    database: &Transaction<'_>,
+    copied: Option<&BTreeMap<String, BTreeSet<i64>>>,
+    warnings: &mut Vec<String>,
+) -> schema::Result<()> {
+    if !schema
+        .entities
+        .get("HumanUser")
+        .is_some_and(|entity| entity.official_schema.is_some())
+    {
+        return Ok(());
+    }
+    if copied.is_some_and(|records| !records.contains_key("HumanUser")) {
+        return Ok(());
+    }
+    let user_ids: Vec<i64> = {
+        let mut statement = database.prepare("SELECT id FROM \"HumanUser\" ORDER BY id ASC")?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    let mut by_entity: BTreeMap<Link, BTreeSet<i64>> = BTreeMap::new();
+    for user_id in user_ids {
+        let response = match source.rpc(
+            "following",
+            Some(&json!({"user": {"type": "HumanUser", "id": user_id}})),
+        ) {
+            Ok(response) => response,
+            Err(error) if error.downcast_ref::<ApiFault>().is_some() => {
+                warnings.push(format!(
+                    "following() failed ({error}); existing follow relationships were not copied"
+                ));
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let entries = response
+            .as_array()
+            .ok_or_else(|| io::Error::other("following() response is not a list"))?;
+        for entry in entries {
+            let target = link(entry)?;
+            let present = if let Some(copied) = copied {
+                is_copied(copied, &target)
+            } else {
+                schema
+                    .entities
+                    .get(&target.0)
+                    .is_some_and(|entity| entity.official_schema.is_some())
+                    && database.query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM {} WHERE id = ?1)",
+                            schema::quote(&target.0)
+                        ),
+                        [target.1],
+                        |row| row.get::<_, bool>(0),
+                    )?
+            };
+            if present {
+                by_entity.entry(target).or_default().insert(user_id);
+            }
+        }
+    }
+    if by_entity.is_empty() {
+        return Ok(());
+    }
+    crate::shotgun_api::follow::create_table(database)?;
+    let mut next_seq = 1i64;
+    let mut followers_warned = false;
+    for ((entity_type, entity_id), users) in by_entity {
+        let ordered_users: Vec<i64> = if users.len() <= 1 {
+            users.into_iter().collect()
+        } else {
+            match source.rpc(
+                "followers",
+                Some(&json!({"entity": {"type": entity_type, "id": entity_id}})),
+            ) {
+                Ok(response) => {
+                    let entries = response
+                        .as_array()
+                        .ok_or_else(|| io::Error::other("followers() response is not a list"))?;
+                    let mut remaining = users;
+                    let mut ordered = Vec::with_capacity(remaining.len());
+                    for entry in entries {
+                        let (kind, follower_id) = link(entry)?;
+                        if kind == "HumanUser" && remaining.remove(&follower_id) {
+                            ordered.push(follower_id);
+                        }
+                    }
+                    ordered.extend(remaining);
+                    ordered
+                }
+                Err(error) if error.downcast_ref::<ApiFault>().is_some() => {
+                    if !followers_warned {
+                        warnings.push(format!(
+                            "followers() failed ({error}); cloned follower order may differ from the source"
+                        ));
+                        followers_warned = true;
+                    }
+                    users.into_iter().collect()
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        for user_id in ordered_users {
+            database.execute(
+                "INSERT OR IGNORE INTO _fake_sg_follows (user_id, entity_type, entity_id, retired, order_seq)
+                 VALUES (?1, ?2, ?3, 0, ?4)",
+                rusqlite::params![user_id, entity_type, entity_id, next_seq],
+            )?;
+            next_seq += 1;
+        }
+    }
+    Ok(())
+}
+
 /// Put endpoint names in a stable order without losing their direction or roles.
 fn edge(source: &str, mut a: Link, target: &str, mut b: Link, symmetric: bool) -> Edge {
     let (source, target) = if source < target {
@@ -596,6 +723,13 @@ pub(super) fn copy(
         prune_references(database, schema, &copied)?;
     }
     copy_retirement_times(source, database, warnings)?;
+    copy_follows(
+        source,
+        schema,
+        database,
+        selected.map(|_| &copied),
+        warnings,
+    )?;
     ensure_connection_constraints(schema, database)?;
     let unresolved: Vec<_> = edges
         .unresolved

@@ -2175,6 +2175,12 @@ def test_attachment_downloads_check_the_session_caller(permission_clients, tmp_p
 
     assert fetch(attachment_id) == (200, b"synthetic contents")
     assert sg.download_attachment(attachment_id) == b"synthetic contents"
+    cookie_handler = sg.get_auth_cookie_handler()
+    cookies = {cookie.name: cookie.value for cookie in cookie_handler.cookiejar}
+    assert cookies == {"_session_id": sg.get_session_token()}
+    with build_opener(cookie_handler).open(f"{base}/file_serve/attachment/{attachment_id}") as response:
+        assert response.status == 200
+        assert response.read() == b"synthetic contents"
     assert fetch(99999999) == (404, b"ERROR: Attachment not found.")
     # A visible Attachment without stored bytes, like a cloned one.
     assert fetch(9000022) == (404, b"File not found")

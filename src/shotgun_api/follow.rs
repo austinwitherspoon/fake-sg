@@ -24,7 +24,7 @@ fn fault(message: impl Into<String>) -> ReadError {
 }
 
 /// Create the follow storage table if it does not already exist.
-pub(super) fn ensure_table(connection: &Connection) -> Result<(), ReadError> {
+pub(crate) fn create_table(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS _fake_sg_follows (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -35,7 +35,12 @@ pub(super) fn ensure_table(connection: &Connection) -> Result<(), ReadError> {
             order_seq INTEGER NOT NULL DEFAULT 0,
             UNIQUE (user_id, entity_type, entity_id)
         )",
-    )?;
+    )
+}
+
+/// Create the follow storage table if it does not already exist.
+pub(super) fn ensure_table(connection: &Connection) -> Result<(), ReadError> {
+    create_table(connection)?;
     Ok(())
 }
 

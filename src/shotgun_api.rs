@@ -24,7 +24,7 @@ mod decimal;
 mod dependency;
 mod event_log;
 mod export_page;
-mod follow;
+pub(crate) mod follow;
 pub(crate) mod footage;
 mod identity;
 mod nav;

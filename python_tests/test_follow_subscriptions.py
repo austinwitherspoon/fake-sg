@@ -572,3 +572,86 @@ def test_user_subscriptions_read_and_create(subscriptions_env):
         "error_code": 103,
         "message": "API user_subscriptions_create() 'users' must be an array.",
     }
+
+
+def test_cloned_follows_preserve_active_state_and_order(tmp_path: Path):
+    """Verify cloning a live fake-sg server copies observable follows and exact follower order."""
+    source_db = tmp_path / "source_follows.sqlite"
+    build_database(source_db)
+    # Remove unrouted multi_entity fields from the reduced standard-schema fixture so
+    # cloning the selected entity types exercises the real fake-sg server end-to-end.
+    with sqlite3.connect(source_db) as database:
+        database.execute(
+            "DELETE FROM _fake_sg_display_columns "
+            "WHERE data_type = 'multi_entity' AND inferred_schema IS NULL"
+        )
+    source_port = fake_sg.start_server(str(source_db))
+    base_url = f"http://127.0.0.1:{source_port}"
+    admin_sg = Shotgun(base_url, script_name="setup", api_key="key")
+    admin_sg.create(
+        "HumanUser",
+        {"login": "caller-user", "name": "Caller User", "sg_status_list": "act"},
+    )
+    sg = Shotgun(base_url, login="caller-user", password="secret")
+
+    proj = sg.create("Project", {"name": "Clone Follow Proj"})
+    proj_arch = sg.create("Project", {"name": "Clone Follow Arch", "archived": True})
+    u_act = sg.create(
+        "HumanUser",
+        {"login": "cf_act", "name": "CF Act", "sg_status_list": "act"},
+    )
+    u_dis = sg.create(
+        "HumanUser",
+        {"login": "cf_dis", "name": "CF Dis", "sg_status_list": "dis"},
+    )
+    u_ret = sg.create(
+        "HumanUser",
+        {"login": "cf_ret", "name": "CF Ret", "sg_status_list": "act"},
+    )
+    shot_act = sg.create("Shot", {"code": "CF_ACT", "project": proj})
+    shot_arch = sg.create("Shot", {"code": "CF_ARCH", "project": proj_arch})
+    shot_ret = sg.create("Shot", {"code": "CF_RET", "project": proj})
+    tag = sg.create("Tag", {"name": "cf_tag"})
+
+    # Specific non-ID order on shot_act: u_ret, u_dis, u_act.
+    sg.follow(u_ret, shot_act)
+    sg.follow(u_dis, shot_act)
+    sg.follow(u_act, shot_act)
+    sg.follow(u_act, shot_arch)
+    sg.follow(u_act, shot_ret)
+    sg.follow(u_act, tag)
+
+    # Retire u_ret and shot_ret before cloning, and add a post-retirement follow on tag.
+    sg.delete("HumanUser", u_ret["id"])
+    sg.delete("Shot", shot_ret["id"])
+    sg.follow(u_ret, tag)
+
+    clone_db = tmp_path / "cloned_follows.sqlite"
+    fake_sg.clone_schema(
+        base_url,
+        str(clone_db),
+        login="caller-user",
+        password="secret",
+        entity_types=["Project", "Shot", "Tag", "HumanUser"],
+    )
+    clone_port = fake_sg.start_server(str(clone_db))
+    clone_sg = Shotgun(f"http://127.0.0.1:{clone_port}", login="caller-user", password="secret")
+    try:
+        # Active, disabled, archived-project, and post-retirement follows match the source.
+        assert clone_sg.following(u_act) == sg.following(u_act)
+        assert clone_sg.following(u_dis) == sg.following(u_dis)
+        assert clone_sg.following(u_ret) == sg.following(u_ret) == [{"type": "Tag", "id": tag["id"]}]
+        assert [f["id"] for f in clone_sg.followers(shot_act)] == [u_dis["id"], u_act["id"]]
+        assert [f["id"] for f in clone_sg.followers(shot_arch)] == [u_act["id"]]
+        assert [f["id"] for f in clone_sg.followers(tag)] == [u_act["id"]]
+
+        # Known limitation: follows hidden by pre-clone retirement cannot be observed or restored.
+        clone_sg.revive("HumanUser", u_ret["id"])
+        clone_sg.revive("Shot", shot_ret["id"])
+        assert [f["id"] for f in clone_sg.followers(shot_act)] == [u_dis["id"], u_act["id"]]
+        assert clone_sg.followers(shot_ret) == []
+        assert [f["id"] for f in clone_sg.followers(tag)] == [u_act["id"], u_ret["id"]]
+    finally:
+        clone_sg.close()
+        sg.close()
+        admin_sg.close()

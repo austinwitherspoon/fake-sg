@@ -18,7 +18,8 @@ from shotgun_api3 import Shotgun
 
 from python_tests.test_standard_mutations import CALLER_LOGIN, TEST_DATA, build_database
 from scripts.capture_shotgun_queries import (
-    capture_activity_queries, capture_export_page_queries, capture_navigation_queries,
+    capture_activity_queries, capture_export_page_queries, capture_follow_queries,
+    capture_navigation_queries,
 )
 
 
@@ -126,3 +127,26 @@ def test_navigation_reference_cases(client, snapshot):
 def test_export_page_reference_cases(client, snapshot):
     """Match captured CSV exports, exportable-page responses, and faults."""
     compare(capture_export_page_queries(client, []), snapshot["export_page_queries"])
+
+
+def test_follow_reference_cases(tmp_path, snapshot):
+    """Match captured follow, unfollow, followers, and following responses."""
+    path = tmp_path / "follow.sqlite"
+    build_database(path)
+    with sqlite3.connect(path) as database:
+        has_uuid = database.execute(
+            "SELECT 1 FROM _fake_sg_display_columns WHERE entity_type = 'HumanUser' AND name = 'uuid'"
+        ).fetchone()
+        if not has_uuid:
+            database.execute(
+                "INSERT INTO _fake_sg_display_columns "
+                "(entity_type, name, data_type, value_column, entity_type_column, entity_id_column, "
+                "official_schema, javascript_schema, inferred_schema) "
+                "VALUES ('HumanUser', 'uuid', 'uuid', 'uuid', NULL, NULL, '{}', '{}', NULL)"
+            )
+            database.execute('ALTER TABLE "HumanUser" ADD COLUMN uuid TEXT')
+    shotgun = start_client(path)
+    try:
+        compare(capture_follow_queries(shotgun, []), snapshot["follow_queries"])
+    finally:
+        shotgun.close()

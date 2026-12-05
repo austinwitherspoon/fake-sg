@@ -5714,10 +5714,99 @@ def capture_export_page_queries(client: Shotgun, private_values: list[str | None
                     pass
 
 
+def capture_follow_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture follow(), unfollow(), followers(), and following() reference responses.
+
+    Creates isolated synthetic Projects (one archived), HumanUsers (active,
+    disabled, and retired), Shots, an Asset, and a Tag, records follow state
+    across multi-follower ordering, retirement, post-retirement follows,
+    revival, and unfollow, then retires all created records.
+    """
+    prefix = f"fsgfol{uuid4().hex[:10]}"
+    recorder = RawRpcRecorder(client, prefix)
+    run, rpc, create = recorder.run, recorder.rpc, recorder.create
+    created: list[dict[str, Any]] = []
+
+    def make(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create one synthetic record and remember it for cleanup."""
+        record = create(entity_type, data)
+        created.append(record)
+        return record
+
+    try:
+        project = make("Project", {"name": f"{prefix} proj"})
+        archived = make("Project", {"name": f"{prefix} arch", "archived": True})
+        u_act = make("HumanUser", {
+            "login": f"{prefix}_act", "firstname": prefix, "lastname": "Act",
+            "sg_status_list": "act", "projects": [project, archived],
+        })
+        u_dis = make("HumanUser", {
+            "login": f"{prefix}_dis", "firstname": prefix, "lastname": "Dis",
+            "sg_status_list": "dis", "projects": [project, archived],
+        })
+        u_ret = make("HumanUser", {
+            "login": f"{prefix}_ret", "firstname": prefix, "lastname": "Ret",
+            "sg_status_list": "act", "projects": [project, archived],
+        })
+        shot_act = make("Shot", {"code": f"{prefix}_act_sh", "project": project})
+        shot_arch = make("Shot", {"code": f"{prefix}_arch_sh", "project": archived})
+        shot_ret = make("Shot", {"code": f"{prefix}_ret_sh", "project": project})
+        asset = make("Asset", {"code": f"{prefix}_as", "project": project})
+        tag = make("Tag", {"name": f"{prefix}_tag"})
+
+        run("follow/u_ret_shot_act", lambda: rpc("follow", {"user": u_ret, "entity": shot_act}))
+        run("follow/u_act_shot_act", lambda: rpc("follow", {"user": u_act, "entity": shot_act}))
+        run("follow/u_dis_shot_act", lambda: rpc("follow", {"user": u_dis, "entity": shot_act}))
+        run("follow/u_act_shot_arch", lambda: rpc("follow", {"user": u_act, "entity": shot_arch}))
+        run("follow/u_act_shot_ret", lambda: rpc("follow", {"user": u_act, "entity": shot_ret}))
+        run("follow/u_act_tag", lambda: rpc("follow", {"user": u_act, "entity": tag}))
+        run("follow/u_dis_asset", lambda: rpc("follow", {"user": u_dis, "entity": asset}))
+        run("follow/u_ret_asset", lambda: rpc("follow", {"user": u_ret, "entity": asset}))
+
+        run("before_retire/following_u_act", lambda: rpc("following", {"user": u_act}))
+        run("before_retire/following_u_dis", lambda: rpc("following", {"user": u_dis}))
+        run("before_retire/following_u_ret", lambda: rpc("following", {"user": u_ret}))
+        run("before_retire/followers_shot_act", lambda: rpc("followers", {"entity": shot_act}))
+        run("before_retire/followers_shot_arch", lambda: rpc("followers", {"entity": shot_arch}))
+        run("before_retire/followers_asset", lambda: rpc("followers", {"entity": asset}))
+
+        client.delete("HumanUser", u_ret["id"])
+        client.delete("Shot", shot_ret["id"])
+        run("after_retire/following_u_act", lambda: rpc("following", {"user": u_act}))
+        run("after_retire/following_u_ret", lambda: rpc("following", {"user": u_ret}))
+        run("after_retire/followers_shot_act", lambda: rpc("followers", {"entity": shot_act}))
+        run("after_retire/followers_shot_ret", lambda: rpc("followers", {"entity": shot_ret}))
+
+        run("after_retire/follow_u_ret_tag", lambda: rpc("follow", {"user": u_ret, "entity": tag}))
+        run("after_retire/following_u_ret_post_follow", lambda: rpc("following", {"user": u_ret}))
+        run("after_retire/followers_tag", lambda: rpc("followers", {"entity": tag}))
+
+        client.revive("HumanUser", u_ret["id"])
+        client.revive("Shot", shot_ret["id"])
+        run("after_revive/following_u_act", lambda: rpc("following", {"user": u_act}))
+        run("after_revive/following_u_ret", lambda: rpc("following", {"user": u_ret}))
+        run("after_revive/followers_shot_act", lambda: rpc("followers", {"entity": shot_act}))
+        run("after_revive/followers_shot_ret", lambda: rpc("followers", {"entity": shot_ret}))
+
+        run("unfollow/u_dis_shot_act", lambda: rpc("unfollow", {"user": u_dis, "entity": shot_act}))
+        run("after_unfollow/followers_shot_act", lambda: rpc("followers", {"entity": shot_act}))
+        run("after_unfollow/following_u_dis", lambda: rpc("following", {"user": u_dis}))
+
+        check_public_data(recorder.steps, private_values)
+        return recorder.steps
+    finally:
+        for record in reversed(created):
+            try:
+                client.delete(record["type"], record["id"])
+            except Fault:
+                pass
+
+
 STANDALONE_SECTIONS = {
     "activity_queries": capture_activity_queries,
     "navigation_queries": capture_navigation_queries,
     "export_page_queries": capture_export_page_queries,
+    "follow_queries": capture_follow_queries,
     "authentication_queries": capture_authentication_queries,
     "permission_queries": capture_permission_queries,
     "subscription_queries": capture_subscription_queries,

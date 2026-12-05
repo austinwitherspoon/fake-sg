@@ -174,6 +174,19 @@ def shotgun_site():
                         "entity_count": len(rows),
                     },
                 }})
+            elif body["method_name"] == "following":
+                if state["mode"] == "following-fault":
+                    self.respond({"exception": True, "error_code": 103, "message": "Following denied"})
+                    return
+                user_id = body["params"][1]["user"]["id"]
+                self.respond({"results": state.get("following", {}).get(user_id, [])})
+            elif body["method_name"] == "followers":
+                if state["mode"] == "followers-fault":
+                    self.respond({"exception": True, "error_code": 103, "message": "Followers denied"})
+                    return
+                entity = body["params"][1]["entity"]
+                key = (entity["type"], entity["id"])
+                self.respond({"results": state.get("followers", {}).get(key, [])})
             else:
                 self.respond({}, 404)
 
@@ -1948,5 +1961,152 @@ def test_reviving_cloned_project_restores_records_retired_with_it(shotgun_site, 
         assert clone.revive("Project", 12) is True
         active = clone.find("Asset", [], ["id"], include_archived_projects=True)
         assert [row["id"] for row in active] == [21]
+    finally:
+        clone.close()
+
+
+def test_clone_copies_follows_and_preserves_follower_order(shotgun_site, tmp_path, capfd):
+    """Copy follow relationships via following() and recover multi-follower order via followers()."""
+    import fake_sg
+    from shotgun_api3 import Shotgun
+
+    server, requests, state = shotgun_site
+    state["official"]["HumanUser"].update({
+        "name": api_field("text"),
+        "sg_status_list": api_field("status_list"),
+    })
+    state["records"] = {
+        ("Project", "active"): [
+            {"type": "Project", "id": 10, "name": "Alpha", "sg_custom": None, "users": []},
+            {"type": "Project", "id": 11, "name": "Beta", "sg_custom": None, "users": []},
+        ],
+        ("HumanUser", "active"): [
+            {"type": "HumanUser", "id": 1, "name": "Alice", "sg_status_list": "act", "projects": []},
+            {"type": "HumanUser", "id": 2, "name": "Bob", "sg_status_list": "dis", "projects": []},
+            {"type": "HumanUser", "id": 3, "name": "Carol", "sg_status_list": "act", "projects": []},
+        ],
+    }
+    state["following"] = {
+        1: [{"type": "Project", "id": 10}, {"type": "Project", "id": 11}],
+        2: [{"type": "Project", "id": 10}],
+        3: [{"type": "Project", "id": 10}],
+    }
+    # Reverse of user ID order to verify followers() order is preserved rather than ID order.
+    state["followers"] = {
+        ("Project", 10): [
+            {"type": "HumanUser", "id": 3, "name": "Carol", "status": "act", "valid": "valid"},
+            {"type": "HumanUser", "id": 1, "name": "Alice", "status": "act", "valid": "valid"},
+            {"type": "HumanUser", "id": 2, "name": "Bob", "status": "dis", "valid": "valid"},
+        ],
+    }
+
+    output = tmp_path / "follows.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    assert "follow" not in capfd.readouterr().err.lower()
+
+    # followers() is only called for entities with multiple followers (Project 10, not Project 11).
+    followers_calls = [
+        body["params"][1]["entity"]
+        for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "followers"
+    ]
+    assert followers_calls == [{"type": "Project", "id": 10}]
+
+    port = fake_sg.start_server(str(output))
+    clone = Shotgun(f"http://127.0.0.1:{port}", script_name="tester", api_key="secret")
+    try:
+        assert [f["id"] for f in clone.followers({"type": "Project", "id": 10})] == [3, 1, 2]
+        assert [f["id"] for f in clone.followers({"type": "Project", "id": 11})] == [1]
+        assert clone.following({"type": "HumanUser", "id": 1}) == [
+            {"type": "Project", "id": 10},
+            {"type": "Project", "id": 11},
+        ]
+        assert clone.following({"type": "HumanUser", "id": 2}) == [{"type": "Project", "id": 10}]
+    finally:
+        clone.close()
+
+
+def test_clone_selected_entities_prunes_uncopied_follows(shotgun_site, tmp_path):
+    """Drop follows targeting uncopied entities and skip following() when HumanUser is excluded."""
+    import fake_sg
+    from shotgun_api3 import Shotgun
+
+    server, requests, state = shotgun_site
+    state["records"] = {
+        ("Project", "active"): [
+            {"type": "Project", "id": 10, "name": "Alpha", "sg_custom": None, "users": []},
+        ],
+        ("Task", "active"): [
+            {"type": "Task", "id": 50, "entity": None, "entity__id": None},
+        ],
+        ("HumanUser", "active"): [
+            {"type": "HumanUser", "id": 1, "projects": []},
+        ],
+    }
+    state["following"] = {
+        1: [{"type": "Project", "id": 10}, {"type": "Task", "id": 50}],
+    }
+
+    selected_out = tmp_path / "selected-follows.sqlite"
+    fake_sg.clone_schema(
+        server, str(selected_out), login="tester", password="secret",
+        entity_types=["Project", "HumanUser"],
+    )
+    port = fake_sg.start_server(str(selected_out))
+    clone = Shotgun(f"http://127.0.0.1:{port}", script_name="tester", api_key="secret")
+    try:
+        assert clone.following({"type": "HumanUser", "id": 1}) == [{"type": "Project", "id": 10}]
+    finally:
+        clone.close()
+
+    requests.clear()
+    no_users_out = tmp_path / "no-users.sqlite"
+    fake_sg.clone_schema(
+        server, str(no_users_out), login="tester", password="secret",
+        entity_types=["Project"],
+    )
+    assert not any(
+        isinstance(body, dict) and body.get("method_name") in {"following", "followers"}
+        for _, body in requests
+    )
+
+
+def test_clone_warns_on_follow_api_faults(shotgun_site, tmp_path, capfd):
+    """Warn instead of failing the clone when following() or followers() returns an API fault."""
+    import fake_sg
+    from shotgun_api3 import Shotgun
+
+    server, _, state = shotgun_site
+    state["records"] = {
+        ("Project", "active"): [
+            {"type": "Project", "id": 10, "name": "Alpha", "sg_custom": None, "users": []},
+        ],
+        ("HumanUser", "active"): [
+            {"type": "HumanUser", "id": 1, "projects": []},
+            {"type": "HumanUser", "id": 2, "projects": []},
+        ],
+    }
+    state["following"] = {
+        1: [{"type": "Project", "id": 10}],
+        2: [{"type": "Project", "id": 10}],
+    }
+
+    state["mode"] = "following-fault"
+    out_following = tmp_path / "following-fault.sqlite"
+    fake_sg.clone_schema(
+        server, str(out_following), login="tester", password="secret", all_data=True,
+    )
+    assert "following() failed" in capfd.readouterr().err
+
+    state["mode"] = "followers-fault"
+    out_followers = tmp_path / "followers-fault.sqlite"
+    fake_sg.clone_schema(
+        server, str(out_followers), login="tester", password="secret", all_data=True,
+    )
+    assert "followers() failed" in capfd.readouterr().err
+    port = fake_sg.start_server(str(out_followers))
+    clone = Shotgun(f"http://127.0.0.1:{port}", script_name="tester", api_key="secret")
+    try:
+        assert {f["id"] for f in clone.followers({"type": "Project", "id": 10})} == {1, 2}
     finally:
         clone.close()

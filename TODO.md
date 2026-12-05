@@ -61,13 +61,17 @@ cross-module dependencies make changes harder to review.
 
 ## Client coverage and documented gaps
 
-- [ ] Add `get_auth_cookie_handler` to the `shotgun_api3` quick reference in
+- [x] Add `get_auth_cookie_handler` to the `shotgun_api3` quick reference in
   [COMPATIBILITY.md](COMPATIBILITY.md), noting that it is a client-side helper
   used for authenticated downloads and documenting any relevant server
   limitations.
-- [ ] Investigate the documented lack of cloned follow relationships; determine
+- [x] Investigate the documented lack of cloned follow relationships; determine
   whether they can be copied accurately and add reference-backed tests before
   changing clone behavior. Until then, retain the explicit limitation.
+  (Captured `follow_queries` against the reference site and implemented cloning
+  of observable follows and `followers()` order via `following()` and
+  `followers()`, documenting the remaining Shotgun API limitation that follows
+  hidden by pre-clone retirement cannot be observed or restored on revival.)
 - [ ] Evaluate direct cloud and multipart upload support against the real
   server and client protocol. Keep the existing direct-upload behavior and
   advertised capabilities consistent unless the complete alternative flow is
