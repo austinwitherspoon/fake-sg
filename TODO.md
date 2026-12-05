@@ -30,9 +30,8 @@ templates, and enforces them for the claimed caller of every request: entity,
 field, value-specific, and conditional rules for reads, creates, updates, and
 retirement, assigned projects, and the advanced rules that affect the API.
 The web permission pages edit them. [UNOFFICIAL_APIS.md](UNOFFICIAL_APIS.md)
-documents those endpoints and the stored rule format. The only open item is
-`tag_list` Tag creation, which needs a reference site with tag-list
-translation enabled.
+documents those endpoints and the stored rule format. Every site permission
+item below is done.
 
 ### 1. Research on a real site
 
@@ -235,8 +234,11 @@ The engine needs a trustworthy caller. This depends on
   and create permission.
 - [x] Upload-created records: upload endpoints bypass CRUD permissions for
   Attachment and Tag creation, as observed for uploads and thumbnails.
-- [ ] `create` Tag side effects: check `tag_list` translation when enabled.
-  The reference site used for probing has that preference disabled.
+- [x] `create` Tag side effects: `tag_list` is translated to `tags` links
+  before any other check, on every entity type, and makes missing Tags
+  regardless of Tag create, field, and visibility rules. Standalone writes
+  keep those Tags when they later fault; batches roll them back. Links to
+  hidden Tags fault like missing ones, and results report `tag_list`.
 - [x] `update` project visibility: changing Asset, Episode, or Note to an
   inaccessible Project succeeds and returns the submitted link.
 - [x] `update`: remaining precedence and non-URL side effects. An entity-level

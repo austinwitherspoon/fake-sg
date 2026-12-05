@@ -4050,6 +4050,9 @@ pub(super) enum VisibilityMode {
     CreateResult,
     /// Return an updated record and its single links even if they are no longer visible.
     UpdateResult,
+    /// Read a record created on the caller's behalf, such as a `tag_list` or
+    /// upload Tag, without the caller's permissions.
+    Internal,
 }
 
 /// Read using an existing transaction so writes can project their uncommitted results.
@@ -4062,7 +4065,11 @@ pub(super) fn read_in_transaction(
     register_read_functions(transaction)?;
     let prefs = SitePreferences::load(transaction);
     let (name, entity, deferred) = validate::request(schema, &prefs, params)?;
-    let permissions = super::permissions::ReadPermissions::load(schema, transaction)?;
+    let permissions = if visibility == VisibilityMode::Internal {
+        None
+    } else {
+        super::permissions::ReadPermissions::load(schema, transaction)?
+    };
     if let Some(permissions) = &permissions
         && let Some(rule) = permissions.entity_rule(name)?
     {
@@ -4102,9 +4109,17 @@ pub(super) fn read_in_transaction(
                 conditions: Vec::new(),
             };
         }
+        // A translated `tag_list` is visible exactly when `tags` is.
+        let tag_list_alias =
+            prefs.enable_tag_list_translation() && entity.fields.contains_key("tags");
         let mut visible = Vec::with_capacity(request.return_fields.len());
         for field in &request.return_fields {
-            if permissions.path_visible(name, field)? {
+            let path = if tag_list_alias && *field == "tag_list" {
+                "tags"
+            } else {
+                field
+            };
+            if permissions.path_visible(name, path)? {
                 visible.push(*field);
             }
         }
@@ -4360,7 +4375,7 @@ pub(super) fn read_in_transaction(
             VisibilityMode::CreateResult => {
                 permissions.project_condition(schema, name, has_retired_table)
             }
-            VisibilityMode::UpdateResult => Ok(None),
+            VisibilityMode::UpdateResult | VisibilityMode::Internal => Ok(None),
         })
         .transpose()?
         .flatten()

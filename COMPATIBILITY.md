@@ -30,7 +30,7 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `create`, `update` | Partial | Create, update-field, value-specific, and conditional update permissions are enforced; `tag_list` Tag creation is unverified. Some field types can't be written. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
+| `create`, `update` | Partial | Create, update-field, value-specific, and conditional update permissions are enforced. Some field types can't be written. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
 | `delete`, `revive` | Partial | Retirement and conditional retirement permissions are enforced. `revive()` can't restore cascades for records that were already retired when the site was cloned. See [Deleting and reviving](#deleting-and-reviving). |
 | `batch` | Partial | Batching itself matches Shotgun: requests run in order in one transaction, any fault rolls back the whole batch, and faults use Shotgun's text. Each request has the same differences as a standalone `create`, `update`, or `delete`. |
 
@@ -241,9 +241,15 @@ Booking and Contract date rules, and `url` writes that create linked Attachments
   URL-valued fields check Attachment visibility and create permissions for the
   generated Attachment on create and update. Upload and thumbnail endpoints
   bypass CRUD field and create permissions, including upload-created Attachment
-  and Tag records, as observed. The reference site's tag-list translation
-  preference was disabled, so permission behavior for Tag creation through
-  `tag_list` is not verified. An entity-level update condition still applies
+  and Tag records, as observed. With `enable_tag_list_translation` on, a
+  create or update turns `tag_list` into `tags` links before checking
+  anything else, even for an unknown entity type or one without `tags`, so
+  faults echo the rewritten `tags` entry. Missing Tags are made regardless of
+  the caller's Tag create, field, and visibility rules and are kept when the
+  rest of a standalone write faults, but roll back with a failed batch. A
+  `tag_list` naming a Tag the caller can't see faults like a missing link, and
+  results report `tag_list` names (hidden when `tags` is) instead of `tags`.
+  An entity-level update condition still applies
   to a field that has its own allow rule, a field-level condition replaces the
   entity-level one, and an explicit field deny is reported before conditions.
   Multi-entity updates such as `Playlist.versions` ignore the Connection's

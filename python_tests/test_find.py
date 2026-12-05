@@ -2817,6 +2817,173 @@ def test_create_toolkit_events_allows_toolkit_event_log_entries(permission_clien
     assert create("Probe_Custom_Event") == "Probe_Custom_Event"
 
 
+def tag_ids(path, name):
+    """Return active Tag IDs with a name, read straight from SQLite to bypass permissions."""
+    with sqlite3.connect(path) as database:
+        return [row[0] for row in database.execute(
+            "SELECT id FROM Tag WHERE lower(name) = lower(?) AND id NOT IN "
+            "(SELECT entity_id FROM _fake_sg_retired_entities WHERE entity_type = 'Tag')",
+            (name,),
+        )]
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_tag_list_creates_tags_despite_tag_rules(permission_clients, kind):
+    """Create and reuse `tag_list` Tags even when the caller can't create or edit Tags.
+
+    The reference created new Tags and reused existing ones case-insensitively,
+    in standalone writes and batches, while the caller was denied creating Tags,
+    updating `Tag.name`, and seeing `Tag.name`. Updating `Asset.tags` is denied
+    only on update; the create ignores that rule, like other update rules.
+    """
+    clients, path = permission_clients
+    sg = clients[kind]
+    project = {"type": "Project", "id": 9000015}
+    existing = sg.create("Tag", {"name": f"existing-{kind}"})
+    set_read_rules(path, kind, "create_entity", [
+        {"id": 12, "allow": True, "parameter_1": None},
+        {"id": 61, "allow": False, "parameter_1": "Tag"},
+    ])
+    set_read_rules(path, kind, "update_field", [
+        {"id": 13, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None},
+        {"id": 62, "allow": False, "parameter_1": "Tag", "parameter_2": "name", "parameter_3": None},
+        {"id": 63, "allow": False, "parameter_1": "Asset", "parameter_2": "tags", "parameter_3": None},
+    ])
+    set_read_rules(path, kind, "see_field", [
+        {"id": 11, "allow": True, "parameter_1": None, "parameter_2": None},
+        {"id": 64, "allow": False, "parameter_1": "Tag", "parameter_2": "name"},
+    ])
+    with pytest.raises(Fault, match="Entity of type Tag cannot be created"):
+        sg.create("Tag", {"name": f"direct-{kind}"})
+
+    created = sg.create("Asset", {
+        "code": "tagged", "project": project, "tag_list": [f"new-{kind}", f"EXISTING-{kind}"],
+    })
+    # The stored name is returned; the reference's order for several names wasn't checked.
+    assert sorted(created["tag_list"]) == [f"existing-{kind}", f"new-{kind}"]
+    assert len(tag_ids(path, f"new-{kind}")) == 1
+    assert tag_ids(path, f"existing-{kind}") == [existing["id"]]
+    batch = sg.batch([{"request_type": "create", "entity_type": "Asset",
+                       "data": {"code": "tagged", "project": project, "tag_list": [f"batch-{kind}"]}}])
+    assert batch[0]["tag_list"] == [f"batch-{kind}"]
+
+    with pytest.raises(Fault) as error:
+        sg.update("Asset", created["id"], {"tag_list": [f"refused-{kind}"]})
+    assert str(error.value) == (
+        "API update() CRUD ERROR #4: The field is not editable for this user: [Asset.tags]. "
+        "Rule: Synthetic role -- PermissionRule 63: DENY update_field FOR entity_type => Asset, "
+        "field_name => tags, field_value => "
+    )
+    # The Tag made before the denial is kept, as on the reference.
+    assert len(tag_ids(path, f"refused-{kind}")) == 1
+
+    set_read_rules(path, kind, "see_field", [
+        {"id": 11, "allow": True, "parameter_1": None, "parameter_2": None},
+        {"id": 65, "allow": False, "parameter_1": "Asset", "parameter_2": "tags"},
+    ])
+    hidden = sg.create("Asset", {"code": "tagged", "project": project, "tag_list": [f"hidden-{kind}"]})
+    assert "tag_list" not in hidden
+    assert len(tag_ids(path, f"hidden-{kind}")) == 1
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_tag_list_tags_outlive_failed_standalone_writes(permission_clients, kind):
+    """Keep Tags that `tag_list` made when the rest of a standalone write faults.
+
+    The reference kept them after unknown fields, wrong value types, invalid
+    projects, and create denials, but rolled them back with a failed batch.
+    """
+    clients, path = permission_clients
+    sg = clients[kind]
+    project = {"type": "Project", "id": 9000015}
+
+    def refused(name, **data):
+        """Create an Asset with one new tag that must fault, and count that tag's records."""
+        with pytest.raises(Fault):
+            sg.create("Asset", {"code": "tagged", "project": project, "tag_list": [name], **data})
+        return len(tag_ids(path, name))
+
+    assert refused(f"unknown-{kind}", sg_no_such_field=1) == 1
+    assert refused(f"type-{kind}", code=5) == 1
+    assert refused(f"project-{kind}", project={"type": "Project", "id": 99999999}) == 1
+    with pytest.raises(Fault, match=r"request with index 1 failed"):
+        sg.batch([
+            {"request_type": "create", "entity_type": "Asset",
+             "data": {"code": "tagged", "project": project, "tag_list": [f"batch-{kind}"]}},
+            {"request_type": "create", "entity_type": "Asset", "data": {"code": 5}},
+        ])
+    assert tag_ids(path, f"batch-{kind}") == []
+    set_read_rules(path, kind, "create_entity", [
+        {"id": 12, "allow": True, "parameter_1": None},
+        {"id": 42, "allow": False, "parameter_1": "Asset"},
+    ])
+    assert refused(f"denied-{kind}") == 1
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+@pytest.mark.parametrize("hidden_by", ["rule", "condition"])
+def test_multi_entity_links_to_hidden_records_are_not_legal(permission_clients, kind, hidden_by):
+    """Refuse multi-entity links to records the caller can't see, like missing records.
+
+    The reference faulted direct `tags` links, `tag_list` names, and `add`
+    updates to hidden Tags (keeping a Tag that `tag_list` had just made), but
+    accepted an empty list. Single-entity links to hidden records were stored;
+    the create result showed them as `None` and the update result echoed them.
+    """
+    clients, path = permission_clients
+    sg = clients[kind]
+    project = {"type": "Project", "id": 9000015}
+    tag = sg.create("Tag", {"name": f"hidden-{kind}-{hidden_by}"})
+    never = json.dumps({"path": "id", "relation": "is", "values": [0]})
+    if hidden_by == "rule":
+        set_read_rules(path, kind, "see_entity", [
+            {"id": 10, "allow": True, "parameter_1": None},
+            {"id": 66, "allow": False, "parameter_1": "Tag"},
+            {"id": 67, "allow": False, "parameter_1": "Shot"},
+        ])
+    else:
+        set_read_rules(path, kind, "see_entity_condition", [
+            {"id": 66, "allow": False, "parameter_1": "Tag", "retrieve_value": never},
+            {"id": 67, "allow": False, "parameter_1": "Shot", "retrieve_value": never},
+        ])
+    create_fault = ("API create() CRUD ERROR #6: Invalid field value, update failed "
+                    "[5 - Update failed for [Asset.tags]: Value is not legal.]")
+    update_fault = "API update() CRUD ERROR #5: Update failed for [Asset.tags]: Value is not legal."
+
+    def fault_text(call):
+        """Return the fault a call raises."""
+        with pytest.raises(Fault) as error:
+            call()
+        return str(error.value)
+
+    assert fault_text(lambda: sg.create("Asset", {"code": "x", "project": project, "tags": [tag]})) == create_fault
+    assert fault_text(lambda: sg.update("Asset", 9000011, {"tags": [tag]})) == update_fault
+    assert fault_text(lambda: sg.update(
+        "Asset", 9000011, {"tags": [tag]}, multi_entity_update_modes={"tags": "add"},
+    )) == update_fault
+    assert fault_text(lambda: sg.update("Asset", 9000011, {"tag_list": [tag["name"]]})) == update_fault
+    new_name = f"new-{kind}-{hidden_by}"
+    assert fault_text(lambda: sg.create(
+        "Asset", {"code": "x", "project": project, "tag_list": [new_name]},
+    )) == create_fault
+    assert len(tag_ids(path, new_name)) == 1
+    assert sg.create("Asset", {"code": "x", "project": project, "tags": []})["tags"] == []
+
+    with sqlite3.connect(path) as database:
+        shot_id = database.execute(
+            "INSERT INTO Shot (code, project__type, project__id) VALUES ('hidden', 'Project', 9000015)"
+        ).lastrowid
+    shot = {"type": "Shot", "id": shot_id}
+    task = sg.create("Task", {"content": "linked", "project": project, "entity": shot})
+    assert task["entity"] is None
+    updated = sg.update("Task", task["id"], {"entity": shot})
+    assert (updated["entity"]["type"], updated["entity"]["id"]) == ("Shot", shot_id)
+    with sqlite3.connect(path) as database:
+        assert database.execute(
+            "SELECT entity__type, entity__id FROM Task WHERE id = ?", (task["id"],)
+        ).fetchone() == ("Shot", shot_id)
+
+
 @pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
 def test_other_retirement_cascades_ignore_child_retirement_rules(permission_clients, kind):
     """Cascade and restore Shot, Sequence, Version, Note, Playlist, Task, and Asset children despite denials.
@@ -5364,6 +5531,55 @@ def test_sitewide_identifier_defaults_and_validation(client, kind, identifier, o
         assert client.find_one(kind, [["id", "is", record["id"]]], ["cached_display_name"])["cached_display_name"] == "renamed"
     finally:
         client.delete(kind, record["id"])
+
+
+def test_tag_list_is_translated_before_the_request_is_checked(client):
+    """Turn `tag_list` into `tags` links before any other check, as the reference does.
+
+    The reference made the Tags and echoed the rewritten `tags` entry (with
+    each Tag's name) when the entity type was unknown or had no `tags` field,
+    made them for an update of a missing record, reported `tag_list` rather
+    than `tags` in create results, and made none when one list item was not a
+    string.
+    """
+    def tag(name):
+        """Return the active Tag with a name, if any."""
+        return client.find_one("Tag", [["name", "is", name]], ["name"])
+
+    with pytest.raises(Fault) as error:
+        client.create("Task", {"tag_list": ["tl-missing"]})
+    made = tag("tl-missing")
+    assert str(error.value) == (
+        "API create() Task.tags doesn't exist:\n"
+        f'{{"field_name" => "tags",\n "value" => [{{"type" => "Tag", "id" => {made["id"]}, '
+        '"name" => "tl-missing"}]}'
+    )
+    with pytest.raises(Fault) as error:
+        client.create("NoSuchEntity", {"tag_list": ["tl-unknown"]})
+    made = tag("tl-unknown")
+    assert str(error.value).startswith(
+        "API create() invalid/missing string entity 'type':\n"
+        '{"type" => "NoSuchEntity",\n "fields" =>\n  [{"field_name" => "tags",\n'
+        f'    "value" => [{{"type" => "Tag", "id" => {made["id"]}, "name" => "tl-unknown"}}]}}],'
+    )
+    with pytest.raises(Fault, match=r"^API update\(\) CRUD ERROR #3: Entity of type \[Asset\] with id=99999999"):
+        client.update("Asset", 99999999, {"tag_list": ["translated-missing-record"]})
+    assert tag("translated-missing-record")
+    with pytest.raises(Fault, match="Name List must be a string or array of strings"):
+        client.create("Asset", {"code": "x", "tag_list": ["translated-before-bad", 5]})
+    assert tag("translated-before-bad") is None
+
+    existing = client.create("Tag", {"name": "Translated Stored Case"})
+    project = client.find_one("Project", [], ["id"])
+    created = client.create("Asset", {"code": "x", "project": project, "tag_list": "translated stored case"})
+    assert created == {
+        "id": created["id"], "code": "x", "project": created["project"],
+        "tag_list": ["Translated Stored Case"], "type": "Asset",
+    }
+    updated = client.update("Asset", created["id"], {"tag_list": ["translated stored case"]})
+    assert updated == {"type": "Asset", "id": created["id"], "tag_list": ["Translated Stored Case"]}
+    client.delete("Asset", created["id"])
+    client.delete("Tag", existing["id"])
 
 
 def test_tag_names_are_unique_among_active_records(client):

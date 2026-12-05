@@ -929,35 +929,47 @@ pub(super) fn write(
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let params = params.ok_or_else(|| fault("Missing mutation parameters"))?;
     transaction.execute_batch("SAVEPOINT fake_sg_mutation")?;
+    let mut kept_tags = false;
     let result = crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)
         .map_err(ReadError::from)
         .and_then(|()| initialize_actor(schema, &transaction, claim))
         .and_then(|()| super::event_log::initialize_session(&transaction, session_uuid))
         .and_then(|()| super::user_state::ensure_table(&transaction))
         .and_then(|()| super::user_state::initialize(&transaction))
-        .and_then(|()| mutate(schema, &transaction, method, params, origin));
+        .and_then(|()| {
+            kept_tags = keep_tag_list_tags(schema, &transaction, method, params)?;
+            transaction.execute_batch("SAVEPOINT fake_sg_request")?;
+            mutate(schema, &transaction, method, params, origin)
+        });
     match result {
         Ok(result) => {
-            transaction.execute_batch("RELEASE fake_sg_mutation")?;
+            transaction.execute_batch("RELEASE fake_sg_request; RELEASE fake_sg_mutation")?;
             transaction.commit()?;
             Ok(result)
         }
         Err(error) => {
             let sequences = sequence_values(&transaction)?;
-            transaction.execute_batch("ROLLBACK TO fake_sg_mutation; RELEASE fake_sg_mutation")?;
+            transaction.execute_batch(if kept_tags {
+                // Keep the `tag_list` Tags the source would already have saved.
+                "ROLLBACK TO fake_sg_request; RELEASE fake_sg_request; RELEASE fake_sg_mutation"
+            } else {
+                "ROLLBACK TO fake_sg_mutation; RELEASE fake_sg_mutation"
+            })?;
             if !sequences.is_empty() {
                 transaction.execute_batch(
                     "CREATE TABLE IF NOT EXISTS _fake_sg_id_sequences (
                         entity_type TEXT PRIMARY KEY, last_id INTEGER NOT NULL
                     )",
                 )?;
-                for (name, last_id) in sequences {
+                for (name, last_id) in &sequences {
                     transaction.execute(
                         "INSERT INTO _fake_sg_id_sequences (entity_type, last_id) VALUES (?1, ?2)
                          ON CONFLICT(entity_type) DO UPDATE SET last_id = MAX(last_id, excluded.last_id)",
                         (name, last_id),
                     )?;
                 }
+            }
+            if kept_tags || !sequences.is_empty() {
                 transaction.commit()?;
             }
             Err(error)
@@ -1811,8 +1823,10 @@ fn create_with_schedule_mode(
     check_permissions: bool,
 ) -> Result<Value, ReadError> {
     let prefs = SitePreferences::load(transaction);
+    let (translated, tag_list) = translate_tag_list(schema, transaction, params, &prefs)?;
+    let params = &translated;
     let (name, entity) = request_entity(schema, &prefs, "create", params)?;
-    let raw_fields = params
+    let fields = params
         .get("fields")
         .and_then(Value::as_array)
         .filter(|fields| !fields.is_empty())
@@ -1822,8 +1836,6 @@ fn create_with_schedule_mode(
                 super::read::ruby_value(params)
             ))
         })?;
-    let fields_owned = translate_tag_list_fields(schema, transaction, entity, raw_fields, &prefs)?;
-    let fields = &fields_owned;
     validate_fields(schema, "create", name, entity, fields)?;
     if name == "Note"
         && fields.iter().any(|entry| {
@@ -1857,6 +1869,12 @@ fn create_with_schedule_mode(
         if !supplied.insert(field) {
             return Err(fault("Duplicate mutation field"));
         }
+        // The source reports translated `tag_list` writes as `tag_list`, not `tags`.
+        let field = if tag_list && field == "tags" {
+            "tag_list"
+        } else {
+            field
+        };
         if !return_fields.iter().any(|existing| existing == field) {
             return_fields.push(field.to_owned());
         }
@@ -2262,7 +2280,11 @@ fn create_with_schedule_mode(
         id,
         return_fields.clone(),
         false,
-        super::read::VisibilityMode::CreateResult,
+        if check_permissions {
+            super::read::VisibilityMode::CreateResult
+        } else {
+            super::read::VisibilityMode::Internal
+        },
     )?;
     // The source lists the new ID first, then requested and supplied fields, then the type.
     let mut ordered = serde_json::Map::new();
@@ -2500,9 +2522,16 @@ fn update_with(
 ) -> Result<Value, ReadError> {
     let method = if creating { "create" } else { "update" };
     let prefs = SitePreferences::load(transaction);
+    // A create already translated `tag_list` before handing its fields here.
+    let (translated, tag_list) = if creating {
+        (params.clone(), false)
+    } else {
+        translate_tag_list(schema, transaction, params, &prefs)?
+    };
+    let params = &translated;
     let (name, entity) = request_entity(schema, &prefs, method, params)?;
     let id = request_id(method, params)?;
-    let raw_fields = params
+    let fields = params
         .get("fields")
         .and_then(Value::as_array)
         .filter(|fields| creating || !fields.is_empty())
@@ -2512,12 +2541,6 @@ fn update_with(
                 super::read::ruby_value(params)
             ))
         })?;
-    let fields_owned = if creating {
-        raw_fields.clone()
-    } else {
-        translate_tag_list_fields(schema, transaction, entity, raw_fields, &prefs)?
-    };
-    let fields = &fields_owned;
     if !creating {
         validate_fields(schema, method, name, entity, fields)?;
     }
@@ -3327,6 +3350,13 @@ fn update_with(
         "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2)",
         (name, id), |row| row.get::<_, bool>(0),
     )?;
+    if tag_list {
+        for field_name in &mut return_fields {
+            if field_name == "tags" {
+                *field_name = "tag_list".to_owned();
+            }
+        }
+    }
     let mut result = project(
         schema,
         transaction,
@@ -3334,7 +3364,9 @@ fn update_with(
         id,
         return_fields,
         retired,
-        if creating {
+        if creating && !check_permissions {
+            super::read::VisibilityMode::Internal
+        } else if creating {
             super::read::VisibilityMode::CreateResult
         } else if scheduled {
             super::read::VisibilityMode::Read
@@ -5345,28 +5377,40 @@ fn validate_unique_name(
 /// Translate legacy `tag_list` write fields into `tags` Tag entity links when
 /// `enable_tag_list_translation` is enabled.
 ///
-/// Matches Shotgun's behavior: `tag_list` accepts a string or array of strings
-/// (faulting otherwise), looks up or creates active `Tag` records by name, and
-/// rewrites the field entry to target `tags`.
-fn translate_tag_list_fields(
+/// Like the source, this runs before anything else checks the request, on
+/// every entity type: `tag_list` accepts a string or array of strings
+/// (faulting before any Tag is made otherwise), finds active Tags by name
+/// case-insensitively or creates them, and becomes a `tags` entry of
+/// `{type, id, name}` links that later faults echo. Tags are made on the
+/// caller's behalf, so Tag create, field, and visibility rules don't apply.
+/// Returns the rewritten request and whether a `tag_list` entry was rewritten,
+/// so the result can report `tag_list` instead of `tags`.
+fn translate_tag_list(
     schema: &Schema,
     transaction: &Transaction<'_>,
-    entity: &schema::Entity,
-    fields: &[Value],
+    params: &Value,
     prefs: &SitePreferences,
-) -> Result<Vec<Value>, ReadError> {
-    if !prefs.enable_tag_list_translation() || !entity.fields.contains_key("tags") {
-        return Ok(fields.to_vec());
+) -> Result<(Value, bool), ReadError> {
+    let mut params = params.clone();
+    if !prefs.enable_tag_list_translation() {
+        return Ok((params, false));
     }
-    let mut translated = Vec::with_capacity(fields.len());
+    let Some(fields) = params.get_mut("fields").and_then(Value::as_array_mut) else {
+        return Ok((params, false));
+    };
+    let mut rewritten_any = false;
     for entry in fields {
         if entry.get("field_name").and_then(Value::as_str) != Some("tag_list") {
-            translated.push(entry.clone());
             continue;
         }
+        let Some(entry) = entry.as_object_mut() else {
+            continue;
+        };
         let value = entry
             .get("value")
             .ok_or_else(|| fault("Mutation field value is missing"))?;
+        let list_fault =
+            || fault("Uncaught exception! Name List must be a string or array of strings");
         let names: Vec<String> = match value {
             Value::Null => Vec::new(),
             Value::String(text) => text
@@ -5378,23 +5422,14 @@ fn translate_tag_list_fields(
             Value::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    let Some(text) = item.as_str() else {
-                        return Err(fault(
-                            "Uncaught exception! Name List must be a string or array of strings",
-                        ));
-                    };
-                    let trimmed = text.trim();
+                    let trimmed = item.as_str().ok_or_else(list_fault)?.trim();
                     if !trimmed.is_empty() {
                         out.push(trimmed.to_owned());
                     }
                 }
                 out
             }
-            _ => {
-                return Err(fault(
-                    "Uncaught exception! Name List must be a string or array of strings",
-                ));
-            }
+            _ => return Err(list_fault()),
         };
         let mut tag_refs = Vec::with_capacity(names.len());
         if let Some(tag_entity) = schema.entities.get("Tag")
@@ -5404,20 +5439,20 @@ fn translate_tag_list_fields(
                 .and_then(|field| field.storage.scalar_column())
         {
             for tag_name in names {
-                let existing_id: Option<i64> = transaction
+                let existing: Option<(i64, Option<String>)> = transaction
                     .query_row(
                         &format!(
-                            "SELECT id FROM \"Tag\" WHERE lower({}) = lower(?1) \
+                            "SELECT id, {name} FROM \"Tag\" WHERE lower({name}) = lower(?1) \
                              AND NOT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = 'Tag' AND entity_id = id) \
                              ORDER BY id LIMIT 1",
-                            schema::quote(name_col)
+                            name = schema::quote(name_col)
                         ),
                         [&tag_name],
-                        |row| row.get(0),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()?;
-                let tag_id = match existing_id {
-                    Some(id) => id,
+                let (tag_id, stored_name) = match existing {
+                    Some((id, stored)) => (id, stored.unwrap_or_else(|| tag_name.clone())),
                     None => {
                         let created = create(
                             schema,
@@ -5429,23 +5464,52 @@ fn translate_tag_list_fields(
                             }),
                             false,
                         )?;
-                        created
+                        let id = created
                             .get("id")
                             .and_then(Value::as_i64)
-                            .ok_or_else(|| fault("Failed to create Tag for tag_list"))?
+                            .ok_or_else(|| fault("Failed to create Tag for tag_list"))?;
+                        (id, tag_name)
                     }
                 };
-                tag_refs.push(json!({"type": "Tag", "id": tag_id}));
+                tag_refs.push(json!({"type": "Tag", "id": tag_id, "name": stored_name}));
             }
         }
-        let mut rewritten = entry.clone();
-        if let Some(obj) = rewritten.as_object_mut() {
-            obj.insert("field_name".to_owned(), json!("tags"));
-            obj.insert("value".to_owned(), Value::Array(tag_refs));
-        }
-        translated.push(rewritten);
+        entry.insert("field_name".to_owned(), json!("tags"));
+        entry.insert("value".to_owned(), Value::Array(tag_refs));
+        rewritten_any = true;
     }
-    Ok(translated)
+    Ok((params, rewritten_any))
+}
+
+/// Make the Tags a standalone create or update names in `tag_list`, so they
+/// outlive a fault in the rest of the request as they do on the source.
+///
+/// The request itself translates `tag_list` again later and finds these Tags.
+/// Translation faults are left for that later pass to report, and roll back
+/// anything this pass made. Returns whether the request had a `tag_list` that
+/// this pass translated without faulting.
+fn keep_tag_list_tags(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    method: &str,
+    params: &Value,
+) -> Result<bool, ReadError> {
+    if !matches!(method, "create" | "update") {
+        return Ok(false);
+    }
+    transaction.execute_batch("SAVEPOINT fake_sg_tag_list")?;
+    let prefs = SitePreferences::load(transaction);
+    match translate_tag_list(schema, transaction, params, &prefs) {
+        Ok((_, translated)) => {
+            transaction.execute_batch("RELEASE fake_sg_tag_list")?;
+            Ok(translated)
+        }
+        Err(ReadError::Fault(_)) => {
+            transaction.execute_batch("ROLLBACK TO fake_sg_tag_list; RELEASE fake_sg_tag_list")?;
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Resolve the effective `project` ID of the record being created or updated,
