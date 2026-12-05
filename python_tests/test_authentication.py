@@ -18,6 +18,7 @@ import pytest
 from shotgun_api3 import Shotgun
 from shotgun_api3.shotgun import AuthenticationFault
 
+from permission_catalog import write_permission_catalog
 from scripts.capture_shotgun_queries import capture_authentication_queries
 from test_standard_mutations import CALLER_LOGIN, build_database
 
@@ -173,10 +174,13 @@ def test_passwords_and_keys_are_stored_as_salted_hashes(database):
 
 def grant_role(database: Path, sudo: bool) -> None:
     """Give every human a cloned role that allows everything, with or without the sudo rule."""
-    allow_all = [{"id": 1, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None}]
     groups = [
-        {"rule_type": rule_type, "rules": allow_all}
-        for rule_type in ("see_entity", "see_field", "create_entity", "retire_entity", "update_field")
+        {"rule_type": rule_type, "rules": [
+            {"id": rule_id, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None},
+        ]}
+        for rule_id, rule_type in enumerate(
+            ("see_entity", "see_field", "create_entity", "retire_entity", "update_field"), start=10,
+        )
     ] + [
         {"rule_type": rule_type, "rules": []}
         for rule_type in (
@@ -191,10 +195,7 @@ def grant_role(database: Path, sudo: bool) -> None:
         "reset_to_default": [],
     }
     with sqlite3.connect(database) as connection:
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS _fake_sg_permission_data (entity_type TEXT PRIMARY KEY, payload TEXT NOT NULL)"
-        )
-        connection.execute("INSERT OR REPLACE INTO _fake_sg_permission_data VALUES ('HumanUser', ?)", (json.dumps(payload),))
+        write_permission_catalog(connection, "HumanUser", payload)
         connection.execute(
             "UPDATE HumanUser SET permission_rule_set__type = 'PermissionRuleSet', permission_rule_set__id = 1"
         )

@@ -15,6 +15,8 @@ import pytest
 from shotgun_api3 import Shotgun
 from shotgun_api3.shotgun import Fault, ShotgunError, ShotgunFileDownloadError
 
+from permission_catalog import read_permission_catalog, write_permission_catalog
+
 
 @pytest.fixture(scope="module")
 def snapshot():
@@ -906,13 +908,12 @@ def permission_clients(client, tmp_path):
                        (9000033, NULL, NULL);
             INSERT INTO Page (id, project__type, project__id)
                 VALUES (9000034, NULL, NULL);
-            CREATE TABLE _fake_sg_permission_data (entity_type TEXT PRIMARY KEY, payload TEXT NOT NULL);
         """)
         for kind, role_id in (("HumanUser", 1), ("ApiUser", 2)):
             payload = {
                 "permission_rule_sets": {
                     "synthetic": {
-                        "set_id": role_id, "display_name": "Synthetic role",
+                        "set_id": role_id, "code": "synthetic", "display_name": "Synthetic role",
                         "rule_groups": [
                             {"rule_type": "see_entity", "rules": [
                                 {"id": 10, "allow": True, "parameter_1": None},
@@ -941,9 +942,7 @@ def permission_clients(client, tmp_path):
                 },
                 "reset_to_default": [],
             }
-            database.execute(
-                "INSERT INTO _fake_sg_permission_data VALUES (?, ?)", (kind, json.dumps(payload)),
-            )
+            write_permission_catalog(database, kind, payload)
     base_url = f"http://127.0.0.1:{start_server(str(path))}"
     human = Shotgun(base_url, login="permission-human", password="unchecked")
     script = Shotgun(base_url, script_name="permission-script", api_key="unchecked")
@@ -955,15 +954,14 @@ def permission_clients(client, tmp_path):
 def set_read_rules(path, kind, group_type, rules):
     """Replace synthetic rules in SQLite so subsequent reads see the role change."""
     with sqlite3.connect(path) as database:
-        payload = json.loads(database.execute(
-            "SELECT payload FROM _fake_sg_permission_data WHERE entity_type = ?", (kind,),
-        ).fetchone()[0])
+        payload = read_permission_catalog(database, kind)
         groups = payload["permission_rule_sets"]["synthetic"]["rule_groups"]
-        next(group for group in groups if group["rule_type"] == group_type)["rules"] = rules
-        database.execute(
-            "UPDATE _fake_sg_permission_data SET payload = ? WHERE entity_type = ?",
-            (json.dumps(payload), kind),
-        )
+        group = next((group for group in groups if group["rule_type"] == group_type), None)
+        if group is None:
+            group = {"rule_type": group_type}
+            groups.append(group)
+        group["rules"] = rules
+        write_permission_catalog(database, kind, payload)
 
 
 @pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
@@ -1039,7 +1037,7 @@ def test_url_attachment_side_effect_requires_create_permission(permission_client
     clients, path = permission_clients
     sg = clients[kind]
     denied = [
-        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 12, "allow": True, "parameter_1": None},
         {"id": 54, "allow": False, "parameter_1": "Attachment"},
     ]
     set_read_rules(path, kind, "create_entity", denied)
@@ -1065,7 +1063,7 @@ def test_url_attachment_side_effect_requires_create_permission(permission_client
     assert sg.find_one("Asset", [["id", "is", 9000011]], ["sg_creative_brief"])["sg_creative_brief"] is None
 
     set_read_rules(path, kind, "create_entity", [
-        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 12, "allow": True, "parameter_1": None},
         {"id": 54, "allow": True, "parameter_1": "Attachment"},
     ])
     set_read_rules(path, kind, "see_entity", [
@@ -1080,7 +1078,7 @@ def test_url_attachment_side_effect_requires_create_permission(permission_client
         })
 
     set_read_rules(path, kind, "create_entity", [
-        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 12, "allow": True, "parameter_1": None},
         {"id": 55, "allow": True, "parameter_1": "Attachment"},
     ])
     set_read_rules(path, kind, "see_entity", [{"id": 10, "allow": True, "parameter_1": None}])
@@ -1292,9 +1290,7 @@ def test_simple_global_permissions_http(permission_clients, kind):
     """Return cloned advanced and app rules for each role type on GET and POST."""
     clients, path = permission_clients
     with sqlite3.connect(path) as database:
-        payload = json.loads(database.execute(
-            "SELECT payload FROM _fake_sg_permission_data WHERE entity_type = ?", (kind,),
-        ).fetchone()[0])
+        payload = read_permission_catalog(database, kind)
         role = payload["permission_rule_sets"]["synthetic"]
         role["rule_groups"].append({"rule_type": "see_app", "rules": [
             {"id": 67, "allow": True, "parameter_1": "media_app"},
@@ -1302,14 +1298,11 @@ def test_simple_global_permissions_http(permission_clients, kind):
         ]})
         advanced = [{"rule_type": "export_csv", "display_name": "export", "allow": False}]
         payload["advanced_permissions"] = {"synthetic": {"permissions": advanced}}
-        database.execute(
-            "UPDATE _fake_sg_permission_data SET payload = ? WHERE entity_type = ?",
-            (json.dumps(payload), kind),
-        )
+        write_permission_catalog(database, kind, payload)
     expected = [{
         "set_id": role["set_id"], "code": "synthetic", "display_name": "Synthetic role",
         "permissions": advanced, "see_app_permissions": [
-            {"app_code": "media_app", "allow": True}, {"app_code": "inbox_app", "allow": False},
+            {"app_code": "inbox_app", "allow": False}, {"app_code": "media_app", "allow": True},
         ],
     }]
     base = clients[kind].base_url
@@ -1328,30 +1321,31 @@ def test_simple_global_permissions_http(permission_clients, kind):
     assert error.value.code == 400
 
 
+NULL_PARAMETERS = {"parameter_2": None, "parameter_3": None, "parameter_4": None, "retrieve_value": None}
+
+
 def test_get_permissions_http(permission_clients):
     """Return selected cloned rules in input order, including repeated IDs."""
     clients, path = permission_clients
     with sqlite3.connect(path) as database:
         for kind, rule_id in (("HumanUser", 9000101), ("ApiUser", 9000102)):
-            payload = json.loads(database.execute(
-                "SELECT payload FROM _fake_sg_permission_data WHERE entity_type = ?", (kind,),
-            ).fetchone()[0])
+            payload = read_permission_catalog(database, kind)
             payload["permission_rule_sets"]["synthetic"]["rule_groups"].append({
                 "rule_type": "synthetic_rule",
                 "rules": [{"id": rule_id, "allow": False, "parameter_1": kind, "extra": "preserved"}],
             })
-            database.execute(
-                "UPDATE _fake_sg_permission_data SET payload = ? WHERE entity_type = ?",
-                (json.dumps(payload), kind),
-            )
+            write_permission_catalog(database, kind, payload)
     base = clients["HumanUser"].base_url
     ids = [9000102, 999999999, 9000101, 9000102]
     request = Request(base + "/site/page/get_permissions", data=urlencode({"ids": json.dumps(ids)}).encode())
     with urlopen(request) as response:
         assert json.load(response) == [
-            {"id": 9000102, "allow": False, "parameter_1": "ApiUser", "extra": "preserved", "rule_type": "synthetic_rule"},
-            {"id": 9000101, "allow": False, "parameter_1": "HumanUser", "extra": "preserved", "rule_type": "synthetic_rule"},
-            {"id": 9000102, "allow": False, "parameter_1": "ApiUser", "extra": "preserved", "rule_type": "synthetic_rule"},
+            {"id": 9000102, "allow": False, "parameter_1": "ApiUser", **NULL_PARAMETERS,
+             "extra": "preserved", "rule_type": "synthetic_rule"},
+            {"id": 9000101, "allow": False, "parameter_1": "HumanUser", **NULL_PARAMETERS,
+             "extra": "preserved", "rule_type": "synthetic_rule"},
+            {"id": 9000102, "allow": False, "parameter_1": "ApiUser", **NULL_PARAMETERS,
+             "extra": "preserved", "rule_type": "synthetic_rule"},
         ]
     request = Request(base + "/page/get_permissions", data=urlencode({"ids": "1,2"}).encode())
     with pytest.raises(HTTPError) as error:
@@ -1474,17 +1468,12 @@ def test_permissions_for_entity_type_http(permission_clients):
         {"set_id": 2, "code": "zeta", "display_name": "Zeta", "see": False},
     ]
     with sqlite3.connect(path) as database:
-        payload = json.loads(database.execute(
-            "SELECT payload FROM _fake_sg_permission_data WHERE entity_type = 'HumanUser'",
-        ).fetchone()[0])
+        payload = read_permission_catalog(database, "HumanUser")
         payload["entity_permissions"] = {
             entry["code"]: [{"entity_type": "Asset", "permissions": entry}]
             for entry in reversed(expected)
         }
-        database.execute(
-            "UPDATE _fake_sg_permission_data SET payload = ? WHERE entity_type = 'HumanUser'",
-            (json.dumps(payload),),
-        )
+        write_permission_catalog(database, "HumanUser", payload)
     base = clients["HumanUser"].base_url
     request = Request(base + "/site/page/permissions_for_entity_type", data=urlencode({"entity_type": "Asset"}).encode())
     with urlopen(request) as response:
@@ -2549,9 +2538,7 @@ def test_child_role_keeps_copied_read_rules(permission_clients, kind):
     """Keep the child's copied read rules when its parent role later changes."""
     clients, path = permission_clients
     with sqlite3.connect(path) as database:
-        payload = json.loads(database.execute(
-            "SELECT payload FROM _fake_sg_permission_data WHERE entity_type = ?", (kind,),
-        ).fetchone()[0])
+        payload = read_permission_catalog(database, kind)
         parent = payload["permission_rule_sets"]["synthetic"]
         child = json.loads(json.dumps(parent))
         child_id = 3
@@ -2569,10 +2556,7 @@ def test_child_role_keeps_copied_read_rules(permission_clients, kind):
             f'UPDATE "{table}" SET permission_rule_set__id = ? WHERE id = ?',
             (child_id, 9000001 if kind == "HumanUser" else 9000002),
         )
-        database.execute(
-            "UPDATE _fake_sg_permission_data SET payload = ? WHERE entity_type = ?",
-            (json.dumps(payload), kind),
-        )
+        write_permission_catalog(database, kind, payload)
     assert clients[kind].find_one("Asset", [["id", "is", 9000011]])
 
 

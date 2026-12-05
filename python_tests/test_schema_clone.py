@@ -608,15 +608,27 @@ def test_clone_permissions_and_expose_them_for_a_second_clone(shotgun_site, tmp_
     fake_sg.clone_schema(
         f"http://127.0.0.1:{port}/site", str(second), login="tester", password="secret",
     )
-    for path in (first, second):
+    # Standard role and rule keys are always served, as the source always sends them.
+    normalized = json.loads(json.dumps(payloads))
+    for catalog in normalized.values():
+        for role in [*catalog["permission_rule_sets"].values(), *catalog["reset_to_default"]]:
+            for key in ("display_name", "description", "parent_set_id"):
+                role.setdefault(key, None)
+            for group in role["rule_groups"]:
+                for rule in group["rules"]:
+                    for key in ("parameter_1", "parameter_2", "parameter_3", "parameter_4", "retrieve_value"):
+                        rule.setdefault(key, None)
+    second_port = fake_sg.start_server(str(second))
+    for path, served in ((first, port), (second, second_port)):
+        catalogs = {}
+        for kind in payloads:
+            with urlopen(f"http://127.0.0.1:{served}/permissions/data/{kind}") as response:
+                catalogs[kind] = json.load(response)
+        assert catalogs == normalized
         with sqlite3.connect(path) as database:
-            rows = database.execute(
-                "SELECT entity_type, payload FROM _fake_sg_permission_data ORDER BY entity_type"
-            ).fetchall()
             field_rows = database.execute(
                 "SELECT entity_type, payload FROM _fake_sg_permission_fields ORDER BY entity_type"
             ).fetchall()
-        assert {kind: json.loads(payload) for kind, payload in rows} == payloads
         assert {kind: json.loads(payload) for kind, payload in field_rows} == fields
     permission_calls = [(path, cookie) for path, cookie in requests if "/permissions/data/" in path]
     assert len(permission_calls) == 2
@@ -663,7 +675,7 @@ def test_clone_warns_when_field_permission_data_is_inaccessible(shotgun_site, tm
     assert "Could not clone field permission summaries" in capfd.readouterr().err
     with sqlite3.connect(output) as database:
         assert database.execute(
-            "SELECT count(*) FROM _fake_sg_permission_data",
+            "SELECT count(*) FROM _fake_sg_permission_roles",
         ).fetchone()[0] == 2
         assert not database.execute(
             "SELECT 1 FROM sqlite_master WHERE name='_fake_sg_permission_fields'",

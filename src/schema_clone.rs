@@ -963,6 +963,9 @@ fn parse_schema(
         "_fake_sg_display_columns".to_owned(),
         "_fake_sg_permission_data".to_owned(),
         "_fake_sg_permission_fields".to_owned(),
+        "_fake_sg_permission_roles".to_owned(),
+        "_fake_sg_permission_rules".to_owned(),
+        "_fake_sg_permission_rule_types".to_owned(),
         "_fake_sg_retired_entities".to_owned(),
     ]);
     for entity in all_entities {

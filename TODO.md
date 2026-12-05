@@ -152,14 +152,13 @@ field visibility denials do not change schema-read metadata.
 
 ### 2. Clone permissions
 
-The original permission-page responses, including rule groups, parameter names,
-and unfamiliar properties, round-trip in `_fake_sg_permission_data`. Field
-permission summaries are cloned separately when available. Cloning
+Roles, rule types (with their names and `parameter_names`), and rules are
+stored in separate tables (`src/permissions.rs`), and the original
+permission-page responses, including unfamiliar properties, round-trip exactly.
+Field permission summaries are cloned separately when available. Cloning
 also fetches site preferences from `/preferences/get_prefs`, with a fallback and
 warning if unavailable.
 
-- [ ] Store rules and their rule types and `parameter_names` separately for
-  permission editing, while preserving unfamiliar data losslessly.
 - [ ] Verify copying `ApiUser` role links and retired `PermissionRuleSet`
   records and links. Generic record copying and fake-to-fake cloning of a
   human caller and its role are already implemented and tested.

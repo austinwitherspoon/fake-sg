@@ -441,7 +441,12 @@ fn scratch_copy(
     source.execute("VACUUM INTO ?1", [copy.to_string_lossy()])?;
     drop(source);
     let scratch = Connection::open(&copy)?;
-    scratch.execute_batch("DROP TABLE IF EXISTS _fake_sg_permission_data")?;
+    scratch.execute_batch(
+        "DROP TABLE IF EXISTS _fake_sg_permission_data;
+         DROP TABLE IF EXISTS _fake_sg_permission_roles;
+         DROP TABLE IF EXISTS _fake_sg_permission_rules;
+         DROP TABLE IF EXISTS _fake_sg_permission_rule_types;",
+    )?;
     drop(scratch);
     let schema = schema.read().unwrap_or_else(|e| e.into_inner()).clone();
     Ok((
@@ -1200,10 +1205,7 @@ async fn set_permissions(Extension(database): Extension<PathBuf>, body: Bytes) -
                 Err(error) => return Ok(Err(error)),
             };
             for (entity_type, catalog) in ["HumanUser", "ApiUser"].into_iter().zip(&catalogs) {
-                transaction.execute(
-                    "UPDATE _fake_sg_permission_data SET payload = ?1 WHERE entity_type = ?2",
-                    (serde_json::to_string(catalog)?, entity_type),
-                )?;
+                permission_store::save(&transaction, entity_type, catalog)?;
             }
             transaction.commit()?;
             Ok(Ok(Some(response)))

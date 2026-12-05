@@ -11,11 +11,7 @@ use crate::{permissions, schema};
 
 /// Tell whether the database has cloned permission data to enforce.
 fn has_permission_data(database: &Connection) -> ReadResult<bool> {
-    Ok(database.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_permission_data')",
-        [],
-        |row| row.get(0),
-    )?)
+    Ok(permissions::has_data(database)?)
 }
 
 /// One caller's cloned rule set, shared by human and script permission checks.
@@ -81,18 +77,22 @@ impl ReadPermissions {
                 ));
             }
         };
-        let data = permissions::load(database, &kind)?
-            .ok_or_else(|| fault("Cannot evaluate permissions: caller role data is unavailable"))?;
-        let role = data
-            .get("permission_rule_sets")
-            .and_then(Value::as_object)
-            .and_then(|sets| {
-                sets.values()
-                    .find(|set| set.get("set_id").and_then(Value::as_i64) == Some(role_id))
-            })
+        let role_kind: Option<String> = database
+            .query_row(
+                "SELECT entity_type FROM _fake_sg_permission_roles WHERE set_id = ?1 AND NOT is_default",
+                [role_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if role_kind.as_deref() != Some(kind.as_str()) {
+            return Err(fault(
+                "Cannot evaluate permissions: caller role was not cloned",
+            ));
+        }
+        let role = permissions::load_role(database, role_id)?
             .ok_or_else(|| fault("Cannot evaluate permissions: caller role was not cloned"))?;
         Ok(Some(Self {
-            role: role.clone(),
+            role,
             actor_type: kind,
             actor_id: id,
         }))
