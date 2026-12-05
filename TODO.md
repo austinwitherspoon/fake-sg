@@ -171,19 +171,20 @@ token. It also checks entity and field rules using the observed precedence.
   parent changes don't apply), equally specific allow/deny rules resolve to
   the deny as the source did for a copied manager template, and copies number
   rules in listed order. Rules are read per request, so no cache is needed.
-- [ ] Extend rule evaluation beyond supported reads to actions, field values,
-  and record conditions, returning matching rules for denial faults.
+- [x] Extend rule evaluation beyond reads to actions, field values, and record
+  conditions, returning matching rules for denial faults (creates, updates,
+  retirement, schema edits, schedules, follows, and downloads).
 - [x] Support the conditions cloned roles use: `logged_in_user_token` values,
   `logged_in_user_token.id`, and the Page condition on the computed
   `current_user_can_see` field (approximated from reference comparisons; see
   `COMPATIBILITY.md`). Other current-user field tokens did not appear in the
   reference site's rules.
-- [ ] Investigate further `update_field_values` transition cases. The observed
-  request creates a value-specific `update_field_condition` checking the old
-  status and a generic deny condition for other values; those stored conditions
-  and status-value `update_field` rules are supported.
-- [ ] Unit-test precedence, inheritance, and token substitution against the
-  research results.
+- [x] `update_field_values` transitions: repeated requests, null and empty
+  lists, and null statuses were probed and are stored as the source stores
+  them; the engine enforces the stored conditions against the old value.
+- [x] Unit-test precedence, generic entity checks, token substitution, and the
+  Page condition (`src/shotgun_api/permissions.rs`); inheritance is covered by
+  role copy tests, since roles are snapshots.
 
 ### 4. Caller identity
 

@@ -1002,3 +1002,195 @@ impl ReadPermissions {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! Check rule precedence and condition rewriting against reference observations.
+
+    use serde_json::{Value, json};
+
+    use super::ReadPermissions;
+    use crate::schema::{Entity, Schema};
+
+    /// Build a caller whose role has these `(rule_type, rules)` groups, in stored order.
+    fn caller(groups: Value) -> ReadPermissions {
+        let groups = groups
+            .as_object()
+            .expect("groups are an object")
+            .iter()
+            .map(|(rule_type, rules)| json!({"rule_type": rule_type, "rules": rules}))
+            .collect::<Vec<_>>();
+        ReadPermissions {
+            role: json!({"set_id": 1, "code": "role", "display_name": "Role", "rule_groups": groups}),
+            actor_type: "HumanUser".to_owned(),
+            actor_id: 42,
+            disabled_entities: vec!["Shot".to_owned()],
+        }
+    }
+
+    /// Read a selected rule's ID.
+    fn id(rule: Option<&Value>) -> Option<i64> {
+        rule.and_then(|rule| rule.get("id")).and_then(Value::as_i64)
+    }
+
+    /// Entity rules beat wildcards, field rules beat entity rules, and the
+    /// first of equally specific rules (a denial, in stored order) wins.
+    #[test]
+    fn rules_follow_specificity_then_stored_order() {
+        let permissions = caller(json!({
+            "see_entity": [
+                {"id": 1, "allow": false, "parameter_1": "Asset"},
+                {"id": 2, "allow": true, "parameter_1": "Asset"},
+                {"id": 3, "allow": true, "parameter_1": null},
+            ],
+            "see_field": [
+                {"id": 4, "allow": false, "parameter_1": "Asset", "parameter_2": "code"},
+                {"id": 5, "allow": true, "parameter_1": "Asset", "parameter_2": null},
+                {"id": 6, "allow": true, "parameter_1": null, "parameter_2": "code"},
+            ],
+        }));
+        assert_eq!(
+            id(permissions.rule("see_entity", "Asset", None).unwrap()),
+            Some(1)
+        );
+        assert_eq!(
+            id(permissions.rule("see_entity", "Shot", None).unwrap()),
+            Some(3)
+        );
+        assert_eq!(
+            id(permissions
+                .rule("see_field", "Asset", Some("code"))
+                .unwrap()),
+            Some(4)
+        );
+        assert_eq!(
+            id(permissions
+                .rule("see_field", "Asset", Some("name"))
+                .unwrap()),
+            Some(5)
+        );
+        assert_eq!(
+            id(permissions.rule("see_field", "Shot", Some("code")).unwrap()),
+            Some(6)
+        );
+        assert!(
+            permissions
+                .rule("create_entity", "Asset", None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Value rules beat field rules, which beat entity rules; ties keep the first.
+    #[test]
+    fn update_rules_prefer_values_then_fields() {
+        let permissions = caller(json!({
+            "update_field": [
+                {"id": 1, "allow": false, "parameter_1": "Asset", "parameter_2": "sg_status_list",
+                 "parameter_3": "fin"},
+                {"id": 2, "allow": false, "parameter_1": "Asset", "parameter_2": "code",
+                 "parameter_3": null},
+                {"id": 3, "allow": true, "parameter_1": "Asset", "parameter_2": "code",
+                 "parameter_3": null},
+                {"id": 4, "allow": true, "parameter_1": "Asset", "parameter_2": null,
+                 "parameter_3": null},
+            ],
+        }));
+        let rule = |field, value: Value| {
+            id(permissions
+                .update_rule("update_field", "Asset", field, &value)
+                .unwrap())
+        };
+        assert_eq!(rule("sg_status_list", json!("fin")), Some(1));
+        assert_eq!(rule("sg_status_list", json!("ip")), Some(4));
+        assert_eq!(rule("code", json!("x")), Some(2));
+    }
+
+    /// Generic entity checks ignore field-specific rules and refuse without a rule.
+    #[test]
+    fn entity_allows_uses_rules_without_fields() {
+        let permissions = caller(json!({
+            "update_field": [
+                {"id": 1, "allow": true, "parameter_1": "DisplayColumn", "parameter_2": "name",
+                 "parameter_3": null},
+                {"id": 2, "allow": false, "parameter_1": "DisplayColumn", "parameter_2": null,
+                 "parameter_3": null},
+                {"id": 3, "allow": true, "parameter_1": null, "parameter_2": null,
+                 "parameter_3": null},
+            ],
+        }));
+        assert!(
+            !permissions
+                .entity_allows("update_field", "DisplayColumn")
+                .unwrap()
+        );
+        assert!(permissions.entity_allows("update_field", "Asset").unwrap());
+        assert!(!permissions.entity_allows("create_entity", "Asset").unwrap());
+    }
+
+    /// Current-user tokens resolve as observed: plain tokens become the caller's
+    /// link, `.id` replaces only a sole zero, and field tokens in values stay literal.
+    #[test]
+    fn tokens_resolve_like_the_source() {
+        let permissions = caller(json!({}));
+        let mut filter = json!({"logical_operator": "and", "conditions": [
+            {"path": "created_by", "relation": "is",
+             "values": [{"type": "HumanUser", "id": 0, "valid": "logged_in_user_token"}]},
+            {"path": "sg_number", "relation": "is", "values": [0],
+             "valid": "logged_in_user_token.id"},
+            {"path": "sg_number", "relation": "in", "values": [0, 0],
+             "valid": "logged_in_user_token.id"},
+            {"path": "sg_link", "relation": "is",
+             "values": [{"type": "HumanUser", "id": 7, "valid": "logged_in_user_token.department"}]},
+        ]});
+        permissions.resolve_tokens(&mut filter).unwrap();
+        let conditions = &filter["conditions"];
+        assert_eq!(
+            conditions[0]["values"],
+            json!([{"type": "HumanUser", "id": 42}])
+        );
+        assert_eq!(conditions[1]["values"], json!([42]));
+        assert_eq!(conditions[2]["values"], json!([0, 0]));
+        assert_eq!(conditions[3]["values"][0]["id"], json!(7));
+        let mut unknown = json!({"path": "x", "relation": "is", "values": [1],
+                                 "valid": "logged_in_user_token.department"});
+        assert!(permissions.resolve_tokens(&mut unknown).is_err());
+    }
+
+    /// The Page `current_user_can_see` condition becomes stored-field filters.
+    #[test]
+    fn page_visibility_expands_to_admin_and_entity_filters() {
+        let permissions = caller(json!({
+            "see_entity": [
+                {"id": 1, "allow": true, "parameter_1": null},
+                {"id": 2, "allow": false, "parameter_1": "Task"},
+            ],
+        }));
+        let mut schema = Schema::default();
+        for name in ["Asset", "Shot", "Task"] {
+            schema.entities.insert(name.to_owned(), Entity::default());
+        }
+        let mut filter =
+            json!({"path": "current_user_can_see", "relation": "is", "values": [true]});
+        permissions
+            .expand_page_visibility(&schema, &mut filter)
+            .unwrap();
+        assert_eq!(
+            filter,
+            json!({"logical_operator": "and", "conditions": [
+                {"logical_operator": "or", "conditions": [
+                    {"path": "entity_type", "relation": "is", "values": [null]},
+                    {"path": "entity_type", "relation": "in", "values": ["Asset"]},
+                ]},
+                {"path": "admin", "relation": "is_not", "values": [true]},
+            ]})
+        );
+        let mut negated =
+            json!({"path": "current_user_can_see", "relation": "is", "values": [false]});
+        assert!(
+            permissions
+                .expand_page_visibility(&schema, &mut negated)
+                .is_err()
+        );
+    }
+}
