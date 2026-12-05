@@ -401,11 +401,14 @@ Such a rule may affect site-wide precedence if the calendar can't tell it apart.
 - **Sessions:** `get_session_token` issues a new 32-character token each time,
   including when called with a session. Tokens are stored as SHA-256 digests in
   the database's `_fake_sg_sessions` table, so every server using the database
-  accepts them and they survive restarts. Unknown and expired tokens fault with
-  `Can't authenticate session token ending with '<last 4>'` in both modes. A
-  session expires after the `session_expiry` site preference (`24 hours` by
-  default) without use; whether the source measures idle time or session age
-  is not verified. With authentication on, a session for a user who was since
+  accepts them and they survive restarts. Unknown tokens fault with `Can't
+  authenticate session token ending with '<last 4>'` in both modes. As on the
+  source, a session expires after the `session_expiry` site preference
+  (`24 hours` by default) without use: expiry measures idle time since the
+  last recorded use, not session age, and a request only records a new use
+  once the previous one is at least 5 minutes old. Expired sessions are kept
+  and fault with `Session token '<token> has expired.'` on every later use.
+  With authentication on, a session for a user who was since
   disabled or retired faults with `User associated with session token
   '<token> no longer authorized.'`; password changes don't end sessions.
 - **`sudo_as_login`:** A script or user credential may act as another active

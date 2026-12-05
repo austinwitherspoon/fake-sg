@@ -361,7 +361,8 @@ These preferences had no API effect in the tests:
 
 ## Server info and authentication
 
-- [ ] Find out whether `session_expiry` measures idle time or session age.
+Sessions expire after `session_expiry` of idle time, as verified against the
+source. Every server info and authentication item is done.
 
 ## Schema reads
 

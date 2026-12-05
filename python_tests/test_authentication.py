@@ -9,6 +9,7 @@ and role-based sudo checks, which the snapshot can't show.
 
 import json
 import pickle
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -126,7 +127,7 @@ def test_default_mode_accepts_any_password_and_issues_sessions(database):
 
 
 def test_sessions_are_hashed_shared_and_expire(database):
-    """Store only token digests, share sessions between servers, and expire idle ones."""
+    """Store only token digests, share sessions, refresh use every 5 minutes, and expire idle ones."""
     import fake_sg
 
     first = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
@@ -137,12 +138,21 @@ def test_sessions_are_hashed_shared_and_expire(database):
         rows = connection.execute("SELECT token_digest, user_type, user_id FROM _fake_sg_sessions").fetchall()
         assert all(token not in row for row in rows)
         assert ("HumanUser", 900001) in [row[1:] for row in rows]
-        connection.execute("UPDATE _fake_sg_sessions SET last_used_at = ?", (int(time.time()) - 23 * 3600,))
-    assert Shotgun(first, session_token=token).find_one("HumanUser", [["id", "is", 900001]])
+    for idle_seconds, refreshed in ((4 * 60, False), (6 * 60, True), (23 * 3600, True)):
+        stale = int(time.time()) - idle_seconds
+        with sqlite3.connect(database) as connection:
+            connection.execute("UPDATE _fake_sg_sessions SET last_used_at = ?", (stale,))
+        assert Shotgun(first, session_token=token).find_one("HumanUser", [["id", "is", 900001]])
+        with sqlite3.connect(database) as connection:
+            last_used = connection.execute("SELECT last_used_at FROM _fake_sg_sessions").fetchone()[0]
+        assert (last_used > stale) == refreshed, idle_seconds
     with sqlite3.connect(database) as connection:
         connection.execute("UPDATE _fake_sg_sessions SET last_used_at = ?", (int(time.time()) - 25 * 3600,))
-    with pytest.raises(AuthenticationFault, match=f"ending with '{token[-4:]}'"):
-        Shotgun(first, session_token=token).find_one("HumanUser", [])
+    for _ in range(2):
+        with pytest.raises(AuthenticationFault, match=re.escape(f"Session token '{token} has expired.'")):
+            Shotgun(first, session_token=token).find_one("HumanUser", [])
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM _fake_sg_sessions").fetchone()[0] == 1
 
 
 def test_passwords_and_keys_are_stored_as_salted_hashes(database):

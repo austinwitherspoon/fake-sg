@@ -272,7 +272,17 @@ fn session_lifetime(database: &Connection) -> i64 {
         .unwrap_or(DEFAULT)
 }
 
+/// How old a session's last use must be before a request records a new one.
+///
+/// The source only refreshes `updated_at` once it is at least 5 minutes old,
+/// so an idle session can expire up to 5 minutes before its last request plus
+/// `session_expiry`.
+const SESSION_REFRESH_SECONDS: i64 = 5 * 60;
+
 /// Resolve a session token, refreshing its last use, or explain why it is invalid.
+///
+/// Sessions expire after `session_expiry` of idle time since the last
+/// recorded use, not after a fixed age, as on the source.
 fn check_session(
     schema: &Schema,
     database: &Path,
@@ -313,12 +323,12 @@ fn check_session(
         return Err(invalid());
     };
     let current = now();
+    // Like the source, expired sessions are kept, so every later use reports
+    // the same expiry fault instead of the unknown-token fault.
     if current.saturating_sub(last_used) > session_lifetime(&connection) {
-        connection.execute(
-            "DELETE FROM _fake_sg_sessions WHERE token_digest = ?1",
-            [&digest],
-        )?;
-        return Err(invalid());
+        return Err(AuthError::Denied(format!(
+            "Session token '{token} has expired.'"
+        )));
     }
     let claim = match user_type.as_str() {
         "ApiUser" => Claim::Script(user_name),
@@ -335,7 +345,7 @@ fn check_session(
             )));
         }
     }
-    if current - last_used >= 60 {
+    if current - last_used >= SESSION_REFRESH_SECONDS {
         connection.execute(
             "UPDATE _fake_sg_sessions SET last_used_at = ?1 WHERE token_digest = ?2",
             (current, &digest),
