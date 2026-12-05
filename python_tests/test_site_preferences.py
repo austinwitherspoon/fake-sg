@@ -277,6 +277,7 @@ def _build_preferences_db(db_path: Path) -> None:
             "enforce_type_validation_polymorphic_multi_entities_fields": {"value": "no", "default_value": "no", "options": ["yes", "no"], "display_name": "Polymorphic Type Validation", "description": None},
             "enable_projects_checks_on_entity_field_updates": {"value": "no", "default_value": "no", "options": ["yes", "no"], "display_name": "Project Checks", "description": None},
             "bookings_link_people_to_projects": {"value": "yes", "default_value": "yes", "options": ["yes", "no"], "display_name": "Bookings Link People", "description": None},
+            "generate_events_on_join_model_deletion": {"value": "no", "default_value": "no", "options": ["yes", "no"], "display_name": "Generate Events On Join Model Deletion", "description": None},
             "user_default_permission_rule_set_id": {"value": 8, "default_value": -1, "options": "number", "display_name": "Default User Role", "description": None},
             "script_default_permission_rule_set_id": {"value": 6, "default_value": -1, "options": "number", "display_name": "Default Script Role", "description": None},
             "support_local_storage": {"value": "yes", "default_value": "no", "options": ["yes", "no"], "display_name": "Support Local Storage", "description": None},
@@ -910,3 +911,97 @@ def test_clone_schema_sanitizes_sensitive_preferences(tmp_path: Path) -> None:
     raw_bytes = out_db.read_bytes()
     for secret in [b"SERIAL-KEY-9999", b"top-secret-jwt", b"s3cr3t-smtp-pw", b"secret-studio.com", b"BEGIN CERTIFICATE"]:
         assert secret not in raw_bytes
+
+
+def test_generate_events_on_join_model_deletion(tmp_path: Path) -> None:
+    """`generate_events_on_join_model_deletion` emits Connection change, reverse, and retirement
+    EventLogEntries when removing links on exposed Connection entities, while leaving internal
+    joins (like Shot.tags) unchanged.
+    """
+    from fake_sg import start_server
+    from python_tests.test_event_log_entry import add_event_log_entry_schema
+
+    db_path = tmp_path / "join_del_prefs.sqlite"
+    _build_preferences_db(db_path)
+    add_event_log_entry_schema(db_path)
+
+    port = start_server(str(db_path))
+    url = f"http://127.0.0.1:{port}"
+    sg = Shotgun(url, script_name="prefs_test", api_key="secret")
+
+    proj = sg.create("Project", {"name": "JoinDelProj"})
+    asset = sg.create("Asset", {"code": "JoinDelAsset", "project": proj})
+    shot = sg.create("Shot", {"code": "JoinDelShot", "project": proj})
+    tag = sg.create("Tag", {"name": "JoinDelTag"})
+
+    def latest_id() -> int:
+        row = sg.find_one("EventLogEntry", [], ["id"], order=[{"field_name": "id", "direction": "desc"}])
+        return row["id"] if row else 0
+
+    def events_after(after_id: int) -> list[dict[str, Any]]:
+        return sg.find(
+            "EventLogEntry",
+            [["id", "greater_than", after_id]],
+            ["id", "event_type", "attribute_name", "description", "entity", "project", "meta"],
+            order=[{"field_name": "id", "direction": "asc"}],
+        )
+
+    # Default ("no"): removing Shot.assets emits only Shot.assets and Asset.shots changes.
+    sg.update("Shot", shot["id"], {"assets": [asset], "tags": [tag]})
+    after = latest_id()
+    sg.update("Shot", shot["id"], {"assets": []})
+    evts_off = events_after(after)
+    assert [(e["event_type"], e["attribute_name"]) for e in evts_off] == [
+        ("Shotgun_Shot_Change", "assets"),
+        ("Shotgun_Asset_Change", "shots"),
+    ]
+
+    # Enabled ("yes"): removing Shot.assets emits AssetShotConnection retirement_date change,
+    # reverse Asset.shots and Shot.assets changes referencing AssetShotConnection.retirement_date,
+    # AssetShotConnection_Retirement, followed by the normal Shot.assets and Asset.shots changes.
+    _update_prefs(url, generate_events_on_join_model_deletion="yes")
+    sg.update("Shot", shot["id"], {"assets": [asset]})
+    conn = sg.find_one("AssetShotConnection", [["asset", "is", asset], ["shot", "is", shot]], ["id"])
+    assert conn is not None
+
+    after = latest_id()
+    sg.update("Shot", shot["id"], {"assets": []})
+    evts_on = events_after(after)
+    assert [(e["event_type"], e["attribute_name"]) for e in evts_on] == [
+        ("Shotgun_AssetShotConnection_Change", "retirement_date"),
+        ("Shotgun_Asset_Change", "shots"),
+        ("Shotgun_Shot_Change", "assets"),
+        ("Shotgun_AssetShotConnection_Retirement", None),
+        ("Shotgun_Shot_Change", "assets"),
+        ("Shotgun_Asset_Change", "shots"),
+    ]
+    conn_change = evts_on[0]
+    assert conn_change["entity"] is None
+    assert conn_change["project"]["id"] == proj["id"]
+    assert conn_change["meta"]["entity_type"] == "AssetShotConnection"
+    assert conn_change["meta"]["entity_id"] == conn["id"]
+    assert conn_change["meta"]["old_value"] is None
+    assert conn_change["meta"]["new_value"].endswith(" UTC")
+
+    assert evts_on[1]["meta"]["actual_attribute_changed"] == "AssetShotConnection.retirement_date"
+    assert evts_on[1]["meta"]["original_event_log_entry_id"] == conn_change["id"]
+    assert evts_on[2]["meta"]["actual_attribute_changed"] == "AssetShotConnection.retirement_date"
+    assert evts_on[2]["meta"]["original_event_log_entry_id"] == conn_change["id"]
+
+    conn_retire = evts_on[3]
+    assert conn_retire["entity"] is None
+    assert conn_retire["project"] is None
+    assert conn_retire["meta"]["type"] == "entity_retirement"
+    assert conn_retire["meta"]["class_name"] == "AssetShotConnection"
+    assert conn_retire["meta"]["entity_id"] == conn["id"]
+    assert conn_retire["meta"]["retirement_date"] == conn_change["meta"]["new_value"]
+
+    # Non-exposed join (Shot.tags) does not emit join-model retirement events even when enabled.
+    after = latest_id()
+    sg.update("Shot", shot["id"], {"tags": []})
+    tag_evts = events_after(after)
+    assert ("Shotgun_Shot_Change", "tags") in [
+        (e["event_type"], e["attribute_name"]) for e in tag_evts
+    ]
+    assert not any("Retirement" in e["event_type"] for e in tag_evts)
+    assert not any("Tagging" in e["event_type"] for e in tag_evts)

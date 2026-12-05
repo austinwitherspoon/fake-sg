@@ -339,17 +339,15 @@ and `preferences_read`, and enforces `hours_per_day`, `api_max_entities_per_page
 `enable_task_splits_with_zero_duration`,
 `enforce_type_validation_polymorphic_multi_entities_fields`,
 `enable_projects_checks_on_entity_field_updates`,
-`bookings_link_people_to_projects`, `user_default_permission_rule_set_id`,
-`script_default_permission_rule_set_id`, and `use_<entity>s` on reads and writes.
+`bookings_link_people_to_projects`, `generate_events_on_join_model_deletion`,
+`user_default_permission_rule_set_id`, `script_default_permission_rule_set_id`,
+and `use_<entity>s` on reads and writes.
 
 Remaining preference-related items that depend on unimplemented features:
 
 - [ ] `enable_ssl_urls` and `media_expiration`: `fake-sg` keeps using the
   request scheme (`http`) so local attachment/thumbnail downloads work without
   TLS; decide if signed/expiring URLs should ever be emulated.
-- [ ] `generate_events_on_join_model_deletion`: adds Connection change and
-  retirement EventLogEntries when a multi-entity link is removed. This only
-  matters once writes generate event log entries.
 - [ ] `has_tasks` / `has_notes` / `has_versions` / `has_publishes` effects on
   `schema_*_read` (`display_name_<entity>` and `use_<entity>s` are applied).
 

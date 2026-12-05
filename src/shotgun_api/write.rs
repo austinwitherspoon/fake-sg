@@ -4719,6 +4719,28 @@ fn update_multi(
                     )?;
                     touch_updated_at(&schema.entities[route.join], transaction, route.join, *id)?;
                 } else {
+                    if prefs.generate_events_on_join_model_deletion()
+                        && is_api_entity(schema, route.join)
+                    {
+                        let conn_project = super::event_log::entity_project_id(
+                            schema,
+                            transaction,
+                            owner,
+                            owner_id,
+                        )?;
+                        super::event_log::log_join_model_deletion(
+                            schema,
+                            transaction,
+                            route.join,
+                            *id,
+                            owner,
+                            owner_id,
+                            field_name,
+                            &link.0,
+                            link.1,
+                            conn_project,
+                        )?;
+                    }
                     transaction.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?;
                 }
                 changed = true;

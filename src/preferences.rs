@@ -640,6 +640,11 @@ impl SitePreferences {
         self.bool_pref("bookings_link_people_to_projects", true)
     }
 
+    /// Return `generate_events_on_join_model_deletion` (default `false`).
+    pub fn generate_events_on_join_model_deletion(&self) -> bool {
+        self.bool_pref("generate_events_on_join_model_deletion", false)
+    }
+
     /// Return `user_default_permission_rule_set_id` when positive.
     pub fn user_default_permission_rule_set_id(&self) -> Option<i64> {
         let id = self.int_pref("user_default_permission_rule_set_id", -1);

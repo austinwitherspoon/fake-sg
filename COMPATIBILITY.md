@@ -333,17 +333,15 @@ API behaviors dynamically follow the stored preferences: `hours_per_day`,
 `enable_task_splits_with_zero_duration`,
 `enforce_type_validation_polymorphic_multi_entities_fields`,
 `enable_projects_checks_on_entity_field_updates`,
-`bookings_link_people_to_projects`, `user_default_permission_rule_set_id`,
-`script_default_permission_rule_set_id`, `display_name_<entity>` (in
-`schema_entity_read`), and `use_<entity>s` (on reads, writes, and schema
-methods).
+`bookings_link_people_to_projects`, `generate_events_on_join_model_deletion`,
+`user_default_permission_rule_set_id`, `script_default_permission_rule_set_id`,
+`display_name_<entity>` (in `schema_entity_read`), and `use_<entity>s` (on reads,
+writes, and schema methods).
 
 Differences:
 - `enable_ssl_urls` and `media_expiration` are stored but not applied: `fake-sg`
   keeps using the request's HTTP scheme so local attachment and thumbnail
   downloads work without TLS.
-- `generate_events_on_join_model_deletion` is stored but has no effect until
-  writes generate event log entries.
 - `has_tasks` / `has_notes` / `has_versions` / `has_publishes` schema effects
   are not yet applied.
 

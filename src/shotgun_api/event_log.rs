@@ -1078,6 +1078,120 @@ pub(super) fn log_entity_retirement(
     Ok(())
 }
 
+/// Emit connection retirement events when a multi-entity link is removed while
+/// `generate_events_on_join_model_deletion` is enabled.
+///
+/// Matches Shotgun's event sequence for exposed Connection entities:
+/// 1. `Shotgun_{Join}_Change` on `retirement_date`
+/// 2. Reverse `Shotgun_{Target}_Change` referencing `{Join}.retirement_date`
+/// 3. Reverse `Shotgun_{Owner}_Change` referencing `{Join}.retirement_date`
+/// 4. `Shotgun_{Join}_Retirement`
+#[allow(clippy::too_many_arguments)]
+pub(super) fn log_join_model_deletion(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    join_entity_type: &str,
+    connection_id: i64,
+    owner_type: &str,
+    owner_id: i64,
+    owner_field: &str,
+    target_type: &str,
+    target_id: i64,
+    project_id: Option<i64>,
+) -> Result<(), ReadError> {
+    if join_entity_type == "EventLogEntry" || !is_enabled(schema, transaction)? {
+        return Ok(());
+    }
+    let retirement_utc = now_retirement_utc();
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let type_label = entity_type_label(schema, join_entity_type);
+    let mut display_name =
+        entity_display_name(schema, transaction, join_entity_type, connection_id)?;
+    if display_name.is_empty() {
+        let mut endpoints = [(owner_type, owner_id), (target_type, target_id)];
+        endpoints.sort_by(|left, right| left.0.cmp(right.0).then(left.1.cmp(&right.1)));
+        display_name = format!(
+            "{} {} {} {}",
+            endpoints[0].0, endpoints[0].1, endpoints[1].0, endpoints[1].1
+        );
+    }
+    let change_desc = format!(
+        "{actor_name} changed \"Retirement Date\" from \"\" to \"{retirement_utc}\" on {type_label} {display_name}"
+    );
+    let change_meta = json!({
+        "type": "attribute_change",
+        "attribute_name": "retirement_date",
+        "entity_type": join_entity_type,
+        "entity_id": connection_id,
+        "old_value": null,
+        "new_value": retirement_utc,
+    });
+    let change_id = insert_event(
+        schema,
+        transaction,
+        &format!("Shotgun_{join_entity_type}_Change"),
+        Some("retirement_date"),
+        &change_desc,
+        None,
+        project_id,
+        &change_meta,
+    )?;
+    if let Some(orig_id) = change_id {
+        let actual = format!("{join_entity_type}.retirement_date");
+        let owner_ref = entity_ref_meta(schema, transaction, owner_type, owner_id)?;
+        let target_ref = entity_ref_meta(schema, transaction, target_type, target_id)?;
+        if let Some(rev_field) = resolve_reverse_field(schema, owner_type, owner_field, target_type)
+        {
+            emit_reverse_multi_change(
+                schema,
+                transaction,
+                target_type,
+                target_id,
+                &rev_field,
+                &[],
+                std::slice::from_ref(&owner_ref),
+                &actual,
+                orig_id,
+                false,
+            )?;
+        }
+        emit_reverse_multi_change(
+            schema,
+            transaction,
+            owner_type,
+            owner_id,
+            owner_field,
+            &[],
+            std::slice::from_ref(&target_ref),
+            &actual,
+            orig_id,
+            false,
+        )?;
+    }
+    let retire_desc = format!("{actor_name} retired {join_entity_type} \"{display_name}\"");
+    let retire_meta = json!({
+        "type": "entity_retirement",
+        "class_name": join_entity_type,
+        "display_name": display_name,
+        "entity_type": join_entity_type,
+        "entity_id": connection_id,
+        "id": connection_id,
+        "retirement_date": retirement_utc,
+    });
+    insert_event(
+        schema,
+        transaction,
+        &format!("Shotgun_{join_entity_type}_Retirement"),
+        None,
+        &retire_desc,
+        None,
+        None,
+        &retire_meta,
+    )?;
+    Ok(())
+}
+
 /// Emit `Shotgun_{EntityType}_Change` (`retirement_date`) and `Shotgun_{EntityType}_Revival`.
 pub(super) fn log_entity_revival(
     schema: &Schema,
