@@ -23,8 +23,8 @@ differences.
 | `find`, `find_one` | Partial | Cloned read permissions are enforced (Page visibility is approximated); some field types are unsupported. See [Finding and filtering records](#finding-and-filtering-records). |
 | `summarize` | Partial | Site read permissions are enforced; some linked and conditional cases remain unverified. Supports all summary types (`record_count`, `count`, `sum`, `minimum`, `maximum`, `average`, `earliest`, `latest`, `checked`, `unchecked`, `status_list`, `status_percentage`, `status_percentage_as_float`, `percentage`), nested grouping, multi-entity and dotted-field grouping/summaries, archived-project toggle, and Shotgun fault text. |
 | `text_search` | Partial | Site read permissions are enforced; some field and linked cases remain unverified. Searches display names and linked entity names (and `HumanUser` logins), applies per-entity filters, `project_ids`, archived-project exclusion, retired/draft filtering, ranking, `limit`, HTML term escaping, and Shotgun fault text. |
-| `note_thread_read` | Not supported | Returns `501`. |
-| `activity_stream_read` | Not supported | Returns `501`. |
+| `note_thread_read` | Partial | Reads Notes, Replies, and active attachments with the observed ordering and defaults. |
+| `activity_stream_read` | Partial | Records activity from eligible EventLogEntry writes and supports entity/project/user streams and paging. |
 
 ### Creating, updating, and deleting
 
@@ -63,8 +63,20 @@ differences.
 | `preferences_read` | Supported | Returns API-visible and hidden whitelisted site preferences matching Shotgun's whitelists and yes/no boolean coercion. |
 | `follow`, `unfollow`, `followers`, `following` | Supported | Matches Shotgun's response shapes, ordering, filters, faults, retirement/revival visibility, and auto-follow side effects for Task assignees, Notes, and Replies. With cloned permissions, `follow()` refuses records the follower (not the caller) can't see, as observed. Existing follow relationships are not copied during cloning. |
 | `user_subscriptions_read`, `user_subscriptions_create` | Partial | Stored locally in SQLite matching `shotgun_api3`'s contract (`humanUserId` / `subscription` entries, hiding retired users). Self-hosted Shotgun servers without Autodesk cloud subscription management return `Not Found`. |
-| `nav_expand`, `nav_search_entity`, `nav_search_string` | Not supported | Returns `501`. |
-| `export_page`, `update_project_last_accessed` | Not supported | Returns `501`. |
+| `nav_expand`, `nav_search_entity`, `nav_search_string` | Partial | Expands cloned project navigation chains and supports entity and substring searches. |
+| `export_page` | Partial | Exports configured Page layouts as CSV when `enable_export_csv_api` is `yes`; see [Page export layouts](UNOFFICIAL_APIS.md#page-export-layouts). |
+| `update_project_last_accessed` | Supported | Stores access times for the effective caller or requested HumanUser without changing the Project record. |
+
+### Notes, activity, navigation, and exports
+
+The note-thread, activity, navigation, and export methods are replay-tested
+against sanitized responses captured from Shotgun. Activity updates are created
+from eligible EventLogEntry writes and linked to their primary, project, and
+related entity streams. Page exports use the configured layout's fields,
+filters, and ordering; computed `Task.time_logs_sum` values are summed from
+linked TimeLogs. The session-protected `/page/set_page_exportable` endpoint and
+the `enable_export_csv_api` preference are documented in
+[UNOFFICIAL_APIS.md](UNOFFICIAL_APIS.md#page-export-layouts).
 
 ---
 

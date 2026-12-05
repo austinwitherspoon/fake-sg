@@ -7,6 +7,7 @@ use rusqlite::{
     types::Value as SqlValue,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::{identity::Claim, read::ReadError};
 use crate::{
@@ -1243,9 +1244,11 @@ pub(super) fn upload(
         .and_then(|field| field.storage.scalar_column())
         .ok_or_else(|| fault("Attachment file storage is unavailable"))?;
     let value = json!({
-        "type": "Attachment", "id": id, "link_type": "upload",
-        "url": super::upload::stored_url(id), "name": upload.display_name, "content_type": upload.content_type,
-    }).to_string();
+        "url": super::upload::stored_url(id), "name": upload.display_name,
+        "content_type": upload.content_type, "link_type": "upload",
+        "type": "Attachment", "id": id,
+    })
+    .to_string();
     transaction.execute(
         &format!(
             "UPDATE \"Attachment\" SET {} = ?1 WHERE id = ?2",
@@ -2218,6 +2221,14 @@ fn create_with_schedule_mode(
             defaults.push((column, SqlValue::Text(timestamp.clone())));
         }
     }
+    if !supplied.contains("uuid")
+        && let Some(field) = entity.fields.get("uuid")
+        && matches!(field.data_type, FieldType::Uuid(_))
+        && let Some(column) = field.storage.scalar_column()
+        && !defaults.iter().any(|(existing, _)| *existing == column)
+    {
+        defaults.push((column, SqlValue::Text(generated_uuid(name, id))));
+    }
     let mut columns = vec!["id".to_owned()];
     let mut values = vec![SqlValue::Integer(id)];
     for (column, value) in defaults {
@@ -2250,7 +2261,8 @@ fn create_with_schedule_mode(
             None
         }
     });
-    super::event_log::log_entity_new(schema, transaction, name, id, initial_project_id)?;
+    let new_entity_event =
+        super::event_log::log_entity_new(schema, transaction, name, id, initial_project_id)?;
     update(
         schema,
         transaction,
@@ -2270,6 +2282,12 @@ fn create_with_schedule_mode(
         }
         other => other,
     })?;
+    if matches!(name, "Note" | "Reply")
+        && let Some(event_id) = new_entity_event
+    {
+        super::event_log::record_deferred_entity_activity(schema, transaction, event_id)?;
+    }
+    super::activity::record_entity_links_after_create(schema, transaction, name, id)?;
     // The source records the caller as the updater even when a create supplies one.
     if supplied.contains("updated_by")
         && let Some((kind, actor_id)) = current_actor(transaction)?
@@ -2324,6 +2342,29 @@ fn create_with_schedule_mode(
     }
     ordered.insert("type".to_owned(), json!(name));
     Ok(Value::Object(ordered))
+}
+
+/// Generate a stable UUID for records and entity references.
+pub(super) fn generated_uuid(entity_type: &str, id: i64) -> String {
+    let digest = Sha256::digest(format!("fake-sg:{entity_type}:{id}").as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        u32::from_be_bytes(bytes[0..4].try_into().expect("fixed UUID byte range")),
+        u16::from_be_bytes(bytes[4..6].try_into().expect("fixed UUID byte range")),
+        u16::from_be_bytes(bytes[6..8].try_into().expect("fixed UUID byte range")),
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
 }
 
 /// Update affected task schedules and timestamps after a workday rule changes.

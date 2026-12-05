@@ -664,6 +664,8 @@ Useful pref families:
   renames an entity type. The change appears in `schema_entity_read` `name.value`.
 - `format_*`, `week_end_day`, `language`, `session_expiry`, and other
   display and formatting settings.
+- `enable_export_csv_api` enables JSON-RPC Page CSV exports when set to `"yes"`;
+  its default is `"no"`.
 
 ### `POST /preferences/update_prefs` (observed, implemented)
 
@@ -748,6 +750,26 @@ fake-sg recomputes the summaries from the current rules, as for
   `current_user_settings=<JSON>`: per-user UI settings, such as
   `date_display_format`.
 - `POST /preferences/set_page_overlay_settings`
+
+## Page export layouts
+
+JSON-RPC `export_page` uses the exportable layout stored for a Page. It returns
+the `This functionality is currently not available` fault unless the
+`enable_export_csv_api` site preference is `"yes"`.
+
+### `POST /page/set_page_exportable` (observed, implemented)
+
+This session-protected form endpoint stores a Page's CSV export layout. It
+accepts `id`, `csv_spec` (JSON), `page_display_name`, `layout_name`,
+`layout_display_name`, and `exportable`. The optional `csrf_token` is accepted
+but not checked. The handler does not validate the Page ID or CSV specification.
+
+The first registration returns HTTP `201`, `text/html`, and
+`Page available for export`; later updates return HTTP `200`,
+`Page exportable status updated`. A GET request returns HTTP `405` with
+`Method 'GET' is not allowed.` The JSON-RPC export's `layout_name` is matched
+against the stored layout display name; a missing or null value selects the
+`body` layout.
 
 ## Known hazards
 

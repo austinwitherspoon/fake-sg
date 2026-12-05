@@ -25,7 +25,8 @@ for realistic integration tests:
   `projects`).
 - **Closer to real Shotgun:** `fake-sg` aims to match real server behavior for
   dates, deep dotted field lookups (like `entity.Shot.project.Project.code`),
-  and API methods.
+  and API methods, including Note threads, activity streams, project
+  navigation, and configured Page CSV exports.
 
 Not every Shotgun feature is implemented yet—check
 [COMPATIBILITY.md](COMPATIBILITY.md) for current coverage.
@@ -291,10 +292,10 @@ uv sync
 uv run pytest python_tests
 ```
 
-To recapture only some standalone sections (`note_mutations`,
-`entity_mutations`, `task_dependency_mutations`, `dotted_queries`, or
-`field_type_mutations`), keeping the rest of the
-existing fixture, pass `--section` once for each:
+To recapture standalone sections such as `activity_queries`,
+`navigation_queries`, `export_page_queries`, `authentication_queries`,
+`permission_queries`, `note_mutations`, or `entity_mutations`, keeping the rest
+of the existing fixture, pass `--section` once for each:
 
 ```sh
 uv run --script scripts/capture_shotgun_queries.py --section task_dependency_mutations

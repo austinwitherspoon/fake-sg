@@ -386,7 +386,7 @@ impl SitePreferences {
                     .flatten()
                     .and_then(|raw| serde_json::from_str(&raw).ok())
             };
-            let sorted_keys = read_meta("sorted_keys")
+            let mut sorted_keys = read_meta("sorted_keys")
                 .and_then(|v| v.as_array().cloned())
                 .map(|items| {
                     items
@@ -397,6 +397,7 @@ impl SitePreferences {
                 })
                 .filter(|keys| !keys.is_empty())
                 .unwrap_or_else(|| prefs.keys().cloned().collect());
+            add_export_preference(&mut prefs, &mut sorted_keys);
             let ld_online = read_meta("ld_online")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
@@ -448,6 +449,7 @@ impl SitePreferences {
             );
             fallback.sorted_keys.push("hours_per_day".to_owned());
         }
+        add_export_preference(&mut fallback.prefs, &mut fallback.sorted_keys);
         fallback
     }
 
@@ -793,7 +795,25 @@ fn is_yes_no_option(options: Option<&Value>) -> bool {
         && items.iter().any(|v| v.as_str() == Some("no"))
 }
 
-/// Coerce a form-submitted string value according to a preference's `options` metadata.
+/// Add the fake server's CSV export preference when a cloned site lacks it.
+fn add_export_preference(prefs: &mut BTreeMap<String, Value>, sorted_keys: &mut Vec<String>) {
+    let key = "enable_export_csv_api";
+    prefs.entry(key.to_owned()).or_insert_with(|| {
+        json!({
+            "default_value": "no",
+            "value": "no",
+            "options": ["yes", "no"],
+            "display_name": "Enable CSV export API",
+            "description": Value::Null
+        })
+    });
+    if !sorted_keys.iter().any(|entry| entry == key) {
+        sorted_keys.push(key.to_owned());
+        sorted_keys.sort();
+    }
+}
+
+/// Coerce a form preference value to the JSON type indicated by its options.
 fn coerce_update_value(options: Option<&Value>, raw: &str) -> Value {
     match options.and_then(Value::as_str) {
         Some("number") => {

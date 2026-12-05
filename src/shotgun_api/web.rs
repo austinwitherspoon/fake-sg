@@ -44,6 +44,10 @@ pub(super) fn routes() -> Router {
         .route("/page/get_permissions", page(post(get_permissions)))
         .route("/page/set_permissions", page(post(set_permissions)))
         .route(
+            "/page/set_page_exportable",
+            page(get(page_export_method_not_allowed).post(set_page_exportable)),
+        )
+        .route(
             "/page/permissions_for_entity_type",
             page(post(permissions_for_entity_type)),
         )
@@ -675,6 +679,7 @@ async fn update_prefs(
         Ok(false) => return (StatusCode::UNAUTHORIZED, Html(" ")).into_response(),
         Err(response) => return response,
     }
+
     let Ok(body_str) = std::str::from_utf8(&body) else {
         return (StatusCode::BAD_REQUEST, "Invalid form body").into_response();
     };
@@ -728,6 +733,7 @@ async fn update_prefs(
                 return Ok(false);
             }
         }
+
         SitePreferences::apply_updates(&mut conn, &updates)?;
         Ok(true)
     })
@@ -744,4 +750,101 @@ async fn update_prefs(
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// Store one Page's CSV export layout from `POST /page/set_page_exportable`.
+///
+/// The real endpoint does not validate the Page ID or CSV specification. It
+/// returns `201` for the first layout and `200` when that layout is updated.
+async fn set_page_exportable(Extension(database): Extension<PathBuf>, body: Bytes) -> Response {
+    let Ok(body_str) = std::str::from_utf8(&body) else {
+        return (StatusCode::BAD_REQUEST, "Invalid form body").into_response();
+    };
+    let Ok(parsed_url) = reqwest::Url::parse(&format!("http://localhost/?{body_str}")) else {
+        return (StatusCode::BAD_REQUEST, "Invalid form body").into_response();
+    };
+    let form: std::collections::BTreeMap<String, String> =
+        parsed_url.query_pairs().into_owned().collect();
+    let page_id = form.get("id").cloned().unwrap_or_default();
+    let layout_name = form.get("layout_name").cloned().unwrap_or_default();
+    let layout_display_name = form.get("layout_display_name").cloned().unwrap_or_default();
+    let page_display_name = form.get("page_display_name").cloned().unwrap_or_default();
+    let csv_spec = form.get("csv_spec").cloned();
+    let exportable = form
+        .get("exportable")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let result = tokio::task::spawn_blocking(move || -> crate::schema::Result<bool> {
+        let connection = Connection::open(&database)?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS _fake_sg_page_exports (
+                page_id TEXT NOT NULL,
+                layout_name TEXT NOT NULL,
+                page_display_name TEXT NOT NULL,
+                layout_display_name TEXT NOT NULL,
+                exportable INTEGER NOT NULL,
+                csv_spec TEXT,
+                PRIMARY KEY (page_id, layout_name)
+            )",
+        )?;
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM _fake_sg_page_exports WHERE page_id = ?1 AND layout_name = ?2)",
+            rusqlite::params![page_id, layout_name],
+            |row| row.get(0),
+        )?;
+        let page_table_exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'Page')",
+            [],
+            |row| row.get(0),
+        )?;
+        let page_exists = if page_table_exists {
+            connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM Page WHERE CAST(id AS TEXT) = ?1)",
+                [&page_id],
+                |row| row.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
+        connection.execute(
+            "INSERT INTO _fake_sg_page_exports \
+             (page_id, layout_name, page_display_name, layout_display_name, exportable, csv_spec) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+             ON CONFLICT (page_id, layout_name) DO UPDATE SET \
+             page_display_name = excluded.page_display_name, \
+             layout_display_name = excluded.layout_display_name, \
+             exportable = excluded.exportable, csv_spec = excluded.csv_spec",
+            rusqlite::params![
+                page_id,
+                layout_name,
+                page_display_name,
+                layout_display_name,
+                exportable,
+                csv_spec
+            ],
+        )?;
+        Ok(exists || !page_exists)
+    })
+    .await;
+    match result {
+        Ok(Ok(false)) => (StatusCode::CREATED, Html("Page available for export")).into_response(),
+        Ok(Ok(true)) => (StatusCode::OK, Html("Page exportable status updated")).into_response(),
+        Ok(Err(error)) => {
+            eprintln!("Shotgun set_page_exportable internal error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+
+        Err(error) => {
+            eprintln!("Shotgun set_page_exportable task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Return the source's HTML 405 response for unsupported Page export methods.
+async fn page_export_method_not_allowed() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Html("Method 'GET' is not allowed."),
+    )
+        .into_response()
 }

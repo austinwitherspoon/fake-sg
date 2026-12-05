@@ -7,10 +7,26 @@
 //! user's flags through a temporary view so reads and filters can compute
 //! these fields. A record's author starts with it read or viewed; everyone
 //! else, including unknown callers, sees it unread and not a favorite.
+//!
+//! `update_project_last_accessed()` (RPC
+//! `update_project_last_accessed_by_current_user`) records per-user access
+//! times in `_fake_sg_project_accesses`, which `last_accessed_by_current_user`
+//! reads through a second temporary view.
 
-use rusqlite::{Connection, Transaction};
+use std::{path::Path, time::Duration};
 
-use super::read::ReadError;
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+use serde_json::{Value, json};
+
+use crate::schema::{self, Schema};
+
+use super::{
+    identity::Claim,
+    read::{ReadError, ReadResult, ruby_value},
+};
+
+/// RPC name used in this method's fault messages.
+const LAST_ACCESSED_METHOD: &str = "update_project_last_accessed_by_current_user";
 
 /// How a per-caller field stores and reports its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +35,7 @@ pub(super) enum Kind {
     ReadState,
     /// A checkbox that is `False` until the caller sets it.
     Favorite,
-    /// A timestamp the API cannot set, which reads as `None`.
+    /// A timestamp set by `update_project_last_accessed()`, `None` until then.
     LastAccessed,
 }
 
@@ -44,7 +60,9 @@ pub(super) fn expression(entity: &str, field: &str) -> Option<String> {
     Some(match kind(entity, field)? {
         Kind::ReadState => format!("(CASE WHEN {flagged} THEN 'read' ELSE 'unread' END)"),
         Kind::Favorite => format!("(CASE WHEN {flagged} THEN 1 ELSE 0 END)"),
-        Kind::LastAccessed => "NULL".to_owned(),
+        Kind::LastAccessed => "(SELECT s.accessed_at FROM temp._fake_sg_project_access_state s \
+             WHERE s.project_id = t.id)"
+            .to_owned(),
     })
 }
 
@@ -60,22 +78,35 @@ pub(super) fn ensure_table(connection: &Connection) -> Result<(), ReadError> {
     Ok(())
 }
 
-/// Expose the caller's flags through a temporary view, empty when none are stored.
+/// Tell whether a table exists in the main database.
+fn has_table(connection: &Connection, name: &str) -> Result<bool, ReadError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )?)
+}
+
+/// Expose the caller's flags and project access times through temporary
+/// views, empty when none are stored.
 ///
 /// The caller must already be recorded in `temp._fake_sg_actor`.
 pub(super) fn initialize(connection: &Connection) -> Result<(), ReadError> {
-    let stored: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_user_flags')",
-        [],
-        |row| row.get(0),
-    )?;
-    connection.execute_batch(if stored {
+    connection.execute_batch(if has_table(connection, "_fake_sg_user_flags")? {
         "CREATE TEMP VIEW _fake_sg_user_flag_state AS \
          SELECT f.entity_type, f.entity_id, f.field FROM main._fake_sg_user_flags f \
          JOIN temp._fake_sg_actor a ON f.user_type = a.entity_type AND f.user_id = a.entity_id"
     } else {
         "CREATE TEMP VIEW _fake_sg_user_flag_state AS \
          SELECT NULL AS entity_type, NULL AS entity_id, NULL AS field WHERE 0"
+    })?;
+    connection.execute_batch(if has_table(connection, "_fake_sg_project_accesses")? {
+        "CREATE TEMP VIEW _fake_sg_project_access_state AS \
+         SELECT p.project_id, p.accessed_at FROM main._fake_sg_project_accesses p \
+         JOIN temp._fake_sg_actor a ON p.user_type = a.entity_type AND p.user_id = a.entity_id"
+    } else {
+        "CREATE TEMP VIEW _fake_sg_project_access_state AS \
+         SELECT NULL AS project_id, NULL AS accessed_at WHERE 0"
     })?;
     Ok(())
 }
@@ -130,4 +161,124 @@ pub(super) fn mark_created(
         _ => return Ok(()),
     };
     set(transaction, entity, id, field, true)
+}
+
+/// Build a JSON-RPC fault body with an `error_code`.
+fn coded_fault(message: String, code: u8) -> Value {
+    json!({"exception": true, "message": message, "error_code": code})
+}
+
+/// Handle `update_project_last_accessed()` and return the whole response body.
+///
+/// Observed on a real site: `project_id` must be an integer and `user_id`, when
+/// given, an integer HumanUser ID (an unknown user is accepted and ignored).
+/// Without `user_id` the time is stored for the calling user, including a
+/// `sudo_as_login` target or a script. Retired and archived projects are
+/// accepted, but an ID with no Project row is a CRUD error. The Project's
+/// `updated_at` and the event log are left alone.
+pub(super) fn update_project_last_accessed(
+    schema: &Schema,
+    path: &Path,
+    params: Option<&Value>,
+    claim: Option<&Claim>,
+) -> ReadResult<Value> {
+    let empty = Value::Object(Default::default());
+    let params = params.unwrap_or(&empty);
+    let Some(object) = params.as_object() else {
+        return Ok(coded_fault(
+            format!(
+                "API {LAST_ACCESSED_METHOD}() invalid/missing hash method argument:\n{}",
+                ruby_value(params)
+            ),
+            103,
+        ));
+    };
+    let Some(project_id) = object.get("project_id").and_then(Value::as_i64) else {
+        return Ok(coded_fault(
+            format!(
+                "API {LAST_ACCESSED_METHOD}() invalid/missing integer entity 'project_id':\n{}",
+                ruby_value(params)
+            ),
+            103,
+        ));
+    };
+    let user_id = match object.get("user_id") {
+        None => None,
+        Some(value) => match value.as_i64() {
+            Some(id) => Some(id),
+            None => {
+                return Ok(coded_fault(
+                    format!(
+                        "API {LAST_ACCESSED_METHOD}() invalid integer entity 'user_id':\n{}",
+                        ruby_value(params)
+                    ),
+                    103,
+                ));
+            }
+        },
+    };
+    if let Some(key) = object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "project_id" | "user_id"))
+    {
+        return Ok(coded_fault(
+            format!(
+                "API {LAST_ACCESSED_METHOD}() unrecognized '{key}' key:\n{}",
+                ruby_value(params)
+            ),
+            103,
+        ));
+    }
+    let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    database.busy_timeout(Duration::from_secs(5))?;
+    let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let exists: bool = transaction.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {} WHERE id = ?1)",
+            schema::quote("Project")
+        ),
+        [project_id],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(coded_fault(
+            format!("API {LAST_ACCESSED_METHOD}() CRUD ERROR #: "),
+            104,
+        ));
+    }
+    super::write::initialize_actor(schema, &transaction, claim)?;
+    let user = match user_id {
+        Some(id) => Some(("HumanUser".to_owned(), id)),
+        None => transaction
+            .query_row(
+                "SELECT entity_type, entity_id FROM temp._fake_sg_actor",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                error => Err(error),
+            })?,
+    };
+    if let Some((user_type, user_id)) = user {
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS _fake_sg_project_accesses (
+                project_id INTEGER NOT NULL, user_type TEXT NOT NULL, user_id INTEGER NOT NULL,
+                accessed_at TEXT NOT NULL,
+                PRIMARY KEY (project_id, user_type, user_id)
+            )",
+        )?;
+        transaction.execute(
+            "INSERT OR REPLACE INTO _fake_sg_project_accesses VALUES (?1, ?2, ?3, ?4)",
+            (
+                project_id,
+                user_type,
+                user_id,
+                super::event_log::now_iso_utc(),
+            ),
+        )?;
+    }
+    transaction.commit()?;
+    Ok(json!({"results": true}))
 }

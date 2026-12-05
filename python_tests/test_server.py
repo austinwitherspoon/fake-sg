@@ -107,11 +107,11 @@ def test_shotgun_routes_reject_wrong_methods_and_unknown_paths(
 
 
 def test_shotgun_client_receives_rpc_error(server_url: str) -> None:
-    """Keep unimplemented RPC methods distinct from the supported info request."""
+    """Keep unknown RPC methods distinct from supported API methods."""
     client = Shotgun(server_url, login="test", password="test", connect=False)
     try:
         with pytest.raises(ProtocolError) as error:
-            client.note_thread_read(1)
+            client._call_rpc("unimplemented_method", {})
         assert error.value.errcode == 501
     finally:
         client.close()
