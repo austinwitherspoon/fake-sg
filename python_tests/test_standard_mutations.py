@@ -16,7 +16,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from shotgun_api3 import Shotgun
+from shotgun_api3 import Shotgun, ShotgunError
 
 from scripts.capture_shotgun_queries import (
     FOOTAGE_FIELD, TIMECODE_FIELD, NoteMutationRecorder, capture_dotted_queries,
@@ -155,6 +155,67 @@ def client(tmp_path_factory):
     )
     yield shotgun
     shotgun.close()
+
+
+def test_directory_storage_upload_and_download_round_trip(tmp_path) -> None:
+    """Keep uploaded Attachment bytes outside SQLite and serve them back."""
+    import fake_sg
+
+    database = tmp_path / "files.sqlite"
+    build_database(database)
+    storage = tmp_path / "stored-files"
+    port = fake_sg.start_server(str(database), file_storage=str(storage))
+    shotgun = Shotgun(f"http://127.0.0.1:{port}", login=CALLER_LOGIN, password="unused")
+    source = tmp_path / "source.txt"
+    downloaded = tmp_path / "downloaded.txt"
+    source.write_bytes(b"synthetic upload round trip")
+    try:
+        project = shotgun.create("Project", {"name": "Upload round trip"})
+        attachment_id = shotgun.upload("Project", project["id"], str(source))
+        attachment = {"type": "Attachment", "id": attachment_id}
+        shotgun.download_attachment(attachment, file_path=str(downloaded))
+        assert downloaded.read_bytes() == source.read_bytes()
+        assert (storage / "attachments" / str(attachment_id)).read_bytes() == source.read_bytes()
+        with sqlite3.connect(database) as db:
+            assert db.execute(
+                "SELECT contents FROM _fake_sg_uploads WHERE attachment_id = ?",
+                (attachment_id,),
+            ).fetchone()[0] == b""
+    finally:
+        shotgun.close()
+
+
+@pytest.mark.parametrize("directory_storage", [False, True])
+def test_file_storage_size_limit(tmp_path, directory_storage) -> None:
+    """Reject oversized SQLite uploads while allowing the same file in directory mode."""
+    import fake_sg
+
+    database = tmp_path / "large-files.sqlite"
+    build_database(database)
+    storage = tmp_path / "large-storage"
+    port = fake_sg.start_server(
+        str(database),
+        file_storage=str(storage) if directory_storage else None,
+    )
+    shotgun = Shotgun(f"http://127.0.0.1:{port}", login=CALLER_LOGIN, password="unused")
+    project = shotgun.create("Project", {"name": "Large upload"})
+    oversized = tmp_path / "large.bin"
+    size = 64 * 1024 * 1024 + 1
+    with oversized.open("wb") as stream:
+        stream.seek(size - 1)
+        stream.write(b"x")
+    try:
+        if directory_storage:
+            attachment_id = shotgun.upload("Project", project["id"], str(oversized))
+            stored = storage / "attachments" / str(attachment_id)
+            assert stored.stat().st_size == size
+        else:
+            with pytest.raises(ShotgunError, match="64 MiB limit"):
+                shotgun.upload("Project", project["id"], str(oversized))
+            with sqlite3.connect(database) as db:
+                assert db.execute("SELECT count(*) FROM Attachment").fetchone()[0] == 0
+    finally:
+        shotgun.close()
 
 
 def test_note_mutation_reference_cases(client, snapshot):

@@ -12,8 +12,9 @@ The web server lets backend containers and frontend tests share test data.
 Currently, the Axum server, Python startup API, and site cloning are implemented.
 `GET /` returns `Server running`; most Shotgun HTTP routes remain stubs, while
 JSON-RPC includes implemented Note threads, activity streams, navigation, Page
-CSV export, and project-access tracking. The JSON-RPC info and read methods
-provide an initial subset of find/find_one:
+CSV export, and project-access tracking. File uploads and downloads, thumbnail
+serving, and the legacy `/upload/get_thumbnail_url` route are implemented. The
+JSON-RPC info and read methods provide an initial subset of find/find_one:
 checkbox, number, float, currency, duration, percent, timecode, footage, list,
 status-list, text, color, uuid, single-entity, and routed multi-entity filters and values,
 ID values, ordering, pagination, retired records, and archived-project exclusion. Text filters
@@ -92,6 +93,10 @@ planned features as already implemented.
   schema, and Page export configuration) documented in `UNOFFICIAL_APIS.md`;
   `web/roles.rs` serves the role create, rename, reset, retire, and rule
   deletion pages.
+- `src/shotgun_api/upload.rs` and `src/file_storage.rs`: upload and file-serving
+  routes, thumbnail handling, and SQLite or directory-backed file bytes.
+- `src/thumbnail/`: source-compatible thumbnail type detection, decoding,
+  resizing, and JPEG encoding.
 - `src/shotgun_api/footage.rs`: Ruby-compatible footage parsing and formatting
   shared by writes, filters, and cloning.
 - `src/credentials.rs`: password and script key hashing, and clone-time
@@ -104,6 +109,8 @@ planned features as already implemented.
   mirrors its tables for tests.
 - `src/schema.rs` and `src/schema/field_type.rs`: typed in-memory schema and lossless SQLite serialization and loading.
 - `src/schema_clone.rs` and `src/schema_clone/`: isolated site schema and record cloning to SQLite.
+- `src/schema_clone/files.rs`: optional clone-time download and URL rewriting
+  for Attachment files, static images, and filmstrips.
 - `src/main.rs`: standalone `fake-sg` server and `clone-schema` command.
 - `src/python.rs`: PyO3 module, background server threads, exit cleanup, and
   shared Python usage documentation in `PYTHON_MODULE_DOC`.
@@ -129,16 +136,18 @@ planned features as already implemented.
   `python_tests/test_permission_queries.py` replays `permission_queries`. Recapture these standalone
   sections with `uv run --script scripts/capture_shotgun_queries.py --section <name>`.
 - `UNOFFICIAL_APIS.md`: observed web-app-only endpoints (permissions, site
-  preferences) that `shotgun_api3` does not expose, each marked implemented or not.
+  preferences, and the legacy thumbnail URL route) and their implementation status.
 - `Cargo.toml`: Rust dependencies and build targets. The internal library is
   named `fake_sg_core` to avoid Windows debug-symbol collisions with the binary.
 - `pyproject.toml`: Maturin extension build and uv test dependencies. Python
   imports the extension as `fake_sg`; there is no separate Python implementation.
 
-`fake_sg.start_server(database, port=None, *, authentication=False)` loads an
-existing schema database and returns the bound port. Omitted ports and port 0 choose a free port. Servers
-bind on all interfaces and shut down through `atexit` on normal Python exit.
-Forced termination bypasses these hooks.
+`fake_sg.start_server(database, port=None, *, authentication=False,
+file_storage=None)` loads an existing schema database and returns the bound
+port. Omitted ports and port 0 choose a free port. Servers bind on all
+interfaces and shut down through `atexit` on normal Python exit. Forced
+termination bypasses these hooks. Files default to SQLite with a 64 MiB limit;
+`file_storage` selects a directory with no per-file limit.
 `fake_sg.clone_schema` creates a new SQLite database with the full schema.
 It copies no records by default; `all_data=True` copies all API-visible active
 and retired records, and `entity_types` selects types. The CLI uses `--all-data`
@@ -155,6 +164,9 @@ and fields recorded separately in `inferred_schema`. Direct and inferred connect
 are merged by endpoint roles, with negative IDs for synthetic records. Warnings
 identify unreadable fields; nonempty relationships with unresolved routing
 abort cloning instead of losing links.
+`clone_schema` can download files with `download_files=True` into SQLite or
+`file_storage=DIR` into a new or empty directory. These options are mutually
+exclusive, and file-download failures are warnings.
 Clones can contain sensitive site data and must not be committed. Single-entity
 reverse lookups do not use connection tables. The server reads and maintains
 routed multi-entity links through their Connection rows.

@@ -42,6 +42,19 @@ from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunErr
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_QUERY_FILE = ROOT / "python_tests" / "test_data" / "shotgun_queries.pkl"
+THUMBNAIL_FIXTURE_SOURCES = (
+    "gray.png",
+    "half-alpha.png",
+    "jpeg-420.jpg",
+    "jpeg-exif-orientation-6.jpg",
+    "jpeg-gray.jpg",
+    "jpeg-progressive.jpg",
+    "palette.png",
+    "rgb-downscale.png",
+    "rgba.png",
+    "gray16.png",
+    "upscale.png",
+)
 
 FILTER_OPERATORS = (
     "is",
@@ -2077,6 +2090,56 @@ def capture_thumbnail_mutations(
         result["both_cleared"] = cleared["image"] is None and cleared["filmstrip_image"] is None
         check_public_data(result, private_values)
         return result
+    finally:
+        if asset is not None:
+            client.delete("Asset", asset["id"])
+        if project is not None:
+            client.delete("Project", project["id"])
+
+
+def capture_thumbnail_fixtures(
+    client: Shotgun, source_directory: Path, output_directory: Path,
+) -> None:
+    """Capture source JPEGs for the known synthetic thumbnail image fixtures."""
+    missing = [
+        name for name in THUMBNAIL_FIXTURE_SOURCES
+        if not (source_directory / name).is_file()
+    ]
+    if missing:
+        raise FileNotFoundError(
+            f"missing synthetic thumbnail source fixtures: {', '.join(missing)}"
+        )
+    unexpected = sorted(
+        path.name for path in source_directory.iterdir()
+        if path.is_file() and path.name not in THUMBNAIL_FIXTURE_SOURCES
+    )
+    if unexpected:
+        raise ValueError(
+            f"unexpected files in synthetic thumbnail source directory: {', '.join(unexpected)}"
+        )
+
+    output_directory.mkdir(parents=True, exist_ok=True)
+    project = asset = None
+    try:
+        suffix = uuid4().hex
+        project = client.create("Project", {"name": f"synthetic thumbnail fixtures {suffix}"})
+        asset = client.create(
+            "Asset", {"project": project, "code": f"synthetic thumbnail fixtures {suffix}"}
+        )
+        for name in THUMBNAIL_FIXTURE_SOURCES:
+            source = source_directory / name
+            client.upload_thumbnail("Asset", asset["id"], str(source))
+            record = client.find_one("Asset", [["id", "is", asset["id"]]], ["image"])
+            if not record or not record["image"]:
+                raise RuntimeError(f"source returned no image URL for synthetic fixture {name}")
+            with urlopen(record["image"], timeout=30) as response:
+                if response.headers.get_content_type() != "image/jpeg":
+                    raise RuntimeError(
+                        f"source returned {response.headers.get_content_type()} for {name}"
+                    )
+                output = output_directory / f"{Path(name).stem}.jpg"
+                output.write_bytes(response.read())
+            print(f"Captured {name} -> {output}")
     finally:
         if asset is not None:
             client.delete("Asset", asset["id"])
@@ -5597,10 +5660,22 @@ def main() -> None:
         "--section", action="append", choices=sorted(STANDALONE_SECTIONS),
         help="Recapture only this standalone section of an existing fixture (repeatable)",
     )
+    parser.add_argument(
+        "--thumbnail-fixtures", nargs=2, type=Path, metavar=("SOURCE_DIR", "OUTPUT_DIR"),
+        help="Capture JPEG references for the known synthetic thumbnail source fixtures",
+    )
     args = parser.parse_args()
+    if args.section and args.thumbnail_fixtures:
+        parser.error("--section and --thumbnail-fixtures cannot be combined")
     server, settings = shotgun_settings(args)
     private_values = private_connection_values(server, settings)
     client = Shotgun(server, **settings)
+    if args.thumbnail_fixtures:
+        try:
+            capture_thumbnail_fixtures(client, *args.thumbnail_fixtures)
+        finally:
+            client.close()
+        return
     if args.section:
         try:
             refresh_sections(client, private_values, args.output, args.section)

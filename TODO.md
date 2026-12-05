@@ -338,20 +338,21 @@ These preferences had no API effect in the tests:
   field only), and `cut_item_rate_source` (CutItem values are stored exactly as
   written, even when the Cut and Version frame rates differ)
 
-## Files, uploads, and thumbnails
+## Reviving records retired before cloning
 
-- [ ] Implement S3-style cloud uploads: `/upload/api_get_upload_link_info`,
-  `/upload/api_get_upload_link_for_part`, `/upload/api_complete_multipart_upload`,
-  and `/upload/api_link_file`, with local storage in place of S3. Advertise them
-  in `info()` once they work.
-- [ ] Remove or raise the 64 MiB per-request limit to match Shotgun.
-- [ ] Implement the legacy `/upload/get_thumbnail_url` route.
-- [ ] Add an optional clone mode that downloads Attachment files, thumbnails, and
-  filmstrips, so cloned files can be downloaded and shared and cloned `image`
-  URLs no longer point at the original site.
-- [ ] Match Shotgun's thumbnail resizing pixel for pixel, if that's possible.
-- [ ] Accept thumbnail uploads that can't be decoded, as Shotgun does (for
-  example, a PNG with a bad checksum), instead of returning an error.
+- [ ] Find out whether the event log or another API source shows which records
+  were retired by a cascade before the clone. If it does, record that at clone
+  time so `revive()` restores them like Shotgun.
+
+## Thumbnail exactness coverage
+
+- [x] Add source and real-server output fixtures for grayscale, RGBA, palette,
+  16-bit grayscale, enlargement, 4:2:0 and progressive JPEG, grayscale JPEG,
+  EXIF orientation, and half-alpha inputs. Keep each source image synthetic.
+- [x] Add a thumbnail-fixture capture function to
+  `scripts/capture_shotgun_queries.py`.
+- [ ] Investigate the EXIF-oriented JPEG fixture's different luma DC Huffman
+  table. Its rendered JPEG decodes to the same pixels as the source output.
 
 ## Server info and authentication
 

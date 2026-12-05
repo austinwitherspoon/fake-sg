@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::{identity::Claim, read::ReadError};
 use crate::{
+    file_storage::{Contents, FileStorage},
     preferences::SitePreferences,
     schema::{self, FieldType, Schema},
 };
@@ -1160,6 +1161,7 @@ pub(super) fn upload(
     path: &Path,
     upload: super::upload::Upload,
     claim: Option<&Claim>,
+    storage: &FileStorage,
 ) -> Result<i64, ReadError> {
     let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     database.busy_timeout(Duration::from_secs(5))?;
@@ -1261,7 +1263,11 @@ pub(super) fn upload(
         .get("file_size")
         .and_then(|field| field.storage.scalar_column())
         .ok_or_else(|| fault("Attachment file size storage is unavailable"))?;
-    let size = i64::try_from(upload.bytes.len()).map_err(|_| fault("Upload file is too large"))?;
+    let size = upload
+        .contents
+        .len()
+        .map_err(|error| ReadError::Internal(error.into()))?;
+    let size = i64::try_from(size).map_err(|_| fault("Upload file is too large"))?;
     transaction.execute(
         &format!(
             "UPDATE \"Attachment\" SET {} = ?1 WHERE id = ?2",
@@ -1315,15 +1321,7 @@ pub(super) fn upload(
         )?;
         touch_updated_at(owner, &transaction, &upload.entity_type, upload.entity_id)?;
     }
-    transaction.execute_batch(
-        "CREATE TABLE IF NOT EXISTS _fake_sg_uploads (
-            attachment_id INTEGER PRIMARY KEY, content_type TEXT NOT NULL, contents BLOB NOT NULL
-        )",
-    )?;
-    transaction.execute(
-        "INSERT INTO _fake_sg_uploads (attachment_id, content_type, contents) VALUES (?1, ?2, ?3)",
-        (id, upload.content_type, upload.bytes),
-    )?;
+    storage.store_attachment(&transaction, id, &upload.content_type, upload.contents)?;
     transaction.commit()?;
     Ok(id)
 }
@@ -1334,6 +1332,7 @@ pub(super) fn upload_thumbnail(
     path: &Path,
     thumbnail: super::upload::Thumbnail,
     claim: Option<&Claim>,
+    storage: &FileStorage,
 ) -> Result<i64, ReadError> {
     let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     database.busy_timeout(Duration::from_secs(5))?;
@@ -1369,17 +1368,14 @@ pub(super) fn upload_thumbnail(
     if !exists {
         return Err(fault("Thumbnail owner does not exist or is retired"));
     }
-    transaction.execute_batch(
-        "CREATE TABLE IF NOT EXISTS _fake_sg_thumbnails (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
-            filmstrip INTEGER NOT NULL, content_type TEXT NOT NULL, contents BLOB NOT NULL
-        )",
+    let id = storage.store_thumbnail(
+        &transaction,
+        None,
+        (&thumbnail.entity_type, thumbnail.entity_id),
+        thumbnail.filmstrip,
+        &thumbnail.content_type,
+        thumbnail.bytes.map(Contents::Bytes),
     )?;
-    transaction.execute(
-        "INSERT INTO _fake_sg_thumbnails (entity_type, entity_id, filmstrip, content_type, contents) VALUES (?1, ?2, ?3, ?4, ?5)",
-        (&thumbnail.entity_type, thumbnail.entity_id, thumbnail.filmstrip, &thumbnail.content_type, &thumbnail.bytes),
-    )?;
-    let id = transaction.last_insert_rowid();
     let old_url: Option<String> = transaction
         .query_row(
             &format!(
@@ -1479,6 +1475,7 @@ pub(super) fn share_thumbnail(
     targets: Vec<(String, i64)>,
     filmstrip: bool,
     claim: Option<&Claim>,
+    storage: &FileStorage,
 ) -> Result<Option<i64>, ReadError> {
     let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     database.busy_timeout(Duration::from_secs(5))?;
@@ -1520,17 +1517,20 @@ pub(super) fn share_thumbnail(
                 thumbnail_id INTEGER PRIMARY KEY, source_thumbnail_id INTEGER NOT NULL
             )",
         )?;
-        let value: Option<(i64, String, Vec<u8>)> = transaction
+        let value: Option<(i64, i64, String)> = transaction
             .query_row(
-                "SELECT COALESCE(o.source_thumbnail_id, t.id), t.content_type, t.contents \
+                "SELECT COALESCE(o.source_thumbnail_id, t.id), t.id, t.content_type \
                  FROM _fake_sg_thumbnails t LEFT JOIN _fake_sg_shared_filmstrip_origins o ON o.thumbnail_id = t.id \
                  WHERE t.entity_type = ?1 AND t.entity_id = ?2 AND t.filmstrip = 1 ORDER BY t.id DESC LIMIT 1",
                 (&source.0, source.1),
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let (id, content_type, bytes) =
+        let (id, stored_id, content_type) =
             value.ok_or_else(|| fault("Source filmstrip bytes are unavailable"))?;
+        let bytes = storage
+            .thumbnail_bytes(&transaction, stored_id)?
+            .ok_or_else(|| fault("Source filmstrip bytes are unavailable"))?;
         film = Some((content_type, bytes));
         Some(id)
     } else {
@@ -1549,11 +1549,14 @@ pub(super) fn share_thumbnail(
     for (entity_type, id) in &targets {
         let (entity, column) = thumbnail_owner(schema, &transaction, entity_type, *id, filmstrip)?;
         let target_url = if let Some((content_type, bytes)) = &film {
-            transaction.execute(
-                "INSERT INTO _fake_sg_thumbnails (entity_type, entity_id, filmstrip, content_type, contents) VALUES (?1, ?2, 1, ?3, ?4)",
-                (entity_type, id, content_type, bytes),
+            let stored_id = storage.store_thumbnail(
+                &transaction,
+                None,
+                (entity_type, *id),
+                true,
+                content_type,
+                Some(Contents::Bytes(bytes.clone())),
             )?;
-            let stored_id = transaction.last_insert_rowid();
             transaction.execute(
                 "INSERT INTO _fake_sg_shared_filmstrip_origins (thumbnail_id, source_thumbnail_id) VALUES (?1, ?2)",
                 (stored_id, thumbnail_id),

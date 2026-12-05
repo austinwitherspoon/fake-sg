@@ -23,6 +23,7 @@ use crate::{
 };
 
 pub(crate) mod connections;
+mod files;
 pub(crate) mod records;
 
 /// Credentials for either of the authentication methods supported by Shotgun.
@@ -107,11 +108,53 @@ pub fn clone_schema_with_data(
     selection: &DataSelection,
     account_passwords: &AccountPasswords,
 ) -> schema::Result<Vec<String>> {
+    clone_schema_with_files(
+        server,
+        output,
+        credentials,
+        selection,
+        account_passwords,
+        false,
+        None,
+    )
+}
+
+/// Clone schema and records, optionally downloading their file fields.
+///
+/// SQLite storage keeps files up to 64 MiB. A storage directory removes that
+/// limit and must be new or empty so cloned bytes cannot overwrite other files.
+pub fn clone_schema_with_files(
+    server: &str,
+    output: &Path,
+    credentials: &Credentials,
+    selection: &DataSelection,
+    account_passwords: &AccountPasswords,
+    download_files: bool,
+    file_storage: Option<&Path>,
+) -> schema::Result<Vec<String>> {
     if output.exists() {
         return Err(
             io::Error::new(io::ErrorKind::AlreadyExists, "output file already exists").into(),
         );
     }
+    if file_storage.is_some() && !download_files {
+        return Err(io::Error::other("file_storage requires download_files").into());
+    }
+    let file_storage = if let Some(path) = file_storage {
+        if path.exists() {
+            if !path.is_dir() {
+                return Err(io::Error::other("file storage path is not a directory").into());
+            }
+            if std::fs::read_dir(path)?.next().is_some() {
+                return Err(io::Error::other("clone file storage directory must be empty").into());
+            }
+        }
+        Some(crate::file_storage::FileStorage::directory(path)?)
+    } else if download_files {
+        Some(crate::file_storage::FileStorage::default())
+    } else {
+        None
+    };
     let source = Source::new(server, credentials)?;
     let (schema, mut warnings) = source.fetch_schema()?;
     let site_preferences = source.fetch_preferences(&mut warnings);
@@ -216,6 +259,9 @@ pub fn clone_schema_with_data(
         DataSelection::All => schema.write_with(output, |database| {
             store_preferences(database)?;
             records::copy(&source, &schema, database, &mut warnings, None)?;
+            if let Some(storage) = &file_storage {
+                warnings.extend(files::download(&source, &schema, database, storage)?);
+            }
             warnings.extend(account_passwords.apply(&schema, database)?);
             Ok(())
         })?,
@@ -238,6 +284,9 @@ pub fn clone_schema_with_data(
             schema.write_with(output, |database| {
                 store_preferences(database)?;
                 records::copy(&source, &schema, database, &mut warnings, Some(entities))?;
+                if let Some(storage) = &file_storage {
+                    warnings.extend(files::download(&source, &schema, database, storage)?);
+                }
                 warnings.extend(account_passwords.apply(&schema, database)?);
                 Ok(())
             })?;

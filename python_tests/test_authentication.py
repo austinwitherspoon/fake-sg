@@ -89,6 +89,7 @@ def test_info_reports_supported_features(database):
     info = rpc(url, {"method_name": "info", "params": []})
     assert info["full_version"][:3] == info["version"] == [8, 87, 0]
     assert info["s3_uploads_enabled"] is info["s3_direct_uploads_enabled"] is False
+    assert info["s3_enabled_upload_types"] == {}
     assert info["unified_login_flow_enabled"] is False
     assert info["user_authentication_method"] == "default"
     assert info["api_max_entities_per_page"] == 5000

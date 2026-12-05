@@ -96,11 +96,21 @@ active user.
 to accept connections. The server shuts down automatically when Python exits
 normally (forced exits like `os._exit` skip cleanup).
 
+Uploaded files and thumbnails are stored in SQLite by default, with a 64 MiB
+per-file limit. Pass `file_storage` to `start_server` (or `--file-storage` to
+the CLI) to keep file bytes in that directory instead; SQLite retains metadata
+only, and directory storage has no per-file size limit.
+
+```python
+port = start_server("schema.sqlite", file_storage="uploads")
+```
+
 #### From the command line
 
 ```sh
 cargo run -- schema.sqlite
 cargo run -- schema.sqlite --authentication  # Check passwords and keys
+cargo run -- schema.sqlite --file-storage uploads  # Store file bytes outside SQLite
 ```
 
 This starts the server on port `3000`. Open <http://localhost:3000/> to confirm
@@ -128,6 +138,12 @@ cargo run -- clone-schema --output all.sqlite --all-data
 # Schema + records for specific entity types
 cargo run -- clone-schema --output selected.sqlite --entity-type Project --entity-type HumanUser
 
+# Copy records and download attachments and thumbnails into SQLite
+cargo run -- clone-schema --output all.sqlite --all-data --download-files
+
+# Or download file bytes into an empty directory
+cargo run -- clone-schema --output all.sqlite --all-data --file-storage uploads
+
 # Give every copied user and script a password, and one user its own
 cargo run -- clone-schema --output all.sqlite --all-data \
     --account-password '*=test-password' --account-password alice=alice-pw
@@ -146,6 +162,18 @@ clone_schema(server, "schema.sqlite", script_name=name, api_key=key)
 
 # Copy all records
 clone_schema(server, "all.sqlite", login=login, password=password, all_data=True)
+
+# Copy records and download attachments, images, and filmstrips into SQLite
+clone_schema(
+    server, "with-files.sqlite", login=login, password=password,
+    all_data=True, download_files=True,
+)
+
+# Store downloaded file bytes in an empty directory instead
+clone_schema(
+    server, "with-files.sqlite", login=login, password=password,
+    all_data=True, file_storage="uploads",
+)
 
 # Copy only specific entity types
 clone_schema(
@@ -182,6 +210,11 @@ end up in your shell history.
 
 - **New file only:** The output path must not already exist. If cloning fails,
   no partial file is left behind.
+- **Clone files:** File downloads are opt-in. `--download-files` or
+  `download_files=True` stores up to 64 MiB per file in SQLite.
+  `--file-storage DIR` or `file_storage=DIR` stores bytes in a new or empty
+  directory without a size limit. These choices cannot be combined. Failed
+  downloads are reported as warnings and keep the original source URLs.
 - **Permissions:** Your account must be able to access both the standard Shotgun
   API and the web schema endpoint (`page/reload_schema`). Sites that enforce SSO
   or two-factor authentication may block password or script logins. The cloner

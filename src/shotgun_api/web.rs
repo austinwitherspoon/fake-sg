@@ -164,7 +164,7 @@ async fn require_session(mut request: Request, next: Next) -> Response {
     let options = request
         .extensions()
         .get::<ServerOptions>()
-        .copied()
+        .cloned()
         .unwrap_or_default();
     let (Some(schema), Some(database)) = (schema, database) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();

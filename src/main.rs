@@ -9,7 +9,8 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use fake_sg_core::{
-    ServerOptions, app, credentials::AccountPasswords, schema::Schema, schema_clone,
+    ServerOptions, app, credentials::AccountPasswords, file_storage::FileStorage, schema::Schema,
+    schema_clone,
 };
 
 /// Parse the optional standalone command without changing the default server behavior.
@@ -26,6 +27,9 @@ struct Arguments {
     /// (default: accept any password or key).
     #[arg(long)]
     authentication: bool,
+    /// Directory for uploaded files and thumbnails (no per-file size limit).
+    #[arg(long)]
+    file_storage: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -59,6 +63,12 @@ enum Command {
         /// Copy records for this entity type; repeat for more types (default: schema only).
         #[arg(long = "entity-type")]
         entity_types: Vec<String>,
+        /// Download Attachment files, thumbnails, and filmstrips into SQLite.
+        #[arg(long, conflicts_with = "file_storage")]
+        download_files: bool,
+        /// Download files into this new or empty directory instead of SQLite.
+        #[arg(long, conflicts_with = "download_files")]
+        file_storage: Option<PathBuf>,
         /// Store a login password or script key as ACCOUNT=PASSWORD; repeat for
         /// more accounts. ACCOUNT is a HumanUser login or ApiUser script name,
         /// or `*` for every copied account. Clones otherwise have no passwords.
@@ -82,6 +92,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             password,
             all_data,
             entity_types,
+            download_files,
+            file_storage,
             account_passwords,
         }) => {
             let credentials = schema_clone::credentials(script_name, api_key, login, password)?;
@@ -92,12 +104,14 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 Some(entity_types)
             };
             let selection = schema_clone::DataSelection::from_options(all_data, entity_types)?;
-            for warning in schema_clone::clone_schema_with_data(
+            for warning in schema_clone::clone_schema_with_files(
                 &server,
                 &output,
                 &credentials,
                 &selection,
                 &account_passwords,
+                download_files || file_storage.is_some(),
+                file_storage.as_deref(),
             )? {
                 eprintln!("Warning: {warning}");
             }
@@ -112,6 +126,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 println!("fake-sg listening on {}", listener.local_addr()?);
                 let options = ServerOptions {
                     authentication: arguments.authentication,
+                    file_storage: match arguments.file_storage {
+                        Some(path) => FileStorage::directory(&path)?,
+                        None => FileStorage::default(),
+                    },
                 };
                 axum::serve(listener, app(schema, path, options)).await
             })?;

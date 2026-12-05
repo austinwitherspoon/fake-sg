@@ -14,7 +14,7 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -48,18 +48,26 @@ mod web;
 mod write;
 
 /// Register the client's fixed server routes so both server entry points share them.
-pub fn routes() -> Router {
+///
+/// Upload routes accept bodies up to the file storage's size limit: 64 MiB
+/// for SQLite storage, and no limit with a storage directory.
+pub fn routes(file_storage: &crate::file_storage::FileStorage) -> Router {
+    let body_limit = || match file_storage.size_limit() {
+        // Leave room for the multipart form's other fields and boundaries.
+        Some(limit) => DefaultBodyLimit::max(limit + 1024 * 1024),
+        None => DefaultBodyLimit::disable(),
+    };
     Router::new()
         .route("/api3/json", post(json_rpc))
         .route("/upload/share_thumbnail", post(upload::share_thumbnail))
         .route("/upload/api_link_file", post(link_file))
         .route(
             "/upload/publish_thumbnail",
-            post(upload::publish_thumbnail).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            post(upload::publish_thumbnail).layer(body_limit()),
         )
         .route(
             "/upload/upload_file",
-            post(upload::upload_file).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            post(upload::upload_file).layer(body_limit()),
         )
         .route("/upload/api_get_upload_link_info", post(upload_link_info))
         .route(
@@ -70,7 +78,7 @@ pub fn routes() -> Router {
             "/upload/api_complete_multipart_upload",
             post(complete_multipart_upload),
         )
-        .route("/upload/get_thumbnail_url", get(thumbnail_url))
+        .route("/upload/get_thumbnail_url", any(upload::get_thumbnail_url))
         .route(
             "/file_serve/attachment/{id}",
             get(upload::download_attachment),
@@ -230,6 +238,14 @@ async fn server_info(database: PathBuf) -> Response {
         Ok(Ok(page_limit)) => Json(json!({
             "version": [8, 87, 0],
             "full_version": [8, 87, 0, 0],
+            // S3 must stay off unless fake-sg implements the S3-style upload
+            // endpoints (`/upload/api_get_upload_link_info`,
+            // `api_get_upload_link_for_part`, `api_complete_multipart_upload`,
+            // `api_link_file`) and the storage PUT target they hand out.
+            // `shotgun_api3` sends `upload()` and thumbnail uploads through
+            // those routes whenever `s3_direct_uploads_enabled` is true, and
+            // they are 501 stubs; while it is false the client uses
+            // `/upload/upload_file` and `/upload/publish_thumbnail` instead.
             "s3_uploads_enabled": false,
             "s3_direct_uploads_enabled": false,
             "s3_enabled_upload_types": {},
@@ -1072,17 +1088,6 @@ async fn upload_part_link() -> (StatusCode, &'static str) {
 /// `create`, and `update` can also reach it for thumbnail uploads.
 async fn complete_multipart_upload() -> (StatusCode, &'static str) {
     // TODO: Finalize the uploaded parts using the supplied part identifiers.
-    not_implemented()
-}
-
-/// Look up a thumbnail URL for clients talking to older Shotgun servers.
-///
-/// `Shotgun._build_thumb_url` is called by `_parse_records` from `find` and
-/// `find_one`, `create`, `update`, `batch`, `update_project_last_accessed`,
-/// `note_thread_read`, `text_search`, and `activity_stream_read`. Other
-/// methods such as `authenticate_human_user` can reach it through `find_one`.
-async fn thumbnail_url() -> (StatusCode, &'static str) {
-    // TODO: Return the legacy thumbnail URL response for the requested entity.
     not_implemented()
 }
 
