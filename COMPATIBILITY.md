@@ -62,7 +62,7 @@ differences.
 | `work_schedule_read`, `work_schedule_update` | Supported | Project and user queries, and all updates, need a full-data clone. With cloned permissions, updates need `create_entity` on `WorkDayRule`, even for days that already have a rule. See [Task scheduling and workday calendars](#task-scheduling-and-workday-calendars). |
 | `preferences_read` | Supported | Returns API-visible and hidden whitelisted site preferences matching Shotgun's whitelists and yes/no boolean coercion. |
 | `follow`, `unfollow`, `followers`, `following` | Supported | Matches Shotgun's response shapes, ordering, filters, faults, retirement/revival visibility, and auto-follow side effects for Task assignees, Notes, and Replies. With cloned permissions, `follow()` refuses records the follower (not the caller) can't see, as observed. Existing follow relationships are not copied during cloning. |
-| `user_subscriptions_read`, `user_subscriptions_create` | Supported | Stored locally in SQLite matching `shotgun_api3`'s contract (`humanUserId` / `subscription` entries, hiding retired users). |
+| `user_subscriptions_read`, `user_subscriptions_create` | Reference fault by default | The reference server (self-hosted, without subscription management) answers both with `API <method>(): Not Found` (error code 100) for any valid credential and any parameters, so `shotgun_api3` raises `Fault`; `fake-sg` does the same. Other site configurations, such as Autodesk-hosted sites, have not been observed. The opt-in `user_subscriptions=True` / `--user-subscriptions` mode instead stores subscriptions in SQLite following `shotgun_api3`'s documented contract (`humanUserId` / `subscription` entries ordered by user, hiding retired users); its validation faults are `fake-sg`'s own, since no server has been seen storing subscriptions. |
 | `nav_expand`, `nav_search_entity`, `nav_search_string` | Supported | Expands cloned project navigation chains and supports entity and substring searches. |
 | `export_page` | Supported | Exports configured Page layouts as CSV when `enable_export_csv_api` is `yes`; see [Page export layouts](UNOFFICIAL_APIS.md#page-export-layouts). |
 | `update_project_last_accessed` | Supported | Stores access times for the effective caller or requested HumanUser without changing the Project record. |
@@ -432,7 +432,8 @@ Such a rule may affect site-wide precedence if the calendar can't tell it apart.
   request without a caller against a throwaway copy of the database and
   returns its fault if it is a parameter fault (`API <method>() ...`, not a
   CRUD error or a failed nested batch request). Schema and entity reads, user
-  subscriptions, `get_session_token`, and uploads check the credential first.
+  subscriptions (before their `Not Found` fault), `get_session_token`, and
+  uploads check the credential first.
   Copying the database makes rejected requests slower on large clones.
 - **Sessions:** `get_session_token` issues a new 32-character token each time,
   including when called with a session. Tokens are stored as SHA-256 digests in

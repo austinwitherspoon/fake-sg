@@ -4589,6 +4589,62 @@ def capture_authentication_queries(client: Shotgun, private_values: list[str | N
     return steps
 
 
+def capture_subscription_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture user_subscriptions_read() and user_subscriptions_create() responses.
+
+    Shotgun only serves these methods on sites with subscription management, so
+    whole raw response bodies are recorded, including fault codes. Calls are
+    sent with the caller's password, a session token, a ``sudo_as_login`` to a
+    synthetic (default role) user, and a rejected credential, and with valid,
+    empty, and malformed parameters. The only subscription written names the
+    synthetic user, which is retired afterwards. The client must log in with a
+    password and be allowed to sudo.
+    """
+    recorder = RawRpcRecorder(client, f"fsgsub{uuid4().hex}")
+    login, password = client.config.user_login, client.config.user_password
+    if not (login and password):
+        raise ValueError("The subscription capture needs a user login and password")
+    caller_auth = {"user_login": login, "user_password": password}
+    human = recorder.create("HumanUser", {
+        "login": recorder.prefix, "firstname": "Synthetic", "lastname": "Subscriber",
+        "email": f"{recorder.prefix}@example.com",
+    })
+    try:
+        run, rpc = recorder.run, recorder.rpc
+        run("read/no_params", lambda: rpc("user_subscriptions_read", auth=caller_auth))
+        run("read/empty_params", lambda: rpc("user_subscriptions_read", {}, caller_auth))
+        run("create/valid", lambda: rpc("user_subscriptions_create", {"users": [
+            {"humanUserId": human["id"], "subscription": ["synthetic-a", "synthetic-b"]},
+        ]}, caller_auth))
+        run("read/after_create", lambda: rpc("user_subscriptions_read", auth=caller_auth))
+        run("create/empty_users", lambda: rpc("user_subscriptions_create", {"users": []}, caller_auth))
+        run("create/missing_users", lambda: rpc("user_subscriptions_create", {}, caller_auth))
+        run("create/users_not_array", lambda: rpc("user_subscriptions_create", {"users": "text"}, caller_auth))
+        run("create/invalid_subscription", lambda: rpc("user_subscriptions_create", {"users": [
+            {"humanUserId": human["id"], "subscription": 5},
+        ]}, caller_auth))
+        run("create/unknown_user", lambda: rpc("user_subscriptions_create", {"users": [
+            {"humanUserId": 2_000_000_000, "subscription": "synthetic"},
+        ]}, caller_auth))
+        token = rpc("get_session_token", auth=caller_auth)["session_id"]
+        run("read/session", lambda: rpc("user_subscriptions_read", auth={"session_token": token}))
+        sudo = {**caller_auth, "sudo_as_login": recorder.prefix}
+        run("read/sudo", lambda: rpc("user_subscriptions_read", auth=sudo))
+        run("create/sudo", lambda: rpc("user_subscriptions_create", {"users": []}, sudo))
+        rejected = {"user_login": f"{recorder.prefix}x", "user_password": "synthetic"}
+        run("read/rejected_credential", lambda: rpc("user_subscriptions_read", auth=rejected))
+        run("create/rejected_credential", lambda: rpc("user_subscriptions_create", {"users": "text"}, rejected))
+        # The client wrappers turn the read fault into an exception and report create as a result.
+        run("client/read", client.user_subscriptions_read)
+        run("client/create", lambda: client.user_subscriptions_create([
+            {"humanUserId": human["id"], "subscription": None},
+        ]))
+    finally:
+        client.delete("HumanUser", human["id"])
+    check_public_data(recorder.steps, private_values)
+    return recorder.steps
+
+
 def capture_permission_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
     """Capture how site permission rules change API results for human and script callers.
 
@@ -5664,6 +5720,7 @@ STANDALONE_SECTIONS = {
     "export_page_queries": capture_export_page_queries,
     "authentication_queries": capture_authentication_queries,
     "permission_queries": capture_permission_queries,
+    "subscription_queries": capture_subscription_queries,
     "note_mutations": capture_note_mutations,
     "entity_mutations": capture_entity_mutations,
     "task_dependency_mutations": capture_task_dependency_mutations,

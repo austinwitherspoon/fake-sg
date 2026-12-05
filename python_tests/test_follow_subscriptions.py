@@ -5,12 +5,15 @@ Verifies ``follow``, ``unfollow``, ``followers``, ``following``,
 ``shotgun_api3`` against a live ``fake-sg`` server built from the standard
 schema, including fault messages, retirement/revival visibility, and automatic
 follow side effects on Tasks, Notes, and Replies, and waiting for competing
-SQLite writers.
+SQLite writers. User subscriptions are replayed against the reference
+snapshot's ``subscription_queries`` in the default mode and checked for
+storage in the opt-in ``user_subscriptions`` mode.
 """
 
 from __future__ import annotations
 
 import json
+import pickle
 import sqlite3
 import threading
 import urllib.request
@@ -20,7 +23,10 @@ import fake_sg
 import pytest
 from shotgun_api3 import Fault, Shotgun
 
-from python_tests.test_standard_mutations import build_database
+from python_tests.test_standard_mutations import CALLER_LOGIN, build_database
+from scripts.capture_shotgun_queries import capture_subscription_queries
+
+TEST_DATA = Path(__file__).parent / "test_data"
 
 
 def raw_rpc(base_url: str, auth: dict, method: str, params) -> tuple[int, dict]:
@@ -39,12 +45,14 @@ def raw_rpc(base_url: str, auth: dict, method: str, params) -> tuple[int, dict]:
         return response.status, json.loads(response.read().decode("utf-8"))
 
 
-@pytest.fixture()
-def sg_env(tmp_path: Path):
-    """Start a fresh fake-sg server populated with users, groups, projects, and shots."""
+def start_env(tmp_path: Path, **options):
+    """Start a fresh fake-sg server with the given options and a caller-user login.
+
+    Returns the caller's client, base URL, raw authentication, and record.
+    """
     db_path = tmp_path / "follow_subs.sqlite"
     build_database(db_path)
-    port = fake_sg.start_server(str(db_path))
+    port = fake_sg.start_server(str(db_path), **options)
     base_url = f"http://127.0.0.1:{port}"
     admin_sg = Shotgun(base_url, script_name="setup", api_key="key")
 
@@ -60,6 +68,18 @@ def sg_env(tmp_path: Path):
     sg = Shotgun(base_url, login="caller-user", password="secret")
     auth = {"user_login": "caller-user", "user_password": "secret"}
     return sg, base_url, auth, caller
+
+
+@pytest.fixture()
+def sg_env(tmp_path: Path):
+    """Start a fresh fake-sg server populated with users, groups, projects, and shots."""
+    return start_env(tmp_path)
+
+
+@pytest.fixture()
+def subscriptions_env(tmp_path: Path):
+    """Start a fresh server that stores user subscriptions locally."""
+    return start_env(tmp_path, user_subscriptions=True)
 
 
 def test_follow_unfollow_followers_and_following(sg_env):
@@ -450,9 +470,43 @@ def test_follow_api_validation_faults(sg_env):
     }
 
 
-def test_user_subscriptions_read_and_create(sg_env):
-    """Verify user_subscriptions_create and user_subscriptions_read storage, retirement, and validation."""
+def test_user_subscriptions_reference_cases(tmp_path: Path):
+    """Match the reference server's Not Found faults and credential order by default.
+
+    Authentication is on so the rejected-credential steps fail as they did on
+    the reference server.
+    """
+    db_path = tmp_path / "subscriptions.sqlite"
+    build_database(db_path)
+    password = "caller-password"
+    setup_url = f"http://127.0.0.1:{fake_sg.start_server(str(db_path))}"
+    Shotgun(setup_url, script_name="setup", api_key="key").update(
+        "HumanUser", 900001, {"password_proxy": password},
+    )
+    url = f"http://127.0.0.1:{fake_sg.start_server(str(db_path), authentication=True)}"
+    with (TEST_DATA / "shotgun_queries.pkl").open("rb") as stream:
+        expected = pickle.load(stream)["subscription_queries"]
+    client = Shotgun(url, login=CALLER_LOGIN, password=password)
+    assert capture_subscription_queries(client, []) == expected
+
+
+def test_user_subscriptions_not_stored_by_default(sg_env):
+    """Verify the default mode keeps nothing, even after a create attempt."""
     sg, base_url, auth, _caller = sg_env
+    user = sg.create("HumanUser", {"login": "sub_default", "name": "Sub Default"})
+    with pytest.raises(Fault, match=r"API user_subscriptions_create\(\): Not Found"):
+        sg.user_subscriptions_create([{"humanUserId": user["id"], "subscription": "pro"}])
+    _, resp = raw_rpc(base_url, auth, "user_subscriptions_read", None)
+    assert resp == {
+        "exception": True,
+        "message": "API user_subscriptions_read(): Not Found",
+        "error_code": 100,
+    }
+
+
+def test_user_subscriptions_read_and_create(subscriptions_env):
+    """Verify opt-in user_subscriptions_create and user_subscriptions_read storage, retirement, and validation."""
+    sg, base_url, auth, _caller = subscriptions_env
     u1 = sg.create("HumanUser", {"login": "sub_u1", "name": "Sub U1"})
     u2 = sg.create("HumanUser", {"login": "sub_u2", "name": "Sub U2"})
     u3 = sg.create("HumanUser", {"login": "sub_u3", "name": "Sub U3"})

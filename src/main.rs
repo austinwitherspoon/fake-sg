@@ -30,6 +30,10 @@ struct Arguments {
     /// Directory for uploaded files and thumbnails (no per-file size limit).
     #[arg(long)]
     file_storage: Option<PathBuf>,
+    /// Store user subscriptions locally (default: fail with `Not Found`, like
+    /// a site without subscription management).
+    #[arg(long)]
+    user_subscriptions: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -130,6 +134,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                         Some(path) => FileStorage::directory(&path)?,
                         None => FileStorage::default(),
                     },
+                    user_subscriptions: arguments.user_subscriptions,
                 };
                 axum::serve(listener, app(schema, path, options)).await
             })?;

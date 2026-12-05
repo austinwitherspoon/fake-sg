@@ -287,6 +287,7 @@ def test_python_api_has_editor_metadata() -> None:
         "port": int | None,
         "authentication": bool,
         "file_storage": str | None,
+        "user_subscriptions": bool,
         "return": int,
     }
     assert ast.unparse(function.args.defaults[0]) == "None"

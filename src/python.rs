@@ -32,7 +32,9 @@ through the site's permission web pages (see README.md, "Site permissions").
 By default any password or script key is accepted; pass authentication=True to
 start_server to check them against stored salted hashes. Clones have no real
 passwords, so set them with clone_schema's account_passwords or through the API.
-Session tokens are always checked and expire. See COMPATIBILITY.md for the
+Session tokens are always checked and expire. Like a site without subscription
+management, user subscription calls fail with "Not Found" unless
+user_subscriptions=True stores them locally. See COMPATIBILITY.md for the
 limitations.
 
 Usage:
@@ -42,6 +44,7 @@ Usage:
     directory_port = start_server("schema.sqlite", file_storage="uploads")
     url = f"http://127.0.0.1:{port}/"
     secure_port = start_server("schema.sqlite", authentication=True)
+    subscription_port = start_server("schema.sqlite", user_subscriptions=True)
 
     from fake_sg import clone_schema
     clone_schema(server, "schema.sqlite", login=login, password=password)
@@ -84,15 +87,20 @@ static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 /// get_session_token() are checked and expire either way.
 /// Set file_storage to a directory to keep upload bytes there without a size
 /// limit; otherwise SQLite stores them with a 64 MiB limit.
+/// user_subscriptions_read() and user_subscriptions_create() fail with
+/// "Not Found", as on a site without subscription management. Set
+/// user_subscriptions=True to store subscriptions locally instead, following
+/// shotgun_api3's documented contract.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
-#[pyo3(signature = (database, port=None, *, authentication=false, file_storage=None))]
+#[pyo3(signature = (database, port=None, *, authentication=false, file_storage=None, user_subscriptions=false))]
 fn start_server(
     py: Python<'_>,
     database: String,
     port: Option<u16>,
     authentication: bool,
     file_storage: Option<String>,
+    user_subscriptions: bool,
 ) -> PyResult<u16> {
     py.detach(|| -> PyResult<u16> {
         let schema = Arc::new(RwLock::new(
@@ -130,6 +138,7 @@ fn start_server(
                             ServerOptions {
                                 authentication,
                                 file_storage,
+                                user_subscriptions,
                             },
                         ),
                     )

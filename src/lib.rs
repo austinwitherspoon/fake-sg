@@ -41,6 +41,13 @@ pub struct ServerOptions {
     /// SQLite by default, with a 64 MiB limit per upload. A storage directory
     /// removes the limit, and the server then reads file bytes only from it.
     pub file_storage: file_storage::FileStorage,
+    /// Store user subscriptions locally instead of matching the reference server.
+    ///
+    /// Off by default: like a site without subscription management,
+    /// `user_subscriptions_read` and `user_subscriptions_create` fail with
+    /// `Not Found`. When on, they keep subscriptions in SQLite following
+    /// `shotgun_api3`'s documented contract, which no observed server shows.
+    pub user_subscriptions: bool,
 }
 
 /// Build shared web routes using the loaded schema and its SQLite database.

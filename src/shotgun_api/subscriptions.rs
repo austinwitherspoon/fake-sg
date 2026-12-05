@@ -1,9 +1,14 @@
 //! Implement Shotgun's `user_subscriptions_read` and `user_subscriptions_create` RPCs.
 //!
-//! On self-hosted Shotgun instances without Autodesk Cloud User Management
-//! configured, these endpoints return a `Not Found` fault. `fake-sg` provides
-//! local SQLite-backed storage matching `shotgun_api3`'s documented contract so
-//! client code managing user subscriptions can be tested end-to-end.
+//! The reference server (a self-hosted site without subscription management)
+//! answers both methods with `API <method>(): Not Found` and error code 100
+//! for every valid credential, whatever the parameters; a rejected credential
+//! gets its authentication fault first. That is the default here (see
+//! [`not_found`]). The `user_subscriptions` server option instead keeps
+//! subscriptions in SQLite following `shotgun_api3`'s documented contract, so
+//! client code that manages subscriptions can be tested end-to-end. No server
+//! has been observed storing subscriptions, so that mode's validation faults
+//! are fake-sg's own.
 
 use std::path::Path;
 
@@ -11,6 +16,17 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 
 use super::read::ReadError;
+
+/// Build the reference server's response to a subscription method it does not serve.
+///
+/// `method` is the JSON-RPC method name, which the fault message repeats.
+pub(super) fn not_found(method: &str) -> Value {
+    json!({
+        "exception": true,
+        "message": format!("API {method}(): Not Found"),
+        "error_code": 100,
+    })
+}
 
 /// Build a Shotgun API fault message.
 fn fault(message: impl Into<String>) -> ReadError {
@@ -174,6 +190,15 @@ mod tests {
     //! Verify user subscription storage, updates, and input validation.
 
     use super::*;
+
+    /// Match the reference server's fault body, including its key order.
+    #[test]
+    fn not_found_matches_reference_body() {
+        assert_eq!(
+            serde_json::to_string(&not_found("user_subscriptions_read")).unwrap(),
+            r#"{"exception":true,"message":"API user_subscriptions_read(): Not Found","error_code":100}"#
+        );
+    }
 
     /// Round-trip single, list, and null user subscriptions through SQLite.
     #[test]

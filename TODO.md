@@ -8,28 +8,6 @@ changing the reference site without an explicitly isolated test setup.
 
 ## Reliability and compatibility
 
-### Subscription behavior on the reference server
-
-The configured reference server returned `Not Found` for
-`user_subscriptions_read`. The current
-[implementation](src/shotgun_api/subscriptions.rs) instead returns locally
-stored subscriptions, while [COMPATIBILITY.md](COMPATIBILITY.md) marks both
-subscription methods as supported. The audit did not probe subscription
-creation on the reference server.
-
-- [ ] Record the read fault and its response shape in a sanitized reference
-  fixture. Determine whether behavior depends on server configuration.
-- [ ] Investigate `user_subscriptions_create` separately in an isolated
-  environment; do not assume its behavior from the read result.
-- [ ] Make the default behavior match the applicable reference server.
-  If local subscription storage remains useful, make that intentional
-  alternative explicit and opt-in rather than silently presenting it as
-  reference behavior.
-- [ ] Test both the reference-compatible behavior and any opt-in mode through
-  `shotgun_api3`, including fault shape and stored-state behavior.
-- [ ] Correct the compatibility table and related documentation to distinguish
-  observed server behavior from the client's documented contract.
-
 ### Surface preference storage errors
 
 [SitePreferences::load](src/preferences.rs) currently ignores several SQLite,

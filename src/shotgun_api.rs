@@ -366,6 +366,16 @@ async fn json_rpc(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    let is_subscription = matches!(
+        rpc_method,
+        RpcMethod::UserSubscriptionsRead | RpcMethod::UserSubscriptionsCreate
+    );
+    if is_subscription && !options.user_subscriptions {
+        // Like the reference server, any valid credential gets this fault before
+        // the parameters are looked at.
+        let name = payload["method_name"].as_str().unwrap_or_default();
+        return Json(subscriptions::not_found(name)).into_response();
+    }
     dispatch(
         rpc_method,
         schema,

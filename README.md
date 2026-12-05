@@ -105,12 +105,18 @@ only, and directory storage has no per-file size limit.
 port = start_server("schema.sqlite", file_storage="uploads")
 ```
 
+Like the reference server, a site without subscription management,
+`user_subscriptions_read()` and `user_subscriptions_create()` fail with
+`Not Found`. Pass `user_subscriptions=True` (or `--user-subscriptions`) to store
+subscriptions locally instead, following `shotgun_api3`'s documented contract.
+
 #### From the command line
 
 ```sh
 cargo run -- schema.sqlite
 cargo run -- schema.sqlite --authentication  # Check passwords and keys
 cargo run -- schema.sqlite --file-storage uploads  # Store file bytes outside SQLite
+cargo run -- schema.sqlite --user-subscriptions  # Store user subscriptions locally
 ```
 
 This starts the server on port `3000`. Open <http://localhost:3000/> to confirm
@@ -327,7 +333,7 @@ uv run pytest python_tests
 
 To recapture standalone sections such as `activity_queries`,
 `navigation_queries`, `export_page_queries`, `authentication_queries`,
-`permission_queries`, `note_mutations`, or `entity_mutations`, keeping the rest
+`permission_queries`, `subscription_queries`, `note_mutations`, or `entity_mutations`, keeping the rest
 of the existing fixture, pass `--section` once for each:
 
 ```sh
