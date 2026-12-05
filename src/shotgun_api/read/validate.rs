@@ -312,11 +312,11 @@ pub(super) fn strict_link_type<'a>(
 /// Faults Shotgun raises only while running a valid query, in the order found.
 #[derive(Default)]
 pub(super) struct Deferred {
-    /// The first `CRUD ERROR #10` message raised by a value's format.
-    pub(super) message: Option<String>,
+    /// `CRUD ERROR #10` messages and the filter paths that caused them, if any.
+    pub(super) messages: Vec<(Option<String>, String)>,
     /// References of a disallowed type in strict `in` and `not_in` filters;
-    /// the read fails if any of them is an existing, active entity.
-    pub(super) references: Vec<(String, i64)>,
+    /// the read fails if any visible filter references an existing, active entity.
+    pub(super) references: Vec<(Option<String>, String, i64)>,
 }
 
 /// Validates one `read` request and remembers the first fault Shotgun would raise from SQL.
@@ -325,6 +325,8 @@ pub(super) struct Validator<'a> {
     entity_name: &'a str,
     entity: &'a Entity,
     deferred: Deferred,
+    /// The current filter path, used to discard deferred errors for hidden fields.
+    current_path: Option<String>,
     /// Whether `tag_list` paths name the `tags` field (`enable_tag_list_translation`).
     tag_list_alias: bool,
 }
@@ -332,15 +334,16 @@ pub(super) struct Validator<'a> {
 impl<'a> Validator<'a> {
     /// Defer a fault Shotgun only raises while running the query.
     fn defer(&mut self, detail: Option<String>) {
-        if self.deferred.message.is_none() {
-            self.deferred.message = Some(match detail {
+        self.deferred.messages.push((
+            self.current_path.clone(),
+            match detail {
                 Some(detail) => format!(
                     "API read() CRUD ERROR #10: Please check your filters for possible invalid value, {detail}. -- Read failed for entity type [{}]",
                     self.entity_name
                 ),
                 None => crud_error(self.entity_name),
-            });
-        }
+            },
+        ));
     }
 
     /// Validate a filter node: either a general condition group or a simple condition.
@@ -428,6 +431,7 @@ impl<'a> Validator<'a> {
             }
             path => ruby::to_s(path),
         };
+        self.current_path = Some(path.clone());
         let (schema, entity_name, entity) = (self.schema, self.entity_name, self.entity);
         let condition = Condition {
             path: &path,
@@ -681,7 +685,9 @@ impl<'a> Validator<'a> {
                 value.get("id").and_then(Value::as_i64),
             ) && kind != allowed
             {
-                self.deferred.references.push((kind.to_owned(), id));
+                self.deferred
+                    .references
+                    .push((self.current_path.clone(), kind.to_owned(), id));
             }
         }
         Ok(())
@@ -1084,6 +1090,7 @@ pub(super) fn request<'a>(
         entity_name,
         entity,
         deferred: Deferred::default(),
+        current_path: None,
         tag_list_alias: prefs.enable_tag_list_translation() && entity.fields.contains_key("tags"),
     };
     let Value::Object(object) = filters else {
@@ -1091,6 +1098,7 @@ pub(super) fn request<'a>(
     };
     validator.group(object, filters)?;
     if page_values.iter().any(|value| *value <= 0) {
+        validator.current_path = None;
         validator.defer(None);
     }
     Ok((entity_name, entity, validator.deferred))

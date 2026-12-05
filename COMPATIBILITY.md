@@ -20,9 +20,9 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `find`, `find_one` | Partial | Some field types can't be filtered, and multi-entity fields can't be sorted. See [Finding and filtering records](#finding-and-filtering-records). |
-| `summarize` | Supported | Supports all summary types (`record_count`, `count`, `sum`, `minimum`, `maximum`, `average`, `earliest`, `latest`, `checked`, `unchecked`, `status_list`, `status_percentage`, `status_percentage_as_float`, `percentage`), nested grouping, multi-entity and dotted-field grouping/summaries, archived-project toggle, and Shotgun fault text. |
-| `text_search` | Supported | Searches display names and linked entity names (and `HumanUser` logins), applies per-entity filters, `project_ids`, archived-project exclusion, retired/draft filtering, ranking, `limit`, HTML term escaping, and Shotgun fault text. |
+| `find`, `find_one` | Partial | Cloned read permissions are partially enforced; some field types and permission rules are unsupported, and multi-entity fields can't be sorted. See [Finding and filtering records](#finding-and-filtering-records). |
+| `summarize` | Partial | Site read permissions are partially enforced; some linked and conditional cases remain unverified. Supports all summary types (`record_count`, `count`, `sum`, `minimum`, `maximum`, `average`, `earliest`, `latest`, `checked`, `unchecked`, `status_list`, `status_percentage`, `status_percentage_as_float`, `percentage`), nested grouping, multi-entity and dotted-field grouping/summaries, archived-project toggle, and Shotgun fault text. |
+| `text_search` | Partial | Site read permissions are partially enforced; some field and linked cases remain unverified. Searches display names and linked entity names (and `HumanUser` logins), applies per-entity filters, `project_ids`, archived-project exclusion, retired/draft filtering, ranking, `limit`, HTML term escaping, and Shotgun fault text. |
 | `note_thread_read` | Not supported | Returns `501`. |
 | `activity_stream_read` | Not supported | Returns `501`. |
 
@@ -30,8 +30,8 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `create`, `update` | Partial | Site permission rules are not emulated. Some field types can't be written. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
-| `delete`, `revive` | Partial | Site permission rules are not emulated. `revive()` can't restore cascades for records that were already retired when the site was cloned. See [Deleting and reviving](#deleting-and-reviving). |
+| `create`, `update` | Partial | Create entity permissions and update-field permissions are partially enforced; other write rules are not. Some field types can't be written. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
+| `delete`, `revive` | Partial | Retirement permissions are partially enforced. `revive()` can't restore cascades for records that were already retired when the site was cloned. See [Deleting and reviving](#deleting-and-reviving). |
 | `batch` | Partial | Batching itself matches Shotgun: requests run in order in one transaction, any fault rolls back the whole batch, and faults use Shotgun's text. Each request has the same differences as a standalone `create`, `update`, or `delete`. |
 
 ### Files, URLs, and thumbnails
@@ -132,6 +132,42 @@ fails with `CRUD ERROR #10`, like Shotgun.
   it. Text sorts compare lowercase values, which approximates Shotgun's
   database collation but may order punctuation and ties differently. When a
   query also sorts by a `calculated` field, dotted sort paths are ignored.
+- **Site permission rules:** Cloning attempts to copy the human and script
+  permission catalogs. If successful, reads resolve the claimed caller against
+  copied `HumanUser` or `ApiUser` records and apply entity and field visibility
+  and supported conditional rules, including to linked results. Denied fields
+  are omitted from results and ignored in filters and sorting, including when
+  an intermediate field in a dotted path is denied. Invalid filters are
+  validated before permissions; deferred SQL faults are skipped for hidden
+  filters and follow entity visibility checks. A missing caller or role
+  is a fault. Schema-only clones contain no caller records. When the
+  catalogs cannot be read, cloning warns and read permissions are not enforced.
+  Assigned-project restrictions use the copied caller's project links for
+  project-bearing entities with a `project` field. Projectless Tasks follow
+  `see_tasks_with_no_project`; projectless Notes remain hidden even when
+  `see_notes_with_no_project` is enabled, as observed for Notes with no links.
+  The API requires a project on Note creation and does not allow clearing it,
+  so   projectless Notes with links could not be probed. Projectless Attachments,
+  Bookings, WorkDayRules, and Pages remain visible. Other projectless
+  project-bearing entities currently default to hidden; this remains
+  unverified for types without source records. Project-bearing metadata without
+  a usable `project` field still faults.
+  Current-user field tokens in entity values are compared as literal links, as
+  observed on the tested site. A numeric `logged_in_user_token.id` condition
+  resolves a sole zero value to the caller's ID; other condition-level field
+  tokens fault. Other advanced visibility rules and inheritance edge cases are
+  not yet emulated. `sudo_as_login` is rejected.
+  Summaries enforce entity, record, and field visibility, ignoring hidden-field
+  filters and blanking inaccessible single- and multi-link group names while
+  retaining link IDs. Text search excludes inaccessible entities and records,
+  but still evaluates hidden-field filters and searches supported linked names.
+  Multi-link user names alone do not produce text-search matches, as observed.
+  Other summary and search cases remain unverified.
+  **Caller identities and credentials are not authenticated.**
+  `POST /page/set_permissions` can upsert entity-level `see`, `create`, and
+  `retire` checkbox rules for cloned roles, and API permission checks use the
+  updated catalogs immediately. Field, conditional, and advanced permission
+  edits and web-session authentication are not implemented.
 - **Date range limits:** Relative date ranges longer than 1,000 years (or the
   same span in smaller units) and calendar-week offsets over 52,000 return a fault.
 - **Symmetric links:** Self-referencing multi-entity links are read in both
@@ -160,10 +196,27 @@ Booking and Contract date rules, and `url` writes that create linked Attachments
 
 ### Differences
 
-- **Site permission rules:** These are not emulated. `fake-sg` only checks each
-  field's schema editability. For example, Shotgun refuses `EventLogEntry`
-  creation by human users and retiring an already retired Project (with a fault
-  naming the site's rule), but `fake-sg` allows both.
+- **Site permission rules:** When cloned catalogs are available, standalone and
+  batch creates check the claimed caller's entity visibility and create-entity
+  rules. For project-scoped types, they also check the supplied Project's
+  existence and visibility, including assigned-project restrictions; this was
+  confirmed for all project-scoped types in `fake-sg`. A Task created from a
+  TaskTemplate can be projectless even when the caller cannot see Projects.
+  Updates check entity and record visibility and field, value-specific, and
+  conditional update rules; conditions see earlier fields in request order but
+  the target's old value. Updating an accessible Asset, Episode, or Note can
+  move it to an inaccessible Project; update results return submitted single
+  links even when later reads hide them. Explicit inaccessible targets on
+  multi-entity `set`, `add`, and `remove` writes are rejected, including
+  `Shot.assets` and polymorphic `Note.note_links`; clearing the list succeeds.
+  URL-valued fields check Attachment visibility and create permissions for the
+  generated Attachment on create and update. Upload and thumbnail endpoints
+  bypass CRUD field and create permissions, including upload-created Attachment
+  and Tag records, as observed. The reference site's tag-list translation
+  preference was disabled, so permission behavior for Tag creation through
+  `tag_list` is not verified. Other update side effects and remaining
+  transition and precedence cases are not verified.
+  Delete and revive check entity and record visibility and retirement rules.
 - **Passwords:** Passwords are stored as written so authentication can check
   them later, but `fake-sg` doesn't check them yet (see
   [Authentication](#authentication-sessions-and-user-attribution)). Cloned users
@@ -174,7 +227,15 @@ Booking and Contract date rules, and `url` writes that create linked Attachments
 Retirement, cascades, non-retireable types, unique-value checks on `revive()`,
 and Connection rules match Shotgun. The differences are:
 
-- **Site permission rules:** These are not emulated (see above).
+- **Site permission rules:** Delete and revive check entity and record visibility,
+  `retire_entity`, and supported `retire_entity_condition` rules for both caller
+  types. Project deletion cascades to its Asset, and Asset deletion cascades to
+  its Task, Version, Note, and Reply; TaskTemplate deletion cascades to its
+  Tasks. These cascades proceed even when the caller is denied direct retirement
+  of the affected child type. The tested non-retireable behavior matches for
+  `EventLogEntry`, `PageHit`, and `PageSetting`; `EventLogEntry` retains a
+  hard-coded non-retireable rule. Other cascade permission combinations remain
+  unverified.
 - **Records retired before cloning:** `revive()` restores records that
   `fake-sg` retired as a side effect of another deletion. Shotgun's API doesn't
   expose why a record was already retired when you cloned the site, so those
@@ -267,7 +328,8 @@ Such a rule may affect site-wide precedence if the calendar can't tell it apart.
 ## Authentication, sessions, and user attribution
 
 - **No real authentication:** Passwords, API keys, and session tokens are **not
-  checked**. Any credentials let `shotgun_api3` connect.
+  checked**. Any credentials let `shotgun_api3` connect, but reads against a
+  database with cloned permission catalogs require a matching caller and role.
 - **Caller identity:** Author and per-user fields use the claimed `login` (ASCII
   case-insensitive) or `script_name` (case-sensitive), matched against active
   `HumanUser` or `ApiUser` records. Unknown callers leave author fields unset and

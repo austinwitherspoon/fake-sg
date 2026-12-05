@@ -11,7 +11,7 @@ use std::{path::PathBuf, sync::Arc};
 use axum::{
     Extension, Json, Router,
     body::Bytes,
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, Path},
     http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -19,7 +19,7 @@ use axum::{
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 
-use crate::{SharedSchema, preferences::SitePreferences};
+use crate::{SharedSchema, permissions as permission_store, preferences::SitePreferences};
 
 mod computed;
 mod decimal;
@@ -27,6 +27,7 @@ mod dependency;
 mod follow;
 pub(crate) mod footage;
 mod identity;
+mod permissions;
 mod read;
 mod ruby;
 mod schedule;
@@ -75,6 +76,22 @@ pub fn routes() -> Router {
         )
         .route("/preferences/get_prefs", get(get_prefs).post(get_prefs))
         .route("/preferences/update_prefs", post(update_prefs))
+        .route("/page/reload_schema", get(reload_schema))
+        .route(
+            "/page/simple_global_permissions",
+            get(simple_global_permissions).post(simple_global_permissions),
+        )
+        .route("/page/get_permissions", post(get_permissions))
+        .route("/page/set_permissions", post(set_permissions))
+        .route(
+            "/page/permissions_for_entity_type",
+            post(permissions_for_entity_type),
+        )
+        .route("/permissions/data/{entity_type}", get(permission_data))
+        .route(
+            "/permissions/fields_data/{entity_type}",
+            get(permission_fields_data),
+        )
         .fallback(prefixed_json_rpc)
         .layer(Extension(Arc::new(identity::Sessions::default())))
 }
@@ -169,6 +186,9 @@ fn request_claim(
         .and_then(Value::as_array)
         .and_then(|params| params.first());
     let value = |name| auth.and_then(|auth| auth.get(name)).and_then(Value::as_str);
+    if value("sudo_as_login").is_some_and(|value| !value.is_empty()) {
+        return Err("sudo_as_login is not implemented");
+    }
     sessions.resolve(
         value("user_login"),
         value("script_name"),
@@ -677,6 +697,362 @@ async fn json_rpc(
     }
 }
 
+/// Return the original JavaScript schema metadata needed when cloning this server.
+async fn reload_schema(Extension(schema): Extension<SharedSchema>) -> Response {
+    let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+    let entities: serde_json::Map<String, Value> = schema
+        .entities
+        .iter()
+        .filter_map(|(name, entity)| {
+            entity
+                .javascript_schema
+                .as_ref()
+                .map(|metadata| (name.clone(), metadata.clone()))
+        })
+        .collect();
+    let fields: serde_json::Map<String, Value> = schema
+        .entities
+        .iter()
+        .filter_map(|(name, entity)| {
+            let fields: serde_json::Map<String, Value> = entity
+                .fields
+                .iter()
+                .filter_map(|(name, field)| {
+                    field
+                        .javascript_schema()
+                        .map(|metadata| (name.clone(), metadata.clone()))
+                })
+                .collect();
+            (!fields.is_empty()).then_some((name.clone(), Value::Object(fields)))
+        })
+        .collect();
+    Json(json!({"schema": {"entity_types": entities, "entity_fields": fields}})).into_response()
+}
+
+/// Serve the preserved role data used by the permissions page and the cloner.
+async fn permission_data(
+    Extension(database): Extension<PathBuf>,
+    Path(entity_type): Path<String>,
+) -> Response {
+    if !matches!(entity_type.as_str(), "HumanUser" | "ApiUser") {
+        return Json(json!({})).into_response();
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        permission_store::load(&connection, &entity_type)
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(data))) => Json(data).into_response(),
+        Ok(Ok(None)) => not_implemented().into_response(),
+        Ok(Err(error)) => {
+            eprintln!("Shotgun permission data internal error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(error) => {
+            eprintln!("Shotgun permission data task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Return cloned field-permission summaries for the requested role IDs.
+async fn permission_fields_data(
+    Extension(database): Extension<PathBuf>,
+    Path(entity_type): Path<String>,
+    uri: Uri,
+) -> Response {
+    let query = uri.query().unwrap_or("");
+    let Ok(url) = reqwest::Url::parse(&format!("http://localhost/?{query}")) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let values: Vec<String> = url
+        .query_pairs()
+        .filter(|(key, _)| key == "rs_ids[]")
+        .map(|(_, value)| value.into_owned())
+        .collect();
+    if values.is_empty() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if !matches!(entity_type.as_str(), "HumanUser" | "ApiUser") {
+        return Json(json!({})).into_response();
+    }
+    let ids: Vec<i64> = values
+        .iter()
+        .filter_map(|value| value.parse().ok())
+        .collect();
+    let result = tokio::task::spawn_blocking(move || -> crate::schema::Result<Option<Value>> {
+        let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let catalog = permission_store::load(&connection, &entity_type)?;
+        let fields = permission_store::load_fields(&connection, &entity_type)?;
+        let (Some(catalog), Some(fields)) = (catalog, fields) else {
+            return Ok(None);
+        };
+        let roles = catalog
+            .get("permission_rule_sets")
+            .and_then(Value::as_object)
+            .ok_or_else(|| std::io::Error::other("invalid permission roles"))?;
+        let defaults = catalog
+            .get("reset_to_default")
+            .and_then(Value::as_array)
+            .ok_or_else(|| std::io::Error::other("invalid default permission roles"))?;
+        let mut selected = serde_json::Map::new();
+        for role in roles.values().chain(defaults.iter()) {
+            let id = role
+                .get("set_id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| std::io::Error::other("permission role ID is missing"))?;
+            if !ids.contains(&id) {
+                continue;
+            }
+            let code = role
+                .get("code")
+                .and_then(Value::as_str)
+                .ok_or_else(|| std::io::Error::other("permission role code is missing"))?;
+            let summary = fields
+                .get(code)
+                .ok_or_else(|| std::io::Error::other("field permissions for role are missing"))?;
+            selected.insert(code.to_owned(), summary.clone());
+        }
+        Ok(Some(Value::Object(selected)))
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(data))) => Json(data).into_response(),
+        Ok(Ok(None)) => not_implemented().into_response(),
+        Ok(Err(error)) => {
+            eprintln!("Shotgun field permissions internal error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(error) => {
+            eprintln!("Shotgun field permissions task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Return cloned advanced and app permissions for human or script roles.
+async fn simple_global_permissions(
+    Extension(database): Extension<PathBuf>,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    let Ok(body) = std::str::from_utf8(&body) else {
+        return (StatusCode::BAD_REQUEST, "Invalid form body").into_response();
+    };
+    let params = format!("{}&{body}", uri.query().unwrap_or(""));
+    let Ok(url) = reqwest::Url::parse(&format!("http://localhost/?{params}")) else {
+        return (StatusCode::BAD_REQUEST, "Invalid form body").into_response();
+    };
+    let entity_type = url
+        .query_pairs()
+        .find(|(key, _)| key == "permission_rule_set_entity_type")
+        .map_or_else(|| "HumanUser".to_owned(), |(_, value)| value.into_owned());
+    if !matches!(entity_type.as_str(), "HumanUser" | "ApiUser") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let result = tokio::task::spawn_blocking(move || -> crate::schema::Result<Option<Value>> {
+        let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        permission_store::load(&connection, &entity_type)?
+            .map(|data| permission_store::simple_global(&data))
+            .transpose()
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(data))) => Json(data).into_response(),
+        Ok(Ok(None)) => not_implemented().into_response(),
+        Ok(Err(error)) => {
+            eprintln!("Shotgun global permissions internal error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(error) => {
+            eprintln!("Shotgun global permissions task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Return raw cloned permission rules selected by ID, preserving the requested order.
+async fn get_permissions(Extension(database): Extension<PathBuf>, body: Bytes) -> Response {
+    let Ok(body) = std::str::from_utf8(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"status": "error", "error": "invalid ids"})),
+        )
+            .into_response();
+    };
+    let Ok(url) = reqwest::Url::parse(&format!("http://localhost/?{body}")) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"status": "error", "error": "invalid ids"})),
+        )
+            .into_response();
+    };
+    let ids = url
+        .query_pairs()
+        .find(|(key, _)| key == "ids")
+        .map(|(_, value)| value.into_owned());
+    let parsed = ids
+        .as_deref()
+        .and_then(|value| serde_json::from_str::<Value>(value).ok());
+    let Some(parsed) = parsed else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"status": "error", "error": "invalid ids"})),
+        )
+            .into_response();
+    };
+    let Some(ids) = parsed.as_array() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Some(ids) = ids.iter().map(Value::as_i64).collect::<Option<Vec<_>>>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"status": "error", "error": "invalid ids"})),
+        )
+            .into_response();
+    };
+    let result = tokio::task::spawn_blocking(move || -> crate::schema::Result<Option<Value>> {
+        let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let human = permission_store::load(&connection, "HumanUser")?;
+        let script = permission_store::load(&connection, "ApiUser")?;
+        match (human, script) {
+            (Some(human), Some(script)) => Ok(Some(permission_store::requested_rules(
+                &[human, script],
+                &ids,
+            )?)),
+            _ => Ok(None),
+        }
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(data))) => Json(data).into_response(),
+        Ok(Ok(None)) => not_implemented().into_response(),
+        Ok(Err(error)) => {
+            eprintln!("Shotgun get_permissions internal error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(error) => {
+            eprintln!("Shotgun get_permissions task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Apply entity-level permission checkbox edits to the cloned role catalogs.
+async fn set_permissions(Extension(database): Extension<PathBuf>, body: Bytes) -> Response {
+    let invalid = || Json(json!({"error_message": "invalid permission_changes"})).into_response();
+    let Ok(body) = std::str::from_utf8(&body) else {
+        return invalid();
+    };
+    let Ok(url) = reqwest::Url::parse(&format!("http://localhost/?{body}")) else {
+        return invalid();
+    };
+    let changes = url
+        .query_pairs()
+        .find(|(key, _)| key == "permission_changes")
+        .and_then(|(_, value)| serde_json::from_str::<Value>(&value).ok());
+    let Some(changes) = changes.filter(Value::is_array) else {
+        return invalid();
+    };
+    let result = tokio::task::spawn_blocking(
+        move || -> crate::schema::Result<Result<Option<Value>, String>> {
+            let mut connection = Connection::open(&database)?;
+            let transaction = connection.transaction()?;
+            let Some(human) = permission_store::load(&transaction, "HumanUser")? else {
+                return Ok(Ok(None));
+            };
+            let Some(script) = permission_store::load(&transaction, "ApiUser")? else {
+                return Ok(Ok(None));
+            };
+            let mut catalogs = vec![human, script];
+            let response = match permission_store::set_entity_permissions(&mut catalogs, &changes) {
+                Ok(response) => response,
+                Err(error) => return Ok(Err(error)),
+            };
+            for (entity_type, catalog) in ["HumanUser", "ApiUser"].into_iter().zip(&catalogs) {
+                transaction.execute(
+                    "UPDATE _fake_sg_permission_data SET payload = ?1 WHERE entity_type = ?2",
+                    (serde_json::to_string(catalog)?, entity_type),
+                )?;
+            }
+            transaction.commit()?;
+            Ok(Ok(Some(response)))
+        },
+    )
+    .await;
+    match result {
+        Ok(Ok(Ok(Some(data)))) => Json(data).into_response(),
+        Ok(Ok(Ok(None))) => not_implemented().into_response(),
+        Ok(Ok(Err(error))) => Json(json!({"error_message": error})).into_response(),
+        Ok(Err(error)) => {
+            eprintln!("Shotgun set_permissions internal error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(error) => {
+            eprintln!("Shotgun set_permissions task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Return human-role permission summaries for one enabled entity type.
+async fn permissions_for_entity_type(
+    Extension(schema): Extension<SharedSchema>,
+    Extension(database): Extension<PathBuf>,
+    body: Bytes,
+) -> Response {
+    let Ok(body) = std::str::from_utf8(&body) else {
+        return (StatusCode::BAD_REQUEST, "Invalid form body").into_response();
+    };
+    let Ok(url) = reqwest::Url::parse(&format!("http://localhost/?{body}")) else {
+        return (StatusCode::BAD_REQUEST, "Invalid form body").into_response();
+    };
+    let entity = url
+        .query_pairs()
+        .find(|(key, _)| key == "entity_type")
+        .map_or_else(String::new, |(_, value)| value.into_owned());
+    let result =
+        tokio::task::spawn_blocking(move || -> crate::schema::Result<Option<(bool, Value)>> {
+            let connection =
+                Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let prefs = SitePreferences::load(&connection);
+            let schema = schema.read().unwrap_or_else(|error| error.into_inner());
+            let valid = prefs.is_entity_enabled(&entity)
+                && schema
+                    .entities
+                    .get(&entity)
+                    .is_some_and(|item| item.official_schema.is_some());
+            if !valid {
+                return Ok(Some((
+                    false,
+                    json!({"status":"error","error":format!(
+                        "Invalid entity type or user doesn't have permission. {entity}"
+                    )}),
+                )));
+            }
+            permission_store::load(&connection, "HumanUser")?
+                .map(|data| {
+                    permission_store::for_entity_type(&data, &entity).map(|result| (true, result))
+                })
+                .transpose()
+        })
+        .await;
+    match result {
+        Ok(Ok(Some((true, data)))) => Json(data).into_response(),
+        Ok(Ok(Some((false, data)))) => (StatusCode::BAD_REQUEST, Json(data)).into_response(),
+        Ok(Ok(None)) => not_implemented().into_response(),
+        Ok(Err(error)) => {
+            eprintln!("Shotgun entity permissions internal error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(error) => {
+            eprintln!("Shotgun entity permissions task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 /// Return all stored site preferences in Shotgun's `/preferences/get_prefs` format.
 async fn get_prefs(Extension(database): Extension<PathBuf>) -> Response {
     let result = tokio::task::spawn_blocking(move || -> Result<Value, rusqlite::Error> {
@@ -755,6 +1131,52 @@ async fn prefixed_json_rpc(
             json_rpc(schema, database, sessions, headers, body).await
         } else {
             (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
+        }
+    } else if uri.path().ends_with("/page/permissions_for_entity_type") {
+        if method == Method::POST {
+            permissions_for_entity_type(schema, database, body).await
+        } else {
+            (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
+        }
+    } else if uri.path().ends_with("/page/get_permissions") {
+        if method == Method::POST {
+            get_permissions(database, body).await
+        } else {
+            (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
+        }
+    } else if uri.path().ends_with("/page/set_permissions") {
+        if method == Method::POST {
+            set_permissions(database, body).await
+        } else {
+            (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
+        }
+    } else if uri.path().ends_with("/page/simple_global_permissions") {
+        if method == Method::GET || method == Method::POST {
+            simple_global_permissions(database, uri, body).await
+        } else {
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, "GET, POST")],
+            )
+                .into_response()
+        }
+    } else if let Some((_, entity_type)) = uri.path().rsplit_once("/permissions/fields_data/") {
+        if method == Method::GET {
+            permission_fields_data(database, Path(entity_type.to_owned()), uri).await
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        }
+    } else if let Some((_, entity_type)) = uri.path().rsplit_once("/permissions/data/") {
+        if method == Method::GET {
+            permission_data(database, Path(entity_type.to_owned())).await
+        } else {
+            StatusCode::NOT_FOUND.into_response()
+        }
+    } else if uri.path().ends_with("/page/reload_schema") {
+        if method == Method::GET {
+            reload_schema(schema).await
+        } else {
+            (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]).into_response()
         }
     } else if uri.path().ends_with("/preferences/get_prefs") {
         if method == Method::GET || method == Method::POST {

@@ -16,6 +16,7 @@ pub type SharedSchema = Arc<RwLock<Schema>>;
 
 mod shotgun_api;
 
+mod permissions;
 pub mod preferences;
 pub mod schema;
 pub mod schema_clone;

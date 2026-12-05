@@ -30,6 +30,8 @@ pub(in crate::shotgun_api) enum Hop<'a> {
         target: &'a str,
         /// False when the link field does not allow `target`; such a hop never matches.
         allowed: bool,
+        /// A visibility condition applied only to returned values, not filters.
+        visibility: Option<SqlExpr>,
     },
     /// A multi-entity link read through its connection route.
     Multi {
@@ -115,6 +117,7 @@ impl<'a> DottedPath<'a> {
                     id_column,
                     target,
                     allowed,
+                    visibility: None,
                 });
             } else {
                 if !allowed {
@@ -142,6 +145,33 @@ impl<'a> DottedPath<'a> {
         self.hops
             .iter()
             .all(|hop| !matches!(hop, Hop::Single { allowed: false, .. }))
+    }
+
+    /// Null out a projected path when any linked entity type is hidden.
+    pub(super) fn hide_denied_entities(
+        &mut self,
+        permissions: &super::super::permissions::ReadPermissions,
+        schema: &Schema,
+        clock: &str,
+        has_retired_table: bool,
+    ) -> ReadResult<()> {
+        for hop in &mut self.hops {
+            if let Hop::Single {
+                target,
+                allowed,
+                visibility,
+                ..
+            } = hop
+            {
+                if permissions.entity_rule(target)?.is_some() {
+                    *allowed = false;
+                } else {
+                    *visibility =
+                        permissions.condition(schema, target, clock, has_retired_table)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The final field's type, or `None` for `id`.
@@ -179,6 +209,7 @@ pub(in crate::shotgun_api) fn scalar_through(
             id_column,
             target,
             allowed,
+            visibility,
         } = hop
         else {
             return Err(fault(
@@ -199,6 +230,14 @@ pub(in crate::shotgun_api) fn scalar_through(
             *allowed,
             has_retired_table,
         ));
+        if let Some(condition) = visibility {
+            expr.push_sql(&format!(
+                " AND EXISTS (SELECT 1 FROM {} t WHERE t.id = {child}.id AND (",
+                schema::quote(target)
+            ));
+            expr.push_expr(condition.clone());
+            expr.push_sql("))");
+        }
         expr.push_sql(")");
         Ok(expr)
     }
@@ -252,6 +291,7 @@ fn exists_through(
             id_column,
             target,
             allowed,
+            ..
         } => {
             expr.push_sql(&format!("{} {child} WHERE ", schema::quote(target)));
             expr.push_expr(single_join(

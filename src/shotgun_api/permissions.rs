@@ -1,0 +1,830 @@
+//! Resolve cloned permission rules for the caller's unverified identity.
+
+use rusqlite::{Connection, OptionalExtension, types::Value as SqlValue};
+use serde_json::Value;
+
+use super::read::{
+    ReadResult, SqlExpr, compile_filter_value, connection_visibility, fault, multi_route,
+    route_source,
+};
+use crate::{permissions, schema};
+
+/// One caller's cloned rule set, shared by human and script permission checks.
+pub(super) struct ReadPermissions {
+    role: Value,
+    actor_type: String,
+    actor_id: i64,
+}
+
+impl ReadPermissions {
+    /// Resolve the caller's role when permission metadata is present.
+    pub(super) fn load(schema: &schema::Schema, database: &Connection) -> ReadResult<Option<Self>> {
+        let has_data: bool = database.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_permission_data')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_data {
+            return Ok(None);
+        }
+        let actor: Option<(String, i64)> = database
+            .query_row(
+                "SELECT entity_type, entity_id FROM temp._fake_sg_actor",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (kind, id) = actor.ok_or_else(|| {
+            fault("Cannot evaluate permissions: caller is not present in the cloned database")
+        })?;
+        let (type_column, id_column) = schema
+            .entities
+            .get(&kind)
+            .and_then(|entity| entity.fields.get("permission_rule_set"))
+            .and_then(|field| field.storage.entity_columns())
+            .ok_or_else(|| {
+                fault("Cannot evaluate permissions: caller role field is unavailable")
+            })?;
+        let sql = format!(
+            "SELECT {}, {} FROM {} WHERE id = ?1",
+            schema::quote(type_column),
+            schema::quote(id_column),
+            schema::quote(&kind)
+        );
+        let (role_type, role_id): (Option<String>, Option<i64>) =
+            database.query_row(&sql, [id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let role_id = match (role_type.as_deref(), role_id) {
+            (Some("PermissionRuleSet"), Some(id)) => id,
+            _ => {
+                return Err(fault(
+                    "Cannot evaluate permissions: caller has no valid role",
+                ));
+            }
+        };
+        let data = permissions::load(database, &kind)?
+            .ok_or_else(|| fault("Cannot evaluate permissions: caller role data is unavailable"))?;
+        let role = data
+            .get("permission_rule_sets")
+            .and_then(Value::as_object)
+            .and_then(|sets| {
+                sets.values()
+                    .find(|set| set.get("set_id").and_then(Value::as_i64) == Some(role_id))
+            })
+            .ok_or_else(|| fault("Cannot evaluate permissions: caller role was not cloned"))?;
+        Ok(Some(Self {
+            role: role.clone(),
+            actor_type: kind,
+            actor_id: id,
+        }))
+    }
+
+    /// Find a matching rule, preferring entity- and field-specific entries.
+    fn rule(&self, kind: &str, entity: &str, field: Option<&str>) -> ReadResult<Option<&Value>> {
+        let groups = self
+            .role
+            .get("rule_groups")
+            .and_then(Value::as_array)
+            .ok_or_else(|| fault("Cannot evaluate permissions: invalid rule groups"))?;
+        let Some(group) = groups
+            .iter()
+            .find(|group| group.get("rule_type").and_then(Value::as_str) == Some(kind))
+        else {
+            return Ok(None);
+        };
+        let rules = group
+            .get("rules")
+            .and_then(Value::as_array)
+            .ok_or_else(|| fault("Cannot evaluate permissions: invalid rules"))?;
+        let mut selected: Option<(u8, &Value)> = None;
+        for rule in rules {
+            let entity_param = rule.get("parameter_1").unwrap_or(&Value::Null);
+            let field_param = rule.get("parameter_2").unwrap_or(&Value::Null);
+            if !entity_param.is_null() && entity_param.as_str() != Some(entity) {
+                continue;
+            }
+            if field.is_some() && !field_param.is_null() && field_param.as_str() != field {
+                continue;
+            }
+            let rank = u8::from(!entity_param.is_null()) * 2
+                + u8::from(field.is_some() && !field_param.is_null());
+            if selected.is_none_or(|(best, _)| rank > best) {
+                selected = Some((rank, rule));
+            } else if selected.is_some_and(|(best, _)| rank == best) {
+                return Err(fault("Cannot evaluate permissions: conflicting rules"));
+            }
+        }
+        Ok(selected.map(|(_, rule)| rule))
+    }
+
+    /// Find a field rule matching the target value, preferring more specific parameters.
+    fn update_rule(
+        &self,
+        kind: &str,
+        entity: &str,
+        field: &str,
+        value: &Value,
+    ) -> ReadResult<Option<&Value>> {
+        let groups = self
+            .role
+            .get("rule_groups")
+            .and_then(Value::as_array)
+            .ok_or_else(|| fault("Cannot evaluate permissions: invalid rule groups"))?;
+        let Some(group) = groups
+            .iter()
+            .find(|group| group.get("rule_type").and_then(Value::as_str) == Some(kind))
+        else {
+            return Ok(None);
+        };
+        let rules = group
+            .get("rules")
+            .and_then(Value::as_array)
+            .ok_or_else(|| fault("Cannot evaluate permissions: invalid rules"))?;
+        let mut selected: Option<(u8, &Value)> = None;
+        for rule in rules {
+            let entity_param = rule.get("parameter_1").unwrap_or(&Value::Null);
+            let field_param = rule.get("parameter_2").unwrap_or(&Value::Null);
+            let value_param = rule.get("parameter_3").unwrap_or(&Value::Null);
+            if (!entity_param.is_null() && entity_param.as_str() != Some(entity))
+                || (!field_param.is_null() && field_param.as_str() != Some(field))
+                || (!value_param.is_null() && value_param != value)
+            {
+                continue;
+            }
+            let rank = u8::from(!entity_param.is_null()) * 4
+                + u8::from(!field_param.is_null()) * 2
+                + u8::from(!value_param.is_null());
+            if selected.is_none_or(|(best, _)| rank > best) {
+                selected = Some((rank, rule));
+            } else if selected.is_some_and(|(best, _)| rank == best) {
+                return Err(fault(
+                    "Cannot evaluate permissions: conflicting update rules",
+                ));
+            }
+        }
+        Ok(selected.map(|(_, rule)| rule))
+    }
+
+    /// Check the entity visibility rule and return its denial, if any.
+    pub(super) fn entity_rule(&self, entity: &str) -> ReadResult<Option<&Value>> {
+        let rule = self.rule("see_entity", entity, None)?.ok_or_else(|| {
+            fault("Cannot evaluate permissions: entity visibility rule is missing")
+        })?;
+        match rule.get("allow").and_then(Value::as_bool) {
+            Some(true) => Ok(None),
+            Some(false) => Ok(Some(rule)),
+            None => Err(fault(
+                "Cannot evaluate permissions: invalid entity visibility rule",
+            )),
+        }
+    }
+
+    /// Check the observed visibility and create-entity rules for a direct create request.
+    pub(super) fn check_create(&self, entity: &str) -> ReadResult<()> {
+        if let Some(rule) = self.entity_rule(entity)? {
+            return Err(fault(format!(
+                "API create() CRUD ERROR #9: Entity of type {entity} can not be accessed by this user. {}",
+                self.rule_description("see_entity", rule)?
+            )));
+        }
+        let Some(rule) = self.rule("create_entity", entity, None)? else {
+            return Err(fault(format!(
+                "API create() CRUD ERROR #7: Entity of type {entity} cannot be created by this user."
+            )));
+        };
+        match rule.get("allow").and_then(Value::as_bool) {
+            Some(true) => Ok(()),
+            Some(false) => Err(fault(format!(
+                "API create() CRUD ERROR #7: Entity of type {entity} cannot be created by this user. {}",
+                self.rule_description("create_entity", rule)?
+            ))),
+            None => Err(fault("Cannot evaluate permissions: invalid create rule")),
+        }
+    }
+
+    /// Validate a create request's Project against its existence and caller visibility.
+    pub(super) fn check_create_project(
+        &self,
+        schema: &schema::Schema,
+        database: &Connection,
+        id: i64,
+    ) -> ReadResult<()> {
+        let exists: bool = database.query_row(
+            "SELECT EXISTS(SELECT 1 FROM \"Project\" WHERE id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(fault(format!(
+                "API create() CRUD ERROR #3: Invalid project: project [{id}] does not exist."
+            )));
+        }
+        super::read::register_read_functions(database)?;
+        let has_retired_table = super::read::has_retired_table(database)?;
+        let clock: String = database.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+        if !self.record_visible(schema, database, "Project", id, &clock, has_retired_table)? {
+            return Err(fault(format!(
+                "API create() CRUD ERROR #13: Invalid project: project [{id}] can not be accessed by this user."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check visibility and unconditional field rules before applying a direct update.
+    pub(super) fn check_update(
+        &self,
+        schema: &schema::Schema,
+        database: &Connection,
+        entity: &str,
+        id: i64,
+        fields: &[Value],
+    ) -> ReadResult<()> {
+        if let Some(rule) = self.entity_rule(entity)? {
+            return Err(fault(format!(
+                "API update() CRUD ERROR #12: Entity of type {entity} can not be accessed by this user. {}",
+                self.rule_description("see_entity", rule)?
+            )));
+        }
+        super::read::register_read_functions(database)?;
+        let has_retired_table = super::read::has_retired_table(database)?;
+        let clock: String = database.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+        if !self.record_visible(schema, database, entity, id, &clock, has_retired_table)? {
+            return Err(fault(
+                "API update() CRUD ERROR #18: Entity can not be accessed by this user.",
+            ));
+        }
+        for entry in fields {
+            let field = entry
+                .get("field_name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| fault("Mutation field name must be a string"))?;
+            let value = entry
+                .get("value")
+                .ok_or_else(|| fault("Mutation field value is missing"))?;
+            if !self.field_visible(entity, field)? {
+                return Err(fault(format!(
+                    "API update() CRUD ERROR #2: Invalid field name: field [{entity}.{field}] does not exist or user does not have access permission."
+                )));
+            }
+            let rule = self.update_rule("update_field", entity, field, value)?;
+            match rule
+                .and_then(|rule| rule.get("allow"))
+                .and_then(Value::as_bool)
+            {
+                Some(true) => {}
+                Some(false) => {
+                    let description = self.update_rule_description(
+                        "DENY update_field",
+                        rule.expect("matched a rule"),
+                    )?;
+                    return Err(fault(format!(
+                        "API update() CRUD ERROR #4: The field is not editable for this user: [{entity}.{field}]. {description}"
+                    )));
+                }
+                None if rule.is_none() => {
+                    return Err(fault(format!(
+                        "API update() CRUD ERROR #4: The field is not editable for this user: [{entity}.{field}]."
+                    )));
+                }
+                None => return Err(fault("Cannot evaluate permissions: invalid update rule")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Determine whether a field has an applicable conditional update rule.
+    pub(super) fn has_update_condition(&self, entity: &str, entry: &Value) -> ReadResult<bool> {
+        let field = entry
+            .get("field_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fault("Mutation field name must be a string"))?;
+        let value = entry
+            .get("value")
+            .ok_or_else(|| fault("Mutation field value is missing"))?;
+        Ok(self
+            .update_rule("update_field_condition", entity, field, value)?
+            .is_some())
+    }
+
+    /// Evaluate one conditional field rule against the record before that field is applied.
+    pub(super) fn check_update_condition(
+        &self,
+        schema: &schema::Schema,
+        database: &Connection,
+        entity: &str,
+        id: i64,
+        entry: &Value,
+    ) -> ReadResult<()> {
+        let has_retired_table = super::read::has_retired_table(database)?;
+        let clock: String = database.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+        let entity_schema = schema
+            .entities
+            .get(entity)
+            .ok_or_else(|| fault("Cannot evaluate permissions: entity schema is missing"))?;
+        let field = entry
+            .get("field_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fault("Mutation field name must be a string"))?;
+        let value = entry
+            .get("value")
+            .ok_or_else(|| fault("Mutation field value is missing"))?;
+        let Some(rule) = self.update_rule("update_field_condition", entity, field, value)? else {
+            return Ok(());
+        };
+        if rule.get("allow").and_then(Value::as_bool) != Some(false) {
+            return Err(fault(
+                "Cannot evaluate permissions: unsupported conditional update rule",
+            ));
+        }
+        let raw = rule
+            .get("retrieve_value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fault("Cannot evaluate permissions: missing update condition"))?;
+        let mut filter: Value = serde_json::from_str(raw)
+            .map_err(|_| fault("Cannot evaluate permissions: invalid update condition"))?;
+        self.resolve_tokens(&mut filter)?;
+        let condition = compile_filter_value(
+            schema,
+            entity,
+            entity_schema,
+            &filter,
+            &clock,
+            has_retired_table,
+        )?;
+        if !Self::record_matches(database, entity, id, condition)? {
+            let description = self.update_rule_description("update_field_condition", rule)?;
+            return Err(fault(format!(
+                "API update() CRUD ERROR #4: The field is not editable for this user: [{entity}.{field}]. {description}.  RULE: {raw}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check direct retirement or revival against the caller's visibility and retirement rules.
+    pub(super) fn check_retire(
+        &self,
+        schema: &schema::Schema,
+        database: &Connection,
+        entity: &str,
+        id: i64,
+        method: &str,
+    ) -> ReadResult<()> {
+        let verb = if method == "delete" {
+            "deleted"
+        } else {
+            "revived"
+        };
+        if let Some(rule) = self.entity_rule(entity)? {
+            return Err(fault(format!(
+                "API {method}() CRUD ERROR #7: Entity of type {entity} can not be accessed by this user. {}",
+                self.rule_description("see_entity", rule)?
+            )));
+        }
+        super::read::register_read_functions(database)?;
+        let has_retired_table = super::read::has_retired_table(database)?;
+        let clock: String = database.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+        if !self.record_visible(schema, database, entity, id, &clock, has_retired_table)? {
+            let code = if method == "delete" { 181 } else { 1801 };
+            return Err(fault(format!(
+                "API {method}() CRUD ERROR #{code}: Entity can not be accessed by this user."
+            )));
+        }
+        let rule = self.rule("retire_entity", entity, None)?;
+        match rule
+            .and_then(|rule| rule.get("allow"))
+            .and_then(Value::as_bool)
+        {
+            Some(true) => {}
+            Some(false) => {
+                let description =
+                    self.rule_description("retire_entity", rule.expect("matched a rule"))?;
+                return Err(fault(format!(
+                    "API {method}() CRUD ERROR #4: Entity of type {entity} can not be {verb} by this user. {description}"
+                )));
+            }
+            None if rule.is_none() => {
+                return Err(fault(format!(
+                    "API {method}() CRUD ERROR #4: Entity of type {entity} can not be {verb} by this user."
+                )));
+            }
+            None => {
+                return Err(fault(
+                    "Cannot evaluate permissions: invalid retirement rule",
+                ));
+            }
+        }
+        if let Some(rule) = self.rule("retire_entity_condition", entity, None)? {
+            if rule.get("allow").and_then(Value::as_bool) != Some(false) {
+                return Err(fault(
+                    "Cannot evaluate permissions: unsupported conditional retirement rule",
+                ));
+            }
+            let raw = rule
+                .get("retrieve_value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    fault("Cannot evaluate permissions: missing retirement condition")
+                })?;
+            let mut filter: Value = serde_json::from_str(raw)
+                .map_err(|_| fault("Cannot evaluate permissions: invalid retirement condition"))?;
+            self.resolve_tokens(&mut filter)?;
+            let entity_schema = schema
+                .entities
+                .get(entity)
+                .ok_or_else(|| fault("Cannot evaluate permissions: entity schema is missing"))?;
+            let condition = compile_filter_value(
+                schema,
+                entity,
+                entity_schema,
+                &filter,
+                &clock,
+                has_retired_table,
+            )?;
+            if !Self::record_matches(database, entity, id, condition)? {
+                let role = self
+                    .role
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| fault("Cannot evaluate permissions: role name is missing"))?;
+                let rule_id = rule
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| fault("Cannot evaluate permissions: rule ID is missing"))?;
+                let parameter = rule
+                    .get("parameter_1")
+                    .and_then(Value::as_str)
+                    .unwrap_or("nil");
+                return Err(fault(format!(
+                    "API {method}() CRUD ERROR #4.1: Entity {entity} {id} can not be {verb} by this user. Rule: {role} -- PermissionRule {rule_id}: retire_entity_condition FOR entity_type => {parameter}.  RULE: {raw}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Compile record and project visibility without applying caller field rules.
+    pub(super) fn condition(
+        &self,
+        schema: &schema::Schema,
+        entity: &str,
+        clock: &str,
+        has_retired_table: bool,
+    ) -> ReadResult<Option<SqlExpr>> {
+        let conditional = if let Some(rule) = self.rule("see_entity_condition", entity, None)? {
+            if rule.get("allow").and_then(Value::as_bool) != Some(false) {
+                return Err(fault(
+                    "Cannot evaluate permissions: unsupported conditional rule",
+                ));
+            }
+            let raw = rule
+                .get("retrieve_value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    fault("Cannot evaluate permissions: missing visibility condition")
+                })?;
+            let mut filter: Value = serde_json::from_str(raw)
+                .map_err(|_| fault("Cannot evaluate permissions: invalid visibility condition"))?;
+            self.resolve_tokens(&mut filter)?;
+            let entity_schema = schema
+                .entities
+                .get(entity)
+                .ok_or_else(|| fault("Cannot evaluate permissions: entity schema is missing"))?;
+            Some(compile_filter_value(
+                schema,
+                entity,
+                entity_schema,
+                &filter,
+                clock,
+                has_retired_table,
+            )?)
+        } else {
+            None
+        };
+        let project = self.project_condition(schema, entity, has_retired_table)?;
+        Ok(match (conditional, project) {
+            (Some(condition), Some(project)) => {
+                let mut both = SqlExpr::raw("(");
+                both.push_expr(condition);
+                both.push_sql(") AND (");
+                both.push_expr(project);
+                both.push_sql(")");
+                Some(both)
+            }
+            (condition, project) => condition.or(project),
+        })
+    }
+
+    /// Read a global project rule, treating an absent rule as disabled.
+    fn project_rule_enabled(&self, kind: &str) -> ReadResult<bool> {
+        match self.rule(kind, "", None)? {
+            None => Ok(false),
+            Some(rule) => rule
+                .get("allow")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| fault("Cannot evaluate permissions: invalid project rule")),
+        }
+    }
+
+    /// Restrict project-bearing types to the caller's assigned projects.
+    pub(super) fn project_condition(
+        &self,
+        schema: &schema::Schema,
+        entity: &str,
+        has_retired_table: bool,
+    ) -> ReadResult<Option<SqlExpr>> {
+        if !self.project_rule_enabled("see_assigned_projects_only")? {
+            return Ok(None);
+        }
+        let entity_schema = schema
+            .entities
+            .get(entity)
+            .ok_or_else(|| fault("Cannot evaluate permissions: entity schema is missing"))?;
+        let project_field = entity_schema.fields.get("project");
+        let projectless_visible = match entity {
+            "Project"
+            | "Asset"
+            | "Shot"
+            | "Version"
+            | "Sequence"
+            | "Playlist"
+            | "PublishedFile"
+            | "ProjectUserConnection" => false,
+            "Task" => self.project_rule_enabled("see_tasks_with_no_project")?,
+            "Note" => false, // The enabled source rule still hid observed projectless Notes.
+            "Attachment" | "EventLogEntry" | "Booking" | "WorkDayRule" | "Page" => true,
+            _ if project_field.is_none()
+                && entity_schema
+                    .javascript_schema
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("has_projects"))
+                    .and_then(Value::as_bool)
+                    != Some(true) =>
+            {
+                return Ok(None);
+            }
+            _ if project_field.is_some() => false,
+            _ => {
+                return Err(fault(format!(
+                    "Cannot evaluate permissions: project restrictions for {entity} are not implemented"
+                )));
+            }
+        };
+        let actor_projects = schema
+            .entities
+            .get(&self.actor_type)
+            .and_then(|actor| actor.fields.get("projects"))
+            .ok_or_else(|| {
+                fault("Cannot evaluate permissions: caller projects field is unavailable")
+            })?;
+        let route = multi_route(schema, &self.actor_type, "projects", actor_projects)?;
+        let (project_type, project_id) = if entity == "Project" {
+            (None, "t.id".to_owned())
+        } else {
+            let (kind, id) = project_field
+                .and_then(|field| field.storage.entity_columns())
+                .ok_or_else(|| {
+                    fault("Cannot evaluate permissions: project field is unavailable")
+                })?;
+            (
+                Some(format!("t.{}", schema::quote(kind))),
+                format!("t.{}", schema::quote(id)),
+            )
+        };
+        let mut membership = SqlExpr::raw(format!(
+            "EXISTS (SELECT 1 FROM {} c WHERE c.{} = ",
+            route_source(&route),
+            schema::quote(route.source_type)
+        ));
+        membership.push_param(SqlValue::Text(self.actor_type.clone()));
+        membership.push_sql(&format!(" AND c.{} = ", schema::quote(route.source_id)));
+        membership.push_param(SqlValue::Integer(self.actor_id));
+        membership.push_sql(&format!(
+            " AND c.{} = 'Project' AND c.{} = {project_id}",
+            schema::quote(route.target_type),
+            schema::quote(route.target_id)
+        ));
+        if has_retired_table {
+            membership.push_sql(&connection_visibility(&route, "c"));
+        }
+        membership.push_sql(")");
+        if let Some(project_type) = project_type {
+            let mut scoped = SqlExpr::raw("(");
+            if projectless_visible {
+                scoped.push_sql(&format!(
+                    "({project_type} IS NULL AND {project_id} IS NULL) OR "
+                ));
+            }
+            scoped.push_sql(&format!("({project_type} = 'Project' AND "));
+            scoped.push_expr(membership);
+            scoped.push_sql("))");
+            Ok(Some(scoped))
+        } else {
+            Ok(Some(membership))
+        }
+    }
+
+    /// Resolve verified caller tokens in a conditional filter.
+    fn resolve_tokens(&self, value: &mut Value) -> ReadResult<()> {
+        match value {
+            Value::Object(object) => {
+                if let Some(token) = object.get("valid").and_then(Value::as_str)
+                    && token.starts_with("logged_in_user_token")
+                {
+                    match token {
+                        "logged_in_user_token" => {
+                            *value =
+                                serde_json::json!({"type": self.actor_type, "id": self.actor_id});
+                            return Ok(());
+                        }
+                        "logged_in_user_token.id" if object.contains_key("path") => {
+                            if let Some(Value::Array(values)) = object.get_mut("values")
+                                && values.len() == 1
+                                && values[0].as_i64() == Some(0)
+                            {
+                                values[0] = Value::from(self.actor_id);
+                            }
+                        }
+                        field_token
+                            if field_token
+                                .strip_prefix("logged_in_user_token.")
+                                .is_some_and(|field| !field.is_empty())
+                                && !object.contains_key("path") =>
+                        {
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(fault(
+                                "Cannot evaluate permissions: current-user field token is not implemented",
+                            ));
+                        }
+                    }
+                }
+                for child in object.values_mut() {
+                    self.resolve_tokens(child)?;
+                }
+            }
+            Value::Array(values) => {
+                for child in values {
+                    self.resolve_tokens(child)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Check a linked record against type and conditional visibility rules.
+    pub(super) fn record_visible(
+        &self,
+        schema: &schema::Schema,
+        database: &Connection,
+        entity: &str,
+        id: i64,
+        clock: &str,
+        has_retired_table: bool,
+    ) -> ReadResult<bool> {
+        if self.entity_rule(entity)?.is_some() {
+            return Ok(false);
+        }
+        let Some(condition) = self.condition(schema, entity, clock, has_retired_table)? else {
+            return Ok(true);
+        };
+        Self::record_matches(database, entity, id, condition)
+    }
+
+    /// Evaluate a compiled condition against one record on the current transaction.
+    fn record_matches(
+        database: &Connection,
+        entity: &str,
+        id: i64,
+        condition: SqlExpr,
+    ) -> ReadResult<bool> {
+        let mut query = SqlExpr::raw(format!(
+            "SELECT EXISTS(SELECT 1 FROM {} t WHERE t.id = ? AND (",
+            schema::quote(entity)
+        ));
+        query.params.push(SqlValue::Integer(id));
+        query.push_expr(condition);
+        query.push_sql("))");
+        Ok(database.query_row(
+            &query.sql,
+            rusqlite::params_from_iter(&query.params),
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Remove hidden target records from a multi-entity value.
+    pub(super) fn filter_links(
+        &self,
+        schema: &schema::Schema,
+        database: &Connection,
+        value: &mut Value,
+        clock: &str,
+        has_retired_table: bool,
+    ) -> ReadResult<()> {
+        let Some(items) = value.as_array_mut() else {
+            return Ok(());
+        };
+        let mut visible = Vec::with_capacity(items.len());
+        for item in std::mem::take(items) {
+            let kind = item
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| fault("Cannot evaluate permissions: invalid linked entity type"))?;
+            let id = item
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| fault("Cannot evaluate permissions: invalid linked entity ID"))?;
+            if self.record_visible(schema, database, kind, id, clock, has_retired_table)? {
+                visible.push(item);
+            }
+        }
+        *items = visible;
+        Ok(())
+    }
+
+    /// Check whether a field may be returned or used in a filter.
+    pub(super) fn field_visible(&self, entity: &str, field: &str) -> ReadResult<bool> {
+        if field == "id" {
+            return Ok(true);
+        }
+        let rule = self
+            .rule("see_field", entity, Some(field))?
+            .ok_or_else(|| {
+                fault("Cannot evaluate permissions: field visibility rule is missing")
+            })?;
+        rule.get("allow")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| fault("Cannot evaluate permissions: invalid field visibility rule"))
+    }
+
+    /// Check every field in a returned or filtered dotted path.
+    pub(super) fn path_visible(&self, entity: &str, path: &str) -> ReadResult<bool> {
+        let parts: Vec<&str> = path.split('.').collect();
+        let mut owner = entity;
+        for (index, field) in parts.iter().enumerate().step_by(2) {
+            if !self.field_visible(owner, field)? {
+                return Ok(false);
+            }
+            if let Some(target) = parts.get(index + 1) {
+                owner = target;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Format the source server's direct entity-read denial.
+    pub(super) fn entity_fault(&self, entity: &str, rule: &Value) -> ReadResult<String> {
+        Ok(format!(
+            "API read() CRUD ERROR #1: Entity of type {entity} can not be accessed by this user. {}",
+            self.rule_description("see_entity", rule)?
+        ))
+    }
+
+    /// Format the entity visibility denial returned by a summary request.
+    pub(super) fn summary_entity_fault(&self, entity: &str, rule: &Value) -> ReadResult<String> {
+        Ok(format!(
+            "Entity of type {entity} can not be accessed by this user. {}",
+            self.rule_description("see_entity", rule)?
+        ))
+    }
+
+    /// Format the matching entity rule included in an access-denial fault.
+    fn rule_description(&self, kind: &str, rule: &Value) -> ReadResult<String> {
+        let role = self
+            .role
+            .get("display_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fault("Cannot evaluate permissions: role name is missing"))?;
+        let id = rule
+            .get("id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| fault("Cannot evaluate permissions: rule ID is missing"))?;
+        let parameter = rule
+            .get("parameter_1")
+            .and_then(Value::as_str)
+            .unwrap_or("nil");
+        Ok(format!(
+            "Rule: {role} -- PermissionRule {id}: DENY {kind} FOR entity_type => {parameter}"
+        ))
+    }
+
+    /// Format the parameterized field rule used in update-denial faults.
+    fn update_rule_description(&self, kind: &str, rule: &Value) -> ReadResult<String> {
+        let role = self
+            .role
+            .get("display_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| fault("Cannot evaluate permissions: role name is missing"))?;
+        let id = rule
+            .get("id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| fault("Cannot evaluate permissions: rule ID is missing"))?;
+        let parameter = |key| rule.get(key).and_then(Value::as_str).unwrap_or("");
+        Ok(format!(
+            "Rule: {role} -- PermissionRule {id}: {kind} FOR entity_type => {}, field_name => {}, field_value => {}",
+            parameter("parameter_1"),
+            parameter("parameter_2"),
+            parameter("parameter_3")
+        ))
+    }
+}

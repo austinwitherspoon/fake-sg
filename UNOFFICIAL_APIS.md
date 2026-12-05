@@ -3,7 +3,8 @@
 This file documents backend HTTP endpoints that the Shotgun / ShotGrid / Flow
 Production Tracking web app calls but `shotgun_api3` does not expose. fake-sg
 already uses one of them (`/page/reload_schema`, the "JavaScript schema") during
-site cloning. None of these endpoints are implemented by fake-sg yet.
+site cloning. The preferences endpoints, `/page/reload_schema`, and several
+permission read endpoints are partially implemented.
 
 Everything here was observed by reading the shipped 
 JavaScript bundles and calling the endpoints directly. It
@@ -111,10 +112,13 @@ Human role rule types observed: `admin_ui_access`, `api_access`,
 and endpoints. The only difference is the role entity type: `HumanUser` for
 people and `ApiUser` for scripts. Below, `{entity_type}` is one of those two.
 
-### `GET /permissions/data/{entity_type}` (observed)
+### `GET /permissions/data/{entity_type}` (observed, partially implemented)
 
 Loads every active role for the entity type and all non-field permissions. This
 is the page's first request.
+
+fake-sg returns the preserved cloned response for `HumanUser` and `ApiUser`.
+It does not yet support editing these data or authenticating the web session.
 
 ```json
 {
@@ -173,7 +177,7 @@ is the page's first request.
 - If any role for the type has a null `code`, this endpoint returns `500` (see
   [Known hazards](#known-hazards)).
 
-### `GET /permissions/fields_data/{entity_type}?rs_ids[]=5&rs_ids[]=8` (observed)
+### `GET /permissions/fields_data/{entity_type}?rs_ids[]=5&rs_ids[]=8` (observed, partially implemented)
 
 Loads field-level permissions for the listed role IDs. The page splits all role
 IDs into up to four groups and makes one request per group.
@@ -191,8 +195,12 @@ IDs into up to four groups and makes one request per group.
 
 The response is keyed by role code, then entity type. Unknown IDs return `{}`.
 Omitting `rs_ids[]` returned `500`.
+fake-sg serves summaries preserved at clone time, including default roles.
+They are not recomputed after schema changes; web session authentication and
+permission editing are not implemented. If the source summaries were
+unavailable during cloning, the endpoint returns `501`.
 
-### `GET|POST /page/simple_global_permissions` (observed)
+### `GET|POST /page/simple_global_permissions` (observed, partially implemented)
 
 Returns a flat list of roles with advanced and app visibility permissions. The
 permissions page uses this to lazy-load advanced permissions for one role. The
@@ -200,6 +208,8 @@ apps pages also use it.
 
 - Optional parameter: `permission_rule_set_entity_type` (`HumanUser` by
   default; `ApiUser` returns script roles).
+- fake-sg derives the response from cloned advanced and app rules. It does not
+  yet authenticate web sessions or support editing those rules.
 
 ```json
 [
@@ -214,6 +224,10 @@ apps pages also use it.
 ### `POST /page/set_permissions` (observed)
 
 This is the main write endpoint. It creates or replaces rules for existing roles.
+`fake-sg` currently supports only the entity-level `see`, `create`, and `retire`
+checkbox changes for cloned roles. It updates the stored catalogs atomically,
+and subsequent API requests use those changes. Other mappings below remain
+unsupported.
 
 Form parameter `permission_changes` is a JSON array of change objects:
 
@@ -340,6 +354,16 @@ targets another entity type, the editor offers `logged_in_user_token.<field>`
 for every `HumanUser` field that links to that type. An example is
 `logged_in_user_token.projects` on a `project` field. Built-in default rules
 use the same token without `name`. Both forms are stored exactly as sent.
+In API read conditions on the tested site, field tokens in entity values were
+compared as literal entity links using their supplied type and ID, rather than
+expanded to the caller's linked values. This was observed for `projects`,
+`department`, several other fields, and an unknown field name, with both human
+and script callers and in single- and multi-entity conditions. The plain token
+did resolve to the caller.
+The tested site's `logged_in_user_token.id` uses a different condition shape,
+for example `{"path":"id","valid":"logged_in_user_token.id","relation":"is",
+"values":[0]}`. For both caller types, a sole zero is replaced by the caller's
+numeric ID; nonzero or multiple values remain literal.
 
 **Validation is minimal.** The server stored, without error:
 - an unknown entity type (`retire` on `NoSuchEntity`),
@@ -356,7 +380,7 @@ on `Shot` showed `"see": false, "see_restricted": "special_rules"`. A status
 value rule appears in `update_field_generic_exceptions.allow` as
 `"sg_status_list (ip)"`.
 
-### `POST /page/get_permissions` (observed)
+### `POST /page/get_permissions` (observed, partially implemented)
 
 Loads the raw rules being edited when the user clicks a rule row's edit button.
 
@@ -374,6 +398,8 @@ These rows have the same fields as the rules in `rule_groups`, plus
 `rule_type`. Unknown IDs and `[]` return `[]`. A comma list returned
 `400 {"status":"error","error":"invalid ids"}`, and a bare integer returned
 `500`. `GET` returned `405`.
+fake-sg returns rules from both cloned catalogs, preserving request order and
+duplicate IDs, but does not yet authenticate web sessions.
 
 To save an edit, the editor first deletes the old rule IDs with
 `delete_permission_rule`. It then sends the new rules with `set_permissions`.
@@ -557,7 +583,7 @@ from JSON prefs such as `view_master_settings`, `creative_review_settings`,
 `pref~property` in the UI edit one property of a JSON-valued pref, and the whole
 JSON string is submitted under `pref`.
 
-### `POST /page/permissions_for_entity_type` (observed)
+### `POST /page/permissions_for_entity_type` (observed, partially implemented)
 
 Called when a user expands an entity type's permissions on the preferences page.
 
@@ -575,6 +601,8 @@ Returns one entry per human role:
 
 A disabled or unknown entity type returns
 `400 {"status":"error","error":"Invalid entity type or user doesn't have permission. CustomEntity01"}`.
+fake-sg returns the preserved cloned summaries, but does not yet authenticate
+web sessions or support editing the rules that populate them.
 
 ### Related preference endpoints (from source, not exercised)
 

@@ -7,6 +7,8 @@ import sqlite3
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import urlopen
 
 import pytest
 
@@ -173,7 +175,15 @@ def shotgun_site():
         def do_GET(self):
             """Supply relationship metadata while retaining unrelated site data separately."""
             requests.append((self.path, self.headers.get("Cookie")))
-            if state["mode"] == "js-error":
+            if "/permissions/data/" in self.path:
+                kind = self.path.rsplit("/", 1)[-1]
+                data = state.get("permission_data", {}).get(kind)
+                self.respond(data or {}, 200 if data is not None else 403)
+            elif "/permissions/fields_data/" in self.path:
+                kind = urlsplit(self.path).path.rsplit("/", 1)[-1]
+                data = state.get("permission_fields", {}).get(kind)
+                self.respond(data or {}, 200 if data is not None else 403)
+            elif state["mode"] == "js-error":
                 self.respond({}, 403)
             else:
                 self.respond({
@@ -526,6 +536,278 @@ def test_clone_rejects_invalid_global_workday_rule(shotgun_site, tmp_path):
     with pytest.raises(RuntimeError, match="invalid day_of_week"):
         fake_sg.clone_schema(server, str(output), login="tester", password="secret")
     assert not output.exists()
+
+
+def test_clone_schema_from_fake_server(shotgun_site, tmp_path):
+    """Clone a fake server and preserve both source schemas, including hidden fields."""
+    import fake_sg
+
+    source, _, _ = shotgun_site
+    first = tmp_path / "first.sqlite"
+    second = tmp_path / "second.sqlite"
+    fake_sg.clone_schema(source, str(first), login="tester", password="secret")
+    port = fake_sg.start_server(str(first))
+    fake_sg.clone_schema(
+        f"http://127.0.0.1:{port}/site", str(second), login="tester", password="secret",
+    )
+    with sqlite3.connect(first) as original, sqlite3.connect(second) as cloned:
+        for table, names in [
+            ("_fake_sg_entities", "name"),
+            ("_fake_sg_display_columns", "entity_type, name"),
+        ]:
+            query = (
+                f"SELECT {names}, official_schema, javascript_schema FROM {table} "
+                "WHERE official_schema IS NOT NULL OR javascript_schema IS NOT NULL "
+                f"ORDER BY {names}"
+            )
+            assert original.execute(query).fetchall() == cloned.execute(query).fetchall()
+
+
+def test_clone_permissions_and_expose_them_for_a_second_clone(shotgun_site, tmp_path):
+    """Keep raw roles and templates available to a second fake-sg clone."""
+    import fake_sg
+
+    source, requests, state = shotgun_site
+    state["official"]["PermissionRuleSet"] = {"id": api_field("number")}
+    payloads = {
+        kind: {
+            "permission_rule_sets": {
+                f"synthetic_{kind}": {
+                    "set_id": index,
+                    "code": f"synthetic_{kind}",
+                    "rule_groups": [{
+                        "rule_type": "future_rule",
+                        "parameter_names": ["entity_type"],
+                        "rules": [{"id": index + 10, "allow": False, "parameter_1": "Asset",
+                                   "retrieve_value": None, "future_property": [1, 2]}],
+                    }],
+                },
+            },
+            "reset_to_default": [{"set_id": index + 100, "code": f"synthetic_default_{kind}", "rule_groups": []}],
+            "future_section": {"untouched": True},
+        }
+        for index, kind in enumerate(("HumanUser", "ApiUser"), start=1)
+    }
+    state["permission_data"] = payloads
+    fields = {
+        kind: {
+            f"synthetic_{kind}": {"Asset": [
+                {"field_id": 217, "name": "description", "display_name": "Description", "see": False, "update": True},
+            ]},
+            f"synthetic_default_{kind}": {"Asset": [
+                {"field_id": 217, "name": "description", "display_name": "Description", "see": True, "update": True},
+            ]},
+        }
+        for kind in ("HumanUser", "ApiUser")
+    }
+    state["permission_fields"] = fields
+    first = tmp_path / "roles.sqlite"
+    second = tmp_path / "roles-again.sqlite"
+    fake_sg.clone_schema(source, str(first), login="tester", password="secret")
+    port = fake_sg.start_server(str(first))
+    fake_sg.clone_schema(
+        f"http://127.0.0.1:{port}/site", str(second), login="tester", password="secret",
+    )
+    for path in (first, second):
+        with sqlite3.connect(path) as database:
+            rows = database.execute(
+                "SELECT entity_type, payload FROM _fake_sg_permission_data ORDER BY entity_type"
+            ).fetchall()
+            field_rows = database.execute(
+                "SELECT entity_type, payload FROM _fake_sg_permission_fields ORDER BY entity_type"
+            ).fetchall()
+        assert {kind: json.loads(payload) for kind, payload in rows} == payloads
+        assert {kind: json.loads(payload) for kind, payload in field_rows} == fields
+    permission_calls = [(path, cookie) for path, cookie in requests if "/permissions/data/" in path]
+    assert len(permission_calls) == 2
+    assert all(cookie == "_session_id=test-token" for _, cookie in permission_calls)
+    field_calls = [(path, cookie) for path, cookie in requests if "/permissions/fields_data/" in path]
+    assert len(field_calls) == 2
+    assert all(cookie == "_session_id=test-token" for _, cookie in field_calls)
+    assert all(len(parse_qs(urlsplit(path).query)["rs_ids[]"]) == 2 for path, _ in field_calls)
+    with urlopen(f"http://127.0.0.1:{port}/site/permissions/fields_data/HumanUser?rs_ids%5B%5D=101") as response:
+        assert json.load(response) == {"synthetic_default_HumanUser": fields["HumanUser"]["synthetic_default_HumanUser"]}
+    with urlopen(f"http://127.0.0.1:{port}/permissions/fields_data/HumanUser?rs_ids%5B%5D=999999999") as response:
+        assert json.load(response) == {}
+
+
+def test_clone_warns_when_permission_data_is_inaccessible(shotgun_site, tmp_path, capfd):
+    """Report inaccessible role data without storing a partial permissions catalog."""
+    import fake_sg
+
+    source, _, state = shotgun_site
+    state["official"]["PermissionRuleSet"] = {"id": api_field("number")}
+    output = tmp_path / "no-roles.sqlite"
+    fake_sg.clone_schema(source, str(output), login="tester", password="secret")
+    assert "Could not clone site permission data" in capfd.readouterr().err
+    with sqlite3.connect(output) as database:
+        assert not database.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='_fake_sg_permission_data'"
+        ).fetchone()
+
+
+def test_clone_warns_when_field_permission_data_is_inaccessible(shotgun_site, tmp_path, capfd):
+    """Keep role rules but report an unavailable field-summary endpoint."""
+    import fake_sg
+
+    source, _, state = shotgun_site
+    state["official"]["PermissionRuleSet"] = {"id": api_field("number")}
+    state["permission_data"] = {
+        kind: {"permission_rule_sets": {
+            "synthetic": {"set_id": index, "code": "synthetic", "rule_groups": []},
+        }, "reset_to_default": []}
+        for index, kind in enumerate(("HumanUser", "ApiUser"), start=1)
+    }
+    output = tmp_path / "roles-without-fields.sqlite"
+    fake_sg.clone_schema(source, str(output), login="tester", password="secret")
+    assert "Could not clone field permission summaries" in capfd.readouterr().err
+    with sqlite3.connect(output) as database:
+        assert database.execute(
+            "SELECT count(*) FROM _fake_sg_permission_data",
+        ).fetchone()[0] == 2
+        assert not database.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='_fake_sg_permission_fields'",
+        ).fetchone()
+
+
+def test_clone_callers_and_roles_from_fake_server(shotgun_site, tmp_path):
+    """Reclone selected caller and role records while the source enforces their permissions."""
+    import fake_sg
+
+    source, _, state = shotgun_site
+    role_link = api_field("entity")
+    role_link["properties"]["valid_types"]["value"] = ["PermissionRuleSet"]
+    state["official"]["HumanUser"].update({
+        "id": api_field("number"), "login": api_field("text"), "permission_rule_set": role_link,
+    })
+    state["official"]["PermissionRuleSet"] = {
+        "id": api_field("number"), "code": api_field("text"),
+        "cached_display_name": api_field("text"),
+    }
+    role = {
+        "set_id": 41, "code": "synthetic_admin", "display_name": "Synthetic Admin",
+        "rule_groups": [
+            {"rule_type": "see_entity", "rules": [{"id": 1, "allow": True, "parameter_1": None}]},
+            {"rule_type": "see_field", "rules": [
+                {"id": 2, "allow": True, "parameter_1": None, "parameter_2": None},
+            ]},
+        ],
+    }
+    state["permission_data"] = {
+        "HumanUser": {"permission_rule_sets": {"synthetic_admin": role}, "reset_to_default": []},
+        "ApiUser": {"permission_rule_sets": {}, "reset_to_default": []},
+    }
+    state["records"][("PermissionRuleSet", "active")] = [{
+        "type": "PermissionRuleSet", "id": 41, "code": "synthetic_admin",
+        "cached_display_name": "Synthetic Admin",
+    }]
+    state["records"][("HumanUser", "active")] = [{
+        "type": "HumanUser", "id": 51, "login": "tester", "projects": [],
+        "permission_rule_set": {"type": "PermissionRuleSet", "id": 41},
+    }]
+    first, second = tmp_path / "callers.sqlite", tmp_path / "callers-again.sqlite"
+    options = {"login": "tester", "password": "secret", "entity_types": ["HumanUser", "PermissionRuleSet"]}
+    fake_sg.clone_schema(source, str(first), **options)
+    port = fake_sg.start_server(str(first))
+    fake_sg.clone_schema(f"http://127.0.0.1:{port}", str(second), **options)
+    with sqlite3.connect(second) as database:
+        columns = database.execute(
+            "SELECT entity_type_column, entity_id_column FROM _fake_sg_display_columns "
+            "WHERE entity_type='HumanUser' AND name='permission_rule_set'"
+        ).fetchone()
+        assert database.execute(
+            f'SELECT "{columns[0]}", "{columns[1]}" FROM HumanUser WHERE id=51'
+        ).fetchone() == ("PermissionRuleSet", 41)
+
+
+def test_clone_assigned_projects_from_fake_server(shotgun_site, tmp_path):
+    """Reclone assigned projects and their caller relationship through fake-sg."""
+    import fake_sg
+    from shotgun_api3 import Shotgun
+
+    source, _, state = shotgun_site
+    role_link = api_field("entity")
+    role_link["properties"]["valid_types"]["value"] = ["PermissionRuleSet"]
+    state["official"]["HumanUser"].update({
+        "id": api_field("number"), "login": api_field("text"), "permission_rule_set": role_link,
+        "cached_display_name": api_field("text"),
+    })
+    state["official"]["Project"]["cached_display_name"] = api_field("text")
+    state["official"]["Project"]["users"]["properties"]["valid_types"]["value"] = ["HumanUser"]
+    state["official"]["ProjectUserConnection"]["user"]["properties"]["valid_types"]["value"] = ["HumanUser"]
+    state["official"]["PermissionRuleSet"] = {
+        "id": api_field("number"), "code": api_field("text"), "cached_display_name": api_field("text"),
+    }
+    role = {
+        "set_id": 41, "code": "synthetic_restricted", "display_name": "Synthetic Restricted",
+        "rule_groups": [
+            {"rule_type": "see_entity", "rules": [{"id": 1, "allow": True, "parameter_1": None}]},
+            {"rule_type": "see_field", "rules": [
+                {"id": 2, "allow": True, "parameter_1": None, "parameter_2": None},
+            ]},
+            {"rule_type": "see_assigned_projects_only", "rules": [
+                {"id": 3, "allow": True, "parameter_1": None},
+            ]},
+        ],
+    }
+    state["permission_data"] = {
+        "HumanUser": {"permission_rule_sets": {"synthetic_restricted": role}, "reset_to_default": []},
+        "ApiUser": {"permission_rule_sets": {}, "reset_to_default": []},
+    }
+    project = {"type": "Project", "id": 61, "name": "Synthetic assigned", "cached_display_name": "Synthetic assigned"}
+    other = {"type": "Project", "id": 62, "name": "Synthetic unassigned", "cached_display_name": "Synthetic unassigned"}
+    user = {"type": "HumanUser", "id": 51, "login": "tester", "cached_display_name": "Synthetic user"}
+    state["records"][("PermissionRuleSet", "active")] = [{
+        "type": "PermissionRuleSet", "id": 41, "code": "synthetic_restricted", "cached_display_name": "Synthetic Restricted",
+    }]
+    state["records"][("HumanUser", "active")] = [{
+        **user, "projects": [project],
+        "permission_rule_set": {"type": "PermissionRuleSet", "id": 41},
+    }]
+    state["records"][("Project", "active")] = [
+        {**project, "users": [user], "sg_custom": None},
+        {**other, "users": [], "sg_custom": None},
+    ]
+    state["records"][("ProjectUserConnection", "active")] = [{
+        "type": "ProjectUserConnection", "id": 71, "project": project, "user": user, "sg_role": None,
+    }]
+    first, second = tmp_path / "scoped.sqlite", tmp_path / "scoped-again.sqlite"
+    options = {
+        "login": "tester", "password": "secret",
+        "entity_types": ["HumanUser", "PermissionRuleSet", "Project"],
+    }
+    fake_sg.clone_schema(source, str(first), **options)
+    source_port = fake_sg.start_server(str(first))
+    fake_sg.clone_schema(f"http://127.0.0.1:{source_port}", str(second), **options)
+    client = Shotgun(f"http://127.0.0.1:{fake_sg.start_server(str(second))}", login="tester", password="secret")
+    try:
+        assert [row["id"] for row in client.find("Project", [], ["name"])] == [61]
+        assert [row["id"] for row in client.find_one("HumanUser", [["id", "is", 51]], ["projects"])["projects"]] == [61]
+    finally:
+        client.close()
+
+
+def test_clone_selected_records_from_fake_server(shotgun_site, tmp_path):
+    """Clone selected records as well as schema through a running fake server."""
+    import fake_sg
+
+    source, _, state = shotgun_site
+    state["records"][("Project", "active")] = [{
+        "type": "Project", "id": 11, "name": "Synthetic project",
+        "sg_custom": "Synthetic value", "users": [],
+    }]
+    first = tmp_path / "first-data.sqlite"
+    second = tmp_path / "second-data.sqlite"
+    fake_sg.clone_schema(source, str(first), login="tester", password="secret", entity_types=["Project"])
+    port = fake_sg.start_server(str(first))
+    fake_sg.clone_schema(
+        f"http://127.0.0.1:{port}", str(second), login="tester", password="secret",
+        entity_types=["Project"],
+    )
+    with sqlite3.connect(second) as database:
+        assert database.execute('SELECT id, name, sg_custom FROM "Project"').fetchall() == [
+            (11, "Synthetic project", "Synthetic value"),
+        ]
 
 
 def test_python_clone_preserves_schema_and_relationships(shotgun_site, tmp_path, capfd):

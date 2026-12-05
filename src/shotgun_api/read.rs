@@ -662,6 +662,28 @@ impl<'a> FilterNode<'a> {
             values: values.as_slice(),
         })
     }
+
+    /// Remove conditions on fields hidden from the caller, including empty groups.
+    fn retain_visible(
+        &mut self,
+        permissions: &super::permissions::ReadPermissions,
+        entity: &str,
+    ) -> ReadResult<bool> {
+        match self {
+            Self::Condition { path, .. } => permissions.path_visible(entity, path),
+            Self::Group { conditions, .. } => {
+                let originally_empty = conditions.is_empty();
+                let mut retained = Vec::with_capacity(conditions.len());
+                for mut child in std::mem::take(conditions) {
+                    if child.retain_visible(permissions, entity)? {
+                        retained.push(child);
+                    }
+                }
+                *conditions = retained;
+                Ok(originally_empty || !conditions.is_empty())
+            }
+        }
+    }
 }
 
 /// One validated sort specification.
@@ -892,6 +914,36 @@ pub(super) fn compile_filter_value(
     has_retired_table: bool,
 ) -> ReadResult<SqlExpr> {
     let node = FilterNode::parse(raw_filter)?;
+    filter(
+        schema,
+        entity_name,
+        entity,
+        &node,
+        clock,
+        has_retired_table,
+        &SitePreferences::default(),
+    )
+}
+
+/// Compile a summary filter after removing conditions on fields hidden from the caller.
+pub(super) fn compile_visible_filter_value(
+    schema: &Schema,
+    entity_name: &str,
+    entity: &Entity,
+    raw_filter: &Value,
+    clock: &str,
+    has_retired_table: bool,
+    permissions: Option<&super::permissions::ReadPermissions>,
+) -> ReadResult<SqlExpr> {
+    let mut node = FilterNode::parse(raw_filter)?;
+    if let Some(permissions) = permissions
+        && !node.retain_visible(permissions, entity_name)?
+    {
+        node = FilterNode::Group {
+            operator: LogicalOperator::And,
+            conditions: Vec::new(),
+        };
+    }
     filter(
         schema,
         entity_name,
@@ -3884,7 +3936,7 @@ pub(super) fn read(
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     super::user_state::initialize(&transaction)?;
-    let result = read_in_transaction(schema, &transaction, params)?;
+    let result = read_in_transaction(schema, &transaction, params, VisibilityMode::Read)?;
     transaction.commit()?;
     Ok(result)
 }
@@ -3961,16 +4013,39 @@ pub(super) fn valid_entity_types(schema: &Schema, prefs: &SitePreferences) -> Ve
         .collect()
 }
 
+/// Select which visibility checks apply to a read or a mutation result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum VisibilityMode {
+    /// Apply ordinary record and linked-entity visibility.
+    Read,
+    /// Omit conditional record visibility from a create result.
+    CreateResult,
+    /// Return an updated record and its single links even if they are no longer visible.
+    UpdateResult,
+}
+
 /// Read using an existing transaction so writes can project their uncommitted results.
 pub(super) fn read_in_transaction(
     schema: &Schema,
     transaction: &Connection,
     params: Option<&Value>,
+    visibility: VisibilityMode,
 ) -> ReadResult<Value> {
     register_read_functions(transaction)?;
     let prefs = SitePreferences::load(transaction);
     let (name, entity, deferred) = validate::request(schema, &prefs, params)?;
-    if let Some(message) = deferred.message {
+    let permissions = super::permissions::ReadPermissions::load(schema, transaction)?;
+    if let Some(permissions) = &permissions
+        && let Some(rule) = permissions.entity_rule(name)?
+    {
+        return Err(fault(permissions.entity_fault(name, rule)?));
+    }
+    for (path, message) in deferred.messages {
+        if let (Some(permissions), Some(path)) = (&permissions, path)
+            && !permissions.path_visible(name, &path)?
+        {
+            continue;
+        }
         return Err(fault(message));
     }
     let has_retired_table: bool = transaction.query_row(
@@ -3978,7 +4053,12 @@ pub(super) fn read_in_transaction(
         [],
         |row| row.get(0),
     )?;
-    for (kind, id) in &deferred.references {
+    for (path, kind, id) in &deferred.references {
+        if let (Some(permissions), Some(path)) = (&permissions, path)
+            && !permissions.path_visible(name, path)?
+        {
+            continue;
+        }
         let exists = SqlExpr::wrap("SELECT ", active_entity(kind, *id, has_retired_table), "");
         if transaction.query_row(&exists.sql, params_from_iter(&exists.params), |row| {
             row.get::<_, bool>(0)
@@ -3987,6 +4067,28 @@ pub(super) fn read_in_transaction(
         }
     }
     let mut request = ReadRequest::parse(params)?;
+    if let Some(permissions) = &permissions {
+        if !request.filters.retain_visible(permissions, name)? {
+            request.filters = FilterNode::Group {
+                operator: LogicalOperator::And,
+                conditions: Vec::new(),
+            };
+        }
+        let mut visible = Vec::with_capacity(request.return_fields.len());
+        for field in &request.return_fields {
+            if permissions.path_visible(name, field)? {
+                visible.push(*field);
+            }
+        }
+        request.return_fields = visible;
+        let mut visible_sorts = Vec::with_capacity(request.sorts.len());
+        for sort in std::mem::take(&mut request.sorts) {
+            if permissions.path_visible(name, sort.field_name)? {
+                visible_sorts.push(sort);
+            }
+        }
+        request.sorts = visible_sorts;
+    }
     let translate_tag_list =
         prefs.enable_tag_list_translation() && entity.fields.contains_key("tags");
     let requested_tag_list = translate_tag_list && request.return_fields.contains(&"tag_list");
@@ -4000,6 +4102,7 @@ pub(super) fn read_in_transaction(
         }
         field_name.contains('.') || *field_name == "id" || entity.fields.contains_key(*field_name)
     });
+    let clock: String = transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
 
     let mut select_columns = vec![SqlExpr::raw("t.id")];
     let mut fields = Vec::with_capacity(request.return_fields.len());
@@ -4010,11 +4113,15 @@ pub(super) fn read_in_transaction(
             fields.push(Projection::TagList { field: tags_field });
         } else if field_name.contains('.') {
             // The source leaves out dotted fields it cannot read through single-entity links.
-            let Ok(dotted) = dotted::DottedPath::resolve(schema, name, entity, field_name)? else {
+            let Ok(mut dotted) = dotted::DottedPath::resolve(schema, name, entity, field_name)?
+            else {
                 continue;
             };
             if dotted.has_multi_hop() || !dotted.all_allowed() {
                 continue;
+            }
+            if let Some(permissions) = &permissions {
+                dotted.hide_denied_entities(permissions, schema, &clock, has_retired_table)?;
             }
             let (target, leaf) = (dotted.entity, dotted.leaf);
             match dotted.leaf_type()? {
@@ -4184,7 +4291,6 @@ pub(super) fn read_in_transaction(
         }
     }
 
-    let clock: String = transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
     let table = schema::quote(name);
     let expression = filter(
         schema,
@@ -4219,6 +4325,22 @@ pub(super) fn read_in_transaction(
     predicate.push_sql(") AND (");
     predicate.push_expr(archived);
     predicate.push_sql(")");
+    if let Some(condition) = permissions
+        .as_ref()
+        .map(|permissions| match visibility {
+            VisibilityMode::Read => permissions.condition(schema, name, &clock, has_retired_table),
+            VisibilityMode::CreateResult => {
+                permissions.project_condition(schema, name, has_retired_table)
+            }
+            VisibilityMode::UpdateResult => Ok(None),
+        })
+        .transpose()?
+        .flatten()
+    {
+        predicate.push_sql(" AND (");
+        predicate.push_expr(condition);
+        predicate.push_sql(")");
+    }
     // The source hides draft Notes from searches, including their author's.
     if name == "Note"
         && params.and_then(|params| params.get("_fake_sg_include_drafts"))
@@ -4316,6 +4438,12 @@ pub(super) fn read_in_transaction(
 
     let mut entities = Vec::new();
     let mut sort_keys: Vec<(i64, Vec<Value>)> = Vec::new();
+    let filter_links = |mut value: Value| -> ReadResult<Value> {
+        if let Some(permissions) = &permissions {
+            permissions.filter_links(schema, transaction, &mut value, &clock, has_retired_table)?;
+        }
+        Ok(value)
+    };
     {
         let mut statement = transaction.prepare(&select_query.sql)?;
         let mut rows = statement.query(params_from_iter(&select_query.params))?;
@@ -4383,12 +4511,26 @@ pub(super) fn read_in_transaction(
                         let value = match (kind, id) {
                             (None, None) => Value::Null,
                             (Some(kind), Some(id)) => {
+                                let denied = if visibility != VisibilityMode::UpdateResult
+                                    && let Some(permissions) = &permissions
+                                {
+                                    !permissions.record_visible(
+                                        schema,
+                                        transaction,
+                                        &kind,
+                                        id,
+                                        &clock,
+                                        has_retired_table,
+                                    )?
+                                } else {
+                                    false
+                                };
                                 let retired = has_retired_table && transaction.query_row(
                                     "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2)",
                                     (&kind, id),
                                     |row| row.get::<_, bool>(0),
                                 )?;
-                                if retired {
+                                if retired || denied {
                                     Value::Null
                                 } else {
                                     let display =
@@ -4424,7 +4566,7 @@ pub(super) fn read_in_transaction(
                             )?,
                             None => Value::Null,
                         };
-                        record.insert((*field_name).into(), value);
+                        record.insert((*field_name).into(), filter_links(value)?);
                     }
                     Projection::Multi {
                         name: field_name,
@@ -4432,7 +4574,7 @@ pub(super) fn read_in_transaction(
                     } => {
                         record.insert(
                             (*field_name).into(),
-                            multi_values(
+                            filter_links(multi_values(
                                 schema,
                                 transaction,
                                 name,
@@ -4440,11 +4582,11 @@ pub(super) fn read_in_transaction(
                                 field_name,
                                 link,
                                 has_retired_table,
-                            )?,
+                            )?)?,
                         );
                     }
                     Projection::TagList { field: link } => {
-                        let tags = multi_values(
+                        let tags = filter_links(multi_values(
                             schema,
                             transaction,
                             name,
@@ -4452,7 +4594,7 @@ pub(super) fn read_in_transaction(
                             "tags",
                             link,
                             has_retired_table,
-                        )?;
+                        )?)?;
                         let names = tags
                             .as_array()
                             .map(|items| {

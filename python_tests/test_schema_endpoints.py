@@ -7,6 +7,7 @@ across server restarts, reverse-field and Connection lifecycle, per-project
 visibility, site preferences, and Shotgun fault text.
 """
 
+import json
 import sqlite3
 from pathlib import Path
 from urllib.parse import urlencode
@@ -82,6 +83,23 @@ def test_schema_read_methods(schema_server) -> None:
         sg.entity_types()
     with pytest.raises(ShotgunError, match="Deprecated: use schema_field_read"):
         sg.schema("Asset")
+
+
+def test_reload_schema_tracks_live_relationship_changes(schema_server) -> None:
+    """Expose updated JavaScript relationship metadata to subsequent clones."""
+    sg, _, url = schema_server
+    before = set(sg.schema_field_read("Shot"))
+    field = sg.schema_field_create("Asset", "entity", "Primary Shot", {"valid_types": ["Shot"]})
+    reverse = (set(sg.schema_field_read("Shot")) - before).pop()
+
+    def javascript_fields():
+        """Read the current JavaScript field metadata from the clone endpoint."""
+        with urlopen(f"{url}/page/reload_schema", timeout=5) as response:
+            return json.load(response)["schema"]["entity_fields"]
+
+    assert javascript_fields()["Shot"][reverse]["reverse_of"]["name"] == field
+    assert sg.schema_field_delete("Asset", field)
+    assert reverse not in javascript_fields().get("Shot", {})
 
 
 def test_schema_field_create_scalar_types_and_live_crud(schema_server) -> None:

@@ -24,6 +24,8 @@ This module starts Rust web servers so Python tests and other containers can
 use the same test session. You can clone a Shotgun site's schema into a new
 SQLite file, optionally including all records or selected entity types. Servers
 load the schema into memory at startup; find/find_one support is partial.
+Cloned permission rules partially restrict reads when caller records are copied;
+credentials are not verified. See COMPATIBILITY.md for the limitations.
 
 Usage:
     from fake_sg import start_server
@@ -106,6 +108,9 @@ fn start_server(py: Python<'_>, database: String, port: Option<u16>) -> PyResult
 /// These options are mutually exclusive. Selected clones omit references to
 /// records not copied and include connections between copied entities.
 /// Data copies include active and retired records and archived projects.
+/// Cloned permission catalogs partially restrict reads and writes for copied callers.
+/// If the source denies permission catalog access, cloning warns and skips it.
+/// Field-permission page summaries are cloned separately when available.
 /// Computed or unreadable fields emit warnings. Nonempty relationships without
 /// unambiguous routing fail the clone rather than discarding links.
 /// The file can contain sensitive site data; protect it accordingly. The server

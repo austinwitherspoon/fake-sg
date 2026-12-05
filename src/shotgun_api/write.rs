@@ -669,6 +669,7 @@ fn link_note_task_parents(
         method,
         &prefs,
         None,
+        None,
     )
 }
 
@@ -722,7 +723,7 @@ fn generated_identifier(entity_type: &str) -> Option<(&'static str, &str)> {
     }
 }
 
-/// Identify the common project-scoped entities verified against the source server.
+/// Identify entity types that require a Project field when they are created.
 fn requires_project(entity_type: &str) -> bool {
     matches!(
         entity_type,
@@ -1098,6 +1099,7 @@ fn apply_work_schedule_update(
             "return_fields": ["description", "project", "user"],
         }),
         request.mode,
+        false,
     )?;
     Ok(json!({
         "date": request.date,
@@ -1182,6 +1184,7 @@ pub(super) fn upload(
         schema,
         &transaction,
         &json!({"type": "Attachment", "fields": fields, "return_fields": []}),
+        false,
     )?;
     let id = result
         .get("id")
@@ -1555,6 +1558,7 @@ fn upload_tags(
                 &json!({
                     "type": "Tag", "fields": [{"field_name": "name", "value": name}], "return_fields": []
                 }),
+                false,
             )?;
             result
                 .get("id")
@@ -1674,8 +1678,8 @@ fn mutate(
     }
     let result = match method {
         "delete" | "revive" => retire(schema, transaction, method, params),
-        "update" => update(schema, transaction, params, false),
-        "create" => create(schema, transaction, params),
+        "update" => update(schema, transaction, params, false, true),
+        "create" => create(schema, transaction, params, true),
         "batch" => batch(schema, transaction, params, origin),
         _ => Err(fault(format!("Mutation {method:?} is not implemented"))),
     };
@@ -1739,12 +1743,14 @@ fn create(
     schema: &Schema,
     transaction: &Transaction<'_>,
     params: &Value,
+    check_permissions: bool,
 ) -> Result<Value, ReadError> {
     create_with_schedule_mode(
         schema,
         transaction,
         params,
         super::schedule::RecalculateMode::DueDate,
+        check_permissions,
     )
 }
 
@@ -1754,6 +1760,7 @@ fn create_with_schedule_mode(
     transaction: &Transaction<'_>,
     params: &Value,
     schedule_mode: super::schedule::RecalculateMode,
+    check_permissions: bool,
 ) -> Result<Value, ReadError> {
     let prefs = SitePreferences::load(transaction);
     let (name, entity) = request_entity(schema, &prefs, "create", params)?;
@@ -1838,6 +1845,22 @@ fn create_with_schedule_mode(
         return Err(fault(format!(
             "API create() missing 'project' attribute:\n{rendered}"
         )));
+    }
+    if check_permissions
+        && let Some(permissions) = super::permissions::ReadPermissions::load(schema, transaction)?
+    {
+        permissions.check_create(name)?;
+        if requires_project(name)
+            && let Some(project_id) = fields.iter().find_map(|entry| {
+                (entry.get("field_name").and_then(Value::as_str) == Some("project"))
+                    .then(|| entry.get("value"))
+                    .flatten()
+                    .filter(|value| value.get("type").and_then(Value::as_str) == Some("Project"))
+                    .and_then(|value| value.get("id").and_then(Value::as_i64))
+            })
+        {
+            permissions.check_create_project(schema, transaction, project_id)?;
+        }
     }
     let mut defaults = Vec::new();
     for (field_name, field) in &entity.fields {
@@ -2109,6 +2132,7 @@ fn create_with_schedule_mode(
         transaction,
         &json!({"type":name, "id":id, "fields":fields}),
         true,
+        check_permissions,
     )
     .map_err(|error| match error {
         ReadError::Fault(message) => {
@@ -2150,7 +2174,15 @@ fn create_with_schedule_mode(
     if name == "WorkDayRule" {
         recalculate_rule_tasks_with_mode(schema, transaction, id, true, schedule_mode)?;
     }
-    let result = project(schema, transaction, name, id, return_fields.clone(), false)?;
+    let result = project(
+        schema,
+        transaction,
+        name,
+        id,
+        return_fields.clone(),
+        false,
+        super::read::VisibilityMode::CreateResult,
+    )?;
     // The source lists the new ID first, then requested and supplied fields, then the type.
     let mut ordered = serde_json::Map::new();
     ordered.insert("id".to_owned(), json!(id));
@@ -2343,8 +2375,16 @@ fn update(
     transaction: &Transaction<'_>,
     params: &Value,
     creating: bool,
+    check_permissions: bool,
 ) -> Result<Value, ReadError> {
-    update_with(schema, transaction, params, creating, false)
+    update_with(
+        schema,
+        transaction,
+        params,
+        creating,
+        false,
+        check_permissions,
+    )
 }
 
 /// Move a Task to the start date its dependencies give it, without pinning it.
@@ -2363,6 +2403,7 @@ pub(super) fn reschedule_task(
         &json!({"type": "Task", "id": id, "fields": [{"field_name": "start_date", "value": start}]}),
         false,
         true,
+        false,
     )
     .map(|_| ())
 }
@@ -2374,6 +2415,7 @@ fn update_with(
     params: &Value,
     creating: bool,
     scheduled: bool,
+    check_permissions: bool,
 ) -> Result<Value, ReadError> {
     let method = if creating { "create" } else { "update" };
     let prefs = SitePreferences::load(transaction);
@@ -2410,6 +2452,14 @@ fn update_with(
         return Err(fault(format!(
             "API update() CRUD ERROR #3: Entity of type [{name}] with id={id} does not exist."
         )));
+    }
+    let permissions = if check_permissions && !scheduled {
+        super::permissions::ReadPermissions::load(schema, transaction)?
+    } else {
+        None
+    };
+    if !creating && let Some(permissions) = &permissions {
+        permissions.check_update(schema, transaction, name, id, fields)?;
     }
     if !creating && name == "SavedFilter" && is_retired(transaction, name, id)? {
         return Err(fault(
@@ -2519,6 +2569,29 @@ fn update_with(
         None
     };
     for entry in fields {
+        if !creating
+            && let Some(permissions) = &permissions
+            && permissions.has_update_condition(name, entry)?
+        {
+            transaction.execute_batch("SAVEPOINT _fake_sg_update_condition")?;
+            if !assignments.is_empty() {
+                let mut pending = values.clone();
+                pending.push(SqlValue::Integer(id));
+                transaction.execute(
+                    &format!(
+                        "UPDATE {} SET {} WHERE id = ?",
+                        schema::quote(name),
+                        assignments.join(", ")
+                    ),
+                    params_from_iter(&pending),
+                )?;
+            }
+            let result = permissions.check_update_condition(schema, transaction, name, id, entry);
+            transaction.execute_batch(
+                "ROLLBACK TO _fake_sg_update_condition; RELEASE _fake_sg_update_condition",
+            )?;
+            result?;
+        }
         let field_name = entry
             .get("field_name")
             .and_then(Value::as_str)
@@ -2643,6 +2716,7 @@ fn update_with(
                 method,
                 &prefs,
                 owner_project_id,
+                permissions.as_ref(),
             )?;
             changed |= field_changed;
             recalculate_assignees |= name == "Task" && field_name == "task_assignees";
@@ -3146,7 +3220,21 @@ fn update_with(
         "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2)",
         (name, id), |row| row.get::<_, bool>(0),
     )?;
-    let mut result = project(schema, transaction, name, id, return_fields, retired)?;
+    let mut result = project(
+        schema,
+        transaction,
+        name,
+        id,
+        return_fields,
+        retired,
+        if creating {
+            super::read::VisibilityMode::CreateResult
+        } else if scheduled {
+            super::read::VisibilityMode::Read
+        } else {
+            super::read::VisibilityMode::UpdateResult
+        },
+    )?;
     // An update that pins a Task by moving it still echoes the requested pin state.
     if !creating
         && task_pinned
@@ -4294,6 +4382,7 @@ fn update_multi(
     method: &str,
     prefs: &SitePreferences,
     owner_project_id: Option<i64>,
+    permissions: Option<&super::permissions::ReadPermissions>,
 ) -> Result<bool, ReadError> {
     let field_name = entry
         .get("field_name")
@@ -4327,6 +4416,11 @@ fn update_multi(
         [],
         |row| row.get(0),
     )?;
+    let visibility_clock = if permissions.is_some() && !links.is_empty() {
+        Some(transaction.query_row("SELECT datetime('now')", [], |row| row.get::<_, String>(0))?)
+    } else {
+        None
+    };
     let mut desired = std::collections::BTreeSet::new();
     for link in links {
         let (kind, id) = entity_hash(schema, method, link)?;
@@ -4352,6 +4446,11 @@ fn update_multi(
             |row| row.get::<_, bool>(0),
         )?;
         if !exists || retired {
+            return Err(illegal_link(owner, field_name));
+        }
+        if let (Some(permissions), Some(clock)) = (permissions, &visibility_clock)
+            && !permissions.record_visible(schema, transaction, kind, id, clock, has_retirement)?
+        {
             return Err(illegal_link(owner, field_name));
         }
         desired.insert((kind.to_owned(), id));
@@ -4497,6 +4596,7 @@ fn project(
     id: i64,
     return_fields: Vec<String>,
     retired: bool,
+    visibility: super::read::VisibilityMode,
 ) -> Result<Value, ReadError> {
     let read = json!({
         "type": name, "return_fields": return_fields,
@@ -4506,7 +4606,7 @@ fn project(
         "_fake_sg_include_drafts": true,
         "paging":{"entities_per_page":1,"current_page":1}
     });
-    let result = super::read::read_in_transaction(schema, transaction, Some(&read))?;
+    let result = super::read::read_in_transaction(schema, transaction, Some(&read), visibility)?;
     result
         .get("entities")
         .and_then(Value::as_array)
@@ -4625,6 +4725,7 @@ fn create_url_attachment(
         schema,
         transaction,
         &json!({"type": "Attachment", "fields": attachment_fields, "return_fields": []}),
+        true,
     )?;
     Ok(())
 }
@@ -4775,6 +4876,9 @@ fn retire(
         return Err(fault(format!(
             "API {method}() CRUD ERROR #3: Entity of type [{name}] with id={id} does not exist."
         )));
+    }
+    if let Some(permissions) = super::permissions::ReadPermissions::load(schema, transaction)? {
+        permissions.check_retire(schema, transaction, name, id, method)?;
     }
     if entity
         .javascript_schema
@@ -5125,6 +5229,7 @@ fn translate_tag_list_fields(
                                 "fields": [{"field_name": "name", "value": tag_name}],
                                 "return_fields": ["id"]
                             }),
+                            false,
                         )?;
                         created
                             .get("id")
@@ -5314,6 +5419,7 @@ fn sync_booking_user_project(
             "update",
             &default_prefs,
             None,
+            None,
         )?;
     }
     if let Some((old_user_id, old_project_id)) = old_pair
@@ -5353,6 +5459,7 @@ fn sync_booking_user_project(
                 &entry,
                 "update",
                 &default_prefs,
+                None,
                 None,
             )?;
         }

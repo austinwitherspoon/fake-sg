@@ -68,6 +68,12 @@ port = start_server("schema.sqlite")  # Picks a free port (or pass port=3000)
 sg = Shotgun(f"http://127.0.0.1:{port}", script_name="test", api_key="test")
 ```
 
+If permission data was cloned, reads require a copied user or script with a
+matching name and an assigned cloned role. A schema-only clone has no users;
+use a full-data clone or copy the caller and its `PermissionRuleSet` when
+selecting entity types. Permission enforcement is incomplete, and credentials
+are not verified; see [COMPATIBILITY.md](COMPATIBILITY.md).
+
 `start_server` starts the server in the background and returns once it is ready
 to accept connections. The server shuts down automatically when Python exits
 normally (forced exits like `os._exit` skip cleanup).
@@ -145,7 +151,11 @@ end up in your shell history.
   no partial file is left behind.
 - **Permissions:** Your account must be able to access both the standard Shotgun
   API and the web schema endpoint (`page/reload_schema`). Sites that enforce SSO
-  or two-factor authentication may block password or script logins.
+  or two-factor authentication may block password or script logins. The cloner
+  also attempts to read both permission catalogs; it warns and leaves permission
+  enforcement disabled if those endpoints are unavailable. Field-permission
+  page summaries are cloned separately when available; failure warns without
+  disabling the rules.
 - **No redirects:** Use the site's final URL. Redirects are rejected so
   credentials aren't forwarded elsewhere.
 - **Selected entity types:** `--all-data` and `--entity-type` (or `all_data` and

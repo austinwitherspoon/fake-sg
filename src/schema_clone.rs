@@ -16,6 +16,7 @@ use reqwest::{Url, blocking::Client, header::COOKIE, redirect::Policy};
 use serde_json::{Map, Value, json};
 
 use crate::{
+    permissions,
     preferences::SitePreferences,
     schema::{self, Entity, Field, FieldStorage, FieldType, Metadata, Schema},
 };
@@ -101,6 +102,14 @@ pub fn clone_schema_with_data(
     let source = Source::new(server, credentials)?;
     let (schema, mut warnings) = source.fetch_schema()?;
     let site_preferences = source.fetch_preferences(&mut warnings);
+    let permission_data = if schema.entities.contains_key("PermissionRuleSet") {
+        source.fetch_permissions(&mut warnings)
+    } else {
+        None
+    };
+    let permission_fields = permission_data
+        .as_ref()
+        .and_then(|data| source.fetch_permission_fields(data, &mut warnings));
     let hours_per_day = if schema.entities.get("Task").is_some_and(|entity| {
         ["start_date", "due_date", "duration"]
             .iter()
@@ -140,6 +149,12 @@ pub fn clone_schema_with_data(
         None
     };
     let store_preferences = |database: &rusqlite::Transaction<'_>| -> schema::Result<()> {
+        if let Some(data) = &permission_data {
+            permissions::store(database, data)?;
+        }
+        if let Some(data) = &permission_fields {
+            permissions::store_fields(database, data)?;
+        }
         if let Some(prefs) = &site_preferences {
             prefs.write_to_transaction(database)?;
         }
@@ -668,6 +683,132 @@ impl Source {
         }
     }
 
+    /// Fetch both permission-page responses, or warn when the source denies access.
+    fn fetch_permissions(&self, warnings: &mut Vec<String>) -> Option<Vec<(&'static str, Value)>> {
+        let result = (|| -> schema::Result<Vec<(&'static str, Value)>> {
+            let token_result = self.rpc("get_session_token", None)?;
+            let token = token_result
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| io::Error::other("get_session_token did not return a session_id"))?;
+            let mut data = Vec::new();
+            for entity_type in ["HumanUser", "ApiUser"] {
+                let response = self
+                    .client
+                    .get(self.base.join(&format!("permissions/data/{entity_type}"))?)
+                    .header(COOKIE, format!("_session_id={token}"))
+                    .send()
+                    .map_err(reqwest::Error::without_url)?;
+                if !response.status().is_success() {
+                    return Err(io::Error::other(format!(
+                        "permissions data returned HTTP {}",
+                        response.status()
+                    ))
+                    .into());
+                }
+                let payload: Value = response.json().map_err(reqwest::Error::without_url)?;
+                permissions::validate(&payload)?;
+                data.push((entity_type, payload));
+            }
+            Ok(data)
+        })();
+        match result {
+            Ok(data) => Some(data),
+            Err(error) => {
+                warnings.push(format!(
+                    "Could not clone site permission data; administrator access may be required: {error}"
+                ));
+                None
+            }
+        }
+    }
+
+    /// Fetch field permission summaries for the cloned active and default roles.
+    fn fetch_permission_fields(
+        &self,
+        catalogs: &[(&'static str, Value)],
+        warnings: &mut Vec<String>,
+    ) -> Option<Vec<(&'static str, Value)>> {
+        let result = (|| -> schema::Result<Vec<(&'static str, Value)>> {
+            let token_result = self.rpc("get_session_token", None)?;
+            let token = token_result
+                .get("session_id")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| io::Error::other("get_session_token did not return a session_id"))?;
+            let mut snapshots = Vec::new();
+            for (kind, data) in catalogs {
+                let roles = data
+                    .get("permission_rule_sets")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| io::Error::other("invalid permission roles"))?;
+                let defaults = data
+                    .get("reset_to_default")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| io::Error::other("invalid default permission roles"))?;
+                let role_ids = roles
+                    .values()
+                    .chain(defaults.iter())
+                    .map(|role| -> Result<_, io::Error> {
+                        let id = role
+                            .get("set_id")
+                            .and_then(Value::as_i64)
+                            .ok_or_else(|| io::Error::other("permission role ID is missing"))?;
+                        let code = role
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| io::Error::other("permission role code is missing"))?;
+                        Ok((id, code))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if role_ids.is_empty() {
+                    snapshots.push((*kind, json!({})));
+                    continue;
+                }
+                let mut url = self.base.join(&format!("permissions/fields_data/{kind}"))?;
+                {
+                    let mut query = url.query_pairs_mut();
+                    for (id, _) in &role_ids {
+                        query.append_pair("rs_ids[]", &id.to_string());
+                    }
+                }
+                let response = self
+                    .client
+                    .get(url)
+                    .header(COOKIE, format!("_session_id={token}"))
+                    .send()
+                    .map_err(reqwest::Error::without_url)?;
+                if !response.status().is_success() {
+                    return Err(io::Error::other(format!(
+                        "field permissions returned HTTP {}",
+                        response.status()
+                    ))
+                    .into());
+                }
+                let payload: Value = response.json().map_err(reqwest::Error::without_url)?;
+                if !payload.is_object()
+                    || role_ids
+                        .iter()
+                        .any(|(_, code)| payload.get(*code).is_none())
+                {
+                    return Err(io::Error::other("invalid field permission data").into());
+                }
+                snapshots.push((*kind, payload));
+            }
+            Ok(snapshots)
+        })();
+        match result {
+            Ok(data) => Some(data),
+            Err(error) => {
+                warnings.push(format!(
+                    "Could not clone field permission summaries: {error}"
+                ));
+                None
+            }
+        }
+    }
+
     /// Send an authenticated JSON-RPC call and report HTTP or API faults explicitly.
     fn rpc(&self, method: &str, params: Option<&Value>) -> schema::Result<Value> {
         let mut arguments = vec![self.auth.clone()];
@@ -797,6 +938,8 @@ fn parse_schema(
     let mut table_names = BTreeSet::from([
         "_fake_sg_entities".to_owned(),
         "_fake_sg_display_columns".to_owned(),
+        "_fake_sg_permission_data".to_owned(),
+        "_fake_sg_permission_fields".to_owned(),
         "_fake_sg_retired_entities".to_owned(),
     ]);
     for entity in all_entities {

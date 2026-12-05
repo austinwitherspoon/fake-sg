@@ -8,7 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 import pytest
 from shotgun_api3 import Shotgun
@@ -786,6 +787,1855 @@ def assert_actor(value, actor):
     assert value is not None
     assert value["type"] == actor["type"]
     assert value["id"] == actor["id"]
+
+
+@pytest.fixture
+def permission_clients(client, tmp_path):
+    """Create isolated human and script callers with synthetic cloned read rules."""
+    from fake_sg import start_server
+
+    path = tmp_path / "permissions.sqlite"
+    with sqlite3.connect(client._fake_sg_test_database) as source, sqlite3.connect(path) as database:
+        source.backup(database)
+        database.executescript("""
+            ALTER TABLE HumanUser ADD COLUMN permission_rule_set__type TEXT;
+            ALTER TABLE HumanUser ADD COLUMN permission_rule_set__id INTEGER;
+            ALTER TABLE HumanUser ADD COLUMN department__type TEXT;
+            ALTER TABLE HumanUser ADD COLUMN department__id INTEGER;
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, entity_type_column, entity_id_column)
+                VALUES ('HumanUser', 'permission_rule_set', 'entity',
+                        'permission_rule_set__type', 'permission_rule_set__id'),
+                       ('HumanUser', 'department', 'entity', 'department__type', 'department__id');
+            CREATE TABLE ApiUser (id INTEGER PRIMARY KEY, firstname TEXT,
+                                  permission_rule_set__type TEXT, permission_rule_set__id INTEGER);
+            INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('ApiUser', '{}');
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
+                VALUES ('ApiUser', 'firstname', 'text', 'firstname', NULL, NULL),
+                       ('ApiUser', 'permission_rule_set', 'entity', NULL,
+                        'permission_rule_set__type', 'permission_rule_set__id');
+            CREATE TABLE ApiUserProjectConnection (
+                id INTEGER PRIMARY KEY, user__type TEXT, user__id INTEGER,
+                project__type TEXT, project__id INTEGER
+            );
+            INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('ApiUserProjectConnection', NULL);
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, entity_type_column, entity_id_column)
+                VALUES ('ApiUserProjectConnection', 'user', 'entity', 'user__type', 'user__id'),
+                       ('ApiUserProjectConnection', 'project', 'entity', 'project__type', 'project__id');
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, official_schema, inferred_schema)
+                VALUES ('HumanUser', 'projects', 'multi_entity',
+                        '{"properties":{"valid_types":{"value":["Project"]}}}',
+                        '{"through_join_entity_type":"ProjectUserConnection",
+                          "fake_sg_source_field":"user","fake_sg_target_field":"project"}'),
+                       ('ApiUser', 'projects', 'multi_entity',
+                        '{"properties":{"valid_types":{"value":["Project"]}}}',
+                        '{"through_join_entity_type":"ApiUserProjectConnection",
+                          "fake_sg_source_field":"user","fake_sg_target_field":"project"}');
+            INSERT INTO HumanUser (id, login, cached_display_name, permission_rule_set__type,
+                                   permission_rule_set__id)
+                VALUES (9000001, 'permission-human', 'Synthetic human', 'PermissionRuleSet', 1),
+                       (9000003, 'permission-other', 'Synthetic other', 'PermissionRuleSet', 1);
+            INSERT INTO Department (id, name) VALUES
+                (9000029, 'synthetic-first-department'), (9000030, 'synthetic-second-department');
+            UPDATE HumanUser SET department__type = 'Department', department__id = 9000029
+                WHERE id = 9000001;
+            UPDATE HumanUser SET department__type = 'Department', department__id = 9000030
+                WHERE id = 9000003;
+            INSERT INTO ApiUser VALUES (9000002, 'permission-script', 'PermissionRuleSet', 2);
+            ALTER TABLE Asset ADD COLUMN description TEXT;
+            INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column, official_schema)
+                VALUES ('Asset', 'description', 'text', 'description', '{}');
+            ALTER TABLE Asset ADD COLUMN task_template__type TEXT;
+            ALTER TABLE Asset ADD COLUMN task_template__id INTEGER;
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, entity_type_column, entity_id_column, official_schema)
+                VALUES ('Asset', 'task_template', 'entity', 'task_template__type', 'task_template__id',
+                        '{"properties":{"valid_types":{"value":["TaskTemplate"]}}}');
+            INSERT INTO Asset (id, code, sg_fake_sg_text)
+                VALUES (9000011, 'synthetic-asset', 'match'),
+                       (9000013, 'synthetic-other', 'other');
+            INSERT INTO Asset (id, code, sg_fake_sg_text, sg_fake_sg_number)
+                VALUES (9000031, 'synthetic-zero', 'token', 0),
+                       (9000032, 'synthetic-human-id', 'token', 9000001),
+                       (9000033, 'synthetic-script-id', 'token', 9000002);
+            ALTER TABLE Asset ADD COLUMN created_by__type TEXT;
+            ALTER TABLE Asset ADD COLUMN created_by__id INTEGER;
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, entity_type_column, entity_id_column, official_schema)
+                VALUES ('Asset', 'created_by', 'entity', 'created_by__type', 'created_by__id',
+                        '{"properties":{"valid_types":{"value":["HumanUser","ApiUser"]}}}');
+            UPDATE Asset SET created_by__type = 'HumanUser', created_by__id = 9000001 WHERE id = 9000011;
+            UPDATE Asset SET created_by__type = 'ApiUser', created_by__id = 9000002 WHERE id = 9000013;
+            UPDATE Asset SET description = 'before' WHERE id = 9000011;
+            UPDATE Asset SET cached_display_name = code WHERE id IN (9000011, 9000013);
+            UPDATE Asset SET sg_fake_sg_entity__type = 'Asset', sg_fake_sg_entity__id = 9000013
+                WHERE id = 9000011;
+            INSERT INTO Task (id, content, entity__type, entity__id)
+                VALUES (9000012, 'synthetic-task', 'Asset', 9000011),
+                       (9000014, 'synthetic-other-task', 'Asset', 9000013),
+                       (9000018, 'synthetic-projectless-task', NULL, NULL);
+            UPDATE Task SET cached_display_name = content WHERE id IN (9000012, 9000014);
+            INSERT INTO Project (id, code, name, cached_display_name)
+                VALUES (9000015, 'synthetic-project', 'synthetic-project', 'synthetic-project'),
+                       (9000017, 'synthetic-other-project', 'synthetic-other-project', 'synthetic-other-project');
+            UPDATE Asset SET project__type = 'Project', project__id = 9000015 WHERE id = 9000011;
+            UPDATE Asset SET project__type = 'Project', project__id = 9000017 WHERE id = 9000013;
+            UPDATE Task SET project__type = 'Project', project__id = 9000015 WHERE id = 9000012;
+            UPDATE Task SET project__type = 'Project', project__id = 9000017 WHERE id = 9000014;
+            INSERT INTO Version (id, code, project__type, project__id)
+                VALUES (9000027, 'synthetic-assigned-version', 'Project', 9000015),
+                       (9000028, 'synthetic-unassigned-version', 'Project', 9000017);
+            INSERT INTO ProjectUserConnection
+                (id, project__type, project__id, user__type, user__id)
+                VALUES (9000016, 'Project', 9000015, 'HumanUser', 9000001),
+                       (9000019, 'Project', 9000015, 'HumanUser', 9000003),
+                       (9000020, 'Project', 9000017, 'HumanUser', 9000003);
+            INSERT INTO ApiUserProjectConnection
+                VALUES (9000021, 'ApiUser', 9000002, 'Project', 9000015);
+            INSERT INTO Attachment (id, code, project__type, project__id)
+                VALUES (9000022, 'synthetic-projectless-attachment', NULL, NULL),
+                       (9000023, 'synthetic-assigned-attachment', 'Project', 9000015),
+                       (9000024, 'synthetic-unassigned-attachment', 'Project', 9000017);
+            INSERT INTO Note (id, subject) VALUES (9000025, 'synthetic-projectless-note');
+            INSERT INTO WorkDayRule (id, project__type, project__id)
+                VALUES (9000031, 'Project', 9000015),
+                       (9000032, 'Project', 9000017),
+                       (9000033, NULL, NULL);
+            INSERT INTO Page (id, project__type, project__id)
+                VALUES (9000034, NULL, NULL);
+            CREATE TABLE _fake_sg_permission_data (entity_type TEXT PRIMARY KEY, payload TEXT NOT NULL);
+        """)
+        for kind, role_id in (("HumanUser", 1), ("ApiUser", 2)):
+            payload = {
+                "permission_rule_sets": {
+                    "synthetic": {
+                        "set_id": role_id, "display_name": "Synthetic role",
+                        "rule_groups": [
+                            {"rule_type": "see_entity", "rules": [
+                                {"id": 10, "allow": True, "parameter_1": None},
+                            ]},
+                            {"rule_type": "see_field", "rules": [
+                                {"id": 11, "allow": True, "parameter_1": None, "parameter_2": None},
+                            ]},
+                            {"rule_type": "create_entity", "rules": [
+                                {"id": 12, "allow": True, "parameter_1": None},
+                            ]},
+                            {"rule_type": "retire_entity", "rules": [
+                                {"id": 14, "allow": True, "parameter_1": None},
+                            ]},
+                            {"rule_type": "retire_entity_condition", "rules": []},
+                            {"rule_type": "update_field", "rules": [
+                                {"id": 13, "allow": True, "parameter_1": None,
+                                 "parameter_2": None, "parameter_3": None},
+                            ]},
+                            {"rule_type": "update_field_condition", "rules": []},
+                            {"rule_type": "see_entity_condition", "rules": []},
+                            {"rule_type": "see_assigned_projects_only", "rules": []},
+                            {"rule_type": "see_tasks_with_no_project", "rules": []},
+                            {"rule_type": "see_notes_with_no_project", "rules": []},
+                        ],
+                    },
+                },
+                "reset_to_default": [],
+            }
+            database.execute(
+                "INSERT INTO _fake_sg_permission_data VALUES (?, ?)", (kind, json.dumps(payload)),
+            )
+    base_url = f"http://127.0.0.1:{start_server(str(path))}"
+    human = Shotgun(base_url, login="permission-human", password="unchecked")
+    script = Shotgun(base_url, script_name="permission-script", api_key="unchecked")
+    yield {"HumanUser": human, "ApiUser": script}, path
+    human.close()
+    script.close()
+
+
+def set_read_rules(path, kind, group_type, rules):
+    """Replace synthetic rules in SQLite so subsequent reads see the role change."""
+    with sqlite3.connect(path) as database:
+        payload = json.loads(database.execute(
+            "SELECT payload FROM _fake_sg_permission_data WHERE entity_type = ?", (kind,),
+        ).fetchone()[0])
+        groups = payload["permission_rule_sets"]["synthetic"]["rule_groups"]
+        next(group for group in groups if group["rule_type"] == group_type)["rules"] = rules
+        database.execute(
+            "UPDATE _fake_sg_permission_data SET payload = ? WHERE entity_type = ?",
+            (json.dumps(payload), kind),
+        )
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_create_entity_permissions_and_batch_rollback(permission_clients, kind):
+    """Match reference create denials, validation order, and atomic batches for both callers."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    project = {"type": "Project", "id": 9000015}
+    data = {"project": project, "code": "permission-create"}
+    set_read_rules(path, kind, "create_entity", [
+        {"id": 12, "allow": True, "parameter_1": None},
+        {"id": 42, "allow": False, "parameter_1": "Asset"},
+    ])
+    denial = (
+        "API create() CRUD ERROR #7: Entity of type Asset cannot be created by this user. "
+        "Rule: Synthetic role -- PermissionRule 42: DENY create_entity FOR entity_type => Asset"
+    )
+    with pytest.raises(Fault) as error:
+        sg.create("Asset", data)
+    assert str(error.value) == denial
+    with pytest.raises(Fault, match="Asset.no_such_field doesn't exist"):
+        sg.create("Asset", {**data, "no_such_field": 1})
+    with pytest.raises(Fault, match="missing 'project' attribute"):
+        sg.create("Asset", {"code": "permission-create"})
+
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 43, "allow": False, "parameter_1": "Asset"},
+    ])
+    with pytest.raises(Fault) as error:
+        sg.create("Asset", data)
+    assert str(error.value) == (
+        "API create() CRUD ERROR #9: Entity of type Asset can not be accessed by this user. "
+        "Rule: Synthetic role -- PermissionRule 43: DENY see_entity FOR entity_type => Asset"
+    )
+    set_read_rules(path, kind, "see_entity", [{"id": 10, "allow": True, "parameter_1": None}])
+    set_read_rules(path, kind, "create_entity", [])
+    with pytest.raises(Fault) as error:
+        sg.create("Asset", data)
+    assert str(error.value) == (
+        "API create() CRUD ERROR #7: Entity of type Asset cannot be created by this user."
+    )
+    set_read_rules(path, kind, "create_entity", [
+        {"id": 12, "allow": True, "parameter_1": None},
+        {"id": 44, "allow": False, "parameter_1": "Shot"},
+    ])
+    set_read_rules(path, kind, "see_field", [
+        {"id": 11, "allow": True, "parameter_1": None, "parameter_2": None},
+        {"id": 45, "allow": False, "parameter_1": "Asset", "parameter_2": "code"},
+    ])
+    assert "code" not in sg.create("Asset", data)
+    with pytest.raises(Fault) as error:
+        sg.batch([
+            {"request_type": "create", "entity_type": "Asset",
+             "data": {"project": project, "code": "permission-batch-rollback"}},
+            {"request_type": "create", "entity_type": "Shot",
+             "data": {"project": project, "code": "permission-shot"}},
+        ])
+    assert str(error.value) == (
+        "API batch() request with index 1 failed.  All requests rolled back.\n"
+        "API create() CRUD ERROR #7: Entity of type Shot cannot be created by this user. "
+        "Rule: Synthetic role -- PermissionRule 44: DENY create_entity FOR entity_type => Shot"
+    )
+    with sqlite3.connect(path) as database:
+        assert database.execute(
+            "SELECT count(*) FROM Asset WHERE code = ?", ("permission-batch-rollback",),
+        ).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_url_attachment_side_effect_requires_create_permission(permission_clients, kind):
+    """Enforce Attachment create permissions for URL fields on create and update."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    denied = [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 54, "allow": False, "parameter_1": "Attachment"},
+    ]
+    set_read_rules(path, kind, "create_entity", denied)
+    with pytest.raises(Fault) as error:
+        sg.create("Asset", {
+            "project": {"type": "Project", "id": 9000015},
+            "code": "denied-url-attachment",
+            "sg_creative_brief": {"url": "https://example.invalid/denied-create"},
+        })
+    assert str(error.value) == (
+        "API create() CRUD ERROR #7: Entity of type Attachment cannot be created by this user. "
+        "Rule: Synthetic role -- PermissionRule 54: DENY create_entity FOR entity_type => Attachment"
+    )
+    with sqlite3.connect(path) as database:
+        assert database.execute(
+            "SELECT count(*) FROM Asset WHERE code = 'denied-url-attachment'",
+        ).fetchone()[0] == 0
+
+    with pytest.raises(Fault, match="Entity of type Attachment cannot be created by this user"):
+        sg.update("Asset", 9000011, {
+            "sg_creative_brief": {"url": "https://example.invalid/denied-update"},
+        })
+    assert sg.find_one("Asset", [["id", "is", 9000011]], ["sg_creative_brief"])["sg_creative_brief"] is None
+
+    set_read_rules(path, kind, "create_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 54, "allow": True, "parameter_1": "Attachment"},
+    ])
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 56, "allow": False, "parameter_1": "Attachment"},
+    ])
+    with pytest.raises(Fault, match="Entity of type Attachment can not be accessed"):
+        sg.create("Asset", {
+            "project": {"type": "Project", "id": 9000015},
+            "code": "hidden-url-attachment",
+            "sg_creative_brief": {"url": "https://example.invalid/hidden-create"},
+        })
+
+    set_read_rules(path, kind, "create_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 55, "allow": True, "parameter_1": "Attachment"},
+    ])
+    set_read_rules(path, kind, "see_entity", [{"id": 10, "allow": True, "parameter_1": None}])
+    created = sg.create("Asset", {
+        "project": {"type": "Project", "id": 9000015},
+        "code": "allowed-url-attachment",
+        "sg_creative_brief": {"url": "https://example.invalid/allowed-create"},
+    })
+    assert created["sg_creative_brief"]["url"] == "https://example.invalid/allowed-create"
+    assert sg.find("Attachment", [["attachment_links", "is", created]])
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_upload_permissions_match_upload_specific_rules(permission_clients, kind, tmp_path):
+    """Keep upload, thumbnail, and upload-created records outside CRUD write checks."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    set_read_rules(path, kind, "update_field", [
+        {"id": 13, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None},
+        {"id": 57, "allow": False, "parameter_1": "Asset", "parameter_2": "image", "parameter_3": None},
+        {"id": 58, "allow": False, "parameter_1": "Asset", "parameter_2": "filmstrip_image", "parameter_3": None},
+        {"id": 59, "allow": False, "parameter_1": "Asset", "parameter_2": "sg_creative_brief", "parameter_3": None},
+    ])
+    set_read_rules(path, kind, "create_entity", [
+        {"id": 12, "allow": True, "parameter_1": None},
+        {"id": 60, "allow": False, "parameter_1": "Attachment"},
+        {"id": 61, "allow": False, "parameter_1": "Tag"},
+    ])
+    image = tmp_path / "permission-thumbnail.png"
+    image.write_bytes(base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    ))
+    uploaded_image = sg.upload_thumbnail("Asset", 9000011, str(image))
+    uploaded_filmstrip = sg.upload_filmstrip_thumbnail("Asset", 9000011, str(image))
+    assert uploaded_image > 0
+    assert uploaded_filmstrip > 0
+
+    text = tmp_path / "permission-upload.txt"
+    text.write_bytes(b"synthetic permission upload")
+    tag_name = f"permission-upload-{kind}"
+    attachment_id = sg.upload(
+        "Asset", 9000011, str(text), field_name="sg_creative_brief",
+        display_name="permission upload", tag_list=tag_name,
+    )
+    saved = sg.find_one("Asset", [["id", "is", 9000011]], ["sg_creative_brief"])
+    assert saved["sg_creative_brief"]["id"] == attachment_id
+    attachment = sg.find_one("Attachment", [["id", "is", attachment_id]], ["tags"])
+    assert [tag["name"] for tag in attachment["tags"]] == [tag_name]
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_create_result_ignores_record_visibility_condition(permission_clients, kind):
+    """Return a newly created record even if its conditional read rule hides it."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    condition = {"path": "code", "relation": "is", "values": ["visible"]}
+    set_read_rules(path, kind, "see_entity_condition", [{
+        "id": 46, "allow": False, "parameter_1": "Asset",
+        "retrieve_value": json.dumps(condition),
+    }])
+    created = sg.create("Asset", {
+        "project": {"type": "Project", "id": 9000015},
+        "code": "hidden-by-condition",
+    })
+    assert created["code"] == "hidden-by-condition"
+    assert sg.find_one("Asset", [["id", "is", created["id"]]]) is None
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+@pytest.mark.parametrize(("entity", "field"), [
+    ("Asset", "code"), ("Shot", "code"), ("Task", "content"), ("Version", "code"),
+])
+def test_create_requires_visible_project(permission_clients, kind, entity, field):
+    """Match reference create faults for assigned, unassigned, and nonexistent projects."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    set_read_rules(path, kind, "see_assigned_projects_only", [
+        {"id": 13, "allow": True, "parameter_1": None},
+    ])
+    assigned = {"type": "Project", "id": 9000015}
+    unassigned = {"type": "Project", "id": 9000017}
+    missing = {"type": "Project", "id": 999999999}
+    assert sg.create(entity, {"project": assigned, field: "assigned-create"})["type"] == entity
+    for project, code, message in [
+        (unassigned, 13, "can not be accessed by this user"),
+        (missing, 3, "does not exist"),
+    ]:
+        with pytest.raises(Fault) as error:
+            sg.create(entity, {"project": project, field: "blocked-create"})
+        assert str(error.value) == (
+            f"API create() CRUD ERROR #{code}: Invalid project: project [{project['id']}] {message}."
+        )
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_create_project_visibility_rules_and_batch_rollback(permission_clients, kind):
+    """Honor project entity and conditional rules, and roll back denied batches."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    assigned = {"type": "Project", "id": 9000015}
+    other = {"type": "Project", "id": 9000017}
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 47, "allow": False, "parameter_1": "Project"},
+    ])
+    with pytest.raises(Fault) as error:
+        sg.create("Asset", {"project": assigned, "code": "hidden-project"})
+    assert str(error.value) == (
+        "API create() CRUD ERROR #13: Invalid project: project [9000015] "
+        "can not be accessed by this user."
+    )
+    with pytest.raises(Fault) as error:
+        sg.create("Episode", {
+            "project": assigned, "code": "hidden-project-episode",
+        })
+    assert str(error.value) == (
+        "API create() CRUD ERROR #13: Invalid project: project [9000015] "
+        "can not be accessed by this user."
+    )
+    with pytest.raises(Fault) as error:
+        sg.create("Note", {
+            "project": assigned, "subject": "hidden-project-note",
+        })
+    assert str(error.value) == (
+        "API create() CRUD ERROR #13: Invalid project: project [9000015] "
+        "can not be accessed by this user."
+    )
+    with pytest.raises(Fault) as error:
+        sg.create("Asset", {"project": {"type": "Project", "id": 999999999}, "code": "missing"})
+    assert str(error.value) == (
+        "API create() CRUD ERROR #3: Invalid project: project [999999999] does not exist."
+    )
+    set_read_rules(path, kind, "see_entity", [{"id": 10, "allow": True, "parameter_1": None}])
+    condition = {"path": "name", "relation": "is", "values": ["synthetic-other-project"]}
+    set_read_rules(path, kind, "see_entity_condition", [{
+        "id": 48, "allow": False, "parameter_1": "Project",
+        "retrieve_value": json.dumps(condition),
+    }])
+    assert sg.create("Asset", {"project": other, "code": "visible-project"})["type"] == "Asset"
+    with pytest.raises(Fault) as error:
+        sg.batch([
+            {"request_type": "create", "entity_type": "Asset",
+             "data": {"project": other, "code": "visible-project-rollback"}},
+            {"request_type": "create", "entity_type": "Asset",
+             "data": {"project": assigned, "code": "hidden-project"}},
+        ])
+    assert str(error.value) == (
+        "API batch() request with index 1 failed.  All requests rolled back.\n"
+        "API create() CRUD ERROR #13: Invalid project: project [9000015] "
+        "can not be accessed by this user."
+    )
+    with sqlite3.connect(path) as database:
+        assert database.execute(
+            "SELECT count(*) FROM Asset WHERE code = ?", ("visible-project-rollback",),
+        ).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_task_template_allows_projectless_task_with_hidden_project(permission_clients, kind):
+    """Allow a projectless Task made from a TaskTemplate despite Project visibility denial."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 47, "allow": False, "parameter_1": "Project"},
+    ])
+    template = sg.create("TaskTemplate", {"code": f"projectless-{kind}"})
+    task = sg.create(
+        "Task",
+        {"content": f"projectless-{kind}", "task_template": template},
+        return_fields=["project"],
+    )
+    assert task["project"] is None
+    set_read_rules(path, kind, "retire_entity", [
+        {"id": 14, "allow": True, "parameter_1": None},
+        {"id": 55, "allow": False, "parameter_1": "Task"},
+    ])
+    with pytest.raises(Fault, match="Entity of type Task can not be deleted"):
+        sg.delete("Task", task["id"])
+    assert sg.delete("TaskTemplate", template["id"])
+    assert sg.find_one("Task", [["id", "is", task["id"]]], retired_only=True)
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_create_with_retired_project_and_assignment_rule(permission_clients, kind):
+    """Keep retired projects usable without assignment restrictions, as observed."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    project = {"type": "Project", "id": 9000017}
+    with sqlite3.connect(path) as database:
+        database.execute(
+            "INSERT INTO _fake_sg_retired_entities VALUES ('Project', ?)", (project["id"],),
+        )
+    set_read_rules(path, kind, "see_assigned_projects_only", [
+        {"id": 13, "allow": True, "parameter_1": None},
+    ])
+    with pytest.raises(Fault) as error:
+        sg.create("Asset", {"project": project, "code": "retired-project"})
+    assert str(error.value) == (
+        "API create() CRUD ERROR #13: Invalid project: project [9000017] "
+        "can not be accessed by this user."
+    )
+    set_read_rules(path, kind, "see_assigned_projects_only", [])
+    assert sg.create("Asset", {"project": project, "code": "retired-project"})["type"] == "Asset"
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_simple_global_permissions_http(permission_clients, kind):
+    """Return cloned advanced and app rules for each role type on GET and POST."""
+    clients, path = permission_clients
+    with sqlite3.connect(path) as database:
+        payload = json.loads(database.execute(
+            "SELECT payload FROM _fake_sg_permission_data WHERE entity_type = ?", (kind,),
+        ).fetchone()[0])
+        role = payload["permission_rule_sets"]["synthetic"]
+        role["rule_groups"].append({"rule_type": "see_app", "rules": [
+            {"id": 67, "allow": True, "parameter_1": "media_app"},
+            {"id": 68, "allow": False, "parameter_1": "inbox_app"},
+        ]})
+        advanced = [{"rule_type": "export_csv", "display_name": "export", "allow": False}]
+        payload["advanced_permissions"] = {"synthetic": {"permissions": advanced}}
+        database.execute(
+            "UPDATE _fake_sg_permission_data SET payload = ? WHERE entity_type = ?",
+            (json.dumps(payload), kind),
+        )
+    expected = [{
+        "set_id": role["set_id"], "code": "synthetic", "display_name": "Synthetic role",
+        "permissions": advanced, "see_app_permissions": [
+            {"app_code": "media_app", "allow": True}, {"app_code": "inbox_app", "allow": False},
+        ],
+    }]
+    base = clients[kind].base_url
+    query = urlencode({"permission_rule_set_entity_type": kind})
+    for request in (
+        base + "/page/simple_global_permissions?" + query,
+        Request(base + "/site/page/simple_global_permissions", data=query.encode()),
+    ):
+        with urlopen(request) as response:
+            assert json.load(response) == expected
+    if kind == "HumanUser":
+        with urlopen(base + "/page/simple_global_permissions") as response:
+            assert json.load(response) == expected
+    with pytest.raises(HTTPError) as error:
+        urlopen(base + "/page/simple_global_permissions?permission_rule_set_entity_type=Unknown")
+    assert error.value.code == 400
+
+
+def test_get_permissions_http(permission_clients):
+    """Return selected cloned rules in input order, including repeated IDs."""
+    clients, path = permission_clients
+    with sqlite3.connect(path) as database:
+        for kind, rule_id in (("HumanUser", 9000101), ("ApiUser", 9000102)):
+            payload = json.loads(database.execute(
+                "SELECT payload FROM _fake_sg_permission_data WHERE entity_type = ?", (kind,),
+            ).fetchone()[0])
+            payload["permission_rule_sets"]["synthetic"]["rule_groups"].append({
+                "rule_type": "synthetic_rule",
+                "rules": [{"id": rule_id, "allow": False, "parameter_1": kind, "extra": "preserved"}],
+            })
+            database.execute(
+                "UPDATE _fake_sg_permission_data SET payload = ? WHERE entity_type = ?",
+                (json.dumps(payload), kind),
+            )
+    base = clients["HumanUser"].base_url
+    ids = [9000102, 999999999, 9000101, 9000102]
+    request = Request(base + "/site/page/get_permissions", data=urlencode({"ids": json.dumps(ids)}).encode())
+    with urlopen(request) as response:
+        assert json.load(response) == [
+            {"id": 9000102, "allow": False, "parameter_1": "ApiUser", "extra": "preserved", "rule_type": "synthetic_rule"},
+            {"id": 9000101, "allow": False, "parameter_1": "HumanUser", "extra": "preserved", "rule_type": "synthetic_rule"},
+            {"id": 9000102, "allow": False, "parameter_1": "ApiUser", "extra": "preserved", "rule_type": "synthetic_rule"},
+        ]
+    request = Request(base + "/page/get_permissions", data=urlencode({"ids": "1,2"}).encode())
+    with pytest.raises(HTTPError) as error:
+        urlopen(request)
+    assert error.value.code == 400
+    assert json.load(error.value) == {"status": "error", "error": "invalid ids"}
+    request = Request(base + "/page/get_permissions", data=urlencode({"ids": "1"}).encode())
+    with pytest.raises(HTTPError) as error:
+        urlopen(request)
+    assert error.value.code == 500
+
+
+def test_set_entity_permissions_http(permission_clients):
+    """Upsert entity checkbox rules and apply them to both caller types immediately."""
+    clients, _ = permission_clients
+    base = clients["HumanUser"].base_url
+
+    def set_rule(rule_type, allow):
+        changes = [{
+            "permission_rule_set_code": "synthetic",
+            "rule_type": rule_type,
+            "entity_type": "Asset",
+            "allow": allow,
+        }]
+        request = Request(
+            base + "/site/page/set_permissions",
+            data=urlencode({"permission_changes": json.dumps(changes)}).encode(),
+        )
+        with urlopen(request) as response:
+            return json.load(response)
+
+    def rule_ids(response, stored_type):
+        return {
+            role["set_id"]: next(
+                rule["id"]
+                for group in role["rule_groups"]
+                if group["rule_type"] == stored_type
+                for rule in group["rules"]
+                if rule["parameter_1"] == "Asset"
+            )
+            for role in response
+        }
+
+    denied = set_rule("see", False)
+    assert set(rule_ids(denied, "see_entity")) == {1, 2}
+    for sg in clients.values():
+        with pytest.raises(Fault, match="Entity of type Asset can not be accessed"):
+            sg.find_one("Asset", [["id", "is", 9000011]])
+
+    assert rule_ids(set_rule("see", True), "see_entity") == rule_ids(denied, "see_entity")
+    asset = {"type": "Project", "id": 9000015}
+    for sg in clients.values():
+        assert sg.find_one("Asset", [["id", "is", 9000011]])["id"] == 9000011
+
+    denied_create = set_rule("create", False)
+    assert set(rule_ids(denied_create, "create_entity")) == {1, 2}
+    for sg in clients.values():
+        with pytest.raises(Fault, match="cannot be created by this user"):
+            sg.create("Asset", {"project": asset, "code": "blocked-by-web-rule"})
+    assert rule_ids(set_rule("create", True), "create_entity") == rule_ids(
+        denied_create, "create_entity",
+    )
+
+    denied_retire = set_rule("retire", False)
+    assert set(rule_ids(denied_retire, "retire_entity")) == {1, 2}
+    for sg in clients.values():
+        with pytest.raises(Fault, match="can not be deleted by this user"):
+            sg.delete("Asset", 9000011)
+    assert rule_ids(set_rule("retire", True), "retire_entity") == rule_ids(
+        denied_retire, "retire_entity",
+    )
+
+    invalid = [{
+        "permission_rule_set_code": "not-a-role",
+        "rule_type": "see",
+        "entity_type": "Asset",
+        "allow": False,
+    }]
+    request = Request(
+        base + "/page/set_permissions",
+        data=urlencode({"permission_changes": json.dumps(invalid)}).encode(),
+    )
+    with urlopen(request) as response:
+        assert json.load(response) == {
+            "error_message": "Invalid permission rule set code not-a-role",
+        }
+
+    changes = [
+        {
+            "permission_rule_set_code": "synthetic",
+            "rule_type": rule_type,
+            "entity_type": "Asset",
+            "allow": False,
+        }
+        for rule_type in ("see", "create")
+    ]
+    request = Request(
+        base + "/page/set_permissions",
+        data=urlencode({"permission_changes": json.dumps(changes)}).encode(),
+    )
+    with urlopen(request) as response:
+        updated_roles = json.load(response)
+    for role in updated_roles:
+        for stored_type in ("see_entity", "create_entity"):
+            rule = next(
+                rule
+                for group in role["rule_groups"]
+                if group["rule_type"] == stored_type
+                for rule in group["rules"]
+                if rule["parameter_1"] == "Asset"
+            )
+            assert rule["allow"] is False
+
+
+def test_permissions_for_entity_type_http(permission_clients):
+    """Return human-role summaries for enabled entities and reject unknown types."""
+    clients, path = permission_clients
+    expected = [
+        {"set_id": 1, "code": "alpha", "display_name": "Alpha", "see": True},
+        {"set_id": 2, "code": "zeta", "display_name": "Zeta", "see": False},
+    ]
+    with sqlite3.connect(path) as database:
+        payload = json.loads(database.execute(
+            "SELECT payload FROM _fake_sg_permission_data WHERE entity_type = 'HumanUser'",
+        ).fetchone()[0])
+        payload["entity_permissions"] = {
+            entry["code"]: [{"entity_type": "Asset", "permissions": entry}]
+            for entry in reversed(expected)
+        }
+        database.execute(
+            "UPDATE _fake_sg_permission_data SET payload = ? WHERE entity_type = 'HumanUser'",
+            (json.dumps(payload),),
+        )
+    base = clients["HumanUser"].base_url
+    request = Request(base + "/site/page/permissions_for_entity_type", data=urlencode({"entity_type": "Asset"}).encode())
+    with urlopen(request) as response:
+        assert json.load(response) == expected
+    request = Request(base + "/page/permissions_for_entity_type", data=urlencode({"entity_type": "NoSuchEntity"}).encode())
+    with pytest.raises(HTTPError) as error:
+        urlopen(request)
+    assert error.value.code == 400
+    assert json.load(error.value) == {
+        "status": "error",
+        "error": "Invalid entity type or user doesn't have permission. NoSuchEntity",
+    }
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_schema_read_ignores_entity_and_field_visibility_rules(permission_clients, kind):
+    """Keep schema metadata visible despite entity, field, and project rules."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    entity_before = sg.schema_entity_read()["Asset"]
+    field_before = sg.schema_field_read("Asset", "description")
+    assert "description" in field_before
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 65, "allow": False, "parameter_1": "Asset"},
+    ])
+    set_read_rules(path, kind, "see_field", [
+        {"id": 11, "allow": True, "parameter_1": None, "parameter_2": None},
+        {"id": 66, "allow": False, "parameter_1": "Asset", "parameter_2": "description"},
+    ])
+    set_read_rules(path, kind, "see_assigned_projects_only", [
+        {"id": 64, "allow": True, "parameter_1": None},
+    ])
+    assert sg.schema_entity_read()["Asset"] == entity_before
+    assert sg.schema_field_read("Asset", "description") == field_before
+    assert "description" in sg.schema_field_read("Asset")
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_multilink_summary_and_search_permissions(permission_clients, kind):
+    """Keep hidden project members in summary groups but do not search their names."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    project = [["id", "is", 9000015]]
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 67, "allow": False, "parameter_1": "HumanUser"},
+    ])
+    set_read_rules(path, kind, "see_assigned_projects_only", [
+        {"id": 64, "allow": True, "parameter_1": None},
+    ])
+    grouped = sg.summarize(
+        "Project", project, [{"field": "id", "type": "record_count"}],
+        grouping=[{"field": "users", "type": "exact", "direction": "asc"}],
+    )["groups"]
+    assert {group["group_value"][0]["id"] for group in grouped} == {9000001, 9000003}
+    assert all(group["group_name"] == "" for group in grouped)
+    assert all(
+        group["group_value"][0]["name"] == ""
+        and group["group_value"][0]["valid"] == "valid"
+        for group in grouped
+    )
+    assert sg.text_search("Synthetic human", {"Project": project})["matches"] == []
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_summary_and_search_permissions(permission_clients, kind):
+    """Match observed summary and search entity, field, and record visibility."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    scope = [["id", "is", 9000011]]
+    summaries = [{"field": "id", "type": "record_count"}]
+    assert sg.summarize("Asset", scope, summaries)["summaries"]["id"] == 1
+    assert len(sg.text_search("synthetic-asset", {"Asset": scope})["matches"]) == 1
+
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 61, "allow": False, "parameter_1": "Asset"},
+    ])
+    with pytest.raises(Fault) as error:
+        sg.summarize("Asset", scope, summaries)
+    assert str(error.value) == (
+        "Entity of type Asset can not be accessed by this user. "
+        "Rule: Synthetic role -- PermissionRule 61: DENY see_entity FOR entity_type => Asset"
+    )
+    assert sg.text_search("synthetic-asset", {"Asset": scope})["matches"] == []
+    linked_search = sg.text_search("synthetic-asset", {"Task": [["id", "is", 9000012]]})
+    assert len(linked_search["matches"]) == 1
+    task_scope = [["id", "is", 9000012]]
+    grouping = [{"field": "entity", "type": "exact", "direction": "asc"}]
+    grouped = sg.summarize("Task", task_scope, summaries, grouping=grouping)
+    assert grouped["groups"][0]["group_name"] == ""
+    assert grouped["groups"][0]["group_value"] == {
+        "type": "Asset", "id": 9000011, "name": "", "valid": "valid",
+    }
+    assert sg.summarize("Task", task_scope, [
+        {"field": "entity.Asset.code", "type": "count"},
+    ])["summaries"]["entity.Asset.code"] == 1
+
+    set_read_rules(path, kind, "see_entity", [{"id": 10, "allow": True, "parameter_1": None}])
+    set_read_rules(path, kind, "see_field", [
+        {"id": 11, "allow": True, "parameter_1": None, "parameter_2": None},
+        {"id": 62, "allow": False, "parameter_1": "Asset", "parameter_2": "description"},
+    ])
+    assert sg.summarize("Asset", scope, [{"field": "description", "type": "count"}]) == {
+        "summaries": {}, "groups": [],
+    }
+    assert sg.summarize("Asset", scope, summaries, grouping=[
+        {"field": "description", "type": "exact", "direction": "asc"},
+    ]) == {"summaries": {"id": 1}, "groups": []}
+    filtered = scope + [["description", "is", "not present"]]
+    assert sg.summarize("Asset", filtered, summaries)["summaries"]["id"] == 1
+    assert sg.text_search("synthetic-asset", {"Asset": filtered})["matches"] == []
+    assert sg.summarize("Task", task_scope, [
+        {"field": "entity.Asset.description", "type": "count"},
+    ])["summaries"] == {}
+
+    set_read_rules(path, kind, "see_field", [{"id": 11, "allow": True, "parameter_1": None}])
+    set_read_rules(path, kind, "see_entity_condition", [{
+        "id": 63, "allow": False, "parameter_1": "Asset",
+        "retrieve_value": json.dumps({"path": "id", "relation": "is", "values": [-1]}),
+    }])
+    assert sg.summarize("Asset", scope, summaries)["summaries"]["id"] == 0
+    assert sg.text_search("synthetic-asset", {"Asset": scope})["matches"] == []
+    assert len(sg.text_search("synthetic-asset", {"Task": [["id", "is", 9000012]]})["matches"]) == 1
+    grouped = sg.summarize("Task", task_scope, summaries, grouping=grouping)
+    assert grouped["groups"][0]["group_value"]["name"] == ""
+    set_read_rules(path, kind, "see_entity_condition", [])
+    set_read_rules(path, kind, "see_assigned_projects_only", [
+        {"id": 64, "allow": True, "parameter_1": None},
+    ])
+    unassigned = [["id", "is", 9000013]]
+    assert sg.summarize("Asset", unassigned, summaries)["summaries"]["id"] == 0
+    assert sg.text_search("synthetic-other", {"Asset": unassigned})["matches"] == []
+    assert sg.summarize("Asset", scope, summaries)["summaries"]["id"] == 1
+    assert len(sg.text_search("synthetic-asset", {"Asset": scope})["matches"]) == 1
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_retirement_permissions_and_batch_rollback(permission_clients, kind):
+    """Apply observed retirement, visibility, and conditional rules to both callers."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    asset_id = 9000011
+    generic = {"id": 14, "allow": True, "parameter_1": None}
+    denied = {"id": 55, "allow": False, "parameter_1": "Asset"}
+    set_read_rules(path, kind, "retire_entity", [generic, denied])
+    for method, verb in (("delete", "deleted"), ("revive", "revived")):
+        with pytest.raises(Fault) as error:
+            getattr(sg, method)("Asset", asset_id)
+        assert str(error.value) == (
+            f"API {method}() CRUD ERROR #4: Entity of type Asset can not be {verb} by this user. "
+            "Rule: Synthetic role -- PermissionRule 55: DENY retire_entity FOR entity_type => Asset"
+        )
+    with pytest.raises(Fault, match="with id=999999999 does not exist"):
+        sg.delete("Asset", 999999999)
+    with pytest.raises(Fault) as error:
+        sg.batch([
+            {"request_type": "update", "entity_type": "Asset", "entity_id": asset_id,
+             "data": {"code": "rolled-back"}},
+            {"request_type": "delete", "entity_type": "Asset", "entity_id": asset_id},
+        ])
+    assert str(error.value).startswith("API batch() request with index 1 failed.  All requests rolled back.")
+    assert sg.find_one("Asset", [["id", "is", asset_id]], ["code"])["code"] == "synthetic-asset"
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 56, "allow": False, "parameter_1": "Asset"},
+    ])
+    with pytest.raises(Fault) as error:
+        sg.delete("Asset", asset_id)
+    assert str(error.value) == (
+        "API delete() CRUD ERROR #7: Entity of type Asset can not be accessed by this user. "
+        "Rule: Synthetic role -- PermissionRule 56: DENY see_entity FOR entity_type => Asset"
+    )
+    set_read_rules(path, kind, "see_entity", [{"id": 10, "allow": True, "parameter_1": None}])
+    condition = {"path": "code", "relation": "is", "values": ["synthetic-asset"]}
+    raw = json.dumps(condition, separators=(",", ":"))
+    set_read_rules(path, kind, "retire_entity_condition", [{
+        "id": 57, "allow": False, "parameter_1": "Asset", "retrieve_value": raw,
+    }])
+    with pytest.raises(Fault, match="DENY retire_entity"):
+        sg.delete("Asset", asset_id)
+    set_read_rules(path, kind, "retire_entity", [generic])
+    assert sg.delete("Asset", asset_id)
+    assert sg.revive("Asset", asset_id)
+    sg.update("Asset", asset_id, {"code": "nonmatching"})
+    with pytest.raises(Fault) as error:
+        sg.delete("Asset", asset_id)
+    assert str(error.value) == (
+        f"API delete() CRUD ERROR #4.1: Entity Asset {asset_id} can not be deleted by this user. "
+        "Rule: Synthetic role -- PermissionRule 57: retire_entity_condition FOR entity_type => Asset.  "
+        f"RULE: {raw}"
+    )
+    set_read_rules(path, kind, "retire_entity_condition", [])
+    assert sg.delete("Asset", asset_id)
+    set_read_rules(path, kind, "retire_entity_condition", [{
+        "id": 57, "allow": False, "parameter_1": "Asset", "retrieve_value": raw,
+    }])
+    with pytest.raises(Fault, match=r"revive\(\) CRUD ERROR #4\.1"):
+        sg.revive("Asset", asset_id)
+    set_read_rules(path, kind, "retire_entity_condition", [])
+    assert sg.revive("Asset", asset_id)
+    set_read_rules(path, kind, "see_entity_condition", [{
+        "id": 58, "allow": False, "parameter_1": "Asset", "retrieve_value": raw,
+    }])
+    set_read_rules(path, kind, "retire_entity", [generic, denied])
+    with pytest.raises(Fault) as error:
+        sg.delete("Asset", asset_id)
+    assert str(error.value) == "API delete() CRUD ERROR #181: Entity can not be accessed by this user."
+    set_read_rules(path, kind, "see_entity_condition", [])
+    set_read_rules(path, kind, "retire_entity", [generic])
+    assert sg.delete("Asset", asset_id)
+    set_read_rules(path, kind, "see_entity_condition", [{
+        "id": 58, "allow": False, "parameter_1": "Asset", "retrieve_value": raw,
+    }])
+    with pytest.raises(Fault) as error:
+        sg.revive("Asset", asset_id)
+    assert str(error.value) == "API revive() CRUD ERROR #1801: Entity can not be accessed by this user."
+    set_read_rules(path, kind, "see_entity_condition", [])
+    assert sg.revive("Asset", asset_id)
+    set_read_rules(path, kind, "retire_entity", [])
+    with pytest.raises(Fault) as error:
+        sg.delete("Asset", asset_id)
+    assert str(error.value) == (
+        "API delete() CRUD ERROR #4: Entity of type Asset can not be deleted by this user."
+    )
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_project_retirement_cascade_ignores_child_retirement_rule(permission_clients, kind):
+    """Retiring a Project cascades to its Asset even when Asset retirement is denied."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    project = sg.create("Project", {
+        "name": f"permission cascade {kind}",
+        "code": f"permission-cascade-{kind}",
+    })
+    asset = sg.create("Asset", {
+        "project": project,
+        "code": f"permission-cascade-{kind}",
+    })
+    set_read_rules(path, kind, "retire_entity", [
+        {"id": 14, "allow": True, "parameter_1": None},
+        {"id": 55, "allow": False, "parameter_1": "Asset"},
+    ])
+    with pytest.raises(Fault, match="Entity of type Asset can not be deleted"):
+        sg.delete("Asset", asset["id"])
+    assert sg.delete("Project", project["id"])
+    assert sg.find_one("Asset", [["id", "is", asset["id"]]], retired_only=True)
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_asset_retirement_cascade_ignores_child_retirement_rules(permission_clients, kind):
+    """Cascade Asset retirement through Task, Version, Note, and Reply despite child denials."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    project = {"type": "Project", "id": 9000015}
+    asset = sg.create("Asset", {"project": project, "code": f"cascade-permission-{kind}"})
+    task = sg.create("Task", {
+        "project": project, "content": f"cascade-permission-{kind}", "entity": asset,
+    })
+    version = sg.create("Version", {
+        "project": project, "code": f"cascade-permission-{kind}", "entity": asset,
+    })
+    note = sg.create("Note", {
+        "project": project, "subject": f"cascade-permission-{kind}", "note_links": [asset],
+    })
+    reply = sg.create("Reply", {"entity": note, "content": f"cascade-permission-{kind}"})
+    set_read_rules(path, kind, "retire_entity", [
+        {"id": 14, "allow": True, "parameter_1": None},
+        {"id": 55, "allow": False, "parameter_1": "Task"},
+        {"id": 56, "allow": False, "parameter_1": "Version"},
+        {"id": 57, "allow": False, "parameter_1": "Note"},
+        {"id": 58, "allow": False, "parameter_1": "Reply"},
+    ])
+    with pytest.raises(Fault, match="Entity of type Task can not be deleted"):
+        sg.delete("Task", task["id"])
+    assert sg.delete("Asset", asset["id"])
+    for entity, record in (
+        ("Task", task), ("Version", version), ("Note", note), ("Reply", reply),
+    ):
+        assert sg.find_one(entity, [["id", "is", record["id"]]], retired_only=True)
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_update_project_visibility(permission_clients, kind):
+    """Match reference updates moving records into inaccessible projects."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    assigned = {"type": "Project", "id": 9000015}
+    unassigned = {"type": "Project", "id": 9000017}
+    set_read_rules(path, kind, "see_assigned_projects_only", [
+        {"id": 13, "allow": True, "parameter_1": None},
+    ])
+    with pytest.raises(Fault, match=r"CRUD ERROR #18: Entity can not be accessed"):
+        sg.update("Asset", 9000013, {"description": "blocked"})
+    with pytest.raises(Fault) as error:
+        sg.batch([
+            {"request_type": "update", "entity_type": "Asset", "entity_id": 9000011,
+             "data": {"project": unassigned}},
+            {"request_type": "update", "entity_type": "Asset", "entity_id": 9000011,
+             "data": {"description": "blocked"}},
+        ])
+    assert str(error.value) == (
+        "API batch() request with index 1 failed.  All requests rolled back.\n"
+        "API update() CRUD ERROR #18: Entity can not be accessed by this user."
+    )
+    with sqlite3.connect(path) as database:
+        assert database.execute(
+            "SELECT project__id FROM Asset WHERE id = 9000011",
+        ).fetchone()[0] == assigned["id"]
+    result = sg.update("Asset", 9000011, {"project": unassigned})
+    assert result["project"]["id"] == unassigned["id"]
+    assert sg.find_one("Asset", [["id", "is", 9000011]]) is None
+    with sqlite3.connect(path) as database:
+        assert database.execute(
+            "SELECT project__id FROM Asset WHERE id = 9000011",
+        ).fetchone()[0] == unassigned["id"]
+        database.execute("UPDATE Asset SET project__id = ? WHERE id = 9000011", (assigned["id"],))
+    set_read_rules(path, kind, "see_assigned_projects_only", [])
+    note = sg.create("Note", {
+        "project": assigned, "subject": f"hidden project update {kind}",
+    })
+    episode = sg.create("Episode", {
+        "project": assigned, "code": f"hidden project update {kind}",
+    })
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 47, "allow": False, "parameter_1": "Project"},
+    ])
+    result = sg.update("Asset", 9000011, {"project": unassigned})
+    assert result["project"]["id"] == unassigned["id"]
+    assert sg.update("Asset", 9000011, {"description": "allowed"})["description"] == "allowed"
+    for entity, record in (("Note", note), ("Episode", episode)):
+        result = sg.update(entity, record["id"], {"project": unassigned})
+        assert result["project"]["id"] == unassigned["id"]
+        assert sg.find_one(entity, [["id", "is", record["id"]]], ["project"])["project"] is None
+    with pytest.raises(Fault, match=r"CRUD ERROR #5: Update failed for \[Asset\.project\]: Value is not legal"):
+        sg.update("Asset", 9000011, {"project": {"type": "Project", "id": -1}})
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 48, "allow": False, "parameter_1": "Asset"},
+    ])
+    hidden_asset = {"type": "Asset", "id": 9000013}
+    for _ in range(2):
+        assert sg.update("Task", 9000012, {"entity": hidden_asset})["entity"]["id"] == hidden_asset["id"]
+    assert sg.find_one("Task", [["id", "is", 9000012]], ["entity"])["entity"] is None
+    result = sg.create(
+        "Task", {"project": assigned, "entity": hidden_asset, "content": "hidden-link-create"},
+        return_fields=["entity"],
+    )
+    assert result["entity"] is None
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_hidden_task_assignee_write_permissions(permission_clients, kind):
+    """Reject explicit inaccessible assignees on create, set, and remove."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    target = {"type": "HumanUser", "id": 9000003}
+    sg.update("Task", 9000012, {"task_assignees": [target]})
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 47, "allow": False, "parameter_1": "HumanUser"},
+    ])
+    message = "Update failed for [Task.task_assignees]: Value is not legal."
+    for mode in ("set", "remove"):
+        with pytest.raises(Fault) as error:
+            sg.update("Task", 9000012, {"task_assignees": [target]},
+                      multi_entity_update_modes={"task_assignees": mode})
+        assert str(error.value) == "API update() CRUD ERROR #5: " + message
+    with pytest.raises(Fault) as error:
+        sg.batch([
+            {"request_type": "update", "entity_type": "Task", "entity_id": 9000012,
+             "data": {"content": "rolled-back"}},
+            {"request_type": "update", "entity_type": "Task", "entity_id": 9000012,
+             "data": {"task_assignees": [target]}},
+        ])
+    assert str(error.value) == (
+        "API batch() request with index 1 failed.  All requests rolled back.\n"
+        "API update() CRUD ERROR #5: " + message
+    )
+    assert sg.find_one("Task", [["id", "is", 9000012]], ["content"])["content"] == "synthetic-task"
+    with pytest.raises(Fault) as error:
+        sg.create("Task", {
+            "project": {"type": "Project", "id": 9000015},
+            "content": "hidden-assignee-create", "task_assignees": [target],
+        })
+    assert str(error.value) == (
+        "API create() CRUD ERROR #6: Invalid field value, update failed [5 - " + message + "]"
+    )
+    assert sg.update("Task", 9000012, {"task_assignees": []})["task_assignees"] == []
+    set_read_rules(path, kind, "see_entity", [{"id": 10, "allow": True, "parameter_1": None}])
+    set_read_rules(path, kind, "see_entity_condition", [{
+        "id": 48, "allow": False, "parameter_1": "HumanUser",
+        "retrieve_value": json.dumps({"path": "login", "relation": "is", "values": ["permission-human"]}),
+    }])
+    with pytest.raises(Fault) as error:
+        sg.update("Task", 9000012, {"task_assignees": [target]})
+    assert str(error.value) == "API update() CRUD ERROR #5: " + message
+    assert sg.update("Task", 9000012, {
+        "task_assignees": [{"type": "HumanUser", "id": 9000001}],
+    })["task_assignees"][0]["id"] == 9000001
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_hidden_multi_entity_targets(permission_clients, kind):
+    """Reject hidden multi-link targets on create and all update modes."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    project = {"type": "Project", "id": 9000015}
+    asset = {"type": "Asset", "id": 9000011}
+    shot_modes = {}
+    note_modes = {}
+    for mode in ("set", "add", "remove"):
+        shot = sg.create("Shot", {"project": project, "code": f"multi-{mode}-{kind}"})
+        note = sg.create("Note", {"project": project, "subject": f"multi-{mode}-{kind}"})
+        if mode == "remove":
+            sg.update("Shot", shot["id"], {"assets": [asset]})
+            sg.update("Note", note["id"], {"note_links": [asset]})
+        shot_modes[mode] = shot
+        note_modes[mode] = note
+
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 57, "allow": False, "parameter_1": "Asset"},
+    ])
+    with pytest.raises(Fault, match=r"Invalid field value, update failed .*Shot\.assets"):
+        sg.create("Shot", {"project": project, "code": "hidden-multi-create", "assets": [asset]})
+    with pytest.raises(Fault, match=r"Invalid field value, update failed .*Note\.note_links"):
+        sg.create("Note", {"project": project, "subject": "hidden-multi-create", "note_links": [asset]})
+
+    for mode in ("set", "add", "remove"):
+        with pytest.raises(Fault, match=rf"Update failed for \[Shot\.assets\]: Value is not legal"):
+            sg.update(
+                "Shot", shot_modes[mode]["id"], {"assets": [asset]},
+                multi_entity_update_modes={"assets": mode},
+            )
+        with pytest.raises(Fault, match=rf"Update failed for \[Note\.note_links\]: Value is not legal"):
+            sg.update(
+                "Note", note_modes[mode]["id"], {"note_links": [asset]},
+                multi_entity_update_modes={"note_links": mode},
+            )
+
+    assert sg.update("Shot", shot_modes["remove"]["id"], {"assets": []})["assets"] == []
+    assert sg.update("Note", note_modes["remove"]["id"], {"note_links": []})["note_links"] == []
+    with pytest.raises(Fault, match=r"Update failed for \[Shot\.assets\]: Value is not legal"):
+        sg.batch([
+            {"request_type": "update", "entity_type": "Shot",
+             "entity_id": shot_modes["set"]["id"], "data": {"code": "rolled-back"}},
+            {"request_type": "update", "entity_type": "Shot",
+             "entity_id": shot_modes["set"]["id"], "data": {"assets": [asset]}},
+        ])
+    assert sg.find_one(
+        "Shot", [["id", "is", shot_modes["set"]["id"]]], ["code"],
+    )["code"] == f"multi-set-{kind}"
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_update_field_permissions_and_batch_rollback(permission_clients, kind):
+    """Apply observed field denials to updates, but not to fields supplied on create."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    rules = [
+        {"id": 13, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None},
+        {"id": 49, "allow": False, "parameter_1": "Asset", "parameter_2": "description", "parameter_3": None},
+    ]
+    set_read_rules(path, kind, "update_field", rules)
+    denial = (
+        "API update() CRUD ERROR #4: The field is not editable for this user: [Asset.description]. "
+        "Rule: Synthetic role -- PermissionRule 49: DENY update_field FOR "
+        "entity_type => Asset, field_name => description, field_value => "
+    )
+    for value in ("after", "before"):
+        with pytest.raises(Fault) as error:
+            sg.update("Asset", 9000011, {"description": value})
+        assert str(error.value) == denial
+    with pytest.raises(Fault, match="Asset.no_such_field doesn't exist"):
+        sg.update("Asset", 9000011, {"no_such_field": 1, "description": "after"})
+    with pytest.raises(Fault, match="with id=999999999 does not exist"):
+        sg.update("Asset", 999999999, {"description": "after"})
+    created = sg.create("Asset", {
+        "project": {"type": "Project", "id": 9000015},
+        "code": "create-with-field-denial", "description": "allowed",
+    })
+    assert created["description"] == "allowed"
+    with pytest.raises(Fault) as error:
+        sg.batch([
+            {"request_type": "update", "entity_type": "Asset", "entity_id": 9000011,
+             "data": {"code": "rolled-back"}},
+            {"request_type": "update", "entity_type": "Asset", "entity_id": 9000011,
+             "data": {"description": "blocked"}},
+        ])
+    assert str(error.value) == (
+        "API batch() request with index 1 failed.  All requests rolled back.\n" + denial
+    )
+    assert sg.find_one("Asset", [["id", "is", 9000011]], ["code"])["code"] == "synthetic-asset"
+    set_read_rules(path, kind, "update_field", [
+        rules[0],
+        {"id": 50, "allow": False, "parameter_1": "Asset", "parameter_2": None, "parameter_3": None},
+        {"id": 49, "allow": True, "parameter_1": "Asset", "parameter_2": "description", "parameter_3": None},
+    ])
+    assert sg.update("Asset", 9000011, {"description": "allowed"})["description"] == "allowed"
+    with pytest.raises(Fault) as error:
+        sg.update("Asset", 9000011, {"code": "blocked"})
+    assert str(error.value).endswith(
+        "PermissionRule 50: DENY update_field FOR entity_type => Asset, field_name => , field_value => "
+    )
+    set_read_rules(path, kind, "update_field", [])
+    with pytest.raises(Fault) as error:
+        sg.update("Asset", 9000011, {"description": "blocked"})
+    assert str(error.value) == (
+        "API update() CRUD ERROR #4: The field is not editable for this user: [Asset.description]."
+    )
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_update_field_visibility_and_conditions(permission_clients, kind):
+    """Check visibility before updates and field conditions in request order."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    condition = {"path": "code", "relation": "is", "values": ["synthetic-asset"]}
+    raw = json.dumps(condition, separators=(",", ":"))
+    set_read_rules(path, kind, "update_field_condition", [{
+        "id": 51, "allow": False, "parameter_1": "Asset", "parameter_2": "description",
+        "parameter_3": None, "retrieve_value": raw,
+    }])
+    assert sg.update("Asset", 9000011, {"description": "match"})["description"] == "match"
+    with pytest.raises(Fault) as error:
+        sg.update("Asset", 9000011, {"code": "nonmatch", "description": "blocked"})
+    assert str(error.value) == (
+        "API update() CRUD ERROR #4: The field is not editable for this user: [Asset.description]. "
+        "Rule: Synthetic role -- PermissionRule 51: update_field_condition FOR "
+        f"entity_type => Asset, field_name => description, field_value => .  RULE: {raw}"
+    )
+    assert sg.find_one("Asset", [["id", "is", 9000011]], ["code"])["code"] == "synthetic-asset"
+    sg.update("Asset", 9000011, {"code": "nonmatch"})
+    with pytest.raises(Fault):
+        sg.update("Asset", 9000011, {"description": "blocked"})
+    assert sg.update("Asset", 9000011, {"code": "synthetic-asset", "description": "allowed"})["description"] == "allowed"
+    assert sg.update("Asset", 9000011, {"description": "allowed", "code": "nonmatch"})["code"] == "nonmatch"
+    sg.update("Asset", 9000011, {"code": "synthetic-asset"})
+    self_condition = {"path": "description", "relation": "is", "values": ["allowed"]}
+    set_read_rules(path, kind, "update_field_condition", [{
+        "id": 51, "allow": False, "parameter_1": "Asset", "parameter_2": "description",
+        "parameter_3": None, "retrieve_value": json.dumps(self_condition, separators=(",", ":")),
+    }])
+    assert sg.update("Asset", 9000011, {"description": "changed"})["description"] == "changed"
+    with pytest.raises(Fault):
+        sg.update("Asset", 9000011, {"description": "allowed"})
+    set_read_rules(path, kind, "see_field", [
+        {"id": 11, "allow": True, "parameter_1": None, "parameter_2": None},
+        {"id": 52, "allow": False, "parameter_1": "Asset", "parameter_2": "description"},
+    ])
+    with pytest.raises(Fault) as error:
+        sg.update("Asset", 9000011, {"description": "hidden"})
+    assert str(error.value) == (
+        "API update() CRUD ERROR #2: Invalid field name: field [Asset.description] "
+        "does not exist or user does not have access permission."
+    )
+    set_read_rules(path, kind, "see_field", [{"id": 11, "allow": True, "parameter_1": None, "parameter_2": None}])
+    set_read_rules(path, kind, "see_entity_condition", [{
+        "id": 53, "allow": False, "parameter_1": "Asset", "retrieve_value": raw,
+    }])
+    assert sg.update("Asset", 9000011, {"code": "nonmatch"})["code"] == "nonmatch"
+    with pytest.raises(Fault) as error:
+        sg.update("Asset", 9000011, {"code": "synthetic-asset"})
+    assert str(error.value) == "API update() CRUD ERROR #18: Entity can not be accessed by this user."
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_update_status_value_permission(permission_clients, kind):
+    """Apply status-specific update rules to the requested value, including unchanged values."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    with sqlite3.connect(path) as database:
+        metadata = json.loads(database.execute(
+            "SELECT official_schema FROM _fake_sg_display_columns "
+            "WHERE entity_type = 'Asset' AND name = 'sg_status_list'",
+        ).fetchone()[0])
+    default_status = metadata["properties"]["default_value"]["value"]
+    assert isinstance(default_status, str)
+    with sqlite3.connect(path) as database:
+        checkbox_metadata = json.loads(database.execute(
+            "SELECT official_schema FROM _fake_sg_display_columns "
+            "WHERE entity_type = 'Asset' AND name = 'sg_fake_sg_checkbox'",
+        ).fetchone()[0])
+    checkbox_default = checkbox_metadata["properties"]["default_value"]["value"]
+    set_read_rules(path, kind, "update_field", [
+        {"id": 13, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None},
+        {"id": 61, "allow": False, "parameter_1": "Asset",
+         "parameter_2": "sg_fake_sg_checkbox", "parameter_3": None},
+    ])
+    created_with_checkbox_default = sg.create("Asset", {
+        "project": {"type": "Project", "id": 9000015},
+        "code": "create-with-denied-checkbox-default",
+    }, return_fields=["sg_fake_sg_checkbox"])
+    assert created_with_checkbox_default["sg_fake_sg_checkbox"] == checkbox_default
+    with pytest.raises(Fault):
+        sg.update("Asset", created_with_checkbox_default["id"], {
+            "sg_fake_sg_checkbox": checkbox_default,
+        })
+
+    set_read_rules(path, kind, "update_field", [
+        {"id": 13, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None},
+        {"id": 54, "allow": False, "parameter_1": "Asset", "parameter_2": "sg_status_list", "parameter_3": "ip"},
+    ])
+    with pytest.raises(Fault) as error:
+        sg.update("Asset", 9000011, {"sg_status_list": "ip"})
+    assert str(error.value).endswith(
+        "PermissionRule 54: DENY update_field FOR entity_type => Asset, "
+        "field_name => sg_status_list, field_value => ip"
+    )
+    sg.update("Asset", 9000011, {"sg_status_list": "fin"})
+    created = sg.create("Asset", {
+        "project": {"type": "Project", "id": 9000015}, "code": "status-create", "sg_status_list": "ip",
+    })
+    with pytest.raises(Fault):
+        sg.update("Asset", created["id"], {"sg_status_list": "ip"})
+
+    set_read_rules(path, kind, "update_field", [
+        {"id": 13, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None},
+        {"id": 62, "allow": False, "parameter_1": "Asset",
+         "parameter_2": "sg_status_list", "parameter_3": default_status},
+    ])
+    created_with_default = sg.create("Asset", {
+        "project": {"type": "Project", "id": 9000015},
+        "code": "create-with-denied-default",
+    }, return_fields=["sg_status_list"])
+    assert created_with_default["sg_status_list"] == default_status
+    with pytest.raises(Fault):
+        sg.update("Asset", created_with_default["id"], {"sg_status_list": default_status})
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_update_status_transition_condition(permission_clients, kind):
+    """Match transition conditions against the old status for human and script callers."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    condition = {"logical_operator": "or", "conditions": [
+        {"path": "sg_status_list", "relation": "is", "values": ["wtg"]},
+    ]}
+    raw = json.dumps(condition, separators=(",", ":"))
+    set_read_rules(path, kind, "update_field_condition", [
+        {"id": 59, "allow": False, "parameter_1": "Asset", "parameter_2": "sg_status_list",
+         "parameter_3": "ip", "retrieve_value": raw},
+        {"id": 60, "allow": False, "parameter_1": "Asset", "parameter_2": "sg_status_list",
+         "parameter_3": None, "retrieve_value": json.dumps({
+             "path": "id", "relation": "is", "values": [-1], "system_field_update_deny_rule": True,
+         }, separators=(",", ":"))},
+    ])
+    with sqlite3.connect(path) as database:
+        database.execute("UPDATE Asset SET sg_status_list = 'wtg' WHERE id = 9000011")
+    assert sg.update("Asset", 9000011, {"sg_status_list": "ip"})["sg_status_list"] == "ip"
+    with pytest.raises(Fault):
+        sg.update("Asset", 9000011, {"sg_status_list": "fin"})
+    with sqlite3.connect(path) as database:
+        database.execute("UPDATE Asset SET sg_status_list = 'fin' WHERE id = 9000011")
+    with pytest.raises(Fault) as error:
+        sg.update("Asset", 9000011, {"sg_status_list": "ip"})
+    assert str(error.value).endswith(
+        "PermissionRule 59: update_field_condition FOR entity_type => Asset, "
+        f"field_name => sg_status_list, field_value => ip.  RULE: {raw}"
+    )
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_read_permissions_on_entities_fields_and_dotted_paths(permission_clients, kind):
+    """Match the reference site's entity denials, field omission, and dotted filters."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    asset_filter = [["id", "is", 9000011]]
+    task_filter = [["id", "is", 9000012]]
+    fields = ["entity", "entity.Asset.code", "entity.Asset.sg_fake_sg_text"]
+    assert sg.find_one("Asset", asset_filter, ["code", "sg_fake_sg_text"])["sg_fake_sg_text"] == "match"
+
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 42, "allow": False, "parameter_1": "Asset"},
+    ])
+    with pytest.raises(Fault) as error:
+        sg.find("Asset", asset_filter, ["code"])
+    assert str(error.value) == (
+        "API read() CRUD ERROR #1: Entity of type Asset can not be accessed by this user. "
+        "Rule: Synthetic role -- PermissionRule 42: DENY see_entity FOR entity_type => Asset"
+    )
+    row = sg.find_one("Task", task_filter, fields)
+    assert {field: row[field] for field in fields} == dict.fromkeys(fields)
+    assert sg.find_one("Task", task_filter + [["entity.Asset.sg_fake_sg_text", "is", "match"]])
+    assert not sg.find_one("Task", task_filter + [["entity.Asset.sg_fake_sg_text", "is", "not-match"]])
+
+    set_read_rules(path, kind, "see_entity", [{"id": 10, "allow": True, "parameter_1": None}])
+    set_read_rules(path, kind, "see_field", [
+        {"id": 11, "allow": True, "parameter_1": None, "parameter_2": None},
+        {"id": 43, "allow": False, "parameter_1": "Asset", "parameter_2": "sg_fake_sg_text"},
+    ])
+    assert "sg_fake_sg_text" not in sg.find_one("Asset", asset_filter, ["sg_fake_sg_text"])
+    assert "entity.Asset.sg_fake_sg_text" not in sg.find_one("Task", task_filter, fields)
+    assert sg.find_one("Asset", asset_filter + [["sg_fake_sg_text", "is", "not-match"]])
+    assert sg.find_one("Task", task_filter + [["entity.Asset.sg_fake_sg_text", "is", "not-match"]])
+    group = {"filter_operator": "any", "filters": [
+        ["sg_fake_sg_text", "is", "match"], ["code", "is", "not-match"],
+    ]}
+    assert not sg.find_one("Asset", asset_filter + [group])
+    set_read_rules(path, kind, "see_field", [
+        {"id": 11, "allow": True, "parameter_1": None, "parameter_2": None},
+        {"id": 43, "allow": False, "parameter_1": "Asset", "parameter_2": None},
+        {"id": 44, "allow": True, "parameter_1": "Asset", "parameter_2": "sg_fake_sg_text"},
+    ])
+    result = sg.find_one("Asset", asset_filter, ["code", "sg_fake_sg_text"])
+    assert "code" not in result and result["sg_fake_sg_text"] == "match"
+    set_read_rules(path, kind, "see_field", [
+        {"id": 11, "allow": True, "parameter_1": None, "parameter_2": None},
+        {"id": 48, "allow": False, "parameter_1": "Task", "parameter_2": "entity"},
+    ])
+    row = sg.find_one("Task", task_filter, fields)
+    assert all(field not in row for field in fields)
+    assert sg.find_one("Task", task_filter + [["entity.Asset.sg_fake_sg_text", "is", "not-match"]])
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_read_permission_validation_precedence(permission_clients, kind):
+    """Validate filters before permissions, but ignore deferred errors on hidden fields."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    base = [["id", "is", 9000011]]
+    set_read_rules(path, kind, "see_field", [
+        {"id": 11, "allow": True, "parameter_1": None, "parameter_2": None},
+        {"id": 43, "allow": False, "parameter_1": "Asset", "parameter_2": "description"},
+        {"id": 44, "allow": False, "parameter_1": "Asset", "parameter_2": "task_template"},
+    ])
+    with pytest.raises(Fault, match="doesn't support 'bad_operator'"):
+        sg.find("Asset", base + [["description", "bad_operator", "x"]])
+    with pytest.raises(Fault, match=r"expected \[String, NilClass\].*Integer"):
+        sg.find("Asset", base + [["description", "contains", 123]])
+    assert sg.find_one("Asset", base + [["description", "starts_with", None]])
+    task = [["id", "is", 9000012]]
+    assert sg.find_one("Task", task + [["entity.Asset.description", "starts_with", None]])
+    with pytest.raises(Fault, match="doesn't support 'bad_operator'"):
+        sg.find("Task", task + [["entity.Asset.description", "bad_operator", "x"]])
+    assert sg.find_one("Asset", base + [["task_template", "in", [{"type": "Asset", "id": 9000011}]]])
+    with pytest.raises(Fault, match=r"CRUD ERROR #10"):
+        sg.find("Asset", base + [["description", "starts_with", None], ["code", "starts_with", None]])
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 42, "allow": False, "parameter_1": "Asset"},
+    ])
+    with pytest.raises(Fault, match="doesn't support 'bad_operator'"):
+        sg.find("Asset", base + [["code", "bad_operator", "x"]])
+    for filters in (
+        [["code", "starts_with", None]],
+        [["project", "in", [{"type": "Asset", "id": 9000011}]]],
+    ):
+        with pytest.raises(Fault, match=r"CRUD ERROR #1: Entity of type Asset can not be accessed"):
+            sg.find("Asset", base + filters)
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_conditional_and_multi_link_visibility(permission_clients, kind):
+    """Apply observed conditional visibility to records and linked results, not dotted filters."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    condition = {"path": "code", "relation": "is", "values": ["synthetic-asset"]}
+    set_read_rules(path, kind, "see_entity_condition", [{
+        "id": 44, "allow": False, "parameter_1": "Asset",
+        "retrieve_value": json.dumps(condition),
+    }])
+    assert sg.find_one("Asset", [["id", "is", 9000011]])
+    assert not sg.find_one("Asset", [["id", "is", 9000013]])
+    visible = sg.find_one("Task", [["id", "is", 9000012]], ["entity", "entity.Asset.code"])
+    hidden = sg.find_one("Task", [["id", "is", 9000014]], ["entity", "entity.Asset.code"])
+    assert visible["entity"]["id"] == 9000011
+    assert visible["entity.Asset.code"] == "synthetic-asset"
+    assert hidden["entity"] is None
+    assert hidden["entity.Asset.code"] is None
+    assert sg.find_one("Task", [["id", "is", 9000014], ["entity.Asset.code", "is", "synthetic-other"]])
+
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 45, "allow": False, "parameter_1": "HumanUser"},
+    ])
+    assert sg.find_one("Project", [["id", "is", 9000015]], ["users"])["users"] == []
+
+
+@pytest.mark.parametrize(("kind", "own", "other"), [
+    ("HumanUser", 9000011, 9000013),
+    ("ApiUser", 9000013, 9000011),
+])
+def test_current_user_condition_for_human_and_script(permission_clients, kind, own, other):
+    """Resolve the reference token to either kind of actual caller."""
+    clients, path = permission_clients
+    condition = {
+        "path": "created_by", "relation": "is",
+        "values": [{"type": "HumanUser", "id": 0, "valid": "logged_in_user_token"}],
+    }
+    set_read_rules(path, kind, "see_entity_condition", [{
+        "id": 44, "allow": False, "parameter_1": "Asset",
+        "retrieve_value": json.dumps(condition),
+    }])
+    assert clients[kind].find_one("Asset", [["id", "is", own]])
+    assert not clients[kind].find_one("Asset", [["id", "is", other]])
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_current_user_field_tokens_are_literal_in_single_links(permission_clients, kind):
+    """Match the reference site's literal field-token IDs, including mixed values."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    projects_token = {
+        "type": "HumanUser", "id": 0, "valid": "logged_in_user_token.projects",
+        "name": "logged_in_user_token.projects",
+    }
+    cases = [
+        ("is", [projects_token], [False, False]),
+        ("is_not", [projects_token], [True, True]),
+        ("in", [projects_token, {"type": "Project", "id": 9000017}], [False, True]),
+        ("is", [{"type": "Project", "id": 9000017,
+                 "valid": "logged_in_user_token.projects"}], [False, True]),
+    ]
+    for relation, values, expected in cases:
+        condition = {"path": "project", "relation": relation, "values": values}
+        set_read_rules(path, kind, "see_entity_condition", [{
+            "id": 44, "allow": False, "parameter_1": "Asset",
+            "retrieve_value": json.dumps(condition),
+        }])
+        assert [bool(sg.find_one("Asset", [["id", "is", entity_id]]))
+                for entity_id in (9000011, 9000013)] == expected
+
+    for task_id, expected in ((9000012, False), (9000014, True)):
+        task_filter = [["id", "is", task_id]]
+        row = sg.find_one("Task", task_filter, ["entity", "entity.Asset.code"])
+        assert (row["entity"] is not None) == expected
+        assert (row["entity.Asset.code"] is not None) == expected
+        code = "synthetic-asset" if task_id == 9000012 else "synthetic-other"
+        assert sg.find_one("Task", task_filter + [["entity.Asset.code", "is", code]])
+
+    for relation, expected in (("is", False), ("is_not", True)):
+        condition = {"path": "project", "relation": relation, "values": [projects_token]}
+        set_read_rules(path, kind, "see_entity_condition", [{
+            "id": 44, "allow": False, "parameter_1": "Attachment",
+            "retrieve_value": json.dumps(condition),
+        }])
+        assert bool(sg.find_one("Attachment", [["id", "is", 9000022]])) == expected
+
+    condition = {
+        "path": "department", "relation": "is",
+        "values": [{"type": "Department", "id": 9000030,
+                    "valid": "logged_in_user_token.department"}],
+    }
+    set_read_rules(path, kind, "see_entity_condition", [{
+        "id": 44, "allow": False, "parameter_1": "HumanUser",
+        "retrieve_value": json.dumps(condition),
+    }])
+    assert not sg.find_one("HumanUser", [["id", "is", 9000001]])
+    assert sg.find_one("HumanUser", [["id", "is", 9000003]])
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_current_user_field_tokens_are_literal_in_multi_links(permission_clients, kind):
+    """Compare field tokens as literal values in positive, negative, and mixed multi-link rules."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    token = {"type": "HumanUser", "id": 0, "valid": "logged_in_user_token.projects"}
+    positive = {"type": "HumanUser", "id": 9000001, "valid": token["valid"]}
+    cases = [
+        ("is", [token], [False, False]),
+        ("is", [positive], [True, False]),
+        ("is_not", [positive], [False, True]),
+        ("in", [token, {"type": "HumanUser", "id": 9000001}], [True, False]),
+        ("is", [{"type": "HumanUser", "id": 9000001,
+                 "valid": "logged_in_user_token.groups"}], [True, False]),
+        ("is", [{"type": "HumanUser", "id": 9000001,
+                 "valid": "logged_in_user_token.id"}], [True, False]),
+        ("is", [{"type": "HumanUser", "id": 9000001,
+                 "valid": "logged_in_user_token.fake_sg_unrecognized"}], [True, False]),
+    ]
+    for relation, values, expected in cases:
+        condition = {"path": "users", "relation": relation, "values": values}
+        set_read_rules(path, kind, "see_entity_condition", [{
+            "id": 44, "allow": False, "parameter_1": "Project",
+            "retrieve_value": json.dumps(condition),
+        }])
+        assert [bool(sg.find_one("Project", [["id", "is", entity_id]]))
+                for entity_id in (9000015, 9000017)] == expected
+
+
+@pytest.mark.parametrize(("kind", "own_id", "other_id", "own_row", "other_row"), [
+    ("HumanUser", 9000001, 9000002, 9000032, 9000033),
+    ("ApiUser", 9000002, 9000001, 9000033, 9000032),
+])
+def test_current_user_id_token_in_numeric_conditions(permission_clients, kind, own_id, other_id, own_row, other_row):
+    """Resolve a sole zero ID sentinel, but keep nonzero and multi-value inputs literal."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    cases = [
+        ("is", [0], [False, True, False]),
+        ("is_not", [0], [True, False, True]),
+        ("in", [0], [False, True, False]),
+        ("not_in", [0], [True, False, True]),
+        ("is", [other_id], [False, False, True]),
+        ("in", [0, other_id], [True, False, True]),
+    ]
+    for relation, values, expected in cases:
+        numeric = {
+            "path": "sg_fake_sg_number", "valid": "logged_in_user_token.id",
+            "relation": relation, "values": values,
+        }
+        condition = {"logical_operator": "and", "conditions": [
+            numeric, {"path": "sg_fake_sg_text", "relation": "is", "values": ["token"]},
+        ]}
+        set_read_rules(path, kind, "see_entity_condition", [{
+            "id": 44, "allow": False, "parameter_1": "Asset",
+            "retrieve_value": json.dumps(condition),
+        }])
+        assert [bool(sg.find_one("Asset", [["id", "is", entity_id]]))
+                for entity_id in (9000031, own_row, other_row)] == expected
+
+    condition = {"path": "id", "valid": "logged_in_user_token.id", "relation": "is", "values": [0]}
+    set_read_rules(path, kind, "see_entity_condition", [{
+        "id": 44, "allow": False, "parameter_1": "HumanUser",
+        "retrieve_value": json.dumps(condition),
+    }])
+    assert bool(sg.find_one("HumanUser", [["id", "is", 9000001]])) == (own_id == 9000001)
+    assert not sg.find_one("HumanUser", [["id", "is", 9000003]])
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_unverified_current_user_field_condition_fails_explicitly(permission_clients, kind):
+    """Do not assume caller-field tokens on condition objects resolve like link values."""
+    clients, path = permission_clients
+    condition = {
+        "path": "project", "relation": "is", "valid": "logged_in_user_token.groups",
+        "values": [{"type": "HumanUser", "id": 0}],
+    }
+    set_read_rules(path, kind, "see_entity_condition", [{
+        "id": 44, "allow": False, "parameter_1": "Asset",
+        "retrieve_value": json.dumps(condition),
+    }])
+    with pytest.raises(Fault, match="current-user field token is not implemented"):
+        clients[kind].find("Asset", [])
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_hidden_second_hop_is_null_but_still_filterable(permission_clients, kind):
+    """Keep the first link while hiding a denied entity at the second hop."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 47, "allow": False, "parameter_1": "Project"},
+    ])
+    filters = [["id", "is", 9000012]]
+    row = sg.find_one("Task", filters, [
+        "entity", "entity.Asset.code", "entity.Asset.project", "entity.Asset.project.Project.name",
+    ])
+    assert row["entity"]["id"] == 9000011
+    assert row["entity.Asset.code"] == "synthetic-asset"
+    assert row["entity.Asset.project"] is None
+    assert row["entity.Asset.project.Project.name"] is None
+    assert sg.find_one("Task", filters + [["entity.Asset.project.Project.name", "is", "synthetic-project"]])
+    assert not sg.find_one("Task", filters + [["entity.Asset.project.Project.name", "is", "not-matching"]])
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_hidden_intermediate_field_is_omitted_and_filter_ignored(permission_clients, kind):
+    """Omit a denied intermediate link and all returned or filtered paths through it."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    set_read_rules(path, kind, "see_field", [
+        {"id": 11, "allow": True, "parameter_1": None, "parameter_2": None},
+        {"id": 49, "allow": False, "parameter_1": "Asset", "parameter_2": "sg_fake_sg_entity"},
+    ])
+    filters = [["id", "is", 9000012]]
+    fields = ["entity.Asset.sg_fake_sg_entity", "entity.Asset.sg_fake_sg_entity.Asset.code"]
+    row = sg.find_one("Task", filters, fields)
+    assert all(field not in row for field in fields)
+    assert sg.find_one("Task", filters + [[fields[1], "is", "synthetic-other"]])
+    assert sg.find_one("Task", filters + [[fields[1], "is", "not-matching"]])
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_hidden_field_is_ignored_when_sorting(permission_clients, kind):
+    """Ignore a denied sort key while retaining allowed keys for both caller types."""
+    clients, path = permission_clients
+    set_read_rules(path, kind, "see_field", [
+        {"id": 11, "allow": True, "parameter_1": None, "parameter_2": None},
+        {"id": 50, "allow": False, "parameter_1": "Asset", "parameter_2": "code"},
+    ])
+    sg = clients[kind]
+    filters = [["id", "in", [9000011, 9000013]]]
+    denied = {"field_name": "code", "direction": "desc"}
+    rows = sg.find("Asset", filters, ["code"], order=[denied])
+    assert [row["id"] for row in rows] == [9000011, 9000013]
+    assert all("code" not in row for row in rows)
+    rows = sg.find("Asset", filters, order=[denied, {"field_name": "id", "direction": "desc"}])
+    assert [row["id"] for row in rows] == [9000013, 9000011]
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_assigned_projects_limit_reads_and_linked_values(permission_clients, kind):
+    """Apply the reference project's membership rules to direct and linked reads."""
+    clients, path = permission_clients
+    set_read_rules(path, kind, "see_assigned_projects_only", [
+        {"id": 46, "allow": True, "parameter_1": None},
+    ])
+    sg = clients[kind]
+    for entity in ("Project", "Asset", "Task", "Version"):
+        ids = {"Project": (9000015, 9000017), "Asset": (9000011, 9000013),
+               "Task": (9000012, 9000014), "Version": (9000027, 9000028)}[entity]
+        assert sg.find_one(entity, [["id", "is", ids[0]]])
+        assert not sg.find_one(entity, [["id", "is", ids[1]]])
+    fields = ["sg_fake_sg_entity", "sg_fake_sg_entity.Asset.code"]
+    row = sg.find_one("Asset", [["id", "is", 9000011]], fields)
+    assert all(row[field] is None for field in fields)
+    task = [["id", "is", 9000012]]
+    path_field = "entity.Asset.sg_fake_sg_entity.Asset.code"
+    assert sg.find_one("Task", task + [[path_field, "is", "synthetic-other"]])
+    assert not sg.find_one("Task", task + [[path_field, "is", "not-matching"]])
+    user = sg.find_one("HumanUser", [["id", "is", 9000003]], ["projects"])
+    assert [project["id"] for project in user["projects"]] == [9000015]
+    assert sg.find_one("Attachment", [["id", "is", 9000022]])
+    assert sg.find_one("Attachment", [["id", "is", 9000023]])
+    assert not sg.find_one("Attachment", [["id", "is", 9000024]])
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_projectless_task_and_note_rules(permission_clients, kind):
+    """Apply projectless Task and Note behavior verified against the source."""
+    clients, path = permission_clients
+    set_read_rules(path, kind, "see_assigned_projects_only", [
+        {"id": 46, "allow": True, "parameter_1": None},
+    ])
+    sg = clients[kind]
+    assert not sg.find_one("Task", [["id", "is", 9000018]])
+    assert not sg.find_one("Note", [["id", "is", 9000025]])
+    set_read_rules(path, kind, "see_tasks_with_no_project", [
+        {"id": 51, "allow": True, "parameter_1": None},
+    ])
+    assert sg.find_one("Task", [["id", "is", 9000018]])
+    set_read_rules(path, kind, "see_notes_with_no_project", [
+        {"id": 52, "allow": True, "parameter_1": None},
+    ])
+    assert not sg.find_one("Note", [["id", "is", 9000025]])
+    assert sg.find_one("Page", [["id", "is", 9000034]])
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_assigned_project_rules_cover_other_project_entities(permission_clients, kind):
+    """Filter other project-bearing entities while retaining observed projectless rows."""
+    clients, path = permission_clients
+    set_read_rules(path, kind, "see_assigned_projects_only", [
+        {"id": 46, "allow": True, "parameter_1": None},
+    ])
+    sg = clients[kind]
+    assert sg.find_one("WorkDayRule", [["id", "is", 9000031]])
+    assert not sg.find_one("WorkDayRule", [["id", "is", 9000032]])
+    assert sg.find_one("WorkDayRule", [["id", "is", 9000033]])
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_child_role_keeps_copied_read_rules(permission_clients, kind):
+    """Keep the child's copied read rules when its parent role later changes."""
+    clients, path = permission_clients
+    with sqlite3.connect(path) as database:
+        payload = json.loads(database.execute(
+            "SELECT payload FROM _fake_sg_permission_data WHERE entity_type = ?", (kind,),
+        ).fetchone()[0])
+        parent = payload["permission_rule_sets"]["synthetic"]
+        child = json.loads(json.dumps(parent))
+        child_id = 3
+        child["set_id"] = child_id
+        child["display_name"] = "Copied child"
+        payload["permission_rule_sets"]["copied_child"] = child
+        next(group for group in parent["rule_groups"] if group["rule_type"] == "see_entity")[
+            "rules"
+        ] = [
+            {"id": 10, "allow": True, "parameter_1": None},
+            {"id": 68, "allow": False, "parameter_1": "Asset"},
+        ]
+        table = "HumanUser" if kind == "HumanUser" else "ApiUser"
+        database.execute(
+            f'UPDATE "{table}" SET permission_rule_set__id = ? WHERE id = ?',
+            (child_id, 9000001 if kind == "HumanUser" else 9000002),
+        )
+        database.execute(
+            "UPDATE _fake_sg_permission_data SET payload = ? WHERE entity_type = ?",
+            (json.dumps(payload), kind),
+        )
+    assert clients[kind].find_one("Asset", [["id", "is", 9000011]])
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_assigned_project_conditions_combine_with_record_rules(permission_clients, kind):
+    """Require both the assigned project and a matching visibility condition."""
+    clients, path = permission_clients
+    set_read_rules(path, kind, "see_assigned_projects_only", [
+        {"id": 46, "allow": True, "parameter_1": None},
+    ])
+    set_read_rules(path, kind, "see_entity_condition", [{
+        "id": 44, "allow": False, "parameter_1": "Asset",
+        "retrieve_value": json.dumps({"path": "code", "relation": "is", "values": ["synthetic-other"]}),
+    }])
+    assert not clients[kind].find_one("Asset", [["id", "is", 9000011]])
+    assert not clients[kind].find_one("Asset", [["id", "is", 9000013]])
+
+
+@pytest.mark.parametrize(("kind", "connection"), [
+    ("HumanUser", "ProjectUserConnection"), ("ApiUser", "ApiUserProjectConnection"),
+])
+def test_caller_without_project_membership_sees_only_projectless_records(permission_clients, kind, connection):
+    """A caller with no assigned projects still sees a projectless attachment."""
+    clients, path = permission_clients
+    set_read_rules(path, kind, "see_assigned_projects_only", [
+        {"id": 46, "allow": True, "parameter_1": None},
+    ])
+    with sqlite3.connect(path) as database:
+        database.execute(f'DELETE FROM "{connection}" WHERE user__type = ?', (kind,))
+    sg = clients[kind]
+    assert not sg.find_one("Project", [["id", "is", 9000015]])
+    assert not sg.find_one("Asset", [["id", "is", 9000011]])
+    assert sg.find_one("Attachment", [["id", "is", 9000022]])
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_assigned_project_visibility_with_retired_records(permission_clients, kind):
+    """Keep retired assets visible only while their assigned project is active."""
+    clients, path = permission_clients
+    set_read_rules(path, kind, "see_assigned_projects_only", [
+        {"id": 46, "allow": True, "parameter_1": None},
+    ])
+    with sqlite3.connect(path) as database:
+        database.execute("INSERT INTO _fake_sg_retired_entities VALUES ('Asset', 9000011)")
+        database.execute("INSERT INTO _fake_sg_retired_entities VALUES ('Attachment', 9000022)")
+    sg = clients[kind]
+    assert sg.find_one("Asset", [["id", "is", 9000011]], retired_only=True)
+    assert sg.find_one("Attachment", [["id", "is", 9000022]], retired_only=True)
+    with sqlite3.connect(path) as database:
+        database.execute("INSERT INTO _fake_sg_retired_entities VALUES ('Project', 9000015)")
+    assert not sg.find_one("Project", [["id", "is", 9000015]], retired_only=True)
+    assert not sg.find_one("Asset", [["id", "is", 9000011]], retired_only=True)
+
+
+def test_missing_permission_caller_fails_explicitly(permission_clients):
+    """Do not treat an unknown claimed caller as an unrestricted role."""
+    clients, _ = permission_clients
+    unknown = Shotgun(clients["HumanUser"].base_url, login="unknown-caller", password="unchecked")
+    try:
+        with pytest.raises(Fault, match="caller is not present in the cloned database"):
+            unknown.find("Asset", [["id", "is", 9000011]])
+    finally:
+        unknown.close()
 
 
 @pytest.mark.parametrize(

@@ -25,7 +25,7 @@ use super::{
     computed,
     identity::Claim,
     read::{
-        ReadError, ReadResult, SqlExpr, archived_project_predicate, compile_filter_value,
+        ReadError, ReadResult, SqlExpr, archived_project_predicate, compile_visible_filter_value,
         dotted::{DottedPath, PathError, scalar_through},
         entity_columns, fault, field, has_retired_table, lookup_display_name, multi_route,
         multi_values, register_read_functions, ruby_value, scalar_column, valid_entity_types,
@@ -454,6 +454,12 @@ fn summarize_in_transaction(
 
     let has_retired = has_retired_table(transaction)?;
     let clock: String = transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+    let permissions = super::permissions::ReadPermissions::load(schema, transaction)?;
+    if let Some(permissions) = &permissions
+        && let Some(rule) = permissions.entity_rule(entity_name)?
+    {
+        return Err(fault(permissions.summary_entity_fault(entity_name, rule)?));
+    }
     let include_archived = params_obj
         .get("include_archived_projects")
         .and_then(Value::as_bool)
@@ -463,13 +469,14 @@ fn summarize_in_transaction(
     let raw_filters = params_obj
         .get("filters")
         .ok_or_else(|| fault("API summarize() missing 'filters' parameter"))?;
-    let filter_expr = compile_filter_value(
+    let filter_expr = compile_visible_filter_value(
         schema,
         entity_name,
         entity,
         raw_filters,
         &clock,
         has_retired,
+        permissions.as_ref(),
     )
     .map_err(|err| match err {
         ReadError::Fault(msg) => ReadError::Fault(msg.replacen("API read()", "API summarize()", 1)),
@@ -501,6 +508,11 @@ fn summarize_in_transaction(
                 ruby_value(item)
             )));
         };
+        if let Some(permissions) = &permissions
+            && !permissions.path_visible(entity_name, field_name)?
+        {
+            continue;
+        }
         if !seen_summary_fields.insert(field_name) {
             return Err(fault(format!(
                 "API summarize() duplicate summary request for field '{field_name}':\n{}",
@@ -591,6 +603,11 @@ fn summarize_in_transaction(
                 ruby_value(item)
             )));
         };
+        if let Some(permissions) = &permissions
+            && !permissions.path_visible(entity_name, field_name)?
+        {
+            continue;
+        }
         let resolved = resolve_field_ref(schema, entity_name, entity, field_name, item)?;
         let kind = FieldKind::from_field_type(resolved.leaf_type);
         let dt_name = FieldKind::data_type_name(resolved.leaf_type);
@@ -674,6 +691,13 @@ fn summarize_in_transaction(
     query.push_sql(") AND (");
     query.push_expr(archived);
     query.push_sql(")");
+    if let Some(permissions) = &permissions
+        && let Some(condition) = permissions.condition(schema, entity_name, &clock, has_retired)?
+    {
+        query.push_sql(" AND (");
+        query.push_expr(condition);
+        query.push_sql(")");
+    }
     if entity_name == "Note"
         && let Some(column) = entity
             .fields
@@ -721,11 +745,27 @@ fn summarize_in_transaction(
                                     kind,
                                     *id,
                                 )?;
-                                name.map(|n| EntityRef {
-                                    entity_type: kind.clone(),
-                                    id: *id,
-                                    name: n,
-                                })
+                                if let Some(mut name) = name {
+                                    if let Some(permissions) = &permissions
+                                        && !permissions.record_visible(
+                                            schema,
+                                            transaction,
+                                            kind,
+                                            *id,
+                                            &clock,
+                                            has_retired,
+                                        )?
+                                    {
+                                        name.clear();
+                                    }
+                                    Some(EntityRef {
+                                        entity_type: kind.clone(),
+                                        id: *id,
+                                        name,
+                                    })
+                                } else {
+                                    None
+                                }
                             }
                         }
                         _ => None,
@@ -756,7 +796,22 @@ fn summarize_in_transaction(
                                 link_field,
                                 has_retired,
                             )?;
-                            parse_multi_refs(&val)
+                            let mut refs = parse_multi_refs(&val);
+                            if let Some(permissions) = &permissions {
+                                for reference in &mut refs {
+                                    if !permissions.record_visible(
+                                        schema,
+                                        transaction,
+                                        &reference.entity_type,
+                                        reference.id,
+                                        &clock,
+                                        has_retired,
+                                    )? {
+                                        reference.name.clear();
+                                    }
+                                }
+                            }
+                            refs
                         }
                         None => Vec::new(),
                     };

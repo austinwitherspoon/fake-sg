@@ -155,6 +155,7 @@ fn text_search_in_transaction(
 
     let has_retired = has_retired_table(transaction)?;
     let clock: String = transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+    let permissions = super::permissions::ReadPermissions::load(schema, transaction)?;
     let archived_projects = load_archived_project_ids(schema, transaction)?;
     let mut display_cache: BTreeMap<(String, i64), Option<String>> = BTreeMap::new();
     let mut candidates: Vec<MatchCandidate> = Vec::new();
@@ -163,6 +164,14 @@ fn text_search_in_transaction(
         if !table_exists(transaction, etype)? {
             continue;
         }
+        let visibility = if let Some(permissions) = &permissions {
+            if permissions.entity_rule(etype)?.is_some() {
+                continue;
+            }
+            permissions.condition(schema, etype, &clock, has_retired)?
+        } else {
+            None
+        };
         collect_entity_matches(
             schema,
             transaction,
@@ -174,6 +183,7 @@ fn text_search_in_transaction(
             &archived_projects,
             &clock,
             has_retired,
+            visibility,
             &mut display_cache,
             &mut candidates,
         )?;
@@ -316,6 +326,7 @@ fn collect_entity_matches(
     archived_projects: &BTreeSet<i64>,
     clock: &str,
     has_retired: bool,
+    visibility: Option<SqlExpr>,
     display_cache: &mut BTreeMap<(String, i64), Option<String>>,
     candidates: &mut Vec<MatchCandidate>,
 ) -> ReadResult<()> {
@@ -377,6 +388,11 @@ fn collect_entity_matches(
     }
 
     let mut where_expr = SqlExpr::raw("1");
+    if let Some(visibility) = visibility {
+        where_expr.push_sql(" AND (");
+        where_expr.push_expr(visibility);
+        where_expr.push_sql(")");
+    }
 
     // Exclude retired records.
     if has_retired {

@@ -21,8 +21,16 @@ item is finished, remove it here and update that file.
 
 ## Site permission rules
 
-Today `fake-sg` only checks schema editability and fakes one hard-coded rule
-(`DENY retire_entity FOR entity_type => EventLogEntry` in `write.rs`).
+`fake-sg` clones the human and script permission catalogs, including default
+templates, and serves the preserved responses for fake-to-fake cloning. Its
+generic data clone copies selected caller and role records and their links.
+Reads partially enforce entity, field, conditional, and assigned-project rules
+for the claimed caller, including linked values. Direct and batch creates also
+check entity visibility and `create_entity` rules, and validate visibility of
+the supplied Project for all project-scoped types. Direct and batch updates
+enforce verified field, value, and conditional update rules. Delete and revive
+enforce verified retirement and conditional retirement rules; `EventLogEntry`
+also retains a hard-coded non-retireable rule.
 [UNOFFICIAL_APIS.md](UNOFFICIAL_APIS.md) documents the web endpoints that read and
 write permissions and the stored rule format. The steps below are in dependency
 order.
@@ -32,67 +40,142 @@ order.
 Record each answer in `scripts/capture_shotgun_queries.py` and the pickle
 fixture, using synthetic roles and users. Don't use site IDs or names.
 
-- [ ] Rule precedence: when several rules match (generic vs. entity-specific vs.
-  field-specific vs. field-value-specific vs. conditional), which one wins? Does
-  deny beat allow at the same level?
+Preliminary observations on admin-derived disposable human and script roles (not yet
+captured in the fixture): denying `see` on Asset caused direct Asset reads to
+fault, and returned Task links and dotted Asset values became null. Dotted
+filters through that Asset still evaluated normally. Denying Asset.description
+omitted that field, including in dotted returns, and removed its direct and
+dotted filter conditions; denying Task.entity likewise omitted the link and
+its dotted returns and removed dotted conditions. These probes used an ID
+condition to isolate the synthetic records. A matching conditional rule exposed
+the record, and a nonmatching rule hid it and its linked values. The plain
+current-user token resolved to either a human or script caller. A copied child
+role did not pick up later parent changes. For both caller types,
+Field tokens in entity values, including unknown field names, were compared
+using the token's literal type and ID rather than the caller's linked values;
+this was also observed for multi-entity conditions. A numeric
+`logged_in_user_token.id` condition resolved a sole zero value to the caller's
+ID, but retained nonzero and multi-value inputs literally. An
+assigned-project-only human or script could see its assigned Project and
+Asset, but not unassigned ones.
+Linked unassigned entities became null or were removed from multi-links, while
+dotted filters continued to evaluate them. A projectless Attachment remained
+visible; projectless Tasks were visible only with `see_tasks_with_no_project`.
+Existing projectless Notes stayed hidden even with `see_notes_with_no_project`.
+They had no links, and the API also rejected both creating a Note without a
+project and clearing its project after creation. For both caller types, denying
+an intermediate Asset link omitted deeper dotted fields and ignored filters
+through it. A denied sort field was ignored, while an allowed secondary sort
+still applied.
+
+For both caller types, read request validation rejects invalid operators and
+values before entity or field visibility checks. Entity denials precede
+deferred SQL faults; hidden direct and dotted filters do not raise their
+deferred faults, including wrong-type existing link references. Visible filters
+still raise deferred faults when another filter is hidden. These observations
+are implemented and tested but not yet captured in the fixture.
+
+For both caller types, create checks follow field and missing-project validation.
+Entity visibility denials take precedence over create denials; an absent create
+rule denies without naming a rule. Denied creates roll back, including batches.
+Fields denied by `see_field` are omitted from successful create results.
+Creates can return records excluded by `see_entity_condition`. With assigned
+projects enabled, creating in an unassigned project faults after the create
+permission check. Creating an Asset, Shot, Task, Version, Sequence, or Playlist
+also faults if the supplied project is hidden by a Project visibility rule.
+These cases and missing-project faults are implemented for both caller types;
+the observations are not yet captured in the fixture.
+
+For both caller types, direct updates honor field and value-specific denials.
+Conditional update rules see changes from earlier fields in the request, but
+the current field's old value. The tested status-transition request stores a
+specific condition for the allowed target and a generic deny condition for
+other targets. Delete and revive first check entity and record visibility, then
+retirement rules and conditions. Their denials also roll back batches. These
+observations are not yet captured in the fixture.
+
+For both caller types, updating an accessible Asset can move it to an
+unassigned or hidden Project, and the update result returns the new link even
+when later reads hide the record or Project. Updates to Task.entity and
+Version.entity similarly return a hidden Asset link, while Task creation
+returns it as null. Explicitly setting or removing a hidden Task assignee is
+rejected on create or update, including conditionally hidden users; clearing
+the list succeeds. A denied batch rolls back earlier updates. These cases are
+implemented and tested but not yet captured in the fixture.
+
+For both caller types, creating an Asset with a URL-valued field creates a
+linked Attachment and checks both `see_entity` and `create_entity` on
+Attachment. The same Attachment create check applies when a URL field is
+updated. Denials roll back the owner and any side-effect records. These cases
+are implemented and tested but not yet captured in the fixture.
+
+For both caller types, `summarize` faults on denied entity types, excludes
+invisible records, omits hidden summary and grouping fields, and ignores
+hidden-field filters. Inaccessible single-link groups retain the link ID with
+an empty name, while dotted summaries can still use the linked record.
+`text_search` excludes inaccessible entities and records, but continues to
+evaluate hidden-field filters and search linked names. These observations are
+implemented but are not yet captured in the fixture. The tested entity and
+field visibility denials do not change schema-read metadata.
+
+- [ ] Rule precedence: capture the observed generic, entity-specific, and
+  field-specific read cases, and investigate field-value-specific, conditional,
+  and same-level conflicts.
 - [ ] Inheritance: how a role with `parent_set_id` (e.g. Vendor → Artist) merges
   its parent's rules, and whether a child rule overrides the parent or adds to it.
-- [ ] Conditional rules: are `see_entity_condition` and `retire_entity_condition`
-  conditions the records the user *may* see/retire, or the ones they *may not*?
-  Check how `allow: false` and `retrieve_value` interact, including
-  `retrieve_value: "null"`.
-- [ ] Current-user tokens: confirm that `logged_in_user_token` and
-  `logged_in_user_token.<field>` resolve to the caller, and record what happens
-  for script callers.
-- [ ] Read behavior: what `find` returns for a hidden entity type (fault or
-  empty?), for records hidden by a condition (silently filtered?), and for a
-  hidden field that is requested or filtered (left out, `None`, or fault?).
-- [ ] Project scoping: `see_assigned_projects_only`, `see_tasks_with_no_project`,
-  and `see_notes_with_no_project`.
-- [ ] Write faults: capture the exact text of each denial type (create, update a
-  field, update a status value, `update_field_values` transitions, retire,
-  revive, conditional variants, and batch). The known format is
+- [ ] Conditional rules: capture the observed `see_entity_condition` behavior,
+  and investigate retirement conditions and other `allow` / `retrieve_value`
+  combinations, including `retrieve_value: "null"`.
+- [ ] Current-user tokens: capture the observed plain and field-token behavior
+  for human and script callers, and investigate other caller fields.
+- [ ] Read behavior: capture the observed entity, conditional, field, link,
+  dotted-filter, and sorting results; investigate remaining combinations.
+- [ ] Project scoping: capture the observed assigned-project and projectless
+  Task behavior, and investigate other entity types and projectless Notes.
+- [ ] Write faults: capture the observed create, update-field, status-value,
+  conditional, batch, retire, and revive denials and conditions in the fixture.
+  Investigate `update_field_values` transitions and remaining write cases.
+  One known format is
   `API {method}() CRUD ERROR #4: Entity of type X can not be {verb} by this user. Rule: <Role> -- PermissionRule <id>: DENY <rule_type> FOR <params>`.
-- [ ] Script (`ApiUser`) permissions: confirm they use the same engine with
-  `api_admin`-style roles, and what `sudo_as_login` changes (the human's role,
-  the script's, or both, and the `sudo` rule).
+- [ ] Script (`ApiUser`) permissions: capture the observed read behavior and
+  investigate remaining rules and `sudo_as_login` authorization.
 - [ ] Advanced rules that affect the API: `api_access` (refusing API logins),
   `sudo`, `create_toolkit_events`, `bulk_import`, `export_csv`. Rules that only
   affect the UI can be stored without being enforced.
-- [ ] Find out whether the `PermissionRuleSet` records and users' roles are
-  cached. Does a rule change apply immediately to existing sessions?
+- [ ] Capture the observed immediate effect of rule edits on existing sessions
+  and investigate caching of role assignments and inherited rules.
 
 ### 2. Clone permissions
 
-- [ ] During cloning, fetch `/permissions/data/HumanUser` and
-  `/permissions/data/ApiUser` with the same `_session_id` approach as
-  `/page/reload_schema`. Fetch the system-default templates from
-  `reset_to_default` too. Skip this with a warning when the cloning credentials
-  aren't an admin.
-- [ ] Store raw rules losslessly in new tables (for example
-  `_fake_sg_permission_rules`: id, rule set id, rule type, `parameter_1`–`4`,
-  `allow`, `retrieve_value`). Store rule types and their `parameter_names`
-  separately, so unfamiliar rule types survive a round trip like unfamiliar
-  schema metadata does.
-- [ ] Copy the `PermissionRuleSet` records as normal entity rows (they are
-  API-readable) and each `HumanUser` / `ApiUser` `permission_rule_set` link,
-  including retired rule sets.
-- [ ] Optionally clone site preferences from `/preferences/get_prefs`, which
-  the permissions page and the entity-enable flags (`use_*`) depend on.
+The original permission-page responses, including rule groups, parameter names,
+and unfamiliar properties, round-trip in `_fake_sg_permission_data`. Field
+permission summaries are cloned separately when available. Cloning
+also fetches site preferences from `/preferences/get_prefs`, with a fallback and
+warning if unavailable.
+
+- [ ] Store rules and their rule types and `parameter_names` separately for
+  permission editing, while preserving unfamiliar data losslessly.
+- [ ] Verify copying `ApiUser` role links and retired `PermissionRuleSet`
+  records and links. Generic record copying and fake-to-fake cloning of a
+  human caller and its role are already implemented and tested.
 
 ### 3. Rule engine
 
-- [ ] Add a `permissions` module that loads rule sets and rules once per server
-  (plus a reload hook for web edits) and resolves a caller's effective rules
-  through parent inheritance.
-- [ ] Answer "can this caller do action X on entity type E / field F / value V
-  for record R?" using the precedence found in step 1. Return the matching
-  rule so faults can name it.
-- [ ] Evaluate conditional rules by compiling `retrieve_value` with the existing
-  read filter compiler, so dotted paths and every supported relation work the
-  same as in `find`. Substitute current-user tokens before compiling.
-- [ ] Handle `update_field` rules with `field_value` (status values) and the
-  `update_field_values` transition rules (`update_from` / `update_to`).
+The read engine resolves the claimed caller's role on each read and compiles
+supported `see_entity_condition` filters, substituting the plain current-user
+token. It also checks entity and field rules using the observed precedence.
+
+- [ ] Resolve remaining inheritance and precedence cases; add caching and a
+  reload hook if needed for web edits.
+- [ ] Extend rule evaluation beyond supported reads to actions, field values,
+  and record conditions, returning matching rules for denial faults.
+- [ ] Investigate condition-level current-user field tokens other than `.id`,
+  and support remaining conditional-rule cases, including differences between
+  read and write conditions.
+- [ ] Investigate further `update_field_values` transition cases. The observed
+  request creates a value-specific `update_field_condition` checking the old
+  status and a generic deny condition for other values; those stored conditions
+  and status-value `update_field` rules are supported.
 - [ ] Unit-test precedence, inheritance, and token substitution against the
   research results.
 
@@ -101,36 +184,86 @@ fixture, using synthetic roles and users. Don't use site IDs or names.
 The engine needs a trustworthy caller. This depends on
 [Server info and authentication](#server-info-and-authentication).
 
-- [ ] Until authentication is real, enforce rules for the claimed caller
-  (`identity.rs` claims, `sudo_as_login`) and document that the identity isn't
-  verified.
+- [ ] Extend claimed-caller enforcement beyond supported reads and implement
+  `sudo_as_login`, which is currently rejected. Claimed identities are not
+  authenticated.
 - [ ] Decide which identity is used by direct HTTP routes (uploads, thumbnails,
   web endpoints) and by `_session_id` cookies.
 
 ### 5. Enforce writes
 
-- [ ] `create`: check `create_entity` and the `update_field` rules for every
-  field supplied, including fields set by defaults or side effects only if
-  Shotgun checks them.
-- [ ] `update`: check `update_field` / `update_field_condition` per field,
-  status-value rules, and transition rules, evaluating conditions against the
-  record's current values (confirm before or after the update in step 1).
-- [ ] `delete` / `revive`: check `retire_entity` / `retire_entity_condition`.
-  Replace the hard-coded `EventLogEntry` fault with the cloned rule (using its
-  real rule ID and role name).
-- [ ] `batch`: a denial anywhere rolls back the whole batch, like other faults.
-- [ ] Uploads and thumbnails: check the `update_field` rule for the target field.
+- [x] `create`: enforce entity visibility and create rules for human and script
+  callers, including batch rollback and verified project visibility checks.
+- [x] `update`: enforce the verified field and status-value rules and conditional
+  rules in field order for human and script callers, including batch rollback.
+- [x] `delete` / `revive`: enforce the verified entity visibility, retirement,
+  and conditional retirement rules for human and script callers.
+- [x] Preserve verified update results when moving an Asset into an inaccessible
+  project or updating a single link to a hidden entity.
+- [x] Reject inaccessible `Task.task_assignees` in create and update inputs,
+  including conditional visibility and batch rollback.
+- [x] `create`: verify fields set by defaults. Direct field and status-value
+  `update_field` denials do not prevent default values from being applied.
+  Entity visibility and `create_entity` checks also apply in batches.
+- [x] Check Attachment visibility and create permission for URL-field
+  Attachment side effects on owner create and update.
+- [x] `create` project visibility: check the supplied Project for project-scoped
+  types. Confirmed against the source for Asset, Shot, Task, Version, Episode,
+  and Note, for both human and script callers.
+- [x] `create` TaskTemplate exception: a Task can be created without a Project
+  from a TaskTemplate even when the caller cannot see Projects.
+- [x] `create` project visibility: the source denied hidden-Project creates for
+  every type in the project-scoped helper, including Shot, Asset,
+  Version, Episode, Playlist, PublishedFile, Composition, Level, Cut, CutItem,
+  Performer, Mocap, Routine, Task, Note, TimeLog, and FilesystemLocation types.
+  Synthetic tests cover both human and script callers.
+- [x] `create` URL side effects: URL-valued fields check Attachment visibility
+  and create permission.
+- [x] Upload-created records: upload endpoints bypass CRUD permissions for
+  Attachment and Tag creation, as observed for uploads and thumbnails.
+- [ ] `create` Tag side effects: check `tag_list` translation when enabled.
+  The reference site used for probing has that preference disabled.
+- [x] `update` project visibility: changing Asset, Episode, or Note to an
+  inaccessible Project succeeds and returns the submitted link.
+- [ ] `update`: investigate remaining precedence combinations and non-URL side
+  effects. Verified field and status-value rules are enforced; conditions see
+  earlier fields in request order but the target's old value.
+- [x] Reject inaccessible targets on multi-entity `set`, `add`, and `remove`
+  writes, including `Shot.assets` and polymorphic `Note.note_links`; clearing
+  the list remains allowed.
+- [x] `delete` / `revive`: match the observed non-retireable behavior for
+  `EventLogEntry`, `PageHit`, and `PageSetting`.
+- [x] Project deletion cascades to its Asset, and Asset deletion cascades to
+  its Task, Version, Note, and Reply; TaskTemplate deletion cascades to its
+  Tasks. Each was verified when the caller was denied direct retirement of the
+  affected child type.
+- [ ] Verify cascade permission behavior for other parent/child combinations.
+  `retire_entity` and matching `retire_entity_condition` checks are implemented
+  for direct calls and batches; `EventLogEntry` retains a hard-coded fallback.
+- [x] `batch`: a permission denial anywhere rolls back the whole batch.
+- [x] Uploads and thumbnails: confirmed that upload endpoints bypass the
+  `update_field` rule for the target field.
 
-### 6. Enforce reads (if step 1 shows Shotgun does)
 
-- [ ] Hide entity types without `see_entity`, and filter records with
-  `see_entity_condition` by adding the condition to the query's SQL.
-- [ ] Hide `see_field`-denied fields in returned fields, dotted returned fields,
-  and filters, using Shotgun's observed behavior.
-- [ ] Apply project-assignment rules.
-- [ ] Apply the same rules to `summarize`, `text_search`, and the schema read
-  methods once those exist (Shotgun may hide denied entities and fields from
-  `schema_*_read`).
+### 6. Enforce reads
+
+Supported entity and conditional rules filter direct and linked reads;
+`see_field` denials omit returned fields and remove filters and sort keys,
+including dotted paths.
+
+- [x] Cover conditional, validation-precedence, inherited-role snapshot, and
+  linked-read cases verified for both caller types.
+- [x] Extend project-assignment rules to project-bearing schema entities and
+  implement observed projectless behavior for Tasks, Notes, Attachments,
+  Bookings, WorkDayRules, and Pages.
+- [x] Apply the verified entity, record, field, and linked-name cases to
+  `summarize` and `text_search` for human and script callers.
+- [x] Verify that entity, field, and assigned-project rules do not filter schema
+  reads.
+- [x] Apply the verified validation and deferred-fault precedence to hidden
+  direct and dotted filters and denied entities for both caller types.
+- [x] Verify multi-link summary groups and search behavior, and schema reads
+  under entity, field, and assigned-project rules.
 
 ### 7. Web permission endpoints
 
@@ -140,33 +273,40 @@ but not the hazards that corrupt data.
 
 - [ ] Accept the `_session_id` cookie (from `get_session_token`) on non-JSON-RPC
   routes, and ignore `csrf_token` like the observed server does.
-- [ ] Reads: `GET /permissions/data/{entity_type}`,
-  `GET /permissions/fields_data/{entity_type}`,
-  `GET|POST /page/simple_global_permissions`, `POST /page/get_permissions`,
-  `POST /page/permissions_for_entity_type`. All of them derive the summary maps
-  (`entity_permissions`, `*_restricted`, `update_field_generic_exceptions`,
-  field `see` / `update`) from the raw rules.
-- [ ] Writes: `POST /page/set_permissions` (upsert by rule key, the request ↔
-  stored rule type mapping, and the documented `error_message` cases),
-  `POST /page/delete_permission_rule`, `POST /permissions/new_group` and
+- [ ] Extend `GET /permissions/data/{entity_type}` beyond preserved cloned
+  responses to reflect edits and authenticated web sessions.
+- [x] Serve `GET|POST /page/simple_global_permissions` from cloned catalogs.
+- [x] Serve `POST /page/get_permissions` from cloned rule groups.
+- [x] Serve `POST /page/permissions_for_entity_type` from cloned summaries.
+- [x] Clone and serve `GET /permissions/fields_data/{entity_type}` snapshots,
+  including default roles and fake-to-fake cloning.
+- [x] Partially implement `POST /page/set_permissions` entity-level `see`,
+  `create`, and `retire` checkbox upserts, reflected immediately in API rules.
+- [ ] Extend `set_permissions` to field, conditional, and advanced rules, and
+  match all documented `error_message` cases.
+- [ ] Recompute field summaries after schema or permission changes and derive
+  the summary maps (`entity_permissions`, `*_restricted`,
+  `update_field_generic_exceptions`, field `see` / `update`) from raw rules.
+- [ ] Other writes: `POST /page/delete_permission_rule`,
+  `POST /permissions/new_group` and
   `/page/new_permission_group`, `POST /page/rename_permission_group`,
   `POST /permissions/reset_group` and `/page/reset_permission_group`,
   `POST /page/retire_permission_group` (with retargeting users).
 - [ ] Reject an empty role name and a null-entity `update_field_condition`,
   instead of copying the real server's broken results. Note both in
   `COMPATIBILITY.md`.
-- [ ] Site preferences: `GET|POST /preferences/get_prefs` and
-  `POST /preferences/update_prefs`, including the `permissions` payload and
-  `use_*` / `display_name_*` effects on `schema_entity_read`.
+- [ ] Support the `permissions` payload in `POST /preferences/update_prefs`
+  and remaining `display_name_*` effects on schema reads. The preference
+  endpoints and `use_*` handling are already implemented.
 - [ ] Keep the engine's in-memory rules in sync after every web write.
 
 ### 8. Tests and documentation
 
-- [ ] HTTP tests for each web endpoint's shapes and error cases from
-  `UNOFFICIAL_APIS.md`.
-- [ ] `shotgun_api3` tests that replay the captured denial faults for each rule
-  type, and the read-filtering results, with a synthetic schema and roles
-  (extend `standard_schema.json` or add a permissions fixture).
+- [ ] Add HTTP tests for remaining web endpoint shapes and error cases from
+  `UNOFFICIAL_APIS.md`; preference and cloned permission-data tests exist.
+- [ ] Capture and replay reference denial faults for each rule type and the
+  read-filtering results. Synthetic `shotgun_api3` tests already cover the
+  implemented read rules, including human and script callers.
 - [ ] Update `COMPATIBILITY.md`, `README.md`, and the Python module docs
   (`PYTHON_MODULE_DOC`) with how to clone, enable, and edit permissions.
 - [ ] Mark each endpoint in `UNOFFICIAL_APIS.md` as implemented or not as it lands.
@@ -241,6 +381,11 @@ These preferences had no API effect in the tests:
   test passwords stored per user, because clones can't copy real ones.
 - [ ] Check script API keys.
 - [ ] Issue real session tokens that are checked on later requests and expire.
+
+## Schema reads
+
+- [ ] Investigate schema-read permission combinations beyond the tested entity
+  and field denials, which leave schema metadata unchanged.
 
 ## Unimplemented API methods
 
