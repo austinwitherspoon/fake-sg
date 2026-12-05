@@ -914,6 +914,7 @@ fn parse_schema(
         }
         schema.entities.insert(entity.to_owned(), entity_schema);
     }
+    schema.javascript_order = js_entities.keys().cloned().collect();
     connections::create_hidden_connections(&mut schema, &mut warnings)?;
     connections::route_exposed_connections(&mut schema)?;
     Ok((schema, warnings))
@@ -965,6 +966,8 @@ mod tests {
         let loaded = Schema::load(&path).unwrap();
         assert_eq!(schema, loaded);
         assert_eq!(before, format!("{loaded:#?}"));
+        // The source's JavaScript entity order survives, not the alphabetical one.
+        assert_eq!(loaded.javascript_order, ["Project", "Hidden"]);
         assert!(
             loaded
                 .entities

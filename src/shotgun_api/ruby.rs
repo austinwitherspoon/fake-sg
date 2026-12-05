@@ -268,6 +268,47 @@ pub(super) fn pretty(value: &Value) -> String {
     printer.finish()
 }
 
+/// Render a value on one line like Ruby's `inspect`, which never wraps long values.
+pub(super) fn inspect(value: &Value) -> String {
+    match value {
+        Value::Array(values) => format!(
+            "[{}]",
+            values.iter().map(inspect).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(object) => format!(
+            "{{{}}}",
+            object
+                .iter()
+                .map(|(key, value)| format!("{} => {}", inspect_string(key), inspect(value)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => inspect_scalar(value),
+    }
+}
+
+/// Render a value like Ruby's `to_s`: strings are bare, `nil` is empty, and the rest inspect.
+pub(super) fn to_s(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        _ => inspect(value),
+    }
+}
+
+/// Describe the receiver of a Ruby `NoMethodError`, such as `nil` or `an instance of Integer`.
+pub(super) fn receiver(value: &Value) -> String {
+    match value {
+        Value::Null => "nil".to_owned(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) if is_integer(number) => "an instance of Integer".to_owned(),
+        Value::Number(_) => "an instance of Float".to_owned(),
+        Value::String(_) => "an instance of String".to_owned(),
+        Value::Array(_) => "an instance of Array".to_owned(),
+        Value::Object(_) => "an instance of Hash".to_owned(),
+    }
+}
+
 /// Render a Ruby array of bare constant names, such as accepted class names.
 pub(super) fn pretty_names(names: &[&str]) -> String {
     let mut printer = Printer::new();
@@ -380,6 +421,23 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Render one-line `inspect`, bare `to_s`, and `NoMethodError` receivers like Ruby.
+    #[test]
+    fn inspect_to_s_and_receiver() {
+        let value = json!({"a": [1, "b", null, true], "c": 1.5});
+        assert_eq!(
+            inspect(&value),
+            r#"{"a" => [1, "b", nil, true], "c" => 1.5}"#
+        );
+        assert_eq!(to_s(&json!("text")), "text");
+        assert_eq!(to_s(&json!(null)), "");
+        assert_eq!(to_s(&json!([1])), "[1]");
+        assert_eq!(receiver(&json!(null)), "nil");
+        assert_eq!(receiver(&json!(3)), "an instance of Integer");
+        assert_eq!(receiver(&json!(3.5)), "an instance of Float");
+        assert_eq!(receiver(&json!({})), "an instance of Hash");
+    }
 
     /// Keep short hashes on one line.
     #[test]

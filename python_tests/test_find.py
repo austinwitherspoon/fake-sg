@@ -33,7 +33,8 @@ def client(snapshot, tmp_path_factory):
         database.executescript("""
             CREATE TABLE _fake_sg_entities (
                 name TEXT PRIMARY KEY, official_schema TEXT,
-                javascript_schema TEXT, inferred_schema TEXT
+                javascript_schema TEXT, inferred_schema TEXT,
+                javascript_position INTEGER UNIQUE
             );
             CREATE TABLE _fake_sg_display_columns (
                 entity_type TEXT NOT NULL, name TEXT NOT NULL, display_column_id INTEGER,
@@ -719,6 +720,10 @@ def client(snapshot, tmp_path_factory):
                     }),
                 ),
             )
+        # Shotgun lists valid entity types in its JavaScript schema order.
+        database.execute(
+            "UPDATE _fake_sg_entities SET javascript_position = rowid WHERE official_schema IS NOT NULL"
+        )
     port = start_server(str(path))
     shotgun = Shotgun(
         f"http://127.0.0.1:{port}", login="test", password="test",
@@ -964,8 +969,10 @@ def test_absolute_datetime_reference_queries(client, snapshot):
             "is", "is_not", "greater_than", "less_than", "between", "in", "not_in",
         }:
             assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
-    with pytest.raises(Fault, match="UTC ISO datetimes"):
-        client.find("Asset", [["sg_fake_sg_date_time", "is", "2026-12-03T24:00:00Z"]])
+    # Shotgun rolls hour 24 into the next day but rejects later hours.
+    assert client.find("Asset", [["sg_fake_sg_date_time", "is", "2026-12-03T24:00:00Z"]]) == []
+    with pytest.raises(Fault, match="^Invalid date time format: 2026-12-03T25:00:00Z. Correct format"):
+        client.find("Asset", [["sg_fake_sg_date_time", "is", "2026-12-03T25:00:00Z"]])
 
 
 def test_relative_datetime_filters(client):
@@ -4789,7 +4796,7 @@ def test_read_options_and_faults(client, snapshot):
         retired_only=True,
     )
     assert retired["id"] == snapshot["seed"]["entities"]["asset_retired"]["id"]
-    with pytest.raises(Fault, match="not implemented"):
+    with pytest.raises(Fault, match=r"^API read\(\) Asset.sg_fake_sg_checkbox's 'checkbox' data type doesn't support 'greater_than' 'relation':"):
         client.find("Asset", [["sg_fake_sg_checkbox", "greater_than", True]])
 
 

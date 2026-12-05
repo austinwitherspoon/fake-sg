@@ -13,12 +13,16 @@ Currently, the Axum server, Python startup API, and site cloning are implemented
 `GET /` returns `Server running`; most Shotgun HTTP routes are stubs returning 501.
 The JSON-RPC info and read methods provide an initial subset of find/find_one:
 checkbox, number, float, currency, duration, percent, timecode, footage, list,
-status-list, text, uuid, single-entity, and routed multi-entity filters and values,
-ID values, ordering, pagination, retired records, and archived-project exclusion. Text filters use
-Unicode lowercase comparisons. Image presence filters are supported, but returning image
-values is not. Serializable, UUID, and password values can be returned (passwords
-always read as `*******`). Footage is stored as a frame count and formatted with
-the default `10-05` preference and 16 frames per foot. Date and UTC datetime fields also support relative and calendar
+status-list, text, color, uuid, single-entity, and routed multi-entity filters and values,
+ID values, ordering, pagination, retired records, and archived-project exclusion. Text filters
+and sorts use Unicode lowercase comparisons. `read/validate.rs` checks requests and filters
+in Shotgun's order with its fault text, including strict link `in`/`not_in`
+reference checks. Sorts ignore unknown fields, put nulls last, and follow
+single-entity dotted paths; multi-entity sorts are not implemented. Image presence
+filters are supported, but returning image values is not. Serializable, UUID, and
+password values can be returned (passwords always read as `*******`). Footage is
+stored as a frame count and formatted with the default `10-05` preference and 16
+frames per foot. Date and UTC datetime fields also support relative and calendar
 day, week, month, and year filters in UTC. Calendar weeks start Sunday, and
 nonzero offsets include that many consecutive previous or next weeks. Relative
 ranges have a 1,000-year equivalent limit; calendar week offsets are limited to
@@ -39,6 +43,8 @@ retirement and Shotgun's retirement cascades.
 Batch create/update/delete uses one transaction and supports the same mutation fields.
 TaskDependency loop checks and live dependency rescheduling, including pinning
 and `dependency_violation`, follow the real server (`src/shotgun_api/dependency.rs`).
+Clones record the source's JavaScript entity order (`javascript_position`),
+which Shotgun uses when it lists valid entity types in `entity_type` write faults.
 Authentication and other server-side data updates are not implemented. Do not describe
 planned features as already implemented.
 

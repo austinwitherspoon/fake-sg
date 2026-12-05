@@ -27,7 +27,7 @@ fn illegal_link(owner: &str, field_name: &str) -> ReadError {
 }
 
 /// Ruby classes the source accepts for single-entity field values.
-const ENTITY_VALUE_CLASSES: [&str; 5] = [
+pub(super) const ENTITY_VALUE_CLASSES: [&str; 5] = [
     "Hash",
     "ActiveSupport::HashWithIndifferentAccess",
     "ActionDispatch::Http::Parameters",
@@ -3954,7 +3954,7 @@ fn jsonb_number(literal: &str) -> String {
 }
 
 /// Distinguish JSON integer tokens from floating-point tokens, including oversized integers.
-fn json_integer(value: &Value) -> bool {
+pub(super) fn json_integer(value: &Value) -> bool {
     match value {
         Value::Number(number) => !number.to_string().contains(['.', 'e', 'E']),
         _ => false,
@@ -4089,7 +4089,9 @@ fn serializable_value(entity: &str, field: &str, value: &Value) -> Result<SqlVal
     }
 }
 
-/// Validate entity-type values against actual source schema entities, not generated joins.
+/// Validate entity-type values against the source's JavaScript entity list, which
+/// includes its Connection entities but not joins fake-sg generated, and list
+/// them in the source's order when a value is invalid. Empty text clears the value.
 fn entity_type_value(
     schema: &Schema,
     method: &str,
@@ -4107,11 +4109,18 @@ fn entity_type_value(
             super::read::ruby_value(value)
         ))
     })?;
-    if !schema.entities.get(name).is_some_and(|entity| {
-        entity.official_schema.is_some() || entity.javascript_schema.is_some()
-    }) {
+    if name.is_empty() {
+        return Ok(SqlValue::Null);
+    }
+    if !schema.javascript_order.iter().any(|valid| valid == name) {
+        let valid = schema
+            .javascript_order
+            .iter()
+            .map(|valid| format!("'{valid}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
         return Err(fault(format!(
-            "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: '{name}' is not a valid entity type."
+            "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: '{name}' is not a valid entity type. Valid entity types: {valid}."
         )));
     }
     Ok(SqlValue::Text(name.to_owned()))
@@ -4491,7 +4500,7 @@ fn project(
 ) -> Result<Value, ReadError> {
     let read = json!({
         "type": name, "return_fields": return_fields,
-        "filters": {"path":"id", "relation":"is", "values":[id]},
+        "filters": {"logical_operator":"and", "conditions":[{"path":"id", "relation":"is", "values":[id]}]},
         "return_only": if retired { "retired" } else { "active" },
         "include_archived_projects": true,
         "_fake_sg_include_drafts": true,

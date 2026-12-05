@@ -6,9 +6,18 @@ item is finished, remove it here and update that file.
 
 ## Fault text
 
-- [ ] List the valid entity types in faults for invalid `entity_type` field values.
 - [ ] Check the remaining `... is not implemented` faults against Shotgun and use
   its text wherever Shotgun also rejects the request.
+
+## Filtering and sorting
+
+- [ ] Sort by multi-entity fields. Shotgun accepts these sorts, but the order
+  observed on a real site (links first, the same for both directions) needs more
+  research.
+- [ ] Match Shotgun's text sort collation exactly. `fake-sg` compares lowercase
+  values.
+- [ ] Apply dotted sorts when a query also sorts by a `calculated` field.
+  Those queries sort in memory and ignore dotted sort paths.
 
 ## Site permission rules
 

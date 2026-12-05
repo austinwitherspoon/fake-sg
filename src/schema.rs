@@ -19,6 +19,9 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Schema {
     pub entities: BTreeMap<String, Entity>,
+    /// Entity type names in the source JavaScript schema's order, which Shotgun
+    /// uses when it lists valid entity types in faults.
+    pub javascript_order: Vec<String>,
 }
 
 /// Entity metadata and fields, including any inferred Connection entities.
@@ -252,7 +255,8 @@ impl Schema {
         let transaction = database.transaction()?;
         transaction.execute_batch(
             "CREATE TABLE _fake_sg_entities (
-                name TEXT PRIMARY KEY, official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT
+                name TEXT PRIMARY KEY, official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT,
+                javascript_position INTEGER UNIQUE
             );
             CREATE TABLE _fake_sg_display_columns (
                 entity_type TEXT NOT NULL, name TEXT NOT NULL, display_column_id INTEGER,
@@ -262,6 +266,12 @@ impl Schema {
                 PRIMARY KEY (entity_type, name)
             );",
         )?;
+        let positions: BTreeMap<&str, usize> = self
+            .javascript_order
+            .iter()
+            .enumerate()
+            .map(|(position, name)| (name.as_str(), position))
+            .collect();
         for (name, entity) in &self.entities {
             let fields = columns(entity)?;
             let definitions = fields
@@ -280,8 +290,8 @@ impl Schema {
                 definitions.join(", ")
             ))?;
             transaction.execute(
-                "INSERT INTO _fake_sg_entities (name, official_schema, javascript_schema, inferred_schema) VALUES (?1, ?2, ?3, ?4)",
-                params![name, entity.official_schema.as_ref().map(Value::to_string), entity.javascript_schema.as_ref().map(Value::to_string), entity.inferred_schema.as_ref().map(Value::to_string)],
+                "INSERT INTO _fake_sg_entities (name, official_schema, javascript_schema, inferred_schema, javascript_position) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![name, entity.official_schema.as_ref().map(Value::to_string), entity.javascript_schema.as_ref().map(Value::to_string), entity.inferred_schema.as_ref().map(Value::to_string), positions.get(name.as_str()).map(|position| *position as i64)],
             )?;
             for (field_name, field) in &entity.fields {
                 let (value_column, entity_type_column, entity_id_column) =
@@ -307,18 +317,23 @@ impl Schema {
         let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let transaction = database.transaction()?;
         let mut entities = BTreeMap::new();
+        let mut javascript_order = Vec::new();
         {
-            let mut statement = transaction.prepare("SELECT name, official_schema, javascript_schema, inferred_schema FROM _fake_sg_entities")?;
+            let mut statement = transaction.prepare("SELECT name, official_schema, javascript_schema, inferred_schema, javascript_position FROM _fake_sg_entities ORDER BY javascript_position, name")?;
             let rows = statement.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
                 ))
             })?;
             for row in rows {
-                let (name, official, javascript, inferred) = row?;
+                let (name, official, javascript, inferred, position) = row?;
+                if position.is_some() {
+                    javascript_order.push(name.clone());
+                }
                 entities.insert(
                     name,
                     Entity {
@@ -403,6 +418,9 @@ impl Schema {
             }
         }
         transaction.commit()?;
-        Ok(Self { entities })
+        Ok(Self {
+            entities,
+            javascript_order,
+        })
     }
 }

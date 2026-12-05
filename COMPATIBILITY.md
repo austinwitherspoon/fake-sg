@@ -20,7 +20,7 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `find`, `find_one` | Partial | Some field types can't be filtered. See [Finding and filtering records](#finding-and-filtering-records). |
+| `find`, `find_one` | Partial | Some field types can't be filtered, and multi-entity fields can't be sorted. See [Finding and filtering records](#finding-and-filtering-records). |
 | `summarize` | Supported | Supports all summary types (`record_count`, `count`, `sum`, `minimum`, `maximum`, `average`, `earliest`, `latest`, `checked`, `unchecked`, `status_list`, `status_percentage`, `status_percentage_as_float`, `percentage`), nested grouping, multi-entity and dotted-field grouping/summaries, archived-project toggle, and Shotgun fault text. |
 | `text_search` | Supported | Searches display names and linked entity names (and `HumanUser` logins), applies per-entity filters, `project_ids`, archived-project exclusion, retired/draft filtering, ranking, `limit`, HTML term escaping, and Shotgun fault text. |
 | `note_thread_read` | Not supported | Returns `501`. |
@@ -95,15 +95,43 @@ Dotted paths (such as `entity.Shot.sg_sequence.Sequence.code`) match Shotgun:
   record matches. Negative relations match when no linked record matches the
   positive relation, so records without links match them.
 - An empty link, a link to another entity type, or a link to a retired record
-  reads as empty. A link to a type the field doesn't allow never matches.
+  reads as empty. A filter hop to a type a polymorphic or custom `sg_*` link
+  doesn't allow never matches. Through a multi-entity link or a strict
+  single-entity link (see below), such a hop fails with `CRUD ERROR #10`.
 - Returned fields through a multi-entity link, or with a missing or misspelled
   part, are left out of the result. Returned link fields read as `None`
   when the path doesn't reach a record.
 - Unknown types and fields, incomplete paths, and faults for unsupported
   relations and values use Shotgun's text.
 
+Request and filter validation follow Shotgun's order and fault text: request
+parameters, then each condition's shape, path, filterable type, relation, value
+count, and value types and formats. Problems Shotgun only finds while running
+SQL (such as a `None` inside an `in` list or a malformed UUID) return its
+generic `CRUD ERROR #10` after the other checks pass.
+
+`in` and `not_in` filters on strict link fields follow Shotgun's rules. Strict
+fields are single-type entity fields other than custom `sg_*` fields (and
+`Step.department`, `HumanUser.custom_home_page`, and `Composition.content`),
+and single-type multi-entity fields stored through Connection entities. On
+these fields, a filter that references an existing, active entity of another
+type fails with `CRUD ERROR #10`. On the multi-entity ones, when none of the
+referenced entities exist (retired ones count as missing), `in` matches records
+without links and `not_in` matches records with links. `Task.sibling_tasks`
+rejects `in`, `not_in`, and `None` filters with `CRUD ERROR #10`.
+
+Sorting ignores unknown fields, `summary` fields, and paths that don't resolve
+to an allowed type, puts nulls last in both directions, breaks ties by
+ascending ID, sorts entity fields by the linked record's display name, and
+follows dotted single-entity paths. A sort path through a multi-entity hop
+fails with `CRUD ERROR #10`, like Shotgun.
+
 ### Differences
 
+- **Sorting:** Sorting by a multi-entity field returns a fault. Shotgun accepts
+  it. Text sorts compare lowercase values, which approximates Shotgun's
+  database collation but may order punctuation and ties differently. When a
+  query also sorts by a `calculated` field, dotted sort paths are ignored.
 - **Date range limits:** Relative date ranges longer than 1,000 years (or the
   same span in smaller units) and calendar-week offsets over 52,000 return a fault.
 - **Symmetric links:** Self-referencing multi-entity links are read in both
@@ -140,8 +168,6 @@ Booking and Contract date rules, and `url` writes that create linked Attachments
   them later, but `fake-sg` doesn't check them yet (see
   [Authentication](#authentication-sessions-and-user-attribution)). Cloned users
   have no password, because Shotgun only returns `"*******"`.
-- **Entity-type fault text:** Faults for invalid `entity_type` values leave out
-  Shotgun's list of valid types.
 
 ### Deleting and reviving
 

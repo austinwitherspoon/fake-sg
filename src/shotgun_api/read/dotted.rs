@@ -358,6 +358,31 @@ pub(super) fn filter(
             let matched = exists_through(&dotted.hops, "t", 0, has_retired_table, &predicate)?;
             Ok(negated(matched, negate))
         }
+        // An empty `contains` matches every record and `not_contains` none, and an
+        // empty `starts_with` or `ends_with` matches any record with a linked target.
+        Some(FieldType::Text(_) | FieldType::List(_) | FieldType::StatusList(_))
+            if !dotted.has_multi_hop()
+                && values == [Value::String(String::new())]
+                && matches!(
+                    relation,
+                    ParsedRelation::Known(
+                        Relation::Contains
+                            | Relation::NotContains
+                            | Relation::StartsWith
+                            | Relation::EndsWith
+                    )
+                ) =>
+        {
+            Ok(match relation {
+                ParsedRelation::Known(Relation::Contains) => SqlExpr::raw("1"),
+                ParsedRelation::Known(Relation::NotContains) => SqlExpr::raw("0"),
+                _ => SqlExpr::wrap(
+                    "(",
+                    scalar_through(&dotted.hops, "t", "id", has_retired_table)?,
+                    " IS NOT NULL)",
+                ),
+            })
+        }
         _ if !dotted.has_multi_hop() => {
             let column = scalar_through(
                 &dotted.hops,
@@ -390,14 +415,45 @@ pub(super) fn filter(
                     _ => {}
                 }
             }
+            let text_like = matches!(
+                leaf_type,
+                Some(
+                    FieldType::Text(_)
+                        | FieldType::List(_)
+                        | FieldType::StatusList(_)
+                        | FieldType::Date(_)
+                )
+            );
+            // Shotgun treats an empty text or date operand as null through multi-entity
+            // links, so `in` and `not_in` behave like `is` and `is_not` null.
+            if text_like && empty_value {
+                match relation {
+                    ParsedRelation::Known(Relation::Contains) => return Ok(SqlExpr::raw("1")),
+                    ParsedRelation::Known(Relation::NotContains) => {
+                        return Ok(SqlExpr::raw("0"));
+                    }
+                    _ => {}
+                }
+            }
             let null_value = [Value::Null];
-            let values = match (leaf_type, relation, empty_value) {
+            let (relation, values) = match (leaf_type, relation, empty_value) {
                 (
                     Some(FieldType::Jsonb(_) | FieldType::EntityType(_)),
                     ParsedRelation::Known(Relation::Is | Relation::IsNot),
                     true,
-                ) => null_value.as_slice(),
-                _ => values,
+                ) => (relation, null_value.as_slice()),
+                (_, ParsedRelation::Known(Relation::Is | Relation::In), true) if text_like => {
+                    (ParsedRelation::Known(Relation::Is), null_value.as_slice())
+                }
+                (_, ParsedRelation::Known(Relation::IsNot | Relation::NotIn), true)
+                    if text_like =>
+                {
+                    (
+                        ParsedRelation::Known(Relation::IsNot),
+                        null_value.as_slice(),
+                    )
+                }
+                _ => (relation, values),
             };
             let Some((positive, negate)) = positive_scalar_relation(relation, values) else {
                 // Report the leaf type's own fault for relations it does not support.

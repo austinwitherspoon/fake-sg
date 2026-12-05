@@ -120,7 +120,8 @@ def _build_preferences_db(db_path: Path) -> None:
                 name TEXT PRIMARY KEY,
                 official_schema TEXT,
                 javascript_schema TEXT,
-                inferred_schema TEXT
+                inferred_schema TEXT,
+                javascript_position INTEGER UNIQUE
             );
             CREATE TABLE _fake_sg_display_columns (
                 entity_type TEXT NOT NULL,
@@ -171,8 +172,8 @@ def _build_preferences_db(db_path: Path) -> None:
         # Populate standard entities & columns.
         for entity_name, entity_def in standard.items():
             conn.execute(
-                "INSERT INTO _fake_sg_entities (name, official_schema, javascript_schema, inferred_schema) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO _fake_sg_entities (name, official_schema, javascript_schema, inferred_schema, "
+                "javascript_position) VALUES (?, ?, ?, ?, (SELECT count(*) FROM _fake_sg_entities))",
                 (
                     entity_name,
                     json.dumps(entity_def.get("official_schema"))

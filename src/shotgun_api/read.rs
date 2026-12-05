@@ -20,6 +20,7 @@ use crate::{
 };
 
 pub(super) mod dotted;
+mod validate;
 
 /// Distinct error categories for Shotgun `read` execution.
 #[derive(Debug)]
@@ -688,7 +689,6 @@ enum LatestPreset {
 
 /// Validated parameters for a Shotgun `read` JSON-RPC request.
 struct ReadRequest<'a> {
-    entity_type: &'a str,
     latest: Option<LatestPreset>,
     cut_shot_versions: Option<Option<i64>>,
     return_fields: Vec<&'a str>,
@@ -700,22 +700,27 @@ struct ReadRequest<'a> {
 }
 
 impl<'a> ReadRequest<'a> {
-    /// Parse and validate all request parameters up front before building SQL.
+    /// Parse request parameters that `validate::request` has already checked.
     fn parse(params: Option<&'a Value>) -> ReadResult<Self> {
         let params = params.ok_or_else(|| fault("Missing read parameters"))?;
         let entity_type = params
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| fault("Missing entity type"))?;
+        let invalid_preset = || {
+            fault(format!(
+                "API read() Invalid additional filter preset provided: 
+{}",
+                ruby_value(params)
+            ))
+        };
         let mut latest = None;
         let mut cut_shot_versions = None;
         if let Some(raw) = params
             .get("additional_filter_presets")
             .filter(|v| !v.is_null())
         {
-            let presets = raw
-                .as_array()
-                .ok_or_else(|| fault("Invalid additional filter presets"))?;
+            let presets = raw.as_array().ok_or_else(invalid_preset)?;
             for preset in presets {
                 match (
                     entity_type,
@@ -746,34 +751,40 @@ impl<'a> ReadRequest<'a> {
                                     LatestPreset::PublishedVersion
                                 }
                                 ("Cut", Some("REVISION_NUMBER")) => LatestPreset::CutRevision,
-                                _ => return Err(fault("Invalid additional filter preset")),
+                                _ => return Err(invalid_preset()),
                             },
                         );
                     }
-                    _ => return Err(fault("Invalid additional filter preset")),
+                    _ => return Err(invalid_preset()),
                 }
             }
         }
-        let return_fields = params
-            .get("return_fields")
-            .and_then(Value::as_array)
-            .ok_or_else(|| fault("return_fields must be a list"))?
-            .iter()
-            .map(|value| value.as_str().ok_or_else(|| fault("Invalid return field")))
-            .collect::<ReadResult<Vec<_>>>()?;
+        // Shotgun returns only `type` and `id` when no return fields are requested.
+        let return_fields = match params.get("return_fields") {
+            None => Vec::new(),
+            Some(fields) => fields
+                .as_array()
+                .ok_or_else(|| fault("return_fields must be a list"))?
+                .iter()
+                .map(|value| value.as_str().ok_or_else(|| fault("Invalid return field")))
+                .collect::<ReadResult<Vec<_>>>()?,
+        };
         let filters = FilterNode::parse(
             params
                 .get("filters")
                 .ok_or_else(|| fault("Missing filters"))?,
         )?;
-        let return_only = ReturnOnly::parse(params.get("return_only").and_then(Value::as_str))?;
-        let include_archived_projects = match params.get("include_archived_projects") {
-            None => true,
-            Some(Value::Bool(flag)) => *flag,
-            Some(_) => return Err(fault("Invalid include_archived_projects")),
+        let return_only = match params.get("return_only") {
+            None => ReturnOnly::Active,
+            Some(value) => ReturnOnly::parse(value.as_str())?,
         };
+        // Ruby treats every value except `false` and `nil` as true; `nil` means the default.
+        let include_archived_projects = !matches!(
+            params.get("include_archived_projects"),
+            Some(Value::Bool(false))
+        );
         let mut sorts = Vec::new();
-        if let Some(raw_sorts) = params.get("sorts") {
+        if let Some(raw_sorts) = params.get("sorts").filter(|sorts| !sorts.is_null()) {
             for sort in raw_sorts.as_array().ok_or_else(|| fault("Invalid sorts"))? {
                 let field_name = sort
                     .get("field_name")
@@ -804,7 +815,6 @@ impl<'a> ReadRequest<'a> {
             .checked_mul(entities_per_page)
             .ok_or_else(|| fault("Page offset is too large"))?;
         Ok(Self {
-            entity_type,
             latest,
             cut_shot_versions,
             return_fields,
@@ -2104,27 +2114,37 @@ fn multi_filter(
         ));
     }
     validate_entity_values(schema, owner, path, entity_relation, values, true)?;
-    if matches!(entity_relation, EntityRelation::In | EntityRelation::NotIn) {
-        let FieldType::MultiEntity(metadata) = &link.data_type else {
-            return Err(fault("Not a multi-entity field"));
-        };
-        let allowed = metadata.allowed_types()?;
-        for value in values {
-            let kind = value.get("type").and_then(Value::as_str);
-            if kind.is_none_or(|kind| allowed.as_ref().is_some_and(|types| !types.contains(&kind)))
-            {
-                return Err(context.read_failed());
-            }
-        }
-    }
+    // Wrong-type references in strict `in` / `not_in` filters fail the read only
+    // when they exist; `validate::request` reports those before SQL runs.
     let entity_relation = null_type_relation(entity_relation, values);
     let kind = format!("c.{}", schema::quote(route.target_type));
     let id = format!("c.{}", schema::quote(route.target_id));
-    if matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot)
-        && values == [Value::Null]
+    // An empty name always matches `name_contains`, even without links, and never
+    // matches `name_not_contains`, like the source.
+    if matches!(
+        entity_relation,
+        EntityRelation::NameContains | EntityRelation::NameNotContains
+    ) && values == [json!("")]
+    {
+        return Ok(SqlExpr::raw(
+            if entity_relation == EntityRelation::NameContains {
+                "1"
+            } else {
+                "0"
+            },
+        ));
+    }
+    // A null link, or an empty type name, matches records with no links.
+    let empty_type = matches!(
+        entity_relation,
+        EntityRelation::TypeIs | EntityRelation::TypeIsNot
+    ) && values == [json!("")];
+    if (matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot)
+        && values == [Value::Null])
+        || empty_type
     {
         return Ok(SqlExpr::wrap(
-            if entity_relation == EntityRelation::Is {
+            if matches!(entity_relation, EntityRelation::Is | EntityRelation::TypeIs) {
                 "NOT EXISTS ("
             } else {
                 "EXISTS ("
@@ -2229,40 +2249,33 @@ fn multi_filter(
     matched.push_sql(" AND ");
     matched.push_expr(predicate);
     matched.push_sql(")");
-    if name == "tags"
-        && route.join == "Tagging"
+    // With no referenced entity existing, strict fields fall back to link presence:
+    // `in` matches records without links and `not_in` matches records with them.
+    if route.reverse_columns.is_none()
         && matches!(entity_relation, EntityRelation::In | EntityRelation::NotIn)
+        && validate::strict_link_type(owner, name, link)?.is_some()
     {
-        if !schema.entities.contains_key("Tag") {
-            return Err(fault("Tag entity is missing"));
-        }
-        let mut ids = Vec::new();
+        let mut any_exists = Vec::new();
         for value in values {
-            if value.get("type").and_then(Value::as_str) != Some("Tag") {
-                return Err(fault("Tag membership requires Tag references"));
+            if let (Some(kind), Some(target_id)) = (
+                value.get("type").and_then(Value::as_str),
+                value.get("id").and_then(Value::as_i64),
+            ) && schema.entities.contains_key(kind)
+            {
+                any_exists.push(active_entity(kind, target_id, has_retired_table));
             }
-            ids.push(
-                value
-                    .get("id")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| fault("Tag reference requires an ID"))?,
-            );
         }
         let mut expr = SqlExpr::raw(if negate { "NOT (" } else { "(" });
         expr.push_expr(matched);
-        expr.push_sql(&format!(
-            " OR (NOT EXISTS (SELECT 1 FROM {} tags WHERE tags.id IN (",
-            schema::quote("Tag")
-        ));
-        for (index, tag_id) in ids.into_iter().enumerate() {
-            if index > 0 {
-                expr.push_sql(", ");
-            }
-            expr.push_param(SqlValue::Integer(tag_id));
-        }
-        expr.push_sql(")) AND NOT EXISTS (");
+        expr.push_sql(" OR (NOT EXISTS (");
         expr.push_expr(multi_base_query(&route, owner, alias, has_retired_table));
-        expr.push_sql(")))");
+        expr.push_sql(")");
+        if !any_exists.is_empty() {
+            expr.push_sql(" AND NOT (");
+            expr.push_expr(SqlExpr::join(any_exists, " OR "));
+            expr.push_sql(")");
+        }
+        expr.push_sql("))");
         return Ok(expr);
     }
     Ok(SqlExpr::wrap(
@@ -2270,6 +2283,24 @@ fn multi_filter(
         matched,
         ")",
     ))
+}
+
+/// Build an `EXISTS` test for one active (stored and not retired) entity.
+fn active_entity(kind: &str, id: i64, has_retired_table: bool) -> SqlExpr {
+    let mut expr = SqlExpr::raw(format!(
+        "EXISTS (SELECT 1 FROM {} e WHERE e.id = ",
+        schema::quote(kind)
+    ));
+    expr.push_param(SqlValue::Integer(id));
+    if has_retired_table {
+        expr.push_sql(
+            " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ",
+        );
+        expr.push_param(SqlValue::Text(kind.to_owned()));
+        expr.push_sql(" AND r.entity_id = e.id)");
+    }
+    expr.push_sql(")");
+    expr
 }
 
 /// Format JSON values like the source's Ruby `pp` output in fault messages.
@@ -2717,12 +2748,15 @@ fn date_filter(
     for value in values {
         sql_values.push(match value {
             Value::Null => SqlValue::Null,
-            Value::String(value)
-                if (!is_datetime && valid_date(value))
-                    || (is_datetime && valid_datetime(value)) =>
-            {
+            // Shotgun treats an empty date as null.
+            Value::String(value) if !is_datetime && value.is_empty() => SqlValue::Null,
+            Value::String(value) if !is_datetime && valid_date(value) => {
                 SqlValue::Text(value.clone())
             }
+            Value::String(value) if is_datetime => SqlValue::Text(
+                validate::utc_datetime(value)
+                    .ok_or_else(|| fault("Datetime filter requires UTC ISO datetimes"))?,
+            ),
             Value::String(value) if !is_datetime => {
                 return Err(fault(format!(
                     "Invalid date format: {value}. Correct format is: 2011-01-21"
@@ -3170,11 +3204,20 @@ fn text_filter(
             values,
         ));
     };
+    let direct = column.is_none();
     let column = match column {
         Some(column) => column,
         None => SqlExpr::raw(schema::quote(scalar_column(entity, name)?)),
     };
+    let stored = column.clone();
     let column = SqlExpr::wrap("COALESCE(", column, ", '')");
+    // Direct `in` compares stored text literally, so an empty string never matches
+    // null; through a single-entity link, an empty string matches null like `is`.
+    let in_operand = if direct {
+        stored.clone()
+    } else {
+        column.clone()
+    };
     let mut operands = Vec::new();
     for value in values {
         operands.push(match value {
@@ -3214,10 +3257,12 @@ fn text_filter(
             let parts = operands
                 .into_iter()
                 .map(|operand| {
-                    let mut part =
-                        SqlExpr::wrap("fake_sg_lower(", column.clone(), ") = fake_sg_lower(");
+                    let mut part = SqlExpr::wrap("(", in_operand.clone(), " IS NOT NULL AND ");
+                    part.push_sql("fake_sg_lower(");
+                    part.push_expr(in_operand.clone());
+                    part.push_sql(") = fake_sg_lower(");
                     part.push_param(SqlValue::Text(operand));
-                    part.push_sql(")");
+                    part.push_sql("))");
                     part
                 })
                 .collect();
@@ -3243,11 +3288,14 @@ fn text_filter(
             } else {
                 "> 0"
             };
+            // Stored nulls never contain text, even an empty string.
             let mut expr = SqlExpr::raw(if text_relation == TextRelation::NotContains {
-                "NOT (instr(fake_sg_lower("
+                "NOT ("
             } else {
-                "(instr(fake_sg_lower("
+                "("
             });
+            expr.push_expr(stored);
+            expr.push_sql(" IS NOT NULL AND instr(fake_sg_lower(");
             expr.push_expr(column);
             expr.push_sql("), fake_sg_lower(");
             expr.push_param(SqlValue::Text(operand.clone()));
@@ -3262,7 +3310,7 @@ fn text_filter(
                 )));
             };
             if operand.is_empty() {
-                return Ok(SqlExpr::raw("1"));
+                return Ok(SqlExpr::wrap("(", stored, " IS NOT NULL)"));
             }
             let mut expr = SqlExpr::raw("substr(fake_sg_lower(");
             expr.push_expr(column);
@@ -3328,6 +3376,10 @@ fn number_filter(
             },
             (NumericKind::Real, Value::Number(value)) if value.is_f64() => {
                 SqlValue::Real(super::decimal::round(value, data_type)?)
+            }
+            // Durations also accept floats, compared by numeric value.
+            (NumericKind::Integer, Value::Number(value)) if value.is_f64() => {
+                SqlValue::Real(value.as_f64().unwrap_or_default())
             }
             (NumericKind::Integer, Value::Number(value)) => {
                 SqlValue::Integer(value.as_i64().ok_or_else(|| {
@@ -3843,18 +3895,21 @@ pub(super) fn register_read_functions(transaction: &Connection) -> ReadResult<()
         "fake_sg_lower",
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        // Nulls stay null so sorts can still place them last.
         |context| {
-            let value: String = context.get(0)?;
-            Ok(value
-                .chars()
-                .flat_map(|character| {
-                    if character == '\u{130}' {
-                        'i'.to_lowercase()
-                    } else {
-                        character.to_lowercase()
-                    }
-                })
-                .collect::<String>())
+            let value: Option<String> = context.get(0)?;
+            Ok(value.map(|value| {
+                value
+                    .chars()
+                    .flat_map(|character| {
+                        if character == '\u{130}' {
+                            'i'.to_lowercase()
+                        } else {
+                            character.to_lowercase()
+                        }
+                    })
+                    .collect::<String>()
+            }))
         },
     )?;
     for (name, contains) in [
@@ -3914,29 +3969,24 @@ pub(super) fn read_in_transaction(
 ) -> ReadResult<Value> {
     register_read_functions(transaction)?;
     let prefs = SitePreferences::load(transaction);
+    let (name, entity, deferred) = validate::request(schema, &prefs, params)?;
+    if let Some(message) = deferred.message {
+        return Err(fault(message));
+    }
+    let has_retired_table: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
+        [],
+        |row| row.get(0),
+    )?;
+    for (kind, id) in &deferred.references {
+        let exists = SqlExpr::wrap("SELECT ", active_entity(kind, *id, has_retired_table), "");
+        if transaction.query_row(&exists.sql, params_from_iter(&exists.params), |row| {
+            row.get::<_, bool>(0)
+        })? {
+            return Err(fault(validate::crud_error(name)));
+        }
+    }
     let mut request = ReadRequest::parse(params)?;
-    let name = request.entity_type;
-    let entity = schema
-        .entities
-        .get(name)
-        .filter(|entity| entity.official_schema.is_some())
-        .ok_or_else(|| fault(format!("Unknown entity type {name:?}")))?;
-    if !prefs.is_entity_enabled(name) {
-        let valid_types = valid_entity_types(schema, &prefs);
-        return Err(fault(format!(
-            "API read() invalid/missing string entity 'type':\n{}\nValid entity types:\n{}",
-            ruby_value(params.unwrap_or(&Value::Null)),
-            ruby_value(&Value::Array(valid_types))
-        )));
-    }
-    let max_per_page = prefs.api_max_entities_per_page();
-    if max_per_page > 0 && request.paging.entities_per_page > max_per_page {
-        let paging_val = params.and_then(|p| p.get("paging")).unwrap_or(&Value::Null);
-        return Err(fault(format!(
-            "API read() 'paging' 'entities_per_page' > {max_per_page} (maximum):\n{}",
-            ruby_value(paging_val)
-        )));
-    }
     let translate_tag_list =
         prefs.enable_tag_list_translation() && entity.fields.contains_key("tags");
     let requested_tag_list = translate_tag_list && request.return_fields.contains(&"tag_list");
@@ -3950,11 +4000,6 @@ pub(super) fn read_in_transaction(
         }
         field_name.contains('.') || *field_name == "id" || entity.fields.contains_key(*field_name)
     });
-    let has_retired_table: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
-        [],
-        |row| row.get(0),
-    )?;
 
     let mut select_columns = vec![SqlExpr::raw("t.id")];
     let mut fields = Vec::with_capacity(request.return_fields.len());
@@ -4217,26 +4262,41 @@ pub(super) fn read_in_transaction(
         |row| row.get(0),
     )?;
 
+    // Shotgun puts nulls last in both directions and breaks ties by ascending ID.
     let mut has_calculated_sort = false;
     let mut order = Vec::new();
     for sort in &request.sorts {
-        if sort.field_name != "id" {
-            match &field(entity, sort.field_name)?.data_type {
-                // Shotgun silently ignores ordering on summary fields.
-                FieldType::Summary(_) => continue,
-                FieldType::Calculated(_) => {
-                    has_calculated_sort = true;
-                    continue;
-                }
-                _ => {}
+        match entity
+            .fields
+            .get(sort.field_name)
+            .map(|field| &field.data_type)
+        {
+            // Shotgun silently ignores ordering on summary fields.
+            Some(FieldType::Summary(_)) => continue,
+            Some(FieldType::Calculated(_)) => {
+                has_calculated_sort = true;
+                continue;
             }
+            _ => {}
         }
-        let column = schema::quote(scalar_column(entity, sort.field_name)?);
-        order.push(format!("{column} {}", sort.direction.as_sql()));
+        let Some(expression) = sort_expression(
+            schema,
+            name,
+            entity,
+            sort.field_name,
+            "t",
+            0,
+            has_retired_table,
+        )?
+        else {
+            continue;
+        };
+        let mut key = SqlExpr::wrap("(", expression.clone(), ") IS NULL, (");
+        key.push_expr(expression);
+        key.push_sql(&format!(") {}", sort.direction.as_sql()));
+        order.push(key);
     }
-    if order.is_empty() {
-        order.push("id ASC".into());
-    }
+    order.push(SqlExpr::raw("t.id ASC"));
     let size = request.paging.entities_per_page;
     let page = request.paging.current_page;
     let offset = request.paging.offset;
@@ -4245,7 +4305,8 @@ pub(super) fn read_in_transaction(
     select_query.push_expr(SqlExpr::join(select_columns, ", "));
     select_query.push_sql(&format!(" FROM {table} t WHERE "));
     select_query.push_expr(predicate);
-    select_query.push_sql(&format!(" ORDER BY {}", order.join(", ")));
+    select_query.push_sql(" ORDER BY ");
+    select_query.push_expr(SqlExpr::join(order, ", "));
     if !has_calculated_sort {
         select_query.push_sql(" LIMIT ");
         select_query.push_param(SqlValue::Integer(size));
@@ -4494,6 +4555,9 @@ pub(super) fn read_in_transaction(
                 for sort in &request.sorts {
                     if sort.field_name == "id" {
                         keys.push(json!(record_id));
+                    } else if !entity.fields.contains_key(sort.field_name) {
+                        // Unknown fields are ignored; dotted sorts aren't applied here.
+                        keys.push(Value::Null);
                     } else {
                         match &field(entity, sort.field_name)?.data_type {
                             FieldType::Summary(_) => keys.push(Value::Null),
@@ -4568,6 +4632,137 @@ pub(super) fn read_in_transaction(
             "has_next_page": offset.checked_add(size).is_some_and(|end| count > end)
         }
     }))
+}
+
+/// Build the value one sort entry orders by, or `None` when Shotgun ignores it.
+///
+/// Shotgun ignores unknown fields and paths that don't resolve through
+/// single-entity links to allowed types, fails a query whose sort path hops
+/// through a multi-entity field, and orders entity fields by the linked
+/// entity's display name. Text compares case-insensitively, like the source's
+/// database collation.
+fn sort_expression(
+    schema: &Schema,
+    entity_name: &str,
+    entity: &Entity,
+    path: &str,
+    alias: &str,
+    depth: usize,
+    has_retired_table: bool,
+) -> ReadResult<Option<SqlExpr>> {
+    let (name, rest) = match path.split_once('.') {
+        Some((name, rest)) => (name, Some(rest)),
+        None => (path, None),
+    };
+    if name == "id" && rest.is_none() {
+        return Ok(Some(SqlExpr::raw(format!("{alias}.id"))));
+    }
+    let Some(link) = entity.fields.get(name) else {
+        return Ok(None);
+    };
+    let Some(rest) = rest else {
+        return match &link.data_type {
+            FieldType::Entity(metadata) => {
+                let (kind_column, id_column) = entity_columns(link)?;
+                let mut choices = Vec::new();
+                for target in metadata.allowed_types()?.unwrap_or_default() {
+                    if !schema.entities.contains_key(target) {
+                        continue;
+                    }
+                    let display = schema::quote(display_column(schema, target)?);
+                    let mut choice =
+                        SqlExpr::raw(format!("WHEN {alias}.{} IS ", schema::quote(kind_column)));
+                    choice.push_param(SqlValue::Text(target.to_owned()));
+                    choice.push_sql(&format!(
+                        " THEN (SELECT fake_sg_lower(j.{display}) FROM {} j WHERE j.id = {alias}.{})",
+                        schema::quote(target),
+                        schema::quote(id_column)
+                    ));
+                    choices.push(choice);
+                }
+                if choices.is_empty() {
+                    return Ok(Some(SqlExpr::raw("NULL")));
+                }
+                Ok(Some(SqlExpr::wrap(
+                    "(CASE ",
+                    SqlExpr::join(choices, " "),
+                    " END)",
+                )))
+            }
+            FieldType::MultiEntity(_) => Err(fault(format!(
+                "Sorting by multi-entity field {entity_name}.{name} is not implemented"
+            ))),
+            // Values computed outside SQL can't be sorted through links.
+            FieldType::Summary(_) | FieldType::Calculated(_) => Ok(None),
+            FieldType::Timecode(_) => Ok(Some(SqlExpr::raw(format!(
+                "CAST({alias}.{} AS INTEGER)",
+                schema::quote(scalar_column(entity, name)?)
+            )))),
+            FieldType::Text(_)
+            | FieldType::List(_)
+            | FieldType::StatusList(_)
+            | FieldType::EntityType(_) => Ok(Some(SqlExpr::raw(format!(
+                "fake_sg_lower({alias}.{})",
+                schema::quote(scalar_column(entity, name)?)
+            )))),
+            _ => Ok(Some(SqlExpr::raw(format!(
+                "{alias}.{}",
+                schema::quote(scalar_column(entity, name)?)
+            )))),
+        };
+    };
+    let Some((target_name, rest)) = rest.split_once('.') else {
+        return Ok(None);
+    };
+    let allowed = match &link.data_type {
+        FieldType::Entity(metadata) => metadata.allowed_types()?,
+        FieldType::MultiEntity(_) => return Err(fault(validate::crud_error(entity_name))),
+        _ => return Ok(None),
+    };
+    if allowed.is_some_and(|types| !types.contains(&target_name)) {
+        return Ok(None);
+    }
+    let Some((target_name, target)) = schema
+        .entities
+        .get_key_value(target_name)
+        .filter(|(_, target)| target.official_schema.is_some())
+    else {
+        return Ok(None);
+    };
+    let child_alias = format!("s{depth}");
+    let Some(inner) = sort_expression(
+        schema,
+        target_name,
+        target,
+        rest,
+        &child_alias,
+        depth + 1,
+        has_retired_table,
+    )?
+    else {
+        return Ok(None);
+    };
+    let (kind_column, id_column) = entity_columns(link)?;
+    let mut expr = SqlExpr::raw("(SELECT ");
+    expr.push_expr(inner);
+    expr.push_sql(&format!(
+        " FROM {} {child_alias} WHERE {alias}.{} IS ",
+        schema::quote(target_name),
+        schema::quote(kind_column),
+    ));
+    expr.push_param(SqlValue::Text(target_name.to_owned()));
+    expr.push_sql(&format!(
+        " AND {child_alias}.id = {alias}.{}",
+        schema::quote(id_column)
+    ));
+    if has_retired_table {
+        expr.push_sql(&format!(
+            " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = {alias}.{} AND r.entity_id = {alias}.{})",
+            schema::quote(kind_column), schema::quote(id_column)
+        ));
+    }
+    expr.push_sql(")");
+    Ok(Some(expr))
 }
 
 /// Compare two JSON sort values using Shotgun's null ordering (nulls last in ASC, first in DESC).
@@ -4996,9 +5191,9 @@ mod tests {
         assert!(read(&schema, &path, Some(&params), None).is_err());
     }
 
-    /// Reject non-boolean values for include_archived_projects instead of ignoring them.
+    /// Treat any include_archived_projects value except `false` as true, like Shotgun.
     #[test]
-    fn rejects_non_boolean_include_archived_projects() {
+    fn non_boolean_include_archived_projects_includes_archived() {
         let (_dir, path, schema) = sample_read_db();
         let params = json!({
             "type": "Child",
@@ -5008,7 +5203,7 @@ mod tests {
             "include_archived_projects": "false",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        assert!(read(&schema, &path, Some(&params), None).is_err());
+        assert!(read(&schema, &path, Some(&params), None).is_ok());
     }
 
     /// Compute paging_info without overflowing when entities_per_page is i64::MAX.

@@ -55,7 +55,8 @@ def _create_database(path):
             """
             CREATE TABLE _fake_sg_entities (
                 name TEXT PRIMARY KEY, official_schema TEXT,
-                javascript_schema TEXT, inferred_schema TEXT
+                javascript_schema TEXT, inferred_schema TEXT,
+                javascript_position INTEGER UNIQUE
             );
             CREATE TABLE _fake_sg_display_columns (
                 entity_type TEXT NOT NULL, name TEXT NOT NULL, display_column_id INTEGER,

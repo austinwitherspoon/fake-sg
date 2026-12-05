@@ -61,7 +61,8 @@ def build_database(path: Path) -> None:
     with sqlite3.connect(path) as database:
         database.executescript("""
             CREATE TABLE _fake_sg_entities (
-                name TEXT PRIMARY KEY, official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT
+                name TEXT PRIMARY KEY, official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT,
+                javascript_position INTEGER UNIQUE
             );
             CREATE TABLE _fake_sg_display_columns (
                 entity_type TEXT NOT NULL, name TEXT NOT NULL, display_column_id INTEGER,
@@ -87,7 +88,8 @@ def build_database(path: Path) -> None:
         """)
         for name, entity in schema.items():
             database.execute(
-                "INSERT INTO _fake_sg_entities VALUES (?, ?, ?, ?)",
+                "INSERT INTO _fake_sg_entities (name, official_schema, javascript_schema, inferred_schema, "
+                "javascript_position) VALUES (?, ?, ?, ?, (SELECT count(*) FROM _fake_sg_entities))",
                 (name, metadata(entity["official_schema"]), metadata(entity["javascript_schema"]),
                  metadata(entity["inferred_schema"])),
             )
@@ -460,7 +462,8 @@ def test_writable_despite_schema_read_only(client, tmp_path):
     with sqlite3.connect(db_path) as db:
         db.executescript("""
             CREATE TABLE _fake_sg_entities (
-                name TEXT PRIMARY KEY, official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT
+                name TEXT PRIMARY KEY, official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT,
+                javascript_position INTEGER UNIQUE
             );
             CREATE TABLE _fake_sg_display_columns (
                 entity_type TEXT NOT NULL, name TEXT NOT NULL, display_column_id INTEGER,
@@ -479,7 +482,11 @@ def test_writable_despite_schema_read_only(client, tmp_path):
             CREATE TABLE Asset (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT);
         """)
         for et in ("TaskTemplate", "EventLogEntry", "Shot", "Asset"):
-            db.execute("INSERT INTO _fake_sg_entities VALUES (?, '{}', '{}', NULL)", (et,))
+            db.execute(
+                "INSERT INTO _fake_sg_entities VALUES "
+                "(?, '{}', '{}', NULL, (SELECT count(*) FROM _fake_sg_entities))",
+                (et,),
+            )
         ro_text = json.dumps({"data_type": {"value": "text"}, "editable": {"value": False}, "properties": {}})
         ro_et = json.dumps({"data_type": {"value": "entity_type"}, "editable": {"value": False}, "properties": {}})
         ed_text = json.dumps({"data_type": {"value": "text"}, "editable": {"value": True}, "properties": {}})
