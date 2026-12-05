@@ -231,7 +231,7 @@ fn auth_fault(error: identity::AuthError) -> Response {
 async fn server_info(database: PathBuf) -> Response {
     let result = tokio::task::spawn_blocking(move || -> Result<i64, rusqlite::Error> {
         let conn = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Ok(SitePreferences::load(&conn).api_max_entities_per_page())
+        Ok(SitePreferences::load(&conn)?.api_max_entities_per_page())
     })
     .await;
     match result {
@@ -527,7 +527,7 @@ async fn dispatch(
             let result = tokio::task::spawn_blocking(move || -> Result<Value, rusqlite::Error> {
                 let conn =
                     Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                let prefs = SitePreferences::load(&conn);
+                let prefs = SitePreferences::load(&conn)?;
                 Ok(Value::Object(prefs.preferences_read(&requested)))
             })
             .await;
@@ -547,7 +547,7 @@ async fn dispatch(
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
                 let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                let url_options = upload::UrlOptions::load(&database);
+                let url_options = upload::UrlOptions::load(&database)?;
                 read::read(&schema, &database, params.as_ref(), claim.as_ref())
                     .map(|value| (value, url_options))
             })
@@ -601,7 +601,7 @@ async fn dispatch(
                     claim.as_ref(),
                     session_uuid.as_deref(),
                 )?;
-                let url_options = upload::UrlOptions::load(&database);
+                let url_options = upload::UrlOptions::load(&database)?;
                 Ok::<_, read::ReadError>((value, url_options))
             })
             .await;
@@ -799,7 +799,7 @@ async fn dispatch(
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
                 let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                let url_options = upload::UrlOptions::load(&database);
+                let url_options = upload::UrlOptions::load(&database)?;
                 text_search::text_search(&schema, &database, params.as_ref(), claim.as_ref())
                     .map(|value| (value, url_options))
             })
@@ -989,7 +989,7 @@ async fn dispatch(
                         user_state::update_project_last_accessed(&schema, &database, params, claim)
                     }
                 }?;
-                let url_options = upload::UrlOptions::load(&database);
+                let url_options = upload::UrlOptions::load(&database)?;
                 Ok::<_, read::ReadError>((body, url_options))
             })
             .await;

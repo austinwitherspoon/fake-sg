@@ -290,7 +290,7 @@ impl Calendar {
                 "Task scheduling requires a full-data clone of workday rules",
             ));
         }
-        let hours = crate::preferences::SitePreferences::load(transaction)
+        let hours = crate::preferences::SitePreferences::load(transaction)?
             .hours_per_day()
             .unwrap_or(hours);
         let minutes = hours * 60.0;
@@ -1294,7 +1294,7 @@ fn set_splits(
         }
         let minutes = calendar.duration(start_day, end_day)?;
         if minutes == 0
-            && !crate::preferences::SitePreferences::load(transaction)
+            && !crate::preferences::SitePreferences::load(transaction)?
                 .enable_task_splits_with_zero_duration()
         {
             return Err(ReadError::Fault(format!(

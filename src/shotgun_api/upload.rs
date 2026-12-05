@@ -45,25 +45,16 @@ pub(super) struct UrlOptions {
 
 impl UrlOptions {
     /// Load `enable_ssl_urls` and `media_expiration` from the database's site preferences.
-    pub(super) fn load(database: &std::path::Path) -> Self {
-        let Ok(conn) = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        else {
-            return Self::default();
-        };
-        let prefs = SitePreferences::load(&conn);
-        Self {
+    ///
+    /// Opening the database or loading its preferences can fail; those errors
+    /// are returned so responses never use silently substituted URL options.
+    pub(super) fn load(database: &std::path::Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let prefs = SitePreferences::load(&conn)?;
+        Ok(Self {
             enable_ssl_urls: prefs.enable_ssl_urls(),
             media_expiration_minutes: prefs.media_expiration(),
-        }
-    }
-}
-
-impl Default for UrlOptions {
-    fn default() -> Self {
-        Self {
-            enable_ssl_urls: false,
-            media_expiration_minutes: 15,
-        }
+        })
     }
 }
 

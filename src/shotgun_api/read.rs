@@ -4230,7 +4230,7 @@ pub(super) fn read_in_transaction(
     visibility: VisibilityMode,
 ) -> ReadResult<Value> {
     register_read_functions(transaction)?;
-    let prefs = SitePreferences::load(transaction);
+    let prefs = SitePreferences::load(transaction)?;
     let (name, entity, deferred) = validate::request(schema, &prefs, params)?;
     let permissions = if visibility == VisibilityMode::Internal {
         None

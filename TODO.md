@@ -8,23 +8,6 @@ changing the reference site without an explicitly isolated test setup.
 
 ## Reliability and compatibility
 
-### Surface preference storage errors
-
-[SitePreferences::load](src/preferences.rs) currently ignores several SQLite,
-row-decoding, and JSON errors and substitutes missing values or defaults. A
-synthetic malformed `api_max_entities_per_page` entry made `info()` report
-5000 instead of the stored value of 7 without reporting an error.
-
-- [ ] Distinguish genuinely absent optional or legacy preference tables and
-  entries from malformed data and database failures. Keep the existing
-  legacy and missing-preference defaults where they are intentional.
-- [ ] Propagate or explicitly report unexpected storage and decoding errors,
-  including through preference consumers and URL-option loading, rather
-  than returning successful-looking defaults.
-- [ ] Add focused tests for malformed JSON and a database read failure, as
-  well as absent legacy tables and legitimate missing preferences. Verify
-  that `info()` and preference-dependent reads and writes behave correctly.
-
 ### Remove full-database copies from rejected-credential handling
 
 [argument_fault_or_denied and scratch_copy](src/shotgun_api.rs) run requests

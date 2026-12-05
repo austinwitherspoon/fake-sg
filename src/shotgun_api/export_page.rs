@@ -90,7 +90,7 @@ pub(super) fn export_page(
     let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
-    if !SitePreferences::load(&transaction).bool_pref("enable_export_csv_api", false) {
+    if !SitePreferences::load(&transaction)?.bool_pref("enable_export_csv_api", false) {
         return Ok(fault_body(
             "This functionality is currently not available",
             Some(103),

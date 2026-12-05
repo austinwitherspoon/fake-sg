@@ -1062,7 +1062,7 @@ fn insert_record(
                         SqlValue::Null
                     }
                     FieldType::Footage(_) => {
-                        let prefs = crate::preferences::SitePreferences::load(database);
+                        let prefs = crate::preferences::SitePreferences::load(database)?;
                         let fmt = prefs.format_footage_fields();
                         let fpf = prefs.frames_per_foot();
                         let frames = crate::shotgun_api::footage::parse_formatted_with(

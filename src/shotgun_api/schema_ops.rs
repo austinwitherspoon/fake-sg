@@ -456,7 +456,7 @@ pub(super) fn schema_entity_read(
     _params: Option<&Value>,
 ) -> ReadResult<Value> {
     let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let prefs = SitePreferences::load(&conn);
+    let prefs = SitePreferences::load(&conn)?;
     let mut result = Map::new();
     for (name, entity) in &schema.entities {
         let Some(official) = &entity.official_schema else {
@@ -483,7 +483,7 @@ pub(super) fn schema_read(
     params: Option<&Value>,
 ) -> ReadResult<Value> {
     let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let prefs = SitePreferences::load(&conn);
+    let prefs = SitePreferences::load(&conn)?;
     let visibility = resolve_project_id(&conn, params)
         .map(|pid| load_project_field_visibility(&conn, pid, None))
         .transpose()?;
@@ -506,7 +506,7 @@ pub(super) fn schema_field_read(
     params: Option<&Value>,
 ) -> ReadResult<Value> {
     let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let prefs = SitePreferences::load(&conn);
+    let prefs = SitePreferences::load(&conn)?;
     let empty = json!({});
     let params = params.unwrap_or(&empty);
     let entity_name = require_entity_type(schema, &prefs, "schema_field_read", params)?;
@@ -1111,7 +1111,7 @@ pub(super) fn schema_field_create(
 ) -> ReadResult<Value> {
     let mut conn = Connection::open(database)?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    let prefs = SitePreferences::load(&conn);
+    let prefs = SitePreferences::load(&conn)?;
     let empty = json!({});
     let params = params.unwrap_or(&empty);
 
@@ -1825,7 +1825,7 @@ pub(super) fn schema_field_update(
 ) -> ReadResult<Value> {
     let mut conn = Connection::open(database)?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    let prefs = SitePreferences::load(&conn);
+    let prefs = SitePreferences::load(&conn)?;
     let empty = json!({});
     let params = params.unwrap_or(&empty);
 
@@ -2341,7 +2341,7 @@ pub(super) fn schema_field_delete(
 ) -> ReadResult<Value> {
     let mut conn = Connection::open(database)?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    let prefs = SitePreferences::load(&conn);
+    let prefs = SitePreferences::load(&conn)?;
     let empty = json!({});
     let params = params.unwrap_or(&empty);
 

@@ -1046,7 +1046,7 @@ fn apply_work_schedule_update(
     transaction: &Transaction<'_>,
     params: &Value,
 ) -> Result<Value, ReadError> {
-    let prefs = SitePreferences::load(transaction);
+    let prefs = SitePreferences::load(transaction)?;
     let request = super::schedule::parse_work_schedule_update(
         params,
         prefs.field_to_recalculate_on_task_schedule_changes(),
@@ -1842,7 +1842,7 @@ fn create_with_schedule_mode(
     schedule_mode: super::schedule::RecalculateMode,
     check_permissions: bool,
 ) -> Result<Value, ReadError> {
-    let prefs = SitePreferences::load(transaction);
+    let prefs = SitePreferences::load(transaction)?;
     let (translated, tag_list) = translate_tag_list(schema, transaction, params, &prefs)?;
     let params = &translated;
     let (name, entity) = request_entity(schema, &prefs, "create", params)?;
@@ -2590,7 +2590,7 @@ fn update_with(
     check_permissions: bool,
 ) -> Result<Value, ReadError> {
     let method = if creating { "create" } else { "update" };
-    let prefs = SitePreferences::load(transaction);
+    let prefs = SitePreferences::load(transaction)?;
     // A create already translated `tag_list` before handing its fields here.
     let (translated, tag_list) = if creating {
         (params.clone(), false)
@@ -5170,7 +5170,7 @@ fn retire(
     method: &str,
     params: &Value,
 ) -> Result<Value, ReadError> {
-    let prefs = SitePreferences::load(transaction);
+    let prefs = SitePreferences::load(transaction)?;
     let (name, entity) = request_entity(schema, &prefs, method, params)?;
     let id = request_id(method, params)?;
     let exists: Option<i64> = transaction
@@ -5614,7 +5614,7 @@ fn keep_tag_list_tags(
         return Ok(false);
     }
     transaction.execute_batch("SAVEPOINT fake_sg_tag_list")?;
-    let prefs = SitePreferences::load(transaction);
+    let prefs = SitePreferences::load(transaction)?;
     match translate_tag_list(schema, transaction, params, &prefs) {
         Ok((_, translated)) => {
             transaction.execute_batch("RELEASE fake_sg_tag_list")?;

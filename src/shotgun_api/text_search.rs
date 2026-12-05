@@ -53,7 +53,7 @@ fn text_search_in_transaction(
     params: Option<&Value>,
 ) -> ReadResult<Value> {
     register_read_functions(transaction)?;
-    let prefs = SitePreferences::load(transaction);
+    let prefs = SitePreferences::load(transaction)?;
     let params_val = params.unwrap_or(&Value::Null);
     let Some(params_obj) = params_val.as_object() else {
         return Err(fault("Invalid query_display_name_cache parameters"));

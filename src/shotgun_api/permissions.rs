@@ -101,7 +101,7 @@ impl ReadPermissions {
         }
         let role = permissions::load_role(database, role_id)?
             .ok_or_else(|| fault("Cannot evaluate permissions: caller role was not cloned"))?;
-        let preferences = crate::preferences::SitePreferences::load(database);
+        let preferences = crate::preferences::SitePreferences::load(database)?;
         let disabled_entities = schema
             .entities
             .keys()

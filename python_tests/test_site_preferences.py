@@ -1206,3 +1206,110 @@ def test_enable_ssl_urls_and_media_expiration(tmp_path: Path) -> None:
     _update_prefs(url, enable_ssl_urls="no")
     att_http = sg.find_one("Attachment", [["id", "is", att_id]], ["this_file"])
     assert att_http["this_file"]["url"].startswith("http://")
+
+
+def _rpc_status(url: str, method: str, params: dict[str, Any] | None = None) -> tuple[int, Any]:
+    """Send one raw JSON-RPC request and return its HTTP status and decoded body."""
+    auth = {"script_name": "test", "script_key": "key"}
+    body = {"method_name": method, "params": [auth, params] if params is not None else [auth]}
+    request = Request(
+        f"{url}/api3/json",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request) as response:
+            return response.status, json.loads(response.read().decode("utf-8"))
+    except HTTPError as error:
+        return error.code, None
+
+
+def test_malformed_stored_preferences_are_reported(pref_env, tmp_path: Path) -> None:
+    """Report undecodable preference storage instead of serving Shotgun defaults.
+
+    A malformed `api_max_entities_per_page` entry once made `info()` report the
+    5000 default. Every preference consumer now fails with HTTP 500, writes
+    leave the database untouched, and repairing the entry restores the stored value.
+    """
+    url, sg = pref_env
+    db_path = tmp_path / "prefs.sqlite"
+    project = sg.create("Project", {"name": "PrefsErrorProj"})
+    # Cache the web session now: issuing one later would call the failing info().
+    sg.get_session_token()
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE _fake_sg_site_preferences_data SET entry_json = ? "
+            "WHERE key = 'api_max_entities_per_page'",
+            ('{"value": 7, "options": "number"',),
+        )
+    find = {
+        "type": "Project",
+        "return_fields": ["name"],
+        "filters": {"logical_operator": "and", "conditions": []},
+        "return_only": "active",
+        "paging": {"entities_per_page": 10, "current_page": 1},
+    }
+    assert _rpc_status(url, "info")[0] == 500
+    assert _rpc_status(url, "preferences_read", {"prefs": []})[0] == 500
+    assert _rpc_status(url, "read", find)[0] == 500
+    create = {"type": "Project", "fields": [{"field_name": "name", "value": "NotCreated"}]}
+    assert _rpc_status(url, "create", create)[0] == 500
+    update = {
+        "type": "Project",
+        "id": project["id"],
+        "fields": [{"field_name": "name", "value": "NotRenamed"}],
+    }
+    assert _rpc_status(url, "update", update)[0] == 500
+    get_prefs = Request(f"{url}/preferences/get_prefs")
+    update_prefs = Request(
+        f"{url}/preferences/update_prefs",
+        data=urlencode({"pref_type": "site", "api_max_entities_per_page": "9"}).encode(),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    for request in (get_prefs, update_prefs):
+        with pytest.raises(HTTPError) as web_error:
+            web_open(request, sg)
+        assert web_error.value.code == 500
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute(
+            "SELECT entry_json FROM _fake_sg_site_preferences_data "
+            "WHERE key = 'api_max_entities_per_page'"
+        ).fetchone() == ('{"value": 7, "options": "number"',)
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE _fake_sg_site_preferences_data SET entry_json = ? "
+            "WHERE key = 'api_max_entities_per_page'",
+            ('{"value": 7, "options": "number"}',),
+        )
+    status, info = _rpc_status(url, "info")
+    assert status == 200
+    assert info["api_max_entities_per_page"] == 7
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT name FROM Project").fetchall() == [("PrefsErrorProj",)]
+
+
+def test_absent_preference_tables_use_defaults(tmp_path: Path) -> None:
+    """Serve Shotgun defaults when a database has no full or legacy preference tables."""
+    from fake_sg import start_server
+
+    db_path = tmp_path / "no_prefs.sqlite"
+    _build_preferences_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            "DROP TABLE _fake_sg_site_preferences_data;"
+            "DROP TABLE _fake_sg_site_preferences_meta;"
+            "DROP TABLE _fake_sg_site_preferences;"
+        )
+    url = f"http://127.0.0.1:{start_server(str(db_path))}"
+    status, info = _rpc_status(url, "info")
+    assert status == 200
+    assert info["api_max_entities_per_page"] == 5000
+    sg = Shotgun(url, script_name="test", api_key="key")
+    project = sg.create("Project", {"name": "DefaultsProj"})
+    shot = sg.create("Shot", {"code": "SH010", "project": project, "sg_footage": 165})
+    assert shot["sg_footage"] == "10-05"
+    assert sg.preferences_read() == {}

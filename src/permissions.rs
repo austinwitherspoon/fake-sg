@@ -345,7 +345,7 @@ pub(crate) fn load(connection: &Connection, entity_type: &str) -> schema::Result
             active.insert(code, role);
         }
     }
-    let preferences = crate::preferences::SitePreferences::load(connection);
+    let preferences = crate::preferences::SitePreferences::load(connection)?;
     summaries::refresh(&mut rest, &active, &preferences);
     let mut data = serde_json::Map::new();
     data.insert("permission_rule_sets".to_owned(), Value::Object(active));

@@ -251,25 +251,28 @@ pub(super) struct Caller {
 }
 
 /// Convert the site's `session_expiry` preference, such as `"24 hours"`, to seconds.
-fn session_lifetime(database: &Connection) -> i64 {
+///
+/// Unrecognized preference text uses 24 hours; preference storage failures are
+/// returned as errors.
+fn session_lifetime(database: &Connection) -> rusqlite::Result<i64> {
     const DEFAULT: i64 = 24 * 60 * 60;
-    let preferences = SitePreferences::load(database);
+    let preferences = SitePreferences::load(database)?;
     let text = preferences.str_pref("session_expiry", "24 hours");
     let mut words = text.split_whitespace();
     let (Some(Ok(count)), Some(unit)) = (words.next().map(str::parse::<i64>), words.next()) else {
-        return DEFAULT;
+        return Ok(DEFAULT);
     };
     let unit = match unit.trim_end_matches('s') {
         "minute" => 60,
         "hour" => 60 * 60,
         "day" => 24 * 60 * 60,
         "week" => 7 * 24 * 60 * 60,
-        _ => return DEFAULT,
+        _ => return Ok(DEFAULT),
     };
-    count
+    Ok(count
         .checked_mul(unit)
         .filter(|seconds| *seconds > 0)
-        .unwrap_or(DEFAULT)
+        .unwrap_or(DEFAULT))
 }
 
 /// How old a session's last use must be before a request records a new one.
@@ -325,7 +328,7 @@ fn check_session(
     let current = now();
     // Like the source, expired sessions are kept, so every later use reports
     // the same expiry fault instead of the unknown-token fault.
-    if current.saturating_sub(last_used) > session_lifetime(&connection) {
+    if current.saturating_sub(last_used) > session_lifetime(&connection)? {
         return Err(AuthError::Denied(format!(
             "Session token '{token} has expired.'"
         )));
@@ -663,6 +666,6 @@ mod tests {
     #[test]
     fn session_lifetime_reads_site_preference() {
         let connection = Connection::open_in_memory().unwrap();
-        assert_eq!(session_lifetime(&connection), 24 * 60 * 60);
+        assert_eq!(session_lifetime(&connection).unwrap(), 24 * 60 * 60);
     }
 }

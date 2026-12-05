@@ -350,92 +350,31 @@ impl SitePreferences {
         Ok(())
     }
 
-    /// Load site preferences from a SQLite connection, falling back gracefully
-    /// to legacy `_fake_sg_site_preferences` or Shotgun defaults if tables are absent.
-    pub fn load(connection: &Connection) -> Self {
-        let has_data_table: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-                [PREFS_DATA_TABLE],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if has_data_table {
-            let mut prefs = BTreeMap::new();
-            if let Ok(mut stmt) =
-                connection.prepare(&format!("SELECT key, entry_json FROM {PREFS_DATA_TABLE}"))
-                && let Ok(rows) = stmt.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-            {
-                for row in rows.flatten() {
-                    if let Ok(entry) = serde_json::from_str::<Value>(&row.1) {
-                        prefs.insert(row.0, entry);
-                    }
-                }
-            }
-            let read_meta = |meta_key: &str| -> Option<Value> {
-                connection
-                    .query_row(
-                        &format!("SELECT value_json FROM {PREFS_META_TABLE} WHERE key = ?1"),
-                        [meta_key],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()
-                    .ok()
-                    .flatten()
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-            };
-            let mut sorted_keys = read_meta("sorted_keys")
-                .and_then(|v| v.as_array().cloned())
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
-                .filter(|keys| !keys.is_empty())
-                .unwrap_or_else(|| prefs.keys().cloned().collect());
-            add_export_preference(&mut prefs, &mut sorted_keys);
-            let ld_online = read_meta("ld_online")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let ld_prefs = read_meta("ld_prefs")
-                .and_then(|v| v.as_array().cloned())
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            return Self {
-                sorted_keys,
-                prefs,
-                ld_online,
-                ld_prefs,
-            };
+    /// Load site preferences from a SQLite connection.
+    ///
+    /// Databases without the full preference tables fall back to the legacy
+    /// `_fake_sg_site_preferences` `hours_per_day` row, and then to Shotgun
+    /// defaults, because clones made before full preferences existed lack
+    /// them. A missing metadata table or missing `sorted_keys`, `ld_online`,
+    /// and `ld_prefs` rows use their defaults. SQLite failures and stored rows that cannot be
+    /// decoded (malformed JSON or wrongly typed values) are returned as errors
+    /// instead of being skipped, so callers never act on silently substituted
+    /// defaults.
+    pub fn load(connection: &Connection) -> rusqlite::Result<Self> {
+        if table_exists(connection, PREFS_DATA_TABLE)? {
+            return Self::load_full(connection);
         }
 
         // Fallback for databases created before full site preferences existed.
         let mut fallback = Self::default();
-        let has_legacy: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-                [LEGACY_PREFS_TABLE],
-                |row| row.get(0),
-            )
-            .unwrap_or(false);
-        if has_legacy
-            && let Ok(Some(hours)) = connection
+        if table_exists(connection, LEGACY_PREFS_TABLE)?
+            && let Some(hours) = connection
                 .query_row(
                     &format!("SELECT value FROM {LEGACY_PREFS_TABLE} WHERE name = 'hours_per_day'"),
                     [],
                     |row| row.get::<_, f64>(0),
                 )
-                .optional()
+                .optional()?
         {
             fallback.prefs.insert(
                 "hours_per_day".to_owned(),
@@ -450,7 +389,64 @@ impl SitePreferences {
             fallback.sorted_keys.push("hours_per_day".to_owned());
         }
         add_export_preference(&mut fallback.prefs, &mut fallback.sorted_keys);
-        fallback
+        Ok(fallback)
+    }
+
+    /// Load preferences from the full data and metadata tables written by
+    /// [`Self::write_to_transaction`], failing on any undecodable row.
+    fn load_full(connection: &Connection) -> rusqlite::Result<Self> {
+        let mut prefs = BTreeMap::new();
+        let mut stmt =
+            connection.prepare(&format!("SELECT key, entry_json FROM {PREFS_DATA_TABLE}"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let entry = parse_json_column(row, 1)?;
+            if !entry.is_object() {
+                return Err(invalid_column(
+                    1,
+                    format!("site preference {key:?} is not a JSON object"),
+                ));
+            }
+            prefs.insert(key, entry);
+        }
+
+        let has_meta = table_exists(connection, PREFS_META_TABLE)?;
+        let read_meta = |meta_key: &str| -> rusqlite::Result<Option<Value>> {
+            if has_meta {
+                read_meta(connection, meta_key)
+            } else {
+                Ok(None)
+            }
+        };
+        let mut sorted_keys = match read_meta("sorted_keys")? {
+            Some(value) => string_list(value, "sorted_keys")?,
+            None => Vec::new(),
+        };
+        if sorted_keys.is_empty() {
+            sorted_keys = prefs.keys().cloned().collect();
+        }
+        add_export_preference(&mut prefs, &mut sorted_keys);
+        let ld_online = match read_meta("ld_online")? {
+            Some(Value::Bool(flag)) => flag,
+            Some(_) => {
+                return Err(invalid_column(
+                    0,
+                    "site preference metadata \"ld_online\" is not a boolean".to_owned(),
+                ));
+            }
+            None => false,
+        };
+        let ld_prefs = match read_meta("ld_prefs")? {
+            Some(value) => string_list(value, "ld_prefs")?,
+            None => Vec::new(),
+        };
+        Ok(Self {
+            sorted_keys,
+            prefs,
+            ld_online,
+            ld_prefs,
+        })
     }
 
     /// Serialize this preference store into the exact `/preferences/get_prefs` JSON shape.
@@ -481,7 +477,7 @@ impl SitePreferences {
         connection: &mut Connection,
         updates: &[(String, String)],
     ) -> schema::Result<()> {
-        let mut current = Self::load(connection);
+        let mut current = Self::load(connection)?;
         let mut changed = false;
         let mut updated_hours: Option<f64> = None;
 
@@ -510,22 +506,15 @@ impl SitePreferences {
 
         let transaction = connection.transaction()?;
         current.write_to_transaction(&transaction)?;
-        if let Some(hours) = updated_hours {
-            let has_legacy: bool = transaction
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-                    [LEGACY_PREFS_TABLE],
-                    |row| row.get(0),
-                )
-                .unwrap_or(false);
-            if has_legacy {
-                transaction.execute(
+        if let Some(hours) = updated_hours
+            && table_exists(&transaction, LEGACY_PREFS_TABLE)?
+        {
+            transaction.execute(
                     &format!(
                         "INSERT OR REPLACE INTO {LEGACY_PREFS_TABLE} (name, value) VALUES ('hours_per_day', ?1)"
                     ),
                     [hours],
                 )?;
-            }
         }
         transaction.commit()?;
         Ok(())
@@ -793,6 +782,67 @@ fn is_yes_no_option(options: Option<&Value>) -> bool {
     items.len() == 2
         && items.iter().any(|v| v.as_str() == Some("yes"))
         && items.iter().any(|v| v.as_str() == Some("no"))
+}
+
+/// Return whether a table with this name exists in the database.
+fn table_exists(connection: &Connection, name: &str) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
+        |row| row.get(0),
+    )
+}
+
+/// Read one optional `/preferences/get_prefs` metadata value.
+///
+/// Returns `None` when the row is absent; a SQLite failure or malformed JSON
+/// is an error. Callers check that the metadata table exists first.
+fn read_meta(connection: &Connection, meta_key: &str) -> rusqlite::Result<Option<Value>> {
+    connection
+        .query_row(
+            &format!("SELECT value_json FROM {PREFS_META_TABLE} WHERE key = ?1"),
+            [meta_key],
+            |row| parse_json_column(row, 0),
+        )
+        .optional()
+}
+
+/// Decode a TEXT column holding JSON, reporting malformed JSON as a column
+/// conversion error.
+fn parse_json_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Value> {
+    let raw: String = row.get(index)?;
+    serde_json::from_str(&raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+/// Build a column conversion error for stored preference data with the wrong shape.
+fn invalid_column(index: usize, message: String) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, message.into())
+}
+
+/// Decode a stored metadata value that must be a JSON array of strings.
+fn string_list(value: Value, meta_key: &str) -> rusqlite::Result<Vec<String>> {
+    let invalid = || {
+        invalid_column(
+            0,
+            format!("site preference metadata {meta_key:?} is not a list of strings"),
+        )
+    };
+    let Value::Array(items) = value else {
+        return Err(invalid());
+    };
+    items
+        .into_iter()
+        .map(|item| match item {
+            Value::String(text) => Ok(text),
+            _ => Err(invalid()),
+        })
+        .collect()
 }
 
 /// Add the fake server's CSV export preference when a cloned site lacks it.
@@ -1098,7 +1148,7 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = SitePreferences::load(&conn);
+        let loaded = SitePreferences::load(&conn).unwrap();
         assert_eq!(loaded.api_max_entities_per_page(), 250);
         assert!(!loaded.prefs.contains_key("unknown_key"));
 
@@ -1118,5 +1168,117 @@ mod tests {
         assert_eq!(named.get("timecode_framerate"), Some(&json!(24.0)));
         assert!(!named.contains_key("api_max_entities_per_page"));
         assert!(!named.contains_key("missing"));
+    }
+    /// Fall back to defaults when the full and legacy preference tables are absent,
+    /// and read the legacy `hours_per_day` row only when it exists.
+    #[test]
+    fn loads_defaults_for_absent_and_legacy_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        let loaded = SitePreferences::load(&conn).unwrap();
+        assert_eq!(loaded.sorted_keys, vec!["enable_export_csv_api"]);
+        assert_eq!(loaded.api_max_entities_per_page(), 5000);
+        assert_eq!(loaded.hours_per_day(), None);
+
+        conn.execute_batch(&format!(
+            "CREATE TABLE {LEGACY_PREFS_TABLE} (name TEXT PRIMARY KEY, value REAL NOT NULL)"
+        ))
+        .unwrap();
+        assert_eq!(SitePreferences::load(&conn).unwrap().hours_per_day(), None);
+
+        conn.execute_batch(&format!(
+            "INSERT INTO {LEGACY_PREFS_TABLE} VALUES ('hours_per_day', 7.5)"
+        ))
+        .unwrap();
+        assert_eq!(
+            SitePreferences::load(&conn).unwrap().hours_per_day(),
+            Some(7.5)
+        );
+    }
+
+    /// Load entries without a metadata table or rows, using metadata defaults.
+    #[test]
+    fn loads_entries_without_metadata() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE {PREFS_DATA_TABLE} (key TEXT PRIMARY KEY, entry_json TEXT NOT NULL);
+             INSERT INTO {PREFS_DATA_TABLE} VALUES
+                ('api_max_entities_per_page', '{{\"value\": 7, \"options\": \"number\"}}');"
+        ))
+        .unwrap();
+        let loaded = SitePreferences::load(&conn).unwrap();
+        assert_eq!(loaded.api_max_entities_per_page(), 7);
+        assert!(!loaded.ld_online);
+        assert!(loaded.ld_prefs.is_empty());
+
+        conn.execute_batch(&format!(
+            "CREATE TABLE {PREFS_META_TABLE} (key TEXT PRIMARY KEY, value_json TEXT NOT NULL)"
+        ))
+        .unwrap();
+        let loaded = SitePreferences::load(&conn).unwrap();
+        assert_eq!(
+            loaded.sorted_keys,
+            vec!["api_max_entities_per_page", "enable_export_csv_api"]
+        );
+    }
+
+    /// Report malformed or wrongly shaped stored entries and metadata instead of skipping them.
+    #[test]
+    fn rejects_malformed_stored_preferences() {
+        let cases = [
+            (
+                PREFS_DATA_TABLE,
+                "'api_max_entities_per_page', '{\"value\": 7'",
+            ),
+            (PREFS_DATA_TABLE, "'api_max_entities_per_page', '[7]'"),
+            (PREFS_META_TABLE, "'sorted_keys', 'not json'"),
+            (PREFS_META_TABLE, "'sorted_keys', '[1, 2]'"),
+            (PREFS_META_TABLE, "'ld_online', '\"yes\"'"),
+            (PREFS_META_TABLE, "'ld_prefs', '{}'"),
+        ];
+        for (table, values) in cases {
+            let mut conn = Connection::open_in_memory().unwrap();
+            let tx = conn.transaction().unwrap();
+            SitePreferences::default()
+                .write_to_transaction(&tx)
+                .unwrap();
+            tx.commit().unwrap();
+            conn.execute_batch(&format!("INSERT OR REPLACE INTO {table} VALUES ({values})"))
+                .unwrap();
+            let error = SitePreferences::load(&conn).unwrap_err();
+            assert!(
+                matches!(error, rusqlite::Error::FromSqlConversionFailure(..)),
+                "{table} {values}: {error:?}"
+            );
+            // Updates must not overwrite the malformed data with defaults.
+            assert!(
+                SitePreferences::apply_updates(
+                    &mut conn,
+                    &[("enable_export_csv_api".to_owned(), "yes".to_owned())]
+                )
+                .is_err()
+            );
+        }
+    }
+
+    /// Report SQLite read failures from the full and legacy preference tables.
+    #[test]
+    fn reports_database_read_failures() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE {PREFS_DATA_TABLE} (key TEXT PRIMARY KEY)"
+        ))
+        .unwrap();
+        assert!(SitePreferences::load(&conn).is_err());
+
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE {LEGACY_PREFS_TABLE} (name TEXT PRIMARY KEY, value);
+             INSERT INTO {LEGACY_PREFS_TABLE} VALUES ('hours_per_day', 'eight');"
+        ))
+        .unwrap();
+        assert!(matches!(
+            SitePreferences::load(&conn),
+            Err(rusqlite::Error::InvalidColumnType(..))
+        ));
     }
 }

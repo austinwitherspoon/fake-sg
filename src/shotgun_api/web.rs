@@ -581,7 +581,7 @@ async fn permissions_for_entity_type(
         tokio::task::spawn_blocking(move || -> crate::schema::Result<Option<(bool, Value)>> {
             let connection =
                 Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            let prefs = SitePreferences::load(&connection);
+            let prefs = SitePreferences::load(&connection)?;
             let schema = schema.read().unwrap_or_else(|error| error.into_inner());
             let valid = prefs.is_entity_enabled(&entity)
                 && schema
@@ -642,7 +642,7 @@ async fn get_prefs(
     }
     let result = tokio::task::spawn_blocking(move || -> Result<Value, rusqlite::Error> {
         let conn = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Ok(SitePreferences::load(&conn).to_get_prefs_json())
+        Ok(SitePreferences::load(&conn)?.to_get_prefs_json())
     })
     .await;
     match result {
