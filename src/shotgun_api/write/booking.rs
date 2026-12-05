@@ -3,7 +3,8 @@
 use rusqlite::{OptionalExtension, Transaction};
 use serde_json::{Value, json};
 
-use super::{fault, update_multi};
+use super::fault;
+use super::links::update_multi;
 use crate::shotgun_api::read::ReadError;
 use crate::{
     preferences::SitePreferences,
