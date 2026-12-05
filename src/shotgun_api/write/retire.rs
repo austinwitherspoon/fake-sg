@@ -3,9 +3,10 @@
 use rusqlite::{OptionalExtension, Transaction};
 use serde_json::{Value, json};
 
+use super::booking::validate_contract_revival;
 use super::{
     fault, is_retired, recalculate_rule_tasks, request_entity, request_id, touch_updated_at,
-    validate_contract_revival, validate_unique_name,
+    validate_unique_name,
 };
 use crate::shotgun_api::read::ReadError;
 use crate::{
