@@ -6,10 +6,6 @@ item is finished, remove it here and update that file.
 
 ## Fault text
 
-- [ ] Create a record with default values when a raw `create` request has no
-  `fields` key, as the source does for `Tag`, instead of faulting. Check whether
-  an empty `fields` array behaves the same.
-
 - [ ] Check the remaining `... is not implemented` faults against Shotgun and use
   its text wherever Shotgun also rejects the request.
 

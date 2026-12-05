@@ -1212,7 +1212,7 @@ pub(super) fn upload(
     let result = create(
         schema,
         &transaction,
-        &json!({"type": "Attachment", "fields": fields, "return_fields": []}),
+        &json!({"type": "Attachment", "fields": fields}),
         false,
     )?;
     let id = result
@@ -1613,7 +1613,7 @@ fn upload_tags(
                 schema,
                 transaction,
                 &json!({
-                    "type": "Tag", "fields": [{"field_name": "name", "value": name}], "return_fields": []
+                    "type": "Tag", "fields": [{"field_name": "name", "value": name}]
                 }),
                 false,
             )?;
@@ -1826,16 +1826,17 @@ fn create_with_schedule_mode(
     let (translated, tag_list) = translate_tag_list(schema, transaction, params, &prefs)?;
     let params = &translated;
     let (name, entity) = request_entity(schema, &prefs, "create", params)?;
-    let fields = params
-        .get("fields")
-        .and_then(Value::as_array)
-        .filter(|fields| !fields.is_empty())
-        .ok_or_else(|| {
-            fault(format!(
+    let has_fields = params.get("fields").is_some();
+    let fields = match params.get("fields") {
+        None => &[][..],
+        Some(Value::Array(fields)) if !fields.is_empty() => fields.as_slice(),
+        Some(_) => {
+            return Err(fault(format!(
                 "API create() invalid/missing array 'fields':\n{}",
                 super::read::ruby_value(params)
-            ))
-        })?;
+            )));
+        }
+    };
     validate_fields(schema, "create", name, entity, fields)?;
     if name == "Note"
         && fields.iter().any(|entry| {
@@ -1847,10 +1848,16 @@ fn create_with_schedule_mode(
             "API create() Client Notes can not be created through the API",
         ));
     }
-    let requested = params
-        .get("return_fields")
-        .and_then(Value::as_array)
-        .ok_or_else(|| fault("return_fields must be a list"))?;
+    let requested = match params.get("return_fields") {
+        None => &[][..],
+        Some(Value::Array(fields)) if !fields.is_empty() => fields.as_slice(),
+        Some(_) => {
+            return Err(fault(format!(
+                "API create() invalid/missing array 'return_fields':\n{}",
+                super::read::ruby_value(params)
+            )));
+        }
+    };
     let mut return_fields = Vec::new();
     for value in requested {
         return_fields.push(
@@ -1895,18 +1902,22 @@ fn create_with_schedule_mode(
                 && entry.get("value").is_some_and(|value| !value.is_null())
         })
     {
-        let rendered = super::read::ruby_value(&Value::Array(fields.clone()));
-        let rendered = if rendered.chars().count() > 79 {
-            format!(
-                "[{}]",
-                fields
-                    .iter()
-                    .map(super::read::ruby_value)
-                    .collect::<Vec<_>>()
-                    .join(",\n ")
-            )
+        let rendered = if !has_fields {
+            "nil".to_owned()
         } else {
-            rendered
+            let rendered = super::read::ruby_value(&Value::Array(fields.to_vec()));
+            if rendered.chars().count() > 79 {
+                format!(
+                    "[{}]",
+                    fields
+                        .iter()
+                        .map(super::read::ruby_value)
+                        .collect::<Vec<_>>()
+                        .join(",\n ")
+                )
+            } else {
+                rendered
+            }
         };
         return Err(fault(format!(
             "API create() missing 'project' attribute:\n{rendered}"
@@ -4957,7 +4968,7 @@ fn create_url_attachment(
     create(
         schema,
         transaction,
-        &json!({"type": "Attachment", "fields": attachment_fields, "return_fields": []}),
+        &json!({"type": "Attachment", "fields": attachment_fields}),
         true,
     )?;
     Ok(())

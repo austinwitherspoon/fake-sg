@@ -516,3 +516,125 @@ def test_writable_despite_schema_read_only(client, tmp_path):
         assert ev["description"] == "hello"
     finally:
         sg.close()
+
+
+def test_raw_create_missing_and_empty_fields(tmp_path) -> None:
+    """Verify raw create requests with omitted or empty fields/return_fields match Shotgun."""
+    import urllib.request
+    import fake_sg
+
+    db_path = tmp_path / "raw_create.sqlite"
+    with sqlite3.connect(db_path) as db:
+        db.executescript("""
+            CREATE TABLE _fake_sg_entities (
+                name TEXT PRIMARY KEY, official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT,
+                javascript_position INTEGER UNIQUE
+            );
+            CREATE TABLE _fake_sg_display_columns (
+                entity_type TEXT NOT NULL, name TEXT NOT NULL, display_column_id INTEGER,
+                data_type TEXT NOT NULL, display_name TEXT, description TEXT,
+                value_column TEXT, entity_type_column TEXT, entity_id_column TEXT,
+                official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT,
+                PRIMARY KEY (entity_type, name)
+            );
+            CREATE TABLE _fake_sg_retired_entities (
+                entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
+                PRIMARY KEY (entity_type, entity_id)
+            );
+            CREATE TABLE Tag (id INTEGER PRIMARY KEY, name TEXT, cached_display_name TEXT);
+            CREATE TABLE Asset (id INTEGER PRIMARY KEY, code TEXT, project_type TEXT, project_id INTEGER, cached_display_name TEXT);
+            CREATE TABLE Project (id INTEGER PRIMARY KEY, name TEXT, cached_display_name TEXT);
+        """)
+        for et in ("Tag", "Asset", "Project"):
+            db.execute(
+                "INSERT INTO _fake_sg_entities VALUES "
+                "(?, '{}', '{}', NULL, (SELECT count(*) FROM _fake_sg_entities))",
+                (et,),
+            )
+        ed_text = json.dumps({"data_type": {"value": "text"}, "editable": {"value": True}, "properties": {}})
+        ro_text = json.dumps({"data_type": {"value": "text"}, "editable": {"value": False}, "properties": {}})
+        proj_link = json.dumps({
+            "data_type": {"value": "entity"},
+            "editable": {"value": True},
+            "properties": {"valid_types": {"value": ["Project"]}},
+        })
+        db.executemany(
+            "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column, entity_type_column, entity_id_column, official_schema) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("Tag", "name", "text", "name", None, None, ed_text),
+                ("Tag", "cached_display_name", "text", "cached_display_name", None, None, ro_text),
+                ("Asset", "code", "text", "code", None, None, ed_text),
+                ("Asset", "project", "entity", None, "project_type", "project_id", proj_link),
+                ("Asset", "cached_display_name", "text", "cached_display_name", None, None, ro_text),
+                ("Project", "name", "text", "name", None, None, ed_text),
+                ("Project", "cached_display_name", "text", "cached_display_name", None, None, ro_text),
+            ],
+        )
+
+    port = fake_sg.start_server(str(db_path))
+
+    def raw_rpc(method: str, params: object) -> dict:
+        payload = {
+            "method_name": method,
+            "params": [{"script_name": "test", "script_key": "key"}, params],
+        }
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api3/json",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    # Omitted fields key creates a Tag with default values.
+    created = raw_rpc("create", {"type": "Tag", "return_fields": ["id", "name"]})
+    assert "results" in created
+    tag = created["results"]
+    assert tag["type"] == "Tag"
+    assert tag["name"] == f"New Tag {tag['id']}"
+
+    # Omitted fields and omitted return_fields returns id and type.
+    created_min = raw_rpc("create", {"type": "Tag"})
+    assert created_min["results"] == {"id": tag["id"] + 1, "type": "Tag"}
+
+    # Empty fields array and null fields still fault like Shotgun.
+    empty_fields = raw_rpc("create", {"type": "Tag", "fields": [], "return_fields": ["id", "name"]})
+    assert empty_fields["exception"] is True
+    assert empty_fields["message"] == (
+        "API create() invalid/missing array 'fields':\n"
+        '{"type" => "Tag", "fields" => [], "return_fields" => ["id", "name"]}'
+    )
+
+    null_fields = raw_rpc("create", {"type": "Tag", "fields": None, "return_fields": ["id", "name"]})
+    assert null_fields["exception"] is True
+    assert null_fields["message"] == (
+        "API create() invalid/missing array 'fields':\n"
+        '{"type" => "Tag", "fields" => nil, "return_fields" => ["id", "name"]}'
+    )
+
+    # Empty or null return_fields faults like Shotgun.
+    empty_rf = raw_rpc("create", {"type": "Tag", "return_fields": []})
+    assert empty_rf["exception"] is True
+    assert empty_rf["message"] == (
+        "API create() invalid/missing array 'return_fields':\n"
+        '{"type" => "Tag", "return_fields" => []}'
+    )
+
+    # Project-scoped create with omitted fields faults with nil attribute echo.
+    asset_no_fields = raw_rpc("create", {"type": "Asset", "return_fields": ["id", "code"]})
+    assert asset_no_fields["exception"] is True
+    assert asset_no_fields["message"] == "API create() missing 'project' attribute:\nnil"
+
+    # Batch create with omitted fields succeeds; empty fields faults.
+    batch_ok = raw_rpc("batch", [{"request_type": "create", "type": "Tag", "return_fields": ["id", "name"]}])
+    assert len(batch_ok["results"]) == 1
+    batch_tag = batch_ok["results"][0]
+    assert batch_tag["name"] == f"New Tag {batch_tag['id']}"
+
+    batch_empty = raw_rpc(
+        "batch",
+        [{"request_type": "create", "type": "Tag", "fields": [], "return_fields": ["id", "name"]}],
+    )
+    assert batch_empty["exception"] is True
+    assert "API create() invalid/missing array 'fields':" in batch_empty["message"]

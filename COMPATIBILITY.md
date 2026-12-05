@@ -219,9 +219,6 @@ Booking and Contract date rules, and `url` writes that create linked Attachments
 
 ### Differences
 
-- **Creates without fields:** The source creates a record with default values
-  when a raw `create` request has no `fields` key (seen for `Tag`). `fake-sg`
-  faults with `invalid/missing array 'fields'`.
 - **Site permission rules:** When cloned catalogs are available, standalone and
   batch creates check the claimed caller's entity visibility and create-entity
   rules. An allowing `create_toolkit_events` rule also lets the caller create an
