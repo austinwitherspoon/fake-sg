@@ -191,6 +191,11 @@ rule types; roles created after cloning use another role's list.
   `inbox_app`, `site_activity_monitor`, `creative_review`, `live_review`,
   `generative_scheduling`.
 - Unknown entity types return `200` with `{}`.
+- `entity_permissions` lists entity types sorted by display name. Each
+  `display_name` is the `display_name_<entity>` site preference when there is
+  one (`Attachment` is `File`, `HumanUser` is `Person`), otherwise a fixed
+  label (`TimeLog`, `Event` for `EventLogEntry`). fake-sg keeps the cloned
+  list and labels, applies the current preferences, and sorts again.
 - Summary values, checked against a reference site: `see`, `create`, and
   `retire` come from the most specific `see_entity`, `create_entity`, and
   `retire_entity` rule (entity rule over wildcard), and `update_field_generic`
@@ -657,7 +662,7 @@ Useful pref families:
 - `format_*`, `week_end_day`, `language`, `session_expiry`, and other
   display and formatting settings.
 
-### `POST /preferences/update_prefs` (observed, implemented without `permissions`)
+### `POST /preferences/update_prefs` (observed, implemented)
 
 Saves changed preferences. Only modified keys are sent.
 
@@ -677,8 +682,22 @@ Saves changed preferences. Only modified keys are sent.
 }
 ```
 
-Each list entry is `[role_code, allow]`. Observed: this changed the role's
-`create` and `retire` on `CustomEntity01` in the same way as `set_permissions`.
+Each list entry is `[role_code, allow]`. Observed on disposable roles of both
+caller types: the four keys set `see_entity`, `create_entity`,
+`retire_entity`, and the entity's generic `update_field` rule, updating an
+existing rule in place or creating one, like `set_permissions`. Other keys
+(including `see_field`) are ignored. Entity names are stored as given, so
+`"*"`, `"null"`, and unknown names become literal rule parameters. `allow` is
+true for `true`, `"true"`, and `1`, and false for `false`, `"false"`, `0`,
+`"yes"`, `"True"`, and `[]`; extra entry items are ignored, and an object of
+`{code: allow}` works like a list. Entries are applied in order. An unknown
+role code (or a role ID instead of a code), a null or empty `allow`, a short
+entry, an entry or entity value of the wrong type, or a payload that is not an
+object (including `null` and an empty value) returns `500` with an HTML error
+page and keeps the entries before it. A value that is not JSON returns
+`400 {"status":"error","error":"Invalid JSON in parameter(s)"}`. fake-sg
+applies the payload before the preference keys and saves no preferences when
+it fails; the source's order was not checked.
 
 Observed response: HTTP `200`, `text/html`, body `" "` (single space) on success.
 According to the source, the server may instead return a JSON background job

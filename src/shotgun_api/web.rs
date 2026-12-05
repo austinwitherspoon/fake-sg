@@ -658,6 +658,10 @@ async fn get_prefs(
 ///
 /// Requires `pref_type=site` in the form body (returning HTTP 500 when absent, matching
 /// the real server). Ignores unknown keys and returns HTTP 200 `text/html` `" "` on success.
+/// An optional `permissions` JSON payload changes entity checkbox rules first
+/// (see `permissions::apply_preference_permissions`); invalid JSON gets the
+/// source's `400`, and a payload the source fails on gets `500` without
+/// saving the preferences.
 ///
 /// Callers without `admin_ui_access` get the source's `401` with a blank page.
 async fn update_prefs(
@@ -684,17 +688,53 @@ async fn update_prefs(
     if !has_pref_type {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    let permissions = match pairs
+        .iter()
+        .rev()
+        .find(|(key, _)| key == "permissions")
+        .map(|(_, value)| serde_json::from_str::<Value>(value))
+    {
+        None => None,
+        Some(Ok(value)) => Some(value),
+        // An empty value reaches the source's controller, which fails.
+        Some(Err(_))
+            if pairs
+                .iter()
+                .any(|(key, value)| key == "permissions" && value.is_empty()) =>
+        {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        Some(Err(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"status": "error", "error": "Invalid JSON in parameter(s)"})),
+            )
+                .into_response();
+        }
+    };
     let updates: Vec<(String, String)> = pairs
         .into_iter()
         .filter(|(key, _)| !matches!(key.as_str(), "pref_type" | "csrf_token" | "permissions"))
         .collect();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || -> crate::schema::Result<bool> {
         let mut conn = Connection::open(&database)?;
-        SitePreferences::apply_updates(&mut conn, &updates)
+        if let Some(permissions) = permissions {
+            // Like the source, entries before a failure stay applied.
+            let transaction = conn.transaction()?;
+            let applied =
+                permission_store::apply_preference_permissions(&transaction, &permissions)?;
+            transaction.commit()?;
+            if applied.is_err() {
+                return Ok(false);
+            }
+        }
+        SitePreferences::apply_updates(&mut conn, &updates)?;
+        Ok(true)
     })
     .await;
     match result {
-        Ok(Ok(())) => Html(" ").into_response(),
+        Ok(Ok(true)) => Html(" ").into_response(),
+        Ok(Ok(false)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         Ok(Err(error)) => {
             eprintln!("Shotgun update_prefs internal error: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

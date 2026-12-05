@@ -292,9 +292,9 @@ for the session's caller (`src/shotgun_api/web.rs`).
 - [x] Reject an empty role name and a null-entity `update_field_condition`
   instead of copying the real server's broken results (noted in
   `COMPATIBILITY.md`).
-- [ ] Support the `permissions` payload in `POST /preferences/update_prefs`
-  and remaining `display_name_*` effects on schema reads. The preference
-  endpoints and `use_*` handling are already implemented.
+- [x] Support the `permissions` payload in `POST /preferences/update_prefs`,
+  and apply `display_name_*` preferences to the permission page's entity
+  names and order (`schema_entity_read` already applies them).
 - [ ] Keep the engine's in-memory rules in sync after every web write.
 
 ### 8. Tests and documentation
@@ -333,8 +333,6 @@ Remaining preference-related items that depend on unimplemented features:
   matters once writes generate event log entries.
 - [ ] `has_tasks` / `has_notes` / `has_versions` / `has_publishes` effects on
   `schema_*_read` (`display_name_<entity>` and `use_<entity>s` are applied).
-- [ ] `permissions` payload on `POST /preferences/update_prefs` once the
-  permissions engine is implemented.
 
 These preferences had no API effect in the tests:
 - `duration_units` and `week_end_day`

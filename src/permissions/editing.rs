@@ -94,6 +94,88 @@ pub(crate) fn set_permissions(
     Ok(Ok(Value::Array(roles)))
 }
 
+/// The entity checkbox keys of an `update_prefs` `permissions` payload and the
+/// stored rule types they set.
+const PREFERENCE_RULE_TYPES: [(&str, &str); 4] = [
+    ("see", "see_entity"),
+    ("create", "create_entity"),
+    ("retire", "retire_entity"),
+    ("update_field_generic", "update_field"),
+];
+
+/// Apply the `permissions` payload of `POST /preferences/update_prefs`.
+///
+/// The payload maps entity types to checkbox keys (`see`, `create`, `retire`,
+/// `update_field_generic`) and lists of `[role_code, allow]` entries; an object
+/// of codes to values works like such a list. Entity names are stored as given,
+/// including `"*"`, and other keys are ignored. `allow` is true for `true`,
+/// `"true"`, or `1` and false for other values. Entries are applied in order;
+/// like the source, a malformed payload, an unknown role code, or a null or
+/// empty `allow` stops with an error (the source's `500`) and keeps the
+/// changes before it.
+pub(crate) fn apply_preference_permissions(
+    connection: &Connection,
+    payload: &Value,
+) -> schema::Result<Result<(), ()>> {
+    let Value::Object(entities) = payload else {
+        return Ok(Err(()));
+    };
+    for (entity, checkboxes) in entities {
+        let Value::Object(checkboxes) = checkboxes else {
+            return Ok(Err(()));
+        };
+        for (key, entries) in checkboxes {
+            let Some((_, rule_type)) = PREFERENCE_RULE_TYPES.iter().find(|(name, _)| name == key)
+            else {
+                continue;
+            };
+            let entries: Vec<(Option<&str>, Option<&Value>)> = match entries {
+                Value::Array(entries) => {
+                    let mut pairs = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        let Value::Array(items) = entry else {
+                            return Ok(Err(()));
+                        };
+                        pairs.push((items.first().and_then(Value::as_str), items.get(1)));
+                    }
+                    pairs
+                }
+                Value::Object(entries) => entries
+                    .iter()
+                    .map(|(code, allow)| (Some(code.as_str()), Some(allow)))
+                    .collect(),
+                _ => return Ok(Err(())),
+            };
+            for (code, allow) in entries {
+                let allow = match allow {
+                    None | Some(Value::Null) => return Ok(Err(())),
+                    Some(Value::String(text)) if text.is_empty() => return Ok(Err(())),
+                    Some(Value::Bool(allow)) => *allow,
+                    Some(Value::String(text)) => text == "true",
+                    Some(Value::Number(number)) => number.as_i64() == Some(1),
+                    Some(_) => false,
+                };
+                let Some(role) = code
+                    .map(|code| super::roles::by_code(connection, code))
+                    .transpose()?
+                    .flatten()
+                else {
+                    return Ok(Err(()));
+                };
+                let parameters = [Some(entity.clone()), None, None];
+                upsert(
+                    connection,
+                    role.set_id,
+                    rule_type,
+                    &parameters,
+                    &Action::Rule(allow),
+                )?;
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
 /// Apply one change to a role, or return the source's error message for it.
 fn apply(
     connection: &Connection,

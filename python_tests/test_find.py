@@ -1819,6 +1819,67 @@ def test_role_management_pages(permission_clients):
     sg.close()
 
 
+def test_update_prefs_permissions_payload(permission_clients):
+    """Apply the preference page's entity checkbox payload with the source's quirks."""
+    clients, _ = permission_clients
+    sg = clients["HumanUser"]
+    base = sg.base_url
+
+    def send(payload, **prefs):
+        """Post update_prefs with a permissions payload; return the status and body."""
+        fields = {"pref_type": "site", **prefs}
+        fields["permissions"] = payload if isinstance(payload, str) else json.dumps(payload)
+        request = Request(base + "/preferences/update_prefs", data=urlencode(fields).encode())
+        try:
+            with web_open(request, sg) as response:
+                return response.status, response.read().decode()
+        except HTTPError as error:
+            return error.code, error.read().decode()
+
+    def entity_rules():
+        """Map the synthetic human role's entity rules to their allow values."""
+        with web_open(base + "/permissions/data/HumanUser", sg) as response:
+            role = json.load(response)["permission_rule_sets"]["synthetic"]
+        return {
+            (group["rule_type"], rule["parameter_1"]): rule["allow"]
+            for group in role["rule_groups"]
+            if group["rule_type"] in ("see_entity", "create_entity", "retire_entity", "update_field")
+            for rule in group["rules"]
+            if rule.get("parameter_2") is None
+        }
+
+    assert send({"Shot": {
+        "see": [["synthetic", False]], "create": [["synthetic", "true"]],
+        "retire": [["synthetic", 1]], "update_field_generic": [["synthetic", "yes"]],
+        "see_field": [["synthetic", True]],
+    }}) == (200, " ")
+    rules = entity_rules()
+    assert (rules[("see_entity", "Shot")], rules[("create_entity", "Shot")],
+            rules[("retire_entity", "Shot")], rules[("update_field", "Shot")]) == (
+        False, True, True, False)
+    # Code-to-value objects work like entry lists, and "*" is stored literally.
+    assert send({"*": {"see": {"synthetic": False}}, "Scene": {"see": [["synthetic", True, "x"]]}}) == (
+        200, " ")
+    rules = entity_rules()
+    assert rules[("see_entity", "*")] is False and rules[("see_entity", "Scene")] is True
+    assert rules[("see_entity", None)] is True
+    # Failures keep earlier entries and skip later ones and the preferences.
+    status, _ = send({"Sequence": {"see": [["synthetic", False], ["unknown", False],
+                                           ["synthetic", True]]}},
+                     hours_per_day="5")
+    assert status == 500
+    assert entity_rules()[("see_entity", "Sequence")] is False
+    assert sg.preferences_read(["hours_per_day"]).get("hours_per_day") != 5
+    for payload in ([1], "null", "", {"Level": [1]}, {"Level": {"see": ["synthetic"]}},
+                    {"Level": {"see": [["synthetic"]]}}, {"Level": {"see": [["synthetic", None]]}},
+                    {"Level": {"see": [["synthetic", ""]]}}, {"Level": {"see": [[1, True]]}}):
+        assert send(payload)[0] == 500, payload
+    assert ("see_entity", "Level") not in entity_rules()
+    assert send("abc") == (400, json.dumps({"status": "error", "error": "Invalid JSON in parameter(s)"},
+                                           separators=(",", ":")))
+    assert send({}) == (200, " ")
+
+
 def test_permissions_for_entity_type_http(permission_clients):
     """Return human-role summaries derived from the rules and reject unknown types."""
     clients, path = permission_clients
@@ -1960,6 +2021,18 @@ def test_permission_summaries_follow_rule_edits(permission_clients):
                       data=urlencode({"entity_type": "Asset"}).encode())
     with web_open(request, sg) as response:
         assert json.load(response) == [summary]
+
+    # Entity names follow display_name_<entity> preferences, sorted like the source.
+    with sqlite3.connect(path) as database:
+        database.executescript("""
+            CREATE TABLE IF NOT EXISTS _fake_sg_site_preferences_data (
+                key TEXT PRIMARY KEY, entry_json TEXT NOT NULL);
+            INSERT OR REPLACE INTO _fake_sg_site_preferences_data VALUES
+                ('display_name_asset', '{"value": "Zebra Prop", "default_value": "Asset"}');
+        """)
+    assert [(entry["entity_type"], entry["display_name"])
+            for entry in data()["entity_permissions"]["synthetic"]] == [
+        ("Phase", "Phase"), ("Asset", "Zebra Prop")]
 
 
 def test_field_permission_summaries_follow_rules_and_schema(permission_clients):

@@ -10,7 +10,7 @@ mod editing;
 pub(crate) mod roles;
 mod summaries;
 
-pub(crate) use editing::set_permissions;
+pub(crate) use editing::{apply_preference_permissions, set_permissions};
 pub(crate) use summaries::field_summaries;
 
 /// Validate the role collections needed to retain a permission-page response.
@@ -345,7 +345,8 @@ pub(crate) fn load(connection: &Connection, entity_type: &str) -> schema::Result
             active.insert(code, role);
         }
     }
-    summaries::refresh(&mut rest, &active);
+    let preferences = crate::preferences::SitePreferences::load(connection);
+    summaries::refresh(&mut rest, &active, &preferences);
     let mut data = serde_json::Map::new();
     data.insert("permission_rule_sets".to_owned(), Value::Object(active));
     data.insert("reset_to_default".to_owned(), Value::Array(defaults));

@@ -286,7 +286,8 @@ Cloning copies all site preferences from `/preferences/get_prefs` (redacting
 sensitive values such as serial keys, credentials, certificates, and email
 addresses, or falling back to `preferences_read` with a warning when web
 preferences cannot be read). `fake-sg` serves `GET|POST /preferences/get_prefs`,
-`POST /preferences/update_prefs` (ignoring the optional `permissions` payload),
+`POST /preferences/update_prefs` (including its `permissions` payload of entity
+checkbox changes),
 and JSON-RPC `preferences_read`.
 
 API behaviors dynamically follow the stored preferences: `hours_per_day`,

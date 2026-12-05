@@ -10,11 +10,16 @@
 //! and its site preferences, not by the rules. A clone keeps that layout from
 //! the source's response, and these functions only recompute every value from
 //! the role's current rules. Roles without a cloned summary, such as roles
-//! created through the web endpoints, use another role's layout.
+//! created through the web endpoints, use another role's layout. Entity
+//! display names follow the `display_name_<entity>` site preferences, and the
+//! entity list is sorted by them, as the source's is.
 
 use serde_json::{Map, Value, json};
 
-use crate::schema::{Entity, FieldType, Schema};
+use crate::{
+    preferences::SitePreferences,
+    schema::{Entity, FieldType, Schema},
+};
 
 /// Summary sections keyed by role code, rebuilt for every active role.
 const SECTIONS: [&str; 5] = [
@@ -29,7 +34,12 @@ const SECTIONS: [&str; 5] = [
 ///
 /// Sections missing from `rest` stay missing. Summaries of roles that no
 /// longer exist are dropped, and every remaining value is recomputed.
-pub(super) fn refresh(rest: &mut Map<String, Value>, roles: &Map<String, Value>) {
+/// `preferences` supply the entity display names.
+pub(super) fn refresh(
+    rest: &mut Map<String, Value>,
+    roles: &Map<String, Value>,
+    preferences: &SitePreferences,
+) {
     for section in SECTIONS {
         let Some(Value::Object(old)) = rest.get(section) else {
             continue;
@@ -39,17 +49,17 @@ pub(super) fn refresh(rest: &mut Map<String, Value>, roles: &Map<String, Value>)
             let Some(template) = old.get(code).or_else(|| old.values().next()) else {
                 continue;
             };
-            rebuilt.insert(code.clone(), rebuild(section, template, role));
+            rebuilt.insert(code.clone(), rebuild(section, template, role, preferences));
         }
         rest.insert(section.to_owned(), Value::Object(rebuilt));
     }
 }
 
 /// Rebuild one role's entry in a summary section from a layout `template`.
-fn rebuild(section: &str, template: &Value, role: &Value) -> Value {
+fn rebuild(section: &str, template: &Value, role: &Value, preferences: &SitePreferences) -> Value {
     match section {
-        "entity_permissions" => Value::Array(
-            template
+        "entity_permissions" => {
+            let mut entries: Vec<Map<String, Value>> = template
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -60,11 +70,25 @@ fn rebuild(section: &str, template: &Value, role: &Value) -> Value {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
+                    if let Some(name) = preferences.entity_display_name(&entity) {
+                        entry.insert("display_name".to_owned(), json!(name));
+                    }
                     entry.insert("permissions".to_owned(), entity_summary(role, &entity));
-                    Value::Object(entry)
+                    entry
                 })
-                .collect(),
-        ),
+                .collect();
+            entries.sort_by(|left, right| {
+                let name = |entry: &Map<String, Value>| {
+                    entry
+                        .get("display_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                name(left).cmp(&name(right))
+            });
+            Value::Array(entries.into_iter().map(Value::Object).collect())
+        }
         "advanced_admin_menu_items" => {
             let mut rules: Vec<&Value> = group(role, "see_admin_settings").iter().collect();
             rules.sort_by_key(|rule| rule.get("id").and_then(Value::as_i64));
