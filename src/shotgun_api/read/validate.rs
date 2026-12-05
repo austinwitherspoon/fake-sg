@@ -1079,7 +1079,7 @@ pub(super) fn request<'a>(
             ruby_value(return_only)
         )));
     }
-    let Some(filters) = params.get("filters").filter(|filters| filters.is_object()) else {
+    let Some(filters) = params.get("filters") else {
         return Err(fault(format!(
             "API read() invalid/missing hash 'filters' (general condition):\n{}",
             echo()
@@ -1093,10 +1093,20 @@ pub(super) fn request<'a>(
         current_path: None,
         tag_list_alias: prefs.enable_tag_list_translation() && entity.fields.contains_key("tags"),
     };
-    let Value::Object(object) = filters else {
-        unreachable!("filters were checked to be a hash");
-    };
-    validator.group(object, filters)?;
+    match filters {
+        Value::Object(object) => validator.group(object, filters)?,
+        Value::Array(conditions) => {
+            for condition in conditions {
+                validator.node(condition)?;
+            }
+        }
+        _ => {
+            return Err(fault(format!(
+                "API read() invalid/missing hash 'filters' (general condition):\n{}",
+                echo()
+            )));
+        }
+    }
     if page_values.iter().any(|value| *value <= 0) {
         validator.current_path = None;
         validator.defer(None);

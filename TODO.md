@@ -368,15 +368,6 @@ These preferences had no API effect in the tests:
 - [ ] Investigate schema-read permission combinations beyond the tested entity
   and field denials, which leave schema metadata unchanged.
 
-## Unimplemented API methods
-
-Each of these returns `501` today.
-
-- [ ] Notes and activity: `note_thread_read`, `activity_stream_read`. These need
-  event log and activity records generated on writes.
-- [ ] Navigation: `nav_expand`, `nav_search_entity`, `nav_search_string`.
-- [ ] Other: `export_page`, `update_project_last_accessed`.
-
 ## Checks against a real site
 
 - [ ] Check symmetric multi-entity links against a site that has one.

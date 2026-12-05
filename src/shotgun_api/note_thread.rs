@@ -156,7 +156,9 @@ fn requested_fields(
         let names = match object.get(entity_type) {
             None | Some(Value::Null) => continue,
             Some(Value::Array(names)) => names,
-            Some(_) => return Err("Uncaught exception! no implicit conversion of Array into String"),
+            Some(_) => {
+                return Err("Uncaught exception! no implicit conversion of Array into String");
+            }
         };
         let mut fields = Vec::new();
         for name in names {
@@ -250,11 +252,24 @@ fn read_where(
 fn ordered_entry(record: &Map<String, Value>, fields: &[String]) -> Value {
     let mut entry = Map::new();
     for key in ["type", "id"] {
-        entry.insert(key.to_owned(), record.get(key).cloned().unwrap_or(Value::Null));
+        entry.insert(
+            key.to_owned(),
+            record.get(key).cloned().unwrap_or(Value::Null),
+        );
     }
     for field in fields {
         if let Some(value) = record.get(field) {
-            entry.insert(field.clone(), value.clone());
+            let value = if field == "filename" && value.is_null() {
+                record
+                    .get("this_file")
+                    .filter(|file| file.get("link_type").and_then(Value::as_str) == Some("upload"))
+                    .and_then(|file| file.get("name"))
+                    .cloned()
+                    .unwrap_or_else(|| value.clone())
+            } else {
+                value.clone()
+            };
+            entry.insert(field.clone(), value);
         }
     }
     Value::Object(entry)
@@ -264,7 +279,10 @@ fn ordered_entry(record: &Map<String, Value>, fields: &[String]) -> Value {
 fn reply_entry(record: &Map<String, Value>) -> Value {
     let mut user = record.get("user").cloned().unwrap_or(Value::Null);
     if let Value::Object(object) = &mut user {
-        let kind = object.get("type").and_then(Value::as_str).unwrap_or_default();
+        let kind = object
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let image = record
             .get(&format!("user.{kind}.image"))
             .cloned()
@@ -322,6 +340,10 @@ mod tests {
             requested_fields(Some(&json!({"Note": [1]}))).unwrap_err(),
             "Uncaught exception! undefined method '[]' for nil"
         );
-        assert!(requested_fields(Some(&json!({"Note": null}))).unwrap().is_empty());
+        assert!(
+            requested_fields(Some(&json!({"Note": null})))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

@@ -271,7 +271,12 @@ pub(super) fn update_project_last_accessed(
         )?;
         transaction.execute(
             "INSERT OR REPLACE INTO _fake_sg_project_accesses VALUES (?1, ?2, ?3, ?4)",
-            (project_id, user_type, user_id, super::event_log::now_iso_utc()),
+            (
+                project_id,
+                user_type,
+                user_id,
+                super::event_log::now_iso_utc(),
+            ),
         )?;
     }
     transaction.commit()?;

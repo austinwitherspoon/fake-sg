@@ -629,6 +629,15 @@ enum FilterNode<'a> {
 impl<'a> FilterNode<'a> {
     /// Recursively parse a Shotgun filter JSON object into a typed filter tree.
     fn parse(value: &'a Value) -> ReadResult<Self> {
+        if let Some(conditions) = value.as_array() {
+            return Ok(Self::Group {
+                operator: LogicalOperator::And,
+                conditions: conditions
+                    .iter()
+                    .map(Self::parse)
+                    .collect::<ReadResult<Vec<_>>>()?,
+            });
+        }
         if let Some(conditions) = value.get("conditions") {
             let conditions = conditions
                 .as_array()

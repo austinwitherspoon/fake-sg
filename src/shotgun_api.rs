@@ -179,9 +179,7 @@ impl RpcMethod {
             "nav_expand" => Some(Self::NavExpand),
             "nav_search" => Some(Self::NavSearch),
             "export_page" => Some(Self::ExportPage),
-            "update_project_last_accessed_by_current_user" => {
-                Some(Self::UpdateProjectLastAccessed)
-            }
+            "update_project_last_accessed_by_current_user" => Some(Self::UpdateProjectLastAccessed),
             _ => None,
         }
     }
@@ -961,9 +959,9 @@ async fn dispatch(
                     RpcMethod::ExportPage => {
                         export_page::export_page(&schema, &database, params, claim)
                     }
-                    _ => user_state::update_project_last_accessed(
-                        &schema, &database, params, claim,
-                    ),
+                    _ => {
+                        user_state::update_project_last_accessed(&schema, &database, params, claim)
+                    }
                 }?;
                 let url_options = upload::UrlOptions::load(&database);
                 Ok::<_, read::ReadError>((body, url_options))

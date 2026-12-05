@@ -10,8 +10,10 @@ entities. Tests should eventually cover all filtering variations and data types.
 The web server lets backend containers and frontend tests share test data.
 
 Currently, the Axum server, Python startup API, and site cloning are implemented.
-`GET /` returns `Server running`; most Shotgun HTTP routes are stubs returning 501.
-The JSON-RPC info and read methods provide an initial subset of find/find_one:
+`GET /` returns `Server running`; most Shotgun HTTP routes remain stubs, while
+JSON-RPC includes implemented Note threads, activity streams, navigation, Page
+CSV export, and project-access tracking. The JSON-RPC info and read methods
+provide an initial subset of find/find_one:
 checkbox, number, float, currency, duration, percent, timecode, footage, list,
 status-list, text, color, uuid, single-entity, and routed multi-entity filters and values,
 ID values, ordering, pagination, retired records, and archived-project exclusion. Text filters
@@ -79,13 +81,17 @@ planned features as already implemented.
 
 - `src/lib.rs`: shared Axum routes.
 - `src/shotgun_api.rs` and `src/shotgun_api/`: Shotgun HTTP endpoints and read
-  implementation. `src/shotgun_api/ruby.rs` ports Ruby's `pp` layout so faults
+  implementation. `activity.rs` records and reads activity streams,
+  `note_thread.rs` reads Note conversations, `nav.rs` implements project
+  navigation, and `export_page.rs` exports configured Page layouts.
+  `src/shotgun_api/ruby.rs` ports Ruby's `pp` layout so faults
   echo request values exactly like the source server, `smart_cut.rs` keeps Shot
   smart cut fields consistent, and `user_state.rs` stores per-caller fields
   such as `read_by_current_user` and `current_user_favorite`.
 - `src/shotgun_api/web.rs`: session-cookie web pages (permissions, preferences,
-  schema) documented in `UNOFFICIAL_APIS.md`; `web/roles.rs` serves the role
-  create, rename, reset, retire, and rule deletion pages.
+  schema, and Page export configuration) documented in `UNOFFICIAL_APIS.md`;
+  `web/roles.rs` serves the role create, rename, reset, retire, and rule
+  deletion pages.
 - `src/shotgun_api/footage.rs`: Ruby-compatible footage parsing and formatting
   shared by writes, filters, and cloning.
 - `src/credentials.rs`: password and script key hashing, and clone-time

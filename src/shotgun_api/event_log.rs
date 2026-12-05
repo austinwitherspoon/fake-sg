@@ -333,9 +333,9 @@ pub(super) fn entity_ref_meta(
 ) -> Result<Value, ReadError> {
     let name = entity_display_name(schema, connection, entity_type, id)?;
     let mut map = Map::new();
-    map.insert("id".to_owned(), json!(id));
     map.insert("name".to_owned(), json!(name));
     map.insert("type".to_owned(), json!(entity_type));
+    map.insert("id".to_owned(), json!(id));
     map.insert("valid".to_owned(), json!("valid"));
     if let Some(entity) = schema.entities.get(entity_type) {
         let table = schema::quote(entity_type);
@@ -354,11 +354,12 @@ pub(super) fn entity_ref_meta(
         {
             map.insert("status".to_owned(), json!(status));
         }
-        if let Some(col) = entity
+        let stored_uuid = if let Some(col) = entity
             .fields
             .get("uuid")
             .and_then(|field| field.storage.scalar_column())
-            && let Some(uuid) = connection
+        {
+            connection
                 .query_row(
                     &format!("SELECT {} FROM {table} WHERE id = ?1", schema::quote(col)),
                     [id],
@@ -366,9 +367,13 @@ pub(super) fn entity_ref_meta(
                 )
                 .optional()?
                 .flatten()
-        {
-            map.insert("uuid".to_owned(), json!(uuid));
-        }
+        } else {
+            None
+        };
+        map.insert(
+            "uuid".to_owned(),
+            json!(stored_uuid.unwrap_or_else(|| super::write::generated_uuid(entity_type, id))),
+        );
     }
     Ok(Value::Object(map))
 }
@@ -428,7 +433,66 @@ fn insert_event(
             meta_json,
         ],
     )?;
+    let defer_new_entity = meta.get("type").and_then(Value::as_str) == Some("new_entity")
+        && matches!(
+            meta.get("entity_type").and_then(Value::as_str),
+            Some("Note" | "Reply")
+        );
+    if !defer_new_entity {
+        super::activity::record_event(
+            schema,
+            transaction,
+            id,
+            meta,
+            &created_at,
+            project_id,
+            actor
+                .as_ref()
+                .map(|(kind, actor_id)| (kind.as_str(), *actor_id)),
+        )?;
+    }
     Ok(Some(id))
+}
+
+/// Record a Note or Reply activity after its create fields have been written.
+///
+/// Their final links and publish status are needed to determine which stream
+/// receives the update, but the EventLogEntry itself is inserted first.
+pub(super) fn record_deferred_entity_activity(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    event_id: i64,
+) -> Result<(), ReadError> {
+    let event = transaction
+        .query_row(
+            "SELECT meta, created_at, project__id, user__type, user__id \
+             FROM \"EventLogEntry\" WHERE id = ?1",
+            [event_id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((meta, created_at, project_id, actor_type, actor_id)) = event else {
+        return Ok(());
+    };
+    let meta: Value =
+        serde_json::from_str(&meta).map_err(|error| ReadError::Internal(Box::new(error)))?;
+    super::activity::record_event(
+        schema,
+        transaction,
+        event_id,
+        &meta,
+        &created_at,
+        project_id,
+        actor_type.as_deref().zip(actor_id),
+    )
 }
 
 /// Format a field value as it appears inside `EventLogEntry.description`.
@@ -664,11 +728,11 @@ pub(super) fn log_attribute_change(
     meta.insert("attribute_name".to_owned(), json!(field_name));
     meta.insert("entity_type".to_owned(), json!(entity_type));
     meta.insert("entity_id".to_owned(), json!(id));
-    if let Some(dt) = field_data_type {
-        meta.insert("field_data_type".to_owned(), json!(dt));
-    }
     if in_create {
         meta.insert("in_create".to_owned(), json!(true));
+    }
+    if let Some(dt) = field_data_type {
+        meta.insert("field_data_type".to_owned(), json!(dt));
     }
     meta.insert("old_value".to_owned(), old_value.clone());
     meta.insert("new_value".to_owned(), new_value.clone());
@@ -763,20 +827,20 @@ fn emit_reverse_multi_change(
     meta.insert("attribute_name".to_owned(), json!(reverse_field));
     meta.insert("entity_type".to_owned(), json!(target_type));
     meta.insert("entity_id".to_owned(), json!(target_id));
+    if in_create {
+        meta.insert("in_create".to_owned(), json!(true));
+    }
     meta.insert("field_data_type".to_owned(), json!("multi_entity"));
     meta.insert("added".to_owned(), Value::Array(added.to_vec()));
     meta.insert("removed".to_owned(), Value::Array(removed.to_vec()));
     meta.insert(
-        "actual_attribute_changed".to_owned(),
-        json!(actual_attribute_changed),
-    );
-    meta.insert(
         "original_event_log_entry_id".to_owned(),
         json!(original_event_log_entry_id),
     );
-    if in_create {
-        meta.insert("in_create".to_owned(), json!(true));
-    }
+    meta.insert(
+        "actual_attribute_changed".to_owned(),
+        json!(actual_attribute_changed),
+    );
     insert_event(
         schema,
         transaction,
@@ -877,12 +941,12 @@ pub(super) fn log_multi_entity_change(
     meta.insert("attribute_name".to_owned(), json!(field_name));
     meta.insert("entity_type".to_owned(), json!(entity_type));
     meta.insert("entity_id".to_owned(), json!(id));
-    meta.insert("field_data_type".to_owned(), json!("multi_entity"));
-    meta.insert("added".to_owned(), Value::Array(added));
-    meta.insert("removed".to_owned(), Value::Array(removed));
     if in_create {
         meta.insert("in_create".to_owned(), json!(true));
     }
+    meta.insert("field_data_type".to_owned(), json!("multi_entity"));
+    meta.insert("added".to_owned(), Value::Array(added));
+    meta.insert("removed".to_owned(), Value::Array(removed));
     let primary_id = insert_event(
         schema,
         transaction,

@@ -22,6 +22,53 @@ from scripts.capture_shotgun_queries import (
 )
 
 
+def add_event_log_support(path: Path) -> None:
+    """Add the event-log storage needed to test activity updates on the reduced schema."""
+    fields = [
+        ("event_type", "text", "event_type", None, None),
+        ("attribute_name", "text", "attribute_name", None, None),
+        ("created_at", "date_time", "created_at", None, None),
+        ("description", "text", "description", None, None),
+        ("entity", "entity", None, "entity__type", "entity__id"),
+        ("project", "entity", None, "project__type", "project__id"),
+        ("user", "entity", None, "user__type", "user__id"),
+        ("session_uuid", "text", "session_uuid", None, None),
+        ("meta", "serializable", "meta", None, None),
+    ]
+    with sqlite3.connect(path) as database:
+        position = database.execute(
+            "SELECT COALESCE(MAX(javascript_position), -1) + 1 FROM _fake_sg_entities"
+        ).fetchone()[0]
+        database.execute(
+            "INSERT INTO _fake_sg_entities VALUES (?, ?, ?, ?, ?)",
+            ("EventLogEntry", "{}", '{"quick_searchable":false,"category":"restricted"}', None, position),
+        )
+        for name, kind, value_column, type_column, id_column in fields:
+            database.execute(
+                "INSERT INTO _fake_sg_display_columns "
+                "(entity_type, name, data_type, value_column, entity_type_column, entity_id_column, "
+                "official_schema, javascript_schema, inferred_schema) VALUES (?, ?, ?, ?, ?, ?, '{}', '{}', NULL)",
+                ("EventLogEntry", name, kind, value_column, type_column, id_column),
+            )
+        database.execute("""
+            CREATE TABLE EventLogEntry (
+                id INTEGER PRIMARY KEY,
+                event_type TEXT,
+                attribute_name TEXT,
+                created_at TEXT,
+                description TEXT,
+                entity__type TEXT,
+                entity__id INTEGER,
+                project__type TEXT,
+                project__id INTEGER,
+                user__type TEXT,
+                user__id INTEGER,
+                session_uuid TEXT,
+                meta TEXT
+            )
+        """)
+
+
 @pytest.fixture(scope="module")
 def snapshot():
     """Load the tracked, trusted reference snapshot."""
@@ -45,6 +92,7 @@ def client(tmp_path):
     """Start a fresh standard-schema server so streams and root nodes see only this test's data."""
     path = tmp_path / "standard.sqlite"
     build_database(path)
+    add_event_log_support(path)
     with sqlite3.connect(path) as database:
         # The export capture switches this preference off and on and restores it afterwards.
         database.executescript("""
