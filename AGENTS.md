@@ -138,7 +138,9 @@ It copies no records by default; `all_data=True` copies all API-visible active
 and retired records, and `entity_types` selects types. The CLI uses `--all-data`
 or repeated `--entity-type` flags. Selected copies discard references to
 uncopied records and automatically include connections between copied endpoints.
-Data copies include archived projects.
+Data copies include archived projects. Retired copies get their retirement
+second from the source's `Shotgun_{Type}_Retirement` events, which Project
+revival uses to restore records retired with the Project.
 Its `_fake_sg_display_columns` catalog retains official and JavaScript field
 metadata, including reverse and Connection relationship properties. Computed
 fields are metadata-only. Hidden multi-entity relationships receive individual

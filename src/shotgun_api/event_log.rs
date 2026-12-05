@@ -540,6 +540,14 @@ fn resolve_reverse_field(
         .entities
         .get(owner_type)
         .and_then(|entity| entity.fields.get(field_name))?;
+    if field
+        .javascript_schema()
+        .and_then(|metadata| metadata.get("fake_sg_synthetic"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return None;
+    }
     let target_entity = schema.entities.get(target_type)?;
     // 1. Explicit polymorphic `reverse_fields` mapping on single-entity fields.
     if let FieldType::Entity(meta) = &field.data_type
@@ -551,26 +559,10 @@ fn resolve_reverse_field(
     }
     // 2. Inverse association metadata on entity or multi-entity fields.
     let inverses = match &field.data_type {
-        FieldType::Entity(meta) => meta
-            .javascript_inverse_associations()
-            .ok()
-            .flatten()
-            .or_else(|| meta.inferred_inverse_associations().ok().flatten()),
-        FieldType::MultiEntity(meta) => meta
-            .javascript_inverse_associations()
-            .ok()
-            .flatten()
-            .or_else(|| meta.inferred_inverse_associations().ok().flatten()),
-        FieldType::Addressing(meta) => meta
-            .javascript_inverse_associations()
-            .ok()
-            .flatten()
-            .or_else(|| meta.inferred_inverse_associations().ok().flatten()),
-        FieldType::TagList(meta) => meta
-            .javascript_inverse_associations()
-            .ok()
-            .flatten()
-            .or_else(|| meta.inferred_inverse_associations().ok().flatten()),
+        FieldType::Entity(meta) => meta.javascript_inverse_associations().ok().flatten(),
+        FieldType::MultiEntity(meta) => meta.javascript_inverse_associations().ok().flatten(),
+        FieldType::Addressing(meta) => meta.javascript_inverse_associations().ok().flatten(),
+        FieldType::TagList(meta) => meta.javascript_inverse_associations().ok().flatten(),
         _ => None,
     };
     if let Some(inverses) = inverses {
@@ -702,6 +694,7 @@ pub(super) fn log_attribute_change(
                 &format!("{entity_type}.{field_name}"),
                 orig_id,
                 in_create,
+                None,
             )?;
         }
         if let Some((new_type, new_id)) = extract_entity_ref(&new_value)
@@ -719,6 +712,7 @@ pub(super) fn log_attribute_change(
                 &format!("{entity_type}.{field_name}"),
                 orig_id,
                 in_create,
+                None,
             )?;
         }
     }
@@ -746,8 +740,11 @@ fn emit_reverse_multi_change(
     actual_attribute_changed: &str,
     original_event_log_entry_id: i64,
     in_create: bool,
+    empty_change_summary: Option<&str>,
 ) -> Result<Option<i64>, ReadError> {
-    if target_type == "EventLogEntry" || (added.is_empty() && removed.is_empty()) {
+    if target_type == "EventLogEntry"
+        || (added.is_empty() && removed.is_empty() && empty_change_summary.is_none())
+    {
         return Ok(None);
     }
     let actor = current_actor(transaction)?;
@@ -755,7 +752,9 @@ fn emit_reverse_multi_change(
     let target_entity = schema.entities.get(target_type);
     let attr_label = field_label(target_entity, reverse_field);
     let target_name = entity_display_name(schema, transaction, target_type, target_id)?;
-    let summary = format_added_removed_quoted(added, removed);
+    let summary = empty_change_summary
+        .map(str::to_owned)
+        .unwrap_or_else(|| format_added_removed_quoted(added, removed));
     let description = format!("{actor_name} changed \"{attr_label}\" on {target_name}: {summary}");
     let project_id = entity_project_id(schema, transaction, target_type, target_id)?;
     let mut meta = Map::new();
@@ -911,6 +910,7 @@ pub(super) fn log_multi_entity_change(
                     &actual,
                     orig_id,
                     in_create,
+                    None,
                 )?;
             }
         }
@@ -929,6 +929,7 @@ pub(super) fn log_multi_entity_change(
                     &actual,
                     orig_id,
                     in_create,
+                    None,
                 )?;
             }
         }
@@ -1026,6 +1027,31 @@ pub(super) fn log_entity_retirement(
     id: i64,
     retirement_utc: &str,
 ) -> Result<(), ReadError> {
+    log_retirement_date_change(
+        schema,
+        transaction,
+        entity_type,
+        id,
+        None,
+        Some(retirement_utc),
+    )?;
+    log_retirement_event(schema, transaction, entity_type, id, retirement_utc)
+}
+
+/// Emit the `Shotgun_{EntityType}_Change` event for a `retirement_date` change.
+///
+/// Retirement sets the date (`old_value` null) and revival clears it
+/// (`new_value` null). Shotgun logs only this event, without a matching
+/// Retirement or Revival event, for records that most cascades revive, and
+/// logs it for a Project before the records the Project's change cascades to.
+pub(super) fn log_retirement_date_change(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+    old_value: Option<&str>,
+    new_value: Option<&str>,
+) -> Result<(), ReadError> {
     if entity_type == "EventLogEntry" || !is_enabled(schema, transaction)? {
         return Ok(());
     }
@@ -1035,15 +1061,17 @@ pub(super) fn log_entity_retirement(
     let display_name = entity_display_name(schema, transaction, entity_type, id)?;
     let project_id = entity_project_id(schema, transaction, entity_type, id)?;
     let change_desc = format!(
-        "{actor_name} changed \"Retirement Date\" from \"\" to \"{retirement_utc}\" on {type_label} {display_name}"
+        "{actor_name} changed \"Retirement Date\" from \"{}\" to \"{}\" on {type_label} {display_name}",
+        old_value.unwrap_or(""),
+        new_value.unwrap_or(""),
     );
     let change_meta = json!({
         "type": "attribute_change",
         "attribute_name": "retirement_date",
         "entity_type": entity_type,
         "entity_id": id,
-        "old_value": null,
-        "new_value": retirement_utc,
+        "old_value": old_value,
+        "new_value": new_value,
     });
     insert_event(
         schema,
@@ -1055,6 +1083,24 @@ pub(super) fn log_entity_retirement(
         project_id,
         &change_meta,
     )?;
+    Ok(())
+}
+
+/// Emit only the `Shotgun_{EntityType}_Retirement` event that follows a retirement date change.
+pub(super) fn log_retirement_event(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+    retirement_utc: &str,
+) -> Result<(), ReadError> {
+    if entity_type == "EventLogEntry" || !is_enabled(schema, transaction)? {
+        return Ok(());
+    }
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let display_name = entity_display_name(schema, transaction, entity_type, id)?;
+    let project_id = entity_project_id(schema, transaction, entity_type, id)?;
     let retire_desc = format!("{actor_name} retired {entity_type} \"{display_name}\"");
     let retire_meta = json!({
         "type": "entity_retirement",
@@ -1154,6 +1200,7 @@ pub(super) fn log_join_model_deletion(
                 &actual,
                 orig_id,
                 false,
+                None,
             )?;
         }
         emit_reverse_multi_change(
@@ -1167,6 +1214,7 @@ pub(super) fn log_join_model_deletion(
             &actual,
             orig_id,
             false,
+            None,
         )?;
     }
     let retire_desc = format!("{actor_name} retired {join_entity_type} \"{display_name}\"");
@@ -1192,6 +1240,258 @@ pub(super) fn log_join_model_deletion(
     Ok(())
 }
 
+/// Emit connection events and endpoint changes caused by a cascade.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn log_cascade_connection_change(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    join_type: &str,
+    connection_id: i64,
+    deleting: bool,
+    retirement_utc: &str,
+    previous_retirement_utc: Option<&str>,
+    cause: Option<(&str, i64)>,
+    after_change: impl FnOnce() -> Result<(), ReadError>,
+) -> Result<(), ReadError> {
+    let Some(join) = schema.entities.get(join_type) else {
+        return after_change();
+    };
+    if join.javascript_schema.is_none() || !is_enabled(schema, transaction)? {
+        return after_change();
+    }
+
+    let mut leading_type = String::new();
+    for (index, character) in join_type
+        .strip_suffix("Connection")
+        .unwrap_or(join_type)
+        .chars()
+        .enumerate()
+    {
+        if (index == 0 && !character.is_ascii_alphabetic())
+            || (index > 0 && !character.is_ascii_lowercase())
+        {
+            break;
+        }
+        leading_type.push(character.to_ascii_lowercase());
+    }
+
+    let mut endpoints = Vec::new();
+    for (field_name, field) in &join.fields {
+        if matches!(field_name.as_str(), "created_by" | "updated_by") {
+            continue;
+        }
+        let FieldType::Entity(_) = &field.data_type else {
+            continue;
+        };
+        if field
+            .javascript_schema()
+            .and_then(|metadata| metadata.get("fake_sg_synthetic"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            continue;
+        }
+        let Some((type_column, id_column)) = field.storage.entity_columns() else {
+            continue;
+        };
+        let columns = format!(
+            "{}, {}",
+            crate::schema::quote(type_column),
+            crate::schema::quote(id_column)
+        );
+        let endpoint = transaction
+            .query_row(
+                &format!(
+                    "SELECT {columns} FROM {} WHERE id = ?1",
+                    crate::schema::quote(join_type)
+                ),
+                [connection_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((Some(entity_type), Some(entity_id))) = endpoint {
+            endpoints.push((field_name.clone(), entity_type, entity_id));
+        }
+    }
+    endpoints.sort_by(|left, right| {
+        let rank = |field_name: &str| {
+            if field_name.starts_with("parent") {
+                (0, String::new())
+            } else if field_name == leading_type {
+                (1, String::new())
+            } else {
+                (2, field_name.to_owned())
+            }
+        };
+        rank(&left.0).cmp(&rank(&right.0))
+    });
+
+    let mut display_name = entity_display_name(schema, transaction, join_type, connection_id)?;
+    if display_name.is_empty() {
+        if join_type == "NoteLink" {
+            if let Some(note) = schema.entities.get("Note")
+                && let Some(field) = note.fields.get("note_links")
+            {
+                let route = super::read::multi_route(schema, "Note", "note_links", field)?;
+                let source = super::read::route_source(&route);
+                let target_type = crate::schema::quote(route.target_type);
+                let target_id = crate::schema::quote(route.target_id);
+                if let Some((Some(endpoint_type), Some(endpoint_id))) = transaction
+                    .query_row(
+                        &format!("SELECT {target_type}, {target_id} FROM {source} WHERE id = ?1"),
+                        [connection_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, Option<String>>(0)?,
+                                row.get::<_, Option<i64>>(1)?,
+                            ))
+                        },
+                    )
+                    .optional()?
+                {
+                    display_name =
+                        entity_display_name(schema, transaction, &endpoint_type, endpoint_id)?;
+                }
+            }
+            if let Some((_, entity_type, entity_id)) =
+                endpoints.iter().find(|(_, kind, _)| kind != "Note")
+            {
+                display_name = entity_display_name(schema, transaction, entity_type, *entity_id)?;
+            }
+        }
+        if display_name.is_empty() {
+            let mut labels = endpoints
+                .iter()
+                .map(|(_, kind, id)| (kind.as_str(), *id))
+                .collect::<Vec<_>>();
+            labels.sort();
+            display_name = labels
+                .iter()
+                .map(|(kind, id)| format!("{kind} {id}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+    }
+
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let type_label = entity_type_label(schema, join_type);
+    let old_value = previous_retirement_utc;
+    let new_value = if deleting { Some(retirement_utc) } else { None };
+    let change_desc = format!(
+        "{actor_name} changed \"Retirement Date\" from \"{}\" to \"{}\" on {type_label} {display_name}",
+        old_value.unwrap_or(""),
+        new_value.unwrap_or(""),
+    );
+    let change_meta = json!({
+        "type": "attribute_change",
+        "attribute_name": "retirement_date",
+        "entity_type": join_type,
+        "entity_id": connection_id,
+        "old_value": old_value,
+        "new_value": new_value,
+    });
+    let project_id = if join_type == "NoteLink" {
+        None
+    } else {
+        endpoints.first().map_or(Ok(None), |(_, kind, id)| {
+            entity_project_id(schema, transaction, kind, *id)
+        })?
+    };
+    let change_id = insert_event(
+        schema,
+        transaction,
+        &format!("Shotgun_{join_type}_Change"),
+        Some("retirement_date"),
+        &change_desc,
+        None,
+        project_id,
+        &change_meta,
+    )?;
+
+    if let Some(original_event_id) = change_id {
+        let actual = format!("{join_type}.retirement_date");
+        for (field_name, endpoint_type, endpoint_id) in &endpoints {
+            if !deleting && cause == Some((endpoint_type.as_str(), *endpoint_id)) {
+                continue;
+            }
+            let Some(reverse_field) =
+                resolve_reverse_field(schema, join_type, field_name, endpoint_type)
+            else {
+                continue;
+            };
+            let other = endpoints
+                .iter()
+                .find(|(other_field, _, _)| other_field != field_name);
+            let Some((_, other_type, other_id)) = other else {
+                continue;
+            };
+            let other_ref = entity_ref_meta(schema, transaction, other_type, *other_id)?;
+            if deleting {
+                emit_reverse_multi_change(
+                    schema,
+                    transaction,
+                    endpoint_type,
+                    *endpoint_id,
+                    &reverse_field,
+                    &[],
+                    std::slice::from_ref(&other_ref),
+                    &actual,
+                    original_event_id,
+                    false,
+                    None,
+                )?;
+            } else {
+                let other_name = other_ref.get("name").and_then(Value::as_str).unwrap_or("");
+                emit_reverse_multi_change(
+                    schema,
+                    transaction,
+                    endpoint_type,
+                    *endpoint_id,
+                    &reverse_field,
+                    &[],
+                    &[],
+                    &actual,
+                    original_event_id,
+                    false,
+                    Some(&format!("added \"{other_name}\".")),
+                )?;
+            }
+        }
+    }
+
+    after_change()?;
+
+    if deleting {
+        let retire_desc = format!("{actor_name} retired {join_type} \"{display_name}\"");
+        let retire_meta = json!({
+            "type": "entity_retirement",
+            "class_name": join_type,
+            "display_name": display_name,
+            "entity_type": join_type,
+            "entity_id": connection_id,
+            "id": connection_id,
+            "retirement_date": retirement_utc,
+        });
+        insert_event(
+            schema,
+            transaction,
+            &format!("Shotgun_{join_type}_Retirement"),
+            None,
+            &retire_desc,
+            None,
+            None,
+            &retire_meta,
+        )?;
+    }
+    Ok(())
+}
+
 /// Emit `Shotgun_{EntityType}_Change` (`retirement_date`) and `Shotgun_{EntityType}_Revival`.
 pub(super) fn log_entity_revival(
     schema: &Schema,
@@ -1200,36 +1500,31 @@ pub(super) fn log_entity_revival(
     id: i64,
     previous_retirement_utc: Option<&str>,
 ) -> Result<(), ReadError> {
+    log_retirement_date_change(
+        schema,
+        transaction,
+        entity_type,
+        id,
+        previous_retirement_utc,
+        None,
+    )?;
+    log_revival_event(schema, transaction, entity_type, id)
+}
+
+/// Emit only the `Shotgun_{EntityType}_Revival` event that follows a cleared retirement date.
+pub(super) fn log_revival_event(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+) -> Result<(), ReadError> {
     if entity_type == "EventLogEntry" || !is_enabled(schema, transaction)? {
         return Ok(());
     }
     let actor = current_actor(transaction)?;
     let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
-    let type_label = entity_type_label(schema, entity_type);
     let display_name = entity_display_name(schema, transaction, entity_type, id)?;
     let project_id = entity_project_id(schema, transaction, entity_type, id)?;
-    let old_str = previous_retirement_utc.unwrap_or("");
-    let change_desc = format!(
-        "{actor_name} changed \"Retirement Date\" from \"{old_str}\" to \"\" on {type_label} {display_name}"
-    );
-    let change_meta = json!({
-        "type": "attribute_change",
-        "attribute_name": "retirement_date",
-        "entity_type": entity_type,
-        "entity_id": id,
-        "old_value": previous_retirement_utc,
-        "new_value": null,
-    });
-    insert_event(
-        schema,
-        transaction,
-        &format!("Shotgun_{entity_type}_Change"),
-        Some("retirement_date"),
-        &change_desc,
-        Some((entity_type, id)),
-        project_id,
-        &change_meta,
-    )?;
     let revive_desc = format!("{actor_name} revived {entity_type} \"{display_name}\"");
     let revive_meta = json!({
         "type": "entity_revival",

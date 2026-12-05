@@ -153,6 +153,9 @@ def shotgun_site():
                     self.respond({"exception": True, "error_code": 103, "message": "Read denied"})
                     return
                 params = body["params"][1]
+                if state["mode"] == "event-log-fault" and params["type"] == "EventLogEntry":
+                    self.respond({"exception": True, "error_code": 103, "message": "Read denied"})
+                    return
                 if state["mode"] == "dynamic-fault" and "sg_custom" in params["return_fields"]:
                     self.respond({
                         "exception": True, "error_code": 104,
@@ -1741,3 +1744,111 @@ def test_clone_has_generated_editor_metadata():
     signature = inspect.signature(fake_sg.clone_schema)
     assert [arg.arg for arg in function.args.args + function.args.kwonlyargs] == list(signature.parameters)
     assert ast.get_docstring(function) == inspect.getdoc(fake_sg.clone_schema)
+
+
+def test_clone_records_retirement_times_from_event_log(shotgun_site, tmp_path, capfd):
+    """Store each retired record's latest logged retirement second for Project revival."""
+    import fake_sg
+
+    server, requests, state = shotgun_site
+    state["records"] = {
+        ("Project", "active"): [{"type": "Project", "id": 11, "name": "Active", "sg_custom": None, "users": []}],
+        ("Project", "retired"): [
+            {"type": "Project", "id": 12, "name": "Retired", "sg_custom": None, "users": []},
+            {"type": "Project", "id": 13, "name": "Unlogged", "sg_custom": None, "users": []},
+        ],
+    }
+
+    def retirement(event_id, kind, entity_id, date):
+        """Build a retirement event the way the source event log returns it."""
+        return {
+            "type": "EventLogEntry", "id": event_id, "event_type": f"Shotgun_{kind}_Retirement",
+            "meta": {
+                "type": "entity_retirement", "entity_type": kind, "entity_id": entity_id,
+                "id": entity_id, "class_name": kind, "display_name": "x", "retirement_date": date,
+            },
+        }
+
+    state["records"][("EventLogEntry", "active")] = [
+        # Project 12 was retired, revived, and retired again; the latest event wins.
+        retirement(1, "Project", 12, "2026-01-01 00:00:00 UTC"),
+        retirement(3, "Project", 12, "2026-12-05 16:32:10 UTC"),
+        # An active record and an attribute change are ignored.
+        retirement(2, "Project", 11, "2026-02-01 00:00:00 UTC"),
+        {"type": "EventLogEntry", "id": 4, "event_type": "Shotgun_Project_Change",
+         "meta": {"type": "attribute_change", "entity_type": "Project", "entity_id": 13,
+                  "attribute_name": "retirement_date", "new_value": "2026-03-01 00:00:00 UTC"}},
+    ]
+    output = tmp_path / "retirement-times.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    with sqlite3.connect(output) as database:
+        assert database.execute(
+            "SELECT entity_type, entity_id, retired_at FROM _fake_sg_retirement_times"
+        ).fetchall() == [("Project", 12, 1796488330)]
+    event_reads = [
+        body["params"][1] for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "read"
+        and body["params"][1]["type"] == "EventLogEntry"
+    ]
+    assert [read["filters"]["conditions"] for read in event_reads] == [[
+        {"path": "event_type", "relation": "in", "values": ["Shotgun_Project_Retirement"]},
+    ]]
+
+    state["mode"] = "event-log-fault"
+    output = tmp_path / "unreadable-event-log.sqlite"
+    capfd.readouterr()
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    assert "EventLogEntry could not be read" in capfd.readouterr().err
+    with sqlite3.connect(output) as database:
+        assert database.execute("SELECT count(*) FROM _fake_sg_retired_entities").fetchone() == (2,)
+        assert database.execute("SELECT count(*) FROM _fake_sg_retirement_times").fetchone() == (0,)
+
+
+def test_reviving_cloned_project_restores_records_retired_with_it(shotgun_site, tmp_path):
+    """Restore Project records retired in the Project's second before the clone, like Shotgun.
+
+    Records retired in that second come back whether or not the Project's
+    retirement caused it; one retired a second earlier, or with no logged
+    retirement, stays retired.
+    """
+    import fake_sg
+    from shotgun_api3 import Shotgun
+
+    server, _, state = shotgun_site
+    state["official"]["Asset"] = {"code": api_field("text"), "project": api_field("entity")}
+    state["javascript"]["Asset"] = {
+        "project": {"data_type": "entity", "allowed_entity_types": ["Project"]},
+    }
+    project = {"type": "Project", "id": 12}
+
+    def asset(asset_id):
+        """Build a retired Asset of the retired Project."""
+        return {"type": "Asset", "id": asset_id, "code": f"asset {asset_id}", "project": project}
+
+    def retirement(event_id, kind, entity_id, date):
+        """Build a retirement event the way the source event log returns it."""
+        return {
+            "type": "EventLogEntry", "id": event_id, "event_type": f"Shotgun_{kind}_Retirement",
+            "meta": {"type": "entity_retirement", "entity_type": kind, "entity_id": entity_id,
+                     "retirement_date": date},
+        }
+
+    state["records"] = {
+        ("Project", "retired"): [{**project, "name": "Retired", "sg_custom": None, "users": []}],
+        ("Asset", "retired"): [asset(21), asset(22), asset(23)],
+        ("EventLogEntry", "active"): [
+            retirement(1, "Asset", 22, "2026-12-05 16:32:09 UTC"),
+            retirement(2, "Asset", 21, "2026-12-05 16:32:10 UTC"),
+            retirement(3, "Project", 12, "2026-12-05 16:32:10 UTC"),
+        ],
+    }
+    output = tmp_path / "project-revival.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    port = fake_sg.start_server(str(output))
+    clone = Shotgun(f"http://127.0.0.1:{port}", script_name="tester", api_key="secret")
+    try:
+        assert clone.revive("Project", 12) is True
+        active = clone.find("Asset", [], ["id"], include_archived_projects=True)
+        assert [row["id"] for row in active] == [21]
+    finally:
+        clone.close()

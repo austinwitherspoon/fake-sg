@@ -124,8 +124,105 @@ fn create_retirement_catalog(database: &Transaction<'_>) -> schema::Result<()> {
         "CREATE TABLE IF NOT EXISTS _fake_sg_retired_entities (
             entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
             PRIMARY KEY (entity_type, entity_id)
+        );
+        CREATE TABLE IF NOT EXISTS _fake_sg_retirement_times (
+            entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL, retired_at INTEGER NOT NULL,
+            PRIMARY KEY (entity_type, entity_id)
         );",
     )?;
+    Ok(())
+}
+
+/// Record when each cloned retired record was retired, using the source event log.
+///
+/// Shotgun's API hides `retirement_date`, but every retirement logs a
+/// `Shotgun_{Type}_Retirement` event whose `meta.retirement_date` holds it to
+/// the second. Project revival restores project records retired in that same
+/// second, so storing these times lets `revive()` restore records that were
+/// retired with their Project before the clone. The event's entity reads as
+/// null while the record is retired, so events are found by type and matched
+/// on `meta`; the latest event wins because a revived record may have been
+/// retired again. Records whose events were trimmed keep no time. A source
+/// that refuses event log reads produces a warning instead of times.
+fn copy_retirement_times(
+    source: &Source,
+    database: &Transaction<'_>,
+    warnings: &mut Vec<String>,
+) -> schema::Result<()> {
+    let mut retired: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
+    {
+        let mut statement =
+            database.prepare("SELECT entity_type, entity_id FROM _fake_sg_retired_entities")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        for row in rows {
+            let (kind, id): (String, i64) = row?;
+            retired.entry(kind).or_default().insert(id);
+        }
+    }
+    let kinds: Vec<&String> = retired.keys().collect();
+    let mut latest: BTreeMap<(String, i64), (i64, i64)> = BTreeMap::new();
+    for chunk in kinds.chunks(50) {
+        let event_types: Vec<String> = chunk
+            .iter()
+            .map(|kind| format!("Shotgun_{kind}_Retirement"))
+            .collect();
+        let request = json!({
+            "type": "EventLogEntry",
+            "return_fields": ["event_type", "meta"],
+            "filters": {"logical_operator": "and", "conditions": [
+                {"path": "event_type", "relation": "in", "values": event_types}
+            ]},
+            "return_only": "active"
+        });
+        let events = match source.read_all(&request, "EventLogEntry") {
+            Ok(events) => events,
+            Err(error) if error.downcast_ref::<ApiFault>().is_some() => {
+                warnings.push(format!(
+                    "EventLogEntry could not be read ({error}); revive() can't restore records retired with their Project before the clone"
+                ));
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        for event in events {
+            let (Some(event_id), Some(meta)) = (
+                event.get("id").and_then(Value::as_i64),
+                event.get("meta").filter(|meta| {
+                    meta.get("type").and_then(Value::as_str) == Some("entity_retirement")
+                }),
+            ) else {
+                continue;
+            };
+            let (Some(kind), Some(id), Some(date)) = (
+                meta.get("entity_type").and_then(Value::as_str),
+                meta.get("entity_id").and_then(Value::as_i64),
+                meta.get("retirement_date").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            if event.get("event_type").and_then(Value::as_str)
+                != Some(format!("Shotgun_{kind}_Retirement").as_str())
+                || !retired.get(kind).is_some_and(|ids| ids.contains(&id))
+            {
+                continue;
+            }
+            let Ok(time) = chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M:%S UTC")
+            else {
+                continue;
+            };
+            let key = (kind.to_owned(), id);
+            if latest.get(&key).is_none_or(|(seen, _)| *seen < event_id) {
+                latest.insert(key, (event_id, time.and_utc().timestamp()));
+            }
+        }
+    }
+    for ((kind, id), (_, time)) in latest {
+        database.execute(
+            "INSERT OR REPLACE INTO _fake_sg_retirement_times (entity_type, entity_id, retired_at)
+             VALUES (?1, ?2, ?3)",
+            (kind, id, time),
+        )?;
+    }
     Ok(())
 }
 
@@ -498,6 +595,7 @@ pub(super) fn copy(
     if selected.is_some() {
         prune_references(database, schema, &copied)?;
     }
+    copy_retirement_times(source, database, warnings)?;
     ensure_connection_constraints(schema, database)?;
     let unresolved: Vec<_> = edges
         .unresolved

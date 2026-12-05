@@ -338,12 +338,6 @@ These preferences had no API effect in the tests:
   field only), and `cut_item_rate_source` (CutItem values are stored exactly as
   written, even when the Cut and Version frame rates differ)
 
-## Reviving records retired before cloning
-
-- [ ] Find out whether the event log or another API source shows which records
-  were retired by a cascade before the clone. If it does, record that at clone
-  time so `revive()` restores them like Shotgun.
-
 ## Files, uploads, and thumbnails
 
 - [ ] Implement S3-style cloud uploads: `/upload/api_get_upload_link_info`,

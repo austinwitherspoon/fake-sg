@@ -31,7 +31,7 @@ differences.
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
 | `create`, `update` | Partial | Create, update-field, value-specific, and conditional update permissions are enforced. Some field types can't be written. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
-| `delete`, `revive` | Partial | Retirement and conditional retirement permissions are enforced. `revive()` can't restore cascades for records that were already retired when the site was cloned. See [Deleting and reviving](#deleting-and-reviving). |
+| `delete`, `revive` | Partial | Retirement and conditional retirement permissions are enforced. `revive()` restores Project-owned records retired before cloning, but not other cascades. See [Deleting and reviving](#deleting-and-reviving). |
 | `batch` | Partial | Batching itself matches Shotgun: requests run in order in one transaction, any fault rolls back the whole batch, and faults use Shotgun's text. Each request has the same differences as a standalone `create`, `update`, or `delete`. |
 
 ### Files, URLs, and thumbnails
@@ -278,11 +278,25 @@ and Connection rules match Shotgun. The differences are:
   Version, Note, Playlist, Task, and Asset to Tasks, Versions, Notes, Replies,
   TaskDependencies, and Connections likewise ignore child retirement denials,
   and `revive()` restores them, as observed.
-- **Records retired before cloning:** `revive()` restores records that
-  `fake-sg` retired as a side effect of another deletion. Shotgun's API doesn't
-  expose why a record was already retired when you cloned the site, so those
-  records are not restored by cascade. One exception matches Shotgun: reviving a
-  `Project` restores project-owned records retired in the same second.
+- **Records retired before cloning:** Reviving a `Project` restores
+  project-owned records retired in the same second as the Project, as Shotgun
+  does. Clones read each retired record's retirement time from the source's
+  `Shotgun_{Type}_Retirement` events, so this also works for records retired
+  before the clone. Records whose events were trimmed from the event log keep
+  no time and aren't restored. Other cascades (such as a Note's Replies or an
+  entity's Tasks) are restored only when `fake-sg` retired them. Shotgun
+  restores only the records the deletion itself retired, and its event log
+  records direct and cascaded retirements identically, so a clone can't tell
+  them apart.
+- **Cascade event order:** Cascaded records log their dependents before their
+  own retirement or revival events. Project connections precede the Project's
+  retirement-date change; observed project-owned types follow in this order:
+  Asset, Note, Shot, Version, Sequence, PublishedFile, Playlist, Task, and
+  TimeLog. Other project-owned types are placed after TimeLog because their
+  relative order has not been observed. Connection endpoint event order is an
+  inferred rule: fields beginning with `parent` come first, then the field
+  named for the connection type's leading entity, then remaining fields
+  alphabetically.
 
 ---
 

@@ -58,8 +58,10 @@ def add_event_log_entry_schema(db_path: Path) -> None:
         "Attachment",
         "HumanUser",
         "Note",
+        "NoteLink",
         "Playlist",
         "Project",
+        "ProjectUserConnection",
         "Reply",
         "Shot",
         "Tag",
@@ -441,6 +443,280 @@ def test_delete_revive_cascade_and_retired_entity_visibility(env):
     assert sg.revive("Asset", asset["id"]) is False
     assert events_since(sg, mark) == []
     assert shot["id"] > 0
+
+
+def retirement_events(sg: Shotgun, after_id: int) -> list[tuple[str, int]]:
+    """Return ``(event_type, entity_id)`` for retirement-related events after ``after_id``."""
+    return [
+        (e["event_type"], e["meta"]["entity_id"])
+        for e in events_since(sg, after_id)
+        if e["meta"].get("type") in ("entity_retirement", "entity_revival")
+        or e["meta"].get("attribute_name") == "retirement_date"
+    ]
+
+
+def test_cascade_revival_logs_revival_only_for_records_revived_in_their_own_right(env):
+    """Match which cascaded revivals get a Revival event, as observed on the reference server.
+
+    Every restored record logs its cleared retirement date. Only the revived
+    record, records a Project revival restores, and Notes whose links are
+    active again also log ``Shotgun_{Type}_Revival``; Replies, an entity's
+    Tasks and Versions, TaskDependencies, and Connections don't.
+    """
+    sg, _script_sg, _caller, _api_user = env
+    proj = sg.create("Project", {"name": "CascadeRevival"})
+    note = sg.create("Note", {"project": proj, "subject": "n", "content": "n"})
+    reply = sg.create("Reply", {"entity": note, "content": "r"})
+    sg.delete("Note", note["id"])
+    mark = last_event_id(sg)
+    sg.revive("Note", note["id"])
+    assert retirement_events(sg, mark) == [
+        ("Shotgun_Reply_Change", reply["id"]),
+        ("Shotgun_Note_Change", note["id"]),
+        ("Shotgun_Note_Revival", note["id"]),
+    ]
+
+    asset = sg.create("Asset", {"project": proj, "code": "a"})
+    task = sg.create("Task", {"project": proj, "content": "t", "entity": asset})
+    version = sg.create("Version", {"project": proj, "code": "v", "entity": asset})
+    linked = sg.create("Note", {"project": proj, "subject": "l", "content": "l", "note_links": [asset]})
+    sg.create("Shot", {"project": proj, "code": "s", "assets": [asset]})
+    sg.delete("Asset", asset["id"])
+    mark = last_event_id(sg)
+    sg.revive("Asset", asset["id"])
+    revivals = {event for event, _ in retirement_events(sg, mark) if event.endswith("_Revival")}
+    assert revivals == {"Shotgun_Note_Revival", "Shotgun_Asset_Revival"}
+    changed = {(event, entity_id) for event, entity_id in retirement_events(sg, mark)}
+    assert {("Shotgun_Task_Change", task["id"]), ("Shotgun_Version_Change", version["id"]),
+            ("Shotgun_Note_Change", linked["id"])} <= changed
+
+    upstream = sg.create("Task", {"project": proj, "content": "up"})
+    downstream = sg.create("Task", {"project": proj, "content": "down", "upstream_tasks": [upstream]})
+    dependency = sg.find_one("TaskDependency", [["task", "is", downstream]], ["id"])
+    sg.delete("Task", upstream["id"])
+    mark = last_event_id(sg)
+    sg.revive("Task", upstream["id"])
+    assert retirement_events(sg, mark) == [
+        ("Shotgun_TaskDependency_Change", dependency["id"]),
+        ("Shotgun_Task_Change", upstream["id"]),
+        ("Shotgun_Task_Revival", upstream["id"]),
+    ]
+
+
+def test_project_retirement_date_change_is_logged_before_its_records(env):
+    """Log Project connections first, project-owned records next, and the final event last."""
+    sg, _script_sg, caller, _api_user = env
+    proj = sg.create("Project", {"name": "ProjectOrder"})
+    sg.update("Project", proj["id"], {"users": [caller]})
+    project_user_connection = sg.find_one(
+        "ProjectUserConnection",
+        [["project", "is", proj], ["user", "is", caller]],
+        ["id"],
+    )
+    asset = sg.create("Asset", {"project": proj, "code": "a"})
+    note = sg.create("Note", {"project": proj, "subject": "n", "content": "n"})
+    reply = sg.create("Reply", {"entity": note, "content": "r"})
+    mark = last_event_id(sg)
+    sg.delete("Project", proj["id"])
+    retired = retirement_events(sg, mark)
+    assert retired[0] == (
+        "Shotgun_ProjectUserConnection_Change",
+        project_user_connection["id"],
+    )
+    assert retired[1] == (
+        "Shotgun_ProjectUserConnection_Retirement",
+        project_user_connection["id"],
+    )
+    assert retired[2] == ("Shotgun_Project_Change", proj["id"])
+    assert retired[-1] == ("Shotgun_Project_Retirement", proj["id"])
+    assert ("Shotgun_Asset_Retirement", asset["id"]) in retired
+    mark = last_event_id(sg)
+    sg.revive("Project", proj["id"])
+    revived = retirement_events(sg, mark)
+    assert revived[0] == (
+        "Shotgun_ProjectUserConnection_Change",
+        project_user_connection["id"],
+    )
+    assert revived[1] == ("Shotgun_Project_Change", proj["id"])
+    assert revived[-1] == ("Shotgun_Project_Revival", proj["id"])
+    assert sorted(revived[2:-1]) == sorted([
+        ("Shotgun_Asset_Change", asset["id"]), ("Shotgun_Asset_Revival", asset["id"]),
+        ("Shotgun_Note_Change", note["id"]), ("Shotgun_Note_Revival", note["id"]),
+        ("Shotgun_Reply_Change", reply["id"]),
+    ])
+    change = next(e for e in events_since(sg, mark) if e["event_type"] == "Shotgun_Asset_Change")
+    assert change["meta"]["old_value"].endswith(" UTC")
+
+
+def test_cascaded_connection_events_change_both_endpoint_fields(env):
+    """Log connection retirement and revival changes on the connected endpoints."""
+    sg, _script_sg, _caller, _api_user = env
+    proj = sg.create("Project", {"name": "ConnectionCascade"})
+    asset = sg.create("Asset", {"project": proj, "code": "a"})
+    shot = sg.create("Shot", {"project": proj, "code": "s", "assets": [asset]})
+    connection = sg.find_one(
+        "AssetShotConnection",
+        [["asset", "is", asset], ["shot", "is", shot]],
+        ["id"],
+    )
+
+    mark = last_event_id(sg)
+    sg.delete("Asset", asset["id"])
+    deleted = events_since(sg, mark)
+    join_change = next(
+        event
+        for event in deleted
+        if event["event_type"] == "Shotgun_AssetShotConnection_Change"
+        and event["attribute_name"] == "retirement_date"
+    )
+    endpoint_changes = [
+        event
+        for event in deleted
+        if event["meta"].get("actual_attribute_changed")
+        == "AssetShotConnection.retirement_date"
+    ]
+    assert [
+        (event["meta"]["entity_type"], event["attribute_name"])
+        for event in endpoint_changes
+    ] == [("Asset", "shots"), ("Shot", "assets")]
+    assert all(
+        event["meta"]["original_event_log_entry_id"] == join_change["id"]
+        for event in endpoint_changes
+    )
+    assert [item["id"] for item in endpoint_changes[0]["meta"]["removed"]] == [
+        shot["id"]
+    ]
+    assert [item["id"] for item in endpoint_changes[1]["meta"]["removed"]] == [
+        asset["id"]
+    ]
+    assert next(
+        index
+        for index, event in enumerate(deleted)
+        if event["event_type"] == "Shotgun_AssetShotConnection_Retirement"
+        and event["meta"]["entity_id"] == connection["id"]
+    ) > max(deleted.index(event) for event in endpoint_changes)
+
+    mark = last_event_id(sg)
+    sg.revive("Asset", asset["id"])
+    revived = events_since(sg, mark)
+    join_change = next(
+        event
+        for event in revived
+        if event["event_type"] == "Shotgun_AssetShotConnection_Change"
+        and event["attribute_name"] == "retirement_date"
+    )
+    endpoint_change = next(
+        event
+        for event in revived
+        if event["meta"].get("actual_attribute_changed")
+        == "AssetShotConnection.retirement_date"
+    )
+    assert endpoint_change["entity"]["type"] == "Shot"
+    assert endpoint_change["meta"]["added"] == []
+    assert endpoint_change["meta"]["removed"] == []
+    assert endpoint_change["meta"]["original_event_log_entry_id"] == join_change["id"]
+    assert f'added "{asset["code"]}".' in endpoint_change["description"]
+
+    upstream = sg.create("Task", {"project": proj, "content": "upstream"})
+    downstream = sg.create(
+        "Task",
+        {"project": proj, "content": "downstream", "upstream_tasks": [upstream]},
+    )
+    dependency = sg.find_one(
+        "TaskDependency",
+        [["task", "is", downstream], ["dependent_task", "is", upstream]],
+        ["id"],
+    )
+    mark = last_event_id(sg)
+    sg.delete("Task", upstream["id"])
+    deleted = events_since(sg, mark)
+    dependency_change = next(
+        event
+        for event in deleted
+        if event["event_type"] == "Shotgun_TaskDependency_Change"
+        and event["attribute_name"] == "retirement_date"
+    )
+    task_fields = [
+        event
+        for event in deleted
+        if event["meta"].get("actual_attribute_changed")
+        == "TaskDependency.retirement_date"
+    ]
+    assert [
+        (event["meta"]["entity_id"], event["attribute_name"]) for event in task_fields
+    ] == [
+        (downstream["id"], "upstream_tasks"),
+        (upstream["id"], "downstream_tasks"),
+    ]
+    assert all(
+        event["meta"]["original_event_log_entry_id"] == dependency_change["id"]
+        for event in task_fields
+    )
+    assert [item["id"] for item in task_fields[0]["meta"]["removed"]] == [
+        upstream["id"]
+    ]
+    assert [item["id"] for item in task_fields[1]["meta"]["removed"]] == [
+        downstream["id"]
+    ]
+    assert any(
+        event["event_type"] == "Shotgun_TaskDependency_Retirement"
+        and event["meta"]["entity_id"] == dependency["id"]
+        for event in deleted
+    )
+
+    mark = last_event_id(sg)
+    sg.revive("Task", upstream["id"])
+    revived = events_since(sg, mark)
+    restored_field = next(
+        event
+        for event in revived
+        if event["meta"].get("actual_attribute_changed")
+        == "TaskDependency.retirement_date"
+    )
+    assert restored_field["meta"]["entity_id"] == downstream["id"]
+    assert restored_field["attribute_name"] == "upstream_tasks"
+    assert restored_field["meta"]["added"] == []
+    assert restored_field["meta"]["removed"] == []
+    assert f'added "{upstream["content"]}".' in restored_field["description"]
+
+
+def test_note_link_events_and_asset_cascade_order(env):
+    """Log NoteLink creation and its nested Note/Reply effects before link retirement."""
+    sg, _script_sg, _caller, _api_user = env
+    proj = sg.create("Project", {"name": "NoteLinkCascade"})
+    asset = sg.create("Asset", {"project": proj, "code": "a"})
+
+    mark = last_event_id(sg)
+    note = sg.create(
+        "Note",
+        {"project": proj, "subject": "linked", "content": "body", "note_links": [asset]},
+    )
+    created = events_since(sg, mark)
+    create_types = [event["event_type"] for event in created]
+    assert create_types.index("Shotgun_Note_New") < create_types.index("Shotgun_NoteLink_New")
+    assert create_types.index("Shotgun_NoteLink_New") < create_types.index("Shotgun_Note_Change")
+    assert not any(
+        event["event_type"] == "Shotgun_Asset_Change"
+        and event["attribute_name"] == "notes"
+        for event in created
+    )
+    sg.create("Reply", {"entity": note, "content": "reply"})
+
+    mark = last_event_id(sg)
+    sg.delete("Asset", asset["id"])
+    retirement_order = [event for event, _entity_id in retirement_events(sg, mark)]
+    expected = [
+        "Shotgun_NoteLink_Change",
+        "Shotgun_Reply_Change",
+        "Shotgun_Reply_Retirement",
+        "Shotgun_Note_Change",
+        "Shotgun_Note_Retirement",
+        "Shotgun_NoteLink_Retirement",
+        "Shotgun_Asset_Change",
+        "Shotgun_Asset_Retirement",
+    ]
+    positions = [retirement_order.index(event) for event in expected]
+    assert positions == sorted(positions)
 
 
 def test_batch_commit_and_rollback(env):
