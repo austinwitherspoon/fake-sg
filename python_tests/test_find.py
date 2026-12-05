@@ -2287,6 +2287,51 @@ def test_same_level_rule_conflicts_deny(permission_clients, kind):
         sg.find("Asset", [], ["code"])
 
 
+def test_page_visibility_follows_current_user_can_see(permission_clients):
+    """Expand the source's Page condition on its computed current_user_can_see field."""
+    from fake_sg import start_server
+
+    _, original = permission_clients
+    path = original.parent / "pages.sqlite"
+    with sqlite3.connect(original) as source, sqlite3.connect(path) as database:
+        source.backup(database)
+        database.executescript("""
+            ALTER TABLE Page ADD COLUMN admin INTEGER;
+            INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column)
+                VALUES ('Page', 'admin', 'checkbox', 'admin');
+            CREATE TABLE IF NOT EXISTS _fake_sg_site_preferences_data (
+                key TEXT PRIMARY KEY, entry_json TEXT NOT NULL);
+            INSERT OR REPLACE INTO _fake_sg_site_preferences_data VALUES
+                ('use_shots', '{"value": "no", "default_value": "yes"}');
+            INSERT INTO Page (id, name, entity_type, admin) VALUES
+                (9000040, 'synthetic-asset-page', 'Asset', 0),
+                (9000041, 'synthetic-admin-page', 'Asset', 1),
+                (9000042, 'synthetic-hidden-type-page', 'Task', 0),
+                (9000043, 'synthetic-disabled-type-page', 'Shot', 0),
+                (9000044, 'synthetic-untyped-page', NULL, NULL);
+        """)
+    set_read_rules(path, "HumanUser", "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None}, {"id": 51, "allow": False, "parameter_1": "Task"},
+    ])
+    set_read_rules(path, "HumanUser", "see_entity_condition", [
+        {"id": 52, "allow": False, "parameter_1": "Page",
+         "retrieve_value": '{"values":[true],"relation":"is","path":"current_user_can_see"}'},
+    ])
+    set_read_rules(path, "HumanUser", "admin_ui_access", [])
+    sg = Shotgun(f"http://127.0.0.1:{start_server(str(path))}", login="permission-human",
+                 password="unchecked")
+
+    def visible():
+        """List the synthetic Pages the caller can see."""
+        return sorted(page["id"] for page in sg.find("Page", [["id", "greater_than", 9000039]], ["id"]))
+
+    # Admin pages, hidden or disabled entity types, and nothing else are hidden.
+    assert visible() == [9000040, 9000044]
+    set_read_rules(path, "HumanUser", "admin_ui_access", [{"id": 17, "allow": True, "parameter_1": None}])
+    assert visible() == [9000040, 9000041, 9000044]
+    sg.close()
+
+
 def test_web_pages_require_a_session(permission_clients):
     """Redirect requests without a valid session cookie to the login page, like the source."""
     clients, _ = permission_clients

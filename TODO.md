@@ -173,9 +173,11 @@ token. It also checks entity and field rules using the observed precedence.
   rules in listed order. Rules are read per request, so no cache is needed.
 - [ ] Extend rule evaluation beyond supported reads to actions, field values,
   and record conditions, returning matching rules for denial faults.
-- [ ] Investigate condition-level current-user field tokens other than `.id`,
-  and support remaining conditional-rule cases, including differences between
-  read and write conditions.
+- [x] Support the conditions cloned roles use: `logged_in_user_token` values,
+  `logged_in_user_token.id`, and the Page condition on the computed
+  `current_user_can_see` field (approximated from reference comparisons; see
+  `COMPATIBILITY.md`). Other current-user field tokens did not appear in the
+  reference site's rules.
 - [ ] Investigate further `update_field_values` transition cases. The observed
   request creates a value-specific `update_field_condition` checking the old
   status and a generic deny condition for other values; those stored conditions

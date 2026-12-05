@@ -19,6 +19,8 @@ pub(super) struct ReadPermissions {
     role: Value,
     actor_type: String,
     actor_id: i64,
+    /// Entity types turned off by `use_<entity>s` site preferences.
+    disabled_entities: Vec<String>,
 }
 
 /// Read the role ID linked from a caller's `permission_rule_set` field.
@@ -99,10 +101,18 @@ impl ReadPermissions {
         }
         let role = permissions::load_role(database, role_id)?
             .ok_or_else(|| fault("Cannot evaluate permissions: caller role was not cloned"))?;
+        let preferences = crate::preferences::SitePreferences::load(database);
+        let disabled_entities = schema
+            .entities
+            .keys()
+            .filter(|name| !preferences.is_entity_enabled(name))
+            .cloned()
+            .collect();
         Ok(Some(Self {
             role,
             actor_type: kind,
             actor_id: id,
+            disabled_entities,
         }))
     }
 
@@ -570,6 +580,9 @@ impl ReadPermissions {
             let mut filter: Value = serde_json::from_str(raw)
                 .map_err(|_| fault("Cannot evaluate permissions: invalid visibility condition"))?;
             self.resolve_tokens(&mut filter)?;
+            if entity == "Page" {
+                self.expand_page_visibility(schema, &mut filter)?;
+            }
             let entity_schema = schema
                 .entities
                 .get(entity)
@@ -751,6 +764,66 @@ impl ReadPermissions {
             Value::Array(values) => {
                 for child in values {
                     self.resolve_tokens(child)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Replace Page conditions on the computed `current_user_can_see` field
+    /// with stored-field filters for the caller's role.
+    ///
+    /// Every non-admin source role hides Pages with `current_user_can_see is
+    /// true`. Compared with the reference, a Page was hidden when it was an
+    /// `admin` page and the role lacked `admin_ui_access`, or when its
+    /// `entity_type` was hidden from the role or turned off by a `use_<entity>s`
+    /// preference; project scoping applies
+    /// separately. Some admin layout pages a manager role could not see remain
+    /// unexplained.
+    fn expand_page_visibility(&self, schema: &schema::Schema, value: &mut Value) -> ReadResult<()> {
+        match value {
+            Value::Object(object)
+                if object.get("path").and_then(Value::as_str) == Some("current_user_can_see") =>
+            {
+                if object.get("relation").and_then(Value::as_str) != Some("is")
+                    || object.get("values") != Some(&serde_json::json!([true]))
+                {
+                    return Err(fault(
+                        "Cannot evaluate permissions: unsupported current_user_can_see condition",
+                    ));
+                }
+                let visible: Vec<Value> = schema
+                    .entities
+                    .keys()
+                    .filter(|name| {
+                        !self.disabled_entities.contains(name)
+                            && matches!(self.entity_rule(name), Ok(None))
+                    })
+                    .map(|name| Value::from(name.as_str()))
+                    .collect();
+                let mut conditions = vec![serde_json::json!({
+                    "logical_operator": "or",
+                    "conditions": [
+                        {"path": "entity_type", "relation": "is", "values": [null]},
+                        {"path": "entity_type", "relation": "in", "values": visible},
+                    ],
+                })];
+                if !self.allows("admin_ui_access")? {
+                    conditions.push(
+                        serde_json::json!({"path": "admin", "relation": "is_not", "values": [true]}),
+                    );
+                }
+                *value = serde_json::json!({"logical_operator": "and", "conditions": conditions});
+            }
+            Value::Object(object) => {
+                for child in object.values_mut() {
+                    self.expand_page_visibility(schema, child)?;
+                }
+            }
+            Value::Array(values) => {
+                for child in values {
+                    self.expand_page_visibility(schema, child)?;
                 }
             }
             _ => {}

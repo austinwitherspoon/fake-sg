@@ -151,7 +151,14 @@ fails with `CRUD ERROR #10`, like Shotgun.
   `see_notes_with_no_project` is enabled, as observed for Notes with no links.
   The API requires a project on Note creation and does not allow clearing it,
   so   projectless Notes with links could not be probed. Projectless Attachments,
-  Bookings, WorkDayRules, and Pages remain visible. Other projectless
+  Bookings, WorkDayRules, and Pages remain visible. Non-admin source roles hide
+  Pages through the computed `current_user_can_see` field; fake-sg hides
+  `admin` Pages from roles without `admin_ui_access` and Pages whose
+  `entity_type` the role can't see or a `use_<entity>s` preference turns off.
+  Compared with a reference site this matched all but 3 of about 95 Pages for
+  artist and vendor roles and 39 of about 3,700 for a manager role (some
+  Phase, Composition, and EventLogEntry layouts, and admin layouts for types
+  such as Reply and PageSetting). Other projectless
   project-bearing entities currently default to hidden; this remains
   unverified for types without source records. Project-bearing metadata without
   a usable `project` field still faults.
