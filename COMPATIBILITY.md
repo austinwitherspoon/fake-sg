@@ -168,10 +168,12 @@ fails with `CRUD ERROR #10`, like Shotgun.
   `POST /page/set_permissions` can upsert entity-level `see`, `create`, and
   `retire` checkbox rules for cloned roles, and API permission checks use the
   updated catalogs immediately. Field, conditional, and advanced permission
-  edits are not implemented. The role summaries in `/permissions/data` are
-  recomputed from the current rules, keeping the cloned layout (listed entity
-  types, apps, and advanced rules); field update exceptions are listed in rule
-  ID order, where the source's order is unpredictable.
+  edits are not implemented. The role summaries in `/permissions/data` and
+  `/permissions/fields_data` are recomputed from the current rules and schema,
+  keeping the cloned layout (listed entity types, fields, apps, and advanced
+  rules); fields added after cloning are inserted by display name. Field update
+  exceptions are listed in rule ID order, where the source's order is
+  unpredictable.
 - **Date range limits:** Relative date ranges longer than 1,000 years (or the
   same span in smaller units) and calendar-week offsets over 52,000 return a fault.
 - **Symmetric links:** Self-referencing multi-entity links are read in both

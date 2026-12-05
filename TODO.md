@@ -278,16 +278,14 @@ for the session's caller (`src/shotgun_api/web.rs`).
 - [x] Serve `GET|POST /page/simple_global_permissions` from cloned catalogs.
 - [x] Serve `POST /page/get_permissions` from cloned rule groups.
 - [x] Serve `POST /page/permissions_for_entity_type` from cloned summaries.
-- [x] Clone and serve `GET /permissions/fields_data/{entity_type}` snapshots,
-  including default roles and fake-to-fake cloning.
+- [x] Clone and serve `GET /permissions/fields_data/{entity_type}`, including
+  default roles and fake-to-fake cloning.
+- [x] Recompute the `/permissions/data` and `/permissions/fields_data` summaries
+  from the rules and the current schema (`src/permissions/summaries.rs`).
 - [x] Partially implement `POST /page/set_permissions` entity-level `see`,
   `create`, and `retire` checkbox upserts, reflected immediately in API rules.
 - [ ] Extend `set_permissions` to field, conditional, and advanced rules, and
   match all documented `error_message` cases.
-- [ ] Recompute field summaries (`/permissions/fields_data`: `see`, `update`,
-  `*_restricted`, `update_exceptions`, status lists) after schema or permission
-  changes. The `/permissions/data` summary maps are already recomputed from the
-  rules (`src/permissions/summaries.rs`).
 - [ ] Other writes: `POST /page/delete_permission_rule`,
   `POST /permissions/new_group` and
   `/page/new_permission_group`, `POST /page/rename_permission_group`,

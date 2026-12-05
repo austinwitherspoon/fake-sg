@@ -14,6 +14,8 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::schema::{Entity, FieldType, Schema};
+
 /// Summary sections keyed by role code, rebuilt for every active role.
 const SECTIONS: [&str; 5] = [
     "entity_permissions",
@@ -153,7 +155,7 @@ pub(crate) fn entity_summary(role: &Value, entity: &str) -> Value {
         ("create", "create_entity"),
         ("retire", "retire_entity"),
     ] {
-        let allow = best(group(role, rule_type).iter(), entity).is_some_and(allows);
+        let allow = best(group(role, rule_type).iter(), entity, None).is_some_and(allows);
         summary.insert(key.to_owned(), json!(allow));
     }
     let updates = group(role, "update_field");
@@ -162,7 +164,7 @@ pub(crate) fn entity_summary(role: &Value, entity: &str) -> Value {
         .filter(|rule| parameter(rule, 2).is_none() && parameter(rule, 3).is_none());
     summary.insert(
         "update_field_generic".to_owned(),
-        json!(best(generic, entity).is_some_and(allows)),
+        json!(best(generic, entity, None).is_some_and(allows)),
     );
     let for_entity = |rule_type: &str| {
         group(role, rule_type)
@@ -177,7 +179,7 @@ pub(crate) fn entity_summary(role: &Value, entity: &str) -> Value {
     if for_entity("retire_entity_condition") {
         summary.insert("retire_restricted".to_owned(), json!("special_rules"));
     }
-    let mut fields: Vec<&Value> = updates
+    let fields: Vec<&Value> = updates
         .iter()
         .filter(|rule| {
             parameter(rule, 2).is_some() && parameter(rule, 1).is_none_or(|kind| kind == entity)
@@ -192,26 +194,310 @@ pub(crate) fn entity_summary(role: &Value, entity: &str) -> Value {
         );
     }
     if !fields.is_empty() {
-        fields.sort_by_key(|rule| rule.get("id").and_then(Value::as_i64));
-        let (mut allowed, mut denied) = (Vec::new(), Vec::new());
-        for rule in fields {
-            let mut name = parameter(rule, 2).unwrap_or_default().to_owned();
-            if let Some(value) = parameter(rule, 3) {
-                let value = if value == "$BLANK$" { "blank" } else { value };
-                name = format!("{name} ({value})");
-            }
-            if allows(rule) {
-                allowed.push(name);
-            } else {
-                denied.push(name);
-            }
-        }
         summary.insert(
             "update_field_generic_exceptions".to_owned(),
-            json!({"allow": allowed, "deny": denied}),
+            exceptions(fields),
         );
     }
     Value::Object(summary)
+}
+
+/// Build one role's `/permissions/fields_data` summary from its rules.
+///
+/// `template` is a cloned summary (entity type to field list) giving the
+/// listed entity types and fields in the source's order and each field's
+/// `read_only` state. Fields deleted from the schema are dropped, display
+/// names follow the schema, and fields added since the clone are inserted in
+/// display-name order. Every permission value is recomputed by
+/// [`field_summary`].
+pub(crate) fn field_summaries(role: &Value, template: &Value, schema: &Schema) -> Value {
+    let mut result = Map::new();
+    for (entity, fields) in template.as_object().into_iter().flatten() {
+        let mut fields: Vec<Map<String, Value>> = fields
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|field| field.as_object().cloned())
+            .collect();
+        let entity_schema = schema.entities.get(entity);
+        if let Some(entity_schema) = entity_schema {
+            add_schema_fields(&mut fields, entity_schema);
+        }
+        let summaries = fields
+            .iter()
+            .map(|field| field_summary(role, entity, field, entity_schema))
+            .collect();
+        result.insert(entity.clone(), Value::Array(summaries));
+    }
+    Value::Object(result)
+}
+
+/// Bring a cloned field list in line with the current schema.
+///
+/// Removes fields the schema no longer has, refreshes display names, and
+/// inserts new API-visible fields before the first field whose display name
+/// sorts after theirs. New fields are read-only when their official metadata
+/// says they are not editable.
+fn add_schema_fields(fields: &mut Vec<Map<String, Value>>, entity: &Entity) {
+    let name_of = |field: &Map<String, Value>| {
+        field
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    fields.retain(|field| entity.fields.contains_key(&name_of(field)));
+    for field in fields.iter_mut() {
+        if let Some(display_name) = entity
+            .fields
+            .get(&name_of(field))
+            .and_then(|item| item.display_name.clone())
+        {
+            field.insert("display_name".to_owned(), json!(display_name));
+        }
+    }
+    for (name, item) in &entity.fields {
+        let listed = fields.iter().any(|field| name_of(field) == *name);
+        let Some(official) = item.official_schema() else {
+            continue;
+        };
+        if listed || item.javascript_schema().is_none() {
+            continue;
+        }
+        let display_name = item.display_name.clone().unwrap_or_else(|| name.clone());
+        let mut field = Map::new();
+        field.insert("field_id".to_owned(), json!(item.display_column_id));
+        field.insert("name".to_owned(), json!(name));
+        field.insert("display_name".to_owned(), json!(display_name));
+        let editable = official
+            .pointer("/editable/value")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if !editable {
+            field.insert("update_restricted".to_owned(), json!("read_only"));
+        }
+        if let FieldType::StatusList(_) = item.data_type {
+            field.insert("update_to".to_owned(), json!([]));
+        }
+        let key = display_name.to_lowercase();
+        let position = fields
+            .iter()
+            .position(|other| {
+                other
+                    .get("display_name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|other| other.to_lowercase() > key)
+            })
+            .unwrap_or(fields.len());
+        fields.insert(position, field);
+    }
+}
+
+/// Summarize a role's rules for one field, as the source's field permission page does.
+///
+/// `template` supplies the field's ID, name, display name, `read_only` state,
+/// and (for status fields without schema values) its status lists. `see` and
+/// `update` come from the most specific field rule; a value-specific denial
+/// also clears `update`. A hidden entity type marks both as
+/// `entity_type_not_visible`. Conditions mark other fields `special_rules`
+/// and status fields `custom_status_rules`, and status transition conditions
+/// narrow the `update_to` / `update_from` lists.
+fn field_summary(
+    role: &Value,
+    entity: &str,
+    template: &Map<String, Value>,
+    entity_schema: Option<&Entity>,
+) -> Value {
+    let name = template
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut summary = Map::new();
+    for key in ["field_id", "name", "display_name"] {
+        summary.insert(
+            key.to_owned(),
+            template.get(key).cloned().unwrap_or(Value::Null),
+        );
+    }
+    let entity_visible = best(group(role, "see_entity").iter(), entity, None).is_some_and(allows);
+    let see = best(group(role, "see_field").iter(), entity, Some(name)).is_some_and(allows);
+    summary.insert("see".to_owned(), json!(see));
+    if !entity_visible {
+        summary.insert(
+            "see_restricted".to_owned(),
+            json!("entity_type_not_visible"),
+        );
+    }
+
+    let updates = group(role, "update_field");
+    let generic = best(
+        updates.iter().filter(|rule| parameter(rule, 3).is_none()),
+        entity,
+        Some(name),
+    );
+    let values: Vec<&Value> = updates
+        .iter()
+        .filter(|rule| {
+            parameter(rule, 1).is_none_or(|kind| kind == entity)
+                && parameter(rule, 2) == Some(name)
+                && parameter(rule, 3).is_some()
+        })
+        .collect();
+    let conditions: Vec<&Value> = group(role, "update_field_condition")
+        .iter()
+        .filter(|rule| {
+            parameter(rule, 1) == Some(entity)
+                && parameter(rule, 2).is_none_or(|field| field == name)
+        })
+        .collect();
+    let (transitions, conditions): (Vec<&Value>, Vec<&Value>) = conditions
+        .into_iter()
+        .filter(|rule| !system_update_denial(rule))
+        .partition(|rule| parameter(rule, 3).is_some() && parameter(rule, 2) == Some(name));
+    let read_only = template.get("update_restricted").and_then(Value::as_str) == Some("read_only");
+    let always = name == "current_user_favorite" || (entity == "Task" && name == "task_reviewers");
+    let update = !read_only
+        && (always || (generic.is_some_and(allows) && values.iter().all(|rule| allows(rule))));
+
+    let status = entity_schema
+        .and_then(|item| item.fields.get(name))
+        .map_or(template.contains_key("update_to"), |item| {
+            matches!(item.data_type, FieldType::StatusList(_))
+        });
+    if status {
+        let (to, from) = if !update && (!conditions.is_empty() || !entity_visible) {
+            (Vec::new(), Vec::new())
+        } else {
+            status_lists(template, entity_schema, name, &transitions)
+        };
+        summary.insert("update_to".to_owned(), Value::Array(to));
+        summary.insert("update_from".to_owned(), Value::Array(from));
+    }
+    summary.insert("update".to_owned(), json!(update));
+    let restricted = if read_only {
+        Some("read_only")
+    } else if !entity_visible {
+        Some("entity_type_not_visible")
+    } else if status {
+        let explicit_denial =
+            generic.is_some_and(|rule| !allows(rule) && parameter(rule, 2) == Some(name));
+        (!conditions.is_empty() && explicit_denial).then_some("special_rules")
+    } else {
+        (!conditions.is_empty() || !values.is_empty()).then_some("special_rules")
+    };
+    if let Some(restricted) = restricted {
+        summary.insert("update_restricted".to_owned(), json!(restricted));
+    }
+    if !values.is_empty() && !read_only {
+        summary.insert("update_exceptions".to_owned(), exceptions(values));
+    }
+    if status && !conditions.is_empty() {
+        summary.insert("custom_status_rules".to_owned(), json!(true));
+    }
+    Value::Object(summary)
+}
+
+/// Tell whether a condition is the hidden rule the source adds for status transitions.
+fn system_update_denial(rule: &Value) -> bool {
+    rule.get("retrieve_value")
+        .and_then(Value::as_str)
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        .and_then(|value| value.get("system_field_update_deny_rule").cloned())
+        == Some(json!(true))
+}
+
+/// Build a status field's `update_to` and `update_from` lists.
+///
+/// `update_from` is every valid status followed by null, and `update_to` the
+/// same list rotated by one, as the source lists them. Transition conditions
+/// limit `update_to` to their target values and `update_from` to the values
+/// their conditions accept. Without schema values the template's lists are used.
+fn status_lists(
+    template: &Map<String, Value>,
+    entity_schema: Option<&Entity>,
+    name: &str,
+    transitions: &[&Value],
+) -> (Vec<Value>, Vec<Value>) {
+    let valid = entity_schema
+        .and_then(|item| item.fields.get(name))
+        .and_then(|item| match &item.data_type {
+            FieldType::StatusList(metadata) => metadata.valid_values().ok().flatten(),
+            _ => None,
+        });
+    let Some(valid) = valid else {
+        let list = |key: &str| {
+            template
+                .get(key)
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        return (list("update_to"), list("update_from"));
+    };
+    let mut from: Vec<Value> = valid.iter().map(|value| json!(value)).collect();
+    from.push(Value::Null);
+    let mut to = from.clone();
+    to.rotate_left(1);
+    if transitions.is_empty() {
+        return (to, from);
+    }
+    let targets: Vec<&str> = transitions
+        .iter()
+        .filter_map(|rule| parameter(rule, 3))
+        .collect();
+    let mut sources = Vec::new();
+    for rule in transitions {
+        if let Some(condition) = rule
+            .get("retrieve_value")
+            .and_then(Value::as_str)
+            .and_then(|value| serde_json::from_str::<Value>(value).ok())
+        {
+            condition_values(&condition, name, &mut sources);
+        }
+    }
+    to.retain(|value| value.as_str().is_some_and(|value| targets.contains(&value)));
+    from.retain(|value| sources.contains(value));
+    (to, from)
+}
+
+/// Collect the values a condition tree compares `field` with.
+fn condition_values(condition: &Value, field: &str, values: &mut Vec<Value>) {
+    if let Some(conditions) = condition.get("conditions").and_then(Value::as_array) {
+        for condition in conditions {
+            condition_values(condition, field, values);
+        }
+    } else if condition.get("path").and_then(Value::as_str) == Some(field) {
+        values.extend(
+            condition
+                .get("values")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+    }
+}
+
+/// List field rules as the source's `{"allow": [...], "deny": [...]}` exceptions.
+///
+/// Each rule is named `field`, or `field (value)` with `$BLANK$` shown as
+/// `blank`, in rule ID order.
+fn exceptions(mut rules: Vec<&Value>) -> Value {
+    rules.sort_by_key(|rule| rule.get("id").and_then(Value::as_i64));
+    let (mut allowed, mut denied) = (Vec::new(), Vec::new());
+    for rule in rules {
+        let mut name = parameter(rule, 2).unwrap_or_default().to_owned();
+        if let Some(value) = parameter(rule, 3) {
+            let value = if value == "$BLANK$" { "blank" } else { value };
+            name = format!("{name} ({value})");
+        }
+        if allows(rule) {
+            allowed.push(name);
+        } else {
+            denied.push(name);
+        }
+    }
+    json!({"allow": allowed, "deny": denied})
 }
 
 /// Return a role's rules of one type, in stored order, or none.
@@ -245,21 +531,138 @@ fn global_allow(role: &Value, rule_type: &str) -> bool {
         .is_some_and(allows)
 }
 
-/// Pick the most specific rule for `entity`: one naming it beats a wildcard.
+/// Pick the most specific rule for `entity` and, when given, `field`.
 ///
-/// Among equally specific rules the first in stored order wins; stored order
-/// puts denials before allowances for the same parameters.
-fn best<'a>(rules: impl Iterator<Item = &'a Value>, entity: &str) -> Option<&'a Value> {
-    let mut found: Option<(bool, &Value)> = None;
+/// A rule naming the entity type beats a wildcard, and then one naming the
+/// field beats one for every field. Among equally specific rules the first
+/// in stored order wins; stored order puts denials before allowances for the
+/// same parameters. Without `field`, `parameter_2` is ignored.
+fn best<'a>(
+    rules: impl Iterator<Item = &'a Value>,
+    entity: &str,
+    field: Option<&str>,
+) -> Option<&'a Value> {
+    let mut found: Option<(u8, &Value)> = None;
     for rule in rules {
-        let specific = match parameter(rule, 1) {
-            None => false,
-            Some(kind) if kind == entity => true,
+        let mut rank = match parameter(rule, 1) {
+            None => 0,
+            Some(kind) if kind == entity => 2,
             Some(_) => continue,
         };
-        if found.is_none_or(|(rank, _)| specific && !rank) {
-            found = Some((specific, rule));
+        if let Some(field) = field {
+            match parameter(rule, 2) {
+                None => {}
+                Some(name) if name == field => rank += 1,
+                Some(_) => continue,
+            }
+        }
+        if found.is_none_or(|(best, _)| rank > best) {
+            found = Some((rank, rule));
         }
     }
     found.map(|(_, rule)| rule)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Check summary rules observed on the source that the HTTP fixtures can't reach.
+
+    use super::*;
+
+    /// A role whose only rules are the given groups.
+    fn role(groups: Value) -> Value {
+        json!({"set_id": 1, "code": "role", "display_name": "Role", "rule_groups": groups})
+    }
+
+    /// Summarize one field from a template, without schema metadata.
+    fn summarize(role: &Value, entity: &str, template: Value) -> Value {
+        field_summary(role, entity, template.as_object().expect("template"), None)
+    }
+
+    /// Favorites and Task reviewers are listed as updatable even without an update rule.
+    #[test]
+    fn per_user_fields_are_always_updatable() {
+        let role = role(json!([
+            {"rule_type": "see_entity", "rules": [{"id": 1, "allow": true, "parameter_1": null}]},
+        ]));
+        for (entity, name) in [
+            ("Project", "current_user_favorite"),
+            ("Task", "task_reviewers"),
+        ] {
+            let summary = summarize(&role, entity, json!({"field_id": 1, "name": name}));
+            assert_eq!(summary["update"], json!(true), "{entity}.{name}");
+        }
+        let summary = summarize(&role, "Task", json!({"field_id": 1, "name": "content"}));
+        assert_eq!(summary["update"], json!(false));
+    }
+
+    /// Specific rules win, a value denial clears `update`, and ties keep the first rule.
+    #[test]
+    fn field_rules_follow_specificity() {
+        let role = role(json!([
+            {"rule_type": "see_entity", "rules": [{"id": 1, "allow": true, "parameter_1": null}]},
+            {"rule_type": "see_field", "rules": [
+                {"id": 2, "allow": false, "parameter_1": "Asset", "parameter_2": "code"},
+                {"id": 3, "allow": true, "parameter_1": "Asset", "parameter_2": "code"},
+                {"id": 4, "allow": true, "parameter_1": null, "parameter_2": null},
+            ]},
+            {"rule_type": "update_field", "rules": [
+                {"id": 5, "allow": true, "parameter_1": "Asset", "parameter_2": null},
+                {"id": 7, "allow": true, "parameter_1": "Asset", "parameter_2": "code",
+                 "parameter_3": "x"},
+                {"id": 6, "allow": false, "parameter_1": "Asset", "parameter_2": "code",
+                 "parameter_3": "$BLANK$"},
+            ]},
+        ]));
+        let summary = summarize(&role, "Asset", json!({"field_id": 1, "name": "code"}));
+        assert_eq!(
+            summary,
+            json!({
+                "field_id": 1, "name": "code", "display_name": null, "see": false,
+                "update": false, "update_restricted": "special_rules",
+                "update_exceptions": {"allow": ["code (x)"], "deny": ["code (blank)"]},
+            })
+        );
+        let other = summarize(
+            &role,
+            "Asset",
+            json!({"field_id": 2, "name": "description"}),
+        );
+        assert_eq!(other["see"], json!(true));
+        assert_eq!(other["update"], json!(true));
+    }
+
+    /// Status fields without schema values keep the cloned lists unless conditions hide them.
+    #[test]
+    fn status_lists_without_schema_use_the_template() {
+        let template = json!({
+            "field_id": 1, "name": "sg_status_list",
+            "update_to": ["b", null, "a"], "update_from": ["a", "b", null],
+        });
+        let allowed = role(json!([
+            {"rule_type": "see_entity", "rules": [{"id": 1, "allow": true, "parameter_1": null}]},
+            {"rule_type": "update_field", "rules": [{"id": 2, "allow": true, "parameter_1": null}]},
+        ]));
+        let summary = summarize(&allowed, "Shot", template.clone());
+        assert_eq!(summary["update_to"], json!(["b", null, "a"]));
+        assert_eq!(summary["update_from"], json!(["a", "b", null]));
+        let conditional = role(json!([
+            {"rule_type": "see_entity", "rules": [{"id": 1, "allow": true, "parameter_1": null}]},
+            {"rule_type": "update_field", "rules": [
+                {"id": 2, "allow": false, "parameter_1": "Shot", "parameter_2": "sg_status_list"},
+            ]},
+            {"rule_type": "update_field_condition", "rules": [
+                {"id": 3, "allow": false, "parameter_1": "Shot", "retrieve_value": "{}"},
+            ]},
+        ]));
+        let summary = summarize(&conditional, "Shot", template);
+        assert_eq!(
+            summary,
+            json!({
+                "field_id": 1, "name": "sg_status_list", "display_name": null, "see": false,
+                "update_to": [], "update_from": [], "update": false,
+                "update_restricted": "special_rules", "custom_status_rules": true,
+            })
+        );
+    }
 }

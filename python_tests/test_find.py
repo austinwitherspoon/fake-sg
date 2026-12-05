@@ -1629,6 +1629,99 @@ def test_permission_summaries_follow_rule_edits(permission_clients):
         assert json.load(response) == [summary]
 
 
+def test_field_permission_summaries_follow_rules_and_schema(permission_clients):
+    """Recompute /permissions/fields_data from the role's rules and the current schema.
+
+    The cloned layout lists the fields; values follow the rules as the source
+    computes them, removed fields disappear, and new fields are inserted in
+    display-name order. A role without its own layout uses another role's.
+    """
+    clients, path = permission_clients
+    sg = clients["HumanUser"]
+    base = sg.base_url
+    sg.schema_field_create("Asset", "text", "Bravo")
+
+    def field(field_id, name, display_name, **extra):
+        """A cloned layout entry with stale permission values."""
+        return {"field_id": field_id, "name": name, "display_name": display_name,
+                "see": False, "update": False, **extra}
+
+    layout = {
+        "Asset": [
+            field(1, "code", "Code"),
+            field(2, "created_at", "Date Created", update_restricted="read_only"),
+            field(3, "description", "Description"),
+            field(4, "sg_removed", "Removed"),
+            field(5, "sg_status_list", "Status", update_to=[], update_from=[]),
+        ],
+        "Project": [field(6, "current_user_favorite", "Favorite"), field(7, "name", "Name")],
+    }
+    with sqlite3.connect(path) as database:
+        database.execute(
+            "CREATE TABLE _fake_sg_permission_fields (entity_type TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+        )
+        database.execute(
+            "INSERT INTO _fake_sg_permission_fields VALUES ('HumanUser', ?)",
+            (json.dumps({"cloned_elsewhere": layout}),),
+        )
+        payload = read_permission_catalog(database, "HumanUser")
+        groups = payload["permission_rule_sets"]["synthetic"]["rule_groups"]
+        next(group for group in groups if group["rule_type"] == "see_entity")["rules"] += [
+            {"id": 40, "allow": False, "parameter_1": "Project"},
+        ]
+        next(group for group in groups if group["rule_type"] == "see_field")["rules"] += [
+            {"id": 41, "allow": False, "parameter_1": "Asset", "parameter_2": "description"},
+        ]
+        next(group for group in groups if group["rule_type"] == "update_field")["rules"] += [
+            {"id": 43, "allow": False, "parameter_1": "Asset", "parameter_2": "code",
+             "parameter_3": "$BLANK$"},
+            {"id": 44, "allow": False, "parameter_1": "Project"},
+        ]
+        transition = {"logical_operator": "or", "conditions": [
+            {"path": "sg_status_list", "relation": "is", "values": ["wtg"]},
+            {"path": "sg_status_list", "relation": "is", "values": [None]},
+        ]}
+        groups.append({"rule_type": "update_field_condition", "rules": [
+            {"id": 45, "allow": False, "parameter_1": "Asset", "parameter_2": "sg_status_list",
+             "parameter_3": "ip", "retrieve_value": json.dumps(transition)},
+            {"id": 46, "allow": False, "parameter_1": "Asset", "parameter_2": "sg_status_list",
+             "retrieve_value": json.dumps({"values": [-1], "relation": "is",
+                                           "system_field_update_deny_rule": True, "path": "id"})},
+            {"id": 47, "allow": False, "parameter_1": "Asset", "parameter_2": "description",
+             "retrieve_value": json.dumps({"path": "id", "relation": "is", "values": [0]})},
+        ]})
+        write_permission_catalog(database, "HumanUser", payload)
+
+    with web_open(base + "/permissions/fields_data/HumanUser?rs_ids%5B%5D=1", sg) as response:
+        data = json.load(response)
+    bravo = next(item for item in sg.schema_field_read("Asset") if item.startswith("sg_bravo"))
+    hidden = {"see_restricted": "entity_type_not_visible"}
+    assert data == {"synthetic": {
+        "Asset": [
+            {"field_id": None, "name": bravo, "display_name": "Bravo", "see": True, "update": True},
+            {"field_id": 1, "name": "code", "display_name": "Code", "see": True, "update": False,
+             "update_restricted": "special_rules",
+             "update_exceptions": {"allow": [], "deny": ["code (blank)"]}},
+            {"field_id": 2, "name": "created_at", "display_name": "Date Created", "see": True,
+             "update": False, "update_restricted": "read_only"},
+            {"field_id": 3, "name": "description", "display_name": "Description", "see": False,
+             "update": True, "update_restricted": "special_rules"},
+            # Schema fields the synthetic layout lacks, without display names.
+            {"field_id": None, "name": "sg_assets", "display_name": "sg_assets", "see": True,
+             "update": True},
+            {"field_id": None, "name": "siblings", "display_name": "siblings", "see": True,
+             "update": True},
+            {"field_id": 5, "name": "sg_status_list", "display_name": "Status", "see": True,
+             "update_to": ["ip"], "update_from": ["wtg", None], "update": True},
+        ],
+        # The synthetic schema has no Project.current_user_favorite, so it is dropped.
+        "Project": [
+            {"field_id": 7, "name": "name", "display_name": "Name", "see": True, **hidden,
+             "update": False, "update_restricted": "entity_type_not_visible"},
+        ],
+    }}
+
+
 class NoRedirect(HTTPRedirectHandler):
     """Report redirects as errors so tests can inspect them."""
 

@@ -8,6 +8,8 @@ use crate::schema;
 
 mod summaries;
 
+pub(crate) use summaries::field_summaries;
+
 /// Validate the role collections needed to retain a permission-page response.
 pub(crate) fn validate(data: &Value) -> schema::Result<()> {
     if !data

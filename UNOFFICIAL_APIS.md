@@ -127,13 +127,15 @@ Human role rule types observed: `admin_ui_access`, `api_access`,
 and endpoints. The only difference is the role entity type: `HumanUser` for
 people and `ApiUser` for scripts. Below, `{entity_type}` is one of those two.
 
-### `GET /permissions/data/{entity_type}` (observed, partially implemented)
+### `GET /permissions/data/{entity_type}` (observed, implemented)
 
 Loads every active role for the entity type and all non-field permissions. This
 is the page's first request.
 
-fake-sg returns the preserved cloned response for `HumanUser` and `ApiUser`.
-It does not yet reflect edits in these data.
+fake-sg rebuilds the response for `HumanUser` and `ApiUser` from the stored
+roles and rules. The per-role summaries are recomputed from the rules as
+described below, keeping the cloned list of entity types, apps, and advanced
+rule types; roles created after cloning use another role's list.
 
 ```json
 {
@@ -189,10 +191,27 @@ It does not yet reflect edits in these data.
   `inbox_app`, `site_activity_monitor`, `creative_review`, `live_review`,
   `generative_scheduling`.
 - Unknown entity types return `200` with `{}`.
+- Summary values, checked against a reference site: `see`, `create`, and
+  `retire` come from the most specific `see_entity`, `create_entity`, and
+  `retire_entity` rule (entity rule over wildcard), and `update_field_generic`
+  from the most specific `update_field` rule without a field.
+  `see_restricted` is `special_rules` when a `see_entity_condition` names the
+  entity, otherwise `not_configurable` for `HumanUser` and `Project`.
+  `retire_restricted` is `special_rules` when a `retire_entity_condition` names
+  it. `update_field_generic_restricted` is `special_rules` when an
+  `update_field_condition` names it or a field rule has no entity.
+  `update_field_generic_exceptions` lists field rules for the entity or any
+  entity as `field` or `field (value)` (`$BLANK$` shows as `blank`); the
+  source's order is unpredictable, and fake-sg uses rule ID order.
+- Advanced and app `permissions` entries take `allow` from the rule type's
+  rule without parameters (`false` when absent). `see_app_permissions` lists
+  the `see_app` rules by app code, `phase_permissions` and
+  `booking_permissions` are the `Phase` and `Booking` entity summaries, and
+  `advanced_admin_menu_items` lists the `see_admin_settings` rules by rule ID.
 - If any role for the type has a null `code`, this endpoint returns `500` (see
   [Known hazards](#known-hazards)).
 
-### `GET /permissions/fields_data/{entity_type}?rs_ids[]=5&rs_ids[]=8` (observed, partially implemented)
+### `GET /permissions/fields_data/{entity_type}?rs_ids[]=5&rs_ids[]=8` (observed, implemented)
 
 Loads field-level permissions for the listed role IDs. The page splits all role
 IDs into up to four groups and makes one request per group.
@@ -210,12 +229,36 @@ IDs into up to four groups and makes one request per group.
 
 The response is keyed by role code, then entity type. Unknown IDs return `{}`.
 Omitting `rs_ids[]` returned `500`.
-fake-sg serves summaries preserved at clone time, including default roles.
-They are not recomputed after schema changes; web session authentication and
-permission editing are not implemented. If the source summaries were
+fake-sg recomputes the summaries from each role's rules and the current
+schema, using the cloned field lists (including default roles) as the layout:
+removed fields are dropped, display names follow the schema, and fields added
+after cloning are inserted by display name. If the source summaries were
 unavailable during cloning, the endpoint returns `501`.
 
-### `GET|POST /page/simple_global_permissions` (observed, partially implemented)
+Field values, matching a reference site for every cloned role and field:
+
+- `see` comes from the most specific `see_field` rule (entity, then field,
+  over wildcards). A hidden entity type adds
+  `"see_restricted": "entity_type_not_visible"`.
+- `update` comes from the most specific `update_field` rule without a value;
+  a value-specific denial makes it `false`. `current_user_favorite` and
+  `Task.task_reviewers` are always `true`. Non-editable fields are `false`
+  with `"update_restricted": "read_only"`; otherwise a hidden entity type
+  gives `entity_type_not_visible`.
+- Other fields get `"update_restricted": "special_rules"` when an
+  `update_field_condition` covers the field or a value-specific rule exists,
+  and `update_exceptions` lists value-specific rules as in
+  `update_field_generic_exceptions`.
+- Status fields list `update_from` (valid values, then null) and `update_to`
+  (the same list rotated by one). Transition conditions (value-specific
+  `update_field_condition` rules) limit `update_to` to their targets and
+  `update_from` to the values they accept; the source's hidden
+  `system_field_update_deny_rule` condition is ignored. Other conditions add
+  `"custom_status_rules": true`, and when `update` is also `false` (or the
+  entity is hidden) both lists are empty. `special_rules` appears on a status
+  field only with such a condition and an explicit field denial.
+
+### `GET|POST /page/simple_global_permissions` (observed, implemented)
 
 Returns a flat list of roles with advanced and app visibility permissions. The
 permissions page uses this to lazy-load advanced permissions for one role. The
@@ -223,8 +266,7 @@ apps pages also use it.
 
 - Optional parameter: `permission_rule_set_entity_type` (`HumanUser` by
   default; `ApiUser` returns script roles).
-- fake-sg derives the response from cloned advanced and app rules. It does not
-  yet authenticate web sessions or support editing those rules.
+- fake-sg derives the response from the stored advanced and app rules.
 
 ```json
 [
@@ -598,7 +640,7 @@ from JSON prefs such as `view_master_settings`, `creative_review_settings`,
 `pref~property` in the UI edit one property of a JSON-valued pref, and the whole
 JSON string is submitted under `pref`.
 
-### `POST /page/permissions_for_entity_type` (observed, partially implemented)
+### `POST /page/permissions_for_entity_type` (observed, implemented)
 
 Called when a user expands an entity type's permissions on the preferences page.
 
@@ -616,8 +658,8 @@ Returns one entry per human role:
 
 A disabled or unknown entity type returns
 `400 {"status":"error","error":"Invalid entity type or user doesn't have permission. CustomEntity01"}`.
-fake-sg returns the preserved cloned summaries, but does not yet authenticate
-web sessions or support editing the rules that populate them.
+fake-sg recomputes the summaries from the current rules, as for
+`/permissions/data`.
 
 ### Related preference endpoints (from source, not exercised)
 

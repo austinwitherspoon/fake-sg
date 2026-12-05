@@ -306,8 +306,13 @@ async fn permission_data(
     }
 }
 
-/// Return cloned field-permission summaries for the requested role IDs.
+/// Return field-permission summaries for the requested role IDs.
+///
+/// Summaries are recomputed from each role's rules and the current schema,
+/// using the cloned field lists as the layout. Roles without a cloned summary
+/// use another role's layout.
 async fn permission_fields_data(
+    Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
     Path(entity_type): Path<String>,
     uri: Uri,
@@ -359,10 +364,15 @@ async fn permission_fields_data(
                 .get("code")
                 .and_then(Value::as_str)
                 .ok_or_else(|| std::io::Error::other("permission role code is missing"))?;
-            let summary = fields
+            let template = fields
                 .get(code)
-                .ok_or_else(|| std::io::Error::other("field permissions for role are missing"))?;
-            selected.insert(code.to_owned(), summary.clone());
+                .or_else(|| fields.as_object().and_then(|fields| fields.values().next()))
+                .ok_or_else(|| std::io::Error::other("field permission layout is missing"))?;
+            let schema = schema.read().unwrap_or_else(|error| error.into_inner());
+            selected.insert(
+                code.to_owned(),
+                permission_store::field_summaries(role, template, &schema),
+            );
         }
         Ok(Some(Value::Object(selected)))
     })

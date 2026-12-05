@@ -571,6 +571,16 @@ def test_clone_permissions_and_expose_them_for_a_second_clone(shotgun_site, tmp_
 
     source, requests, state = shotgun_site
     state["official"]["PermissionRuleSet"] = {"id": api_field("number")}
+
+    def visible_rules(first_id, see_description):
+        """Rules that make Asset visible and updatable, and Asset.description visible or not."""
+        return [
+            {"rule_type": "see_entity", "rules": [{"id": first_id, "allow": True, "parameter_1": "Asset"}]},
+            {"rule_type": "see_field", "rules": [{"id": first_id + 1, "allow": see_description,
+                                                  "parameter_1": "Asset", "parameter_2": "description"}]},
+            {"rule_type": "update_field", "rules": [{"id": first_id + 2, "allow": True, "parameter_1": "Asset"}]},
+        ]
+
     payloads = {
         kind: {
             "permission_rule_sets": {
@@ -582,10 +592,11 @@ def test_clone_permissions_and_expose_them_for_a_second_clone(shotgun_site, tmp_
                         "parameter_names": ["entity_type"],
                         "rules": [{"id": index + 10, "allow": False, "parameter_1": "Asset",
                                    "retrieve_value": None, "future_property": [1, 2]}],
-                    }],
+                    }, *visible_rules(index + 20, see_description=False)],
                 },
             },
-            "reset_to_default": [{"set_id": index + 100, "code": f"synthetic_default_{kind}", "rule_groups": []}],
+            "reset_to_default": [{"set_id": index + 100, "code": f"synthetic_default_{kind}",
+                                  "rule_groups": visible_rules(index + 30, see_description=True)}],
             "future_section": {"untouched": True},
         }
         for index, kind in enumerate(("HumanUser", "ApiUser"), start=1)
