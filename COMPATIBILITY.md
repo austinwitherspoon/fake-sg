@@ -20,11 +20,11 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `find`, `find_one` | Partial | Cloned read permissions are enforced (Page visibility is approximated); some field types are unsupported. See [Finding and filtering records](#finding-and-filtering-records). |
-| `summarize` | Partial | Site read permissions are enforced; some linked and conditional cases remain unverified. Supports all summary types (`record_count`, `count`, `sum`, `minimum`, `maximum`, `average`, `earliest`, `latest`, `checked`, `unchecked`, `status_list`, `status_percentage`, `status_percentage_as_float`, `percentage`), nested grouping, multi-entity and dotted-field grouping/summaries, archived-project toggle, and Shotgun fault text. |
-| `text_search` | Partial | Site read permissions are enforced; some field and linked cases remain unverified. Searches display names and linked entity names (and `HumanUser` logins), applies per-entity filters, `project_ids`, archived-project exclusion, retired/draft filtering, ranking, `limit`, HTML term escaping, and Shotgun fault text. |
-| `note_thread_read` | Partial | Reads Notes, Replies, and active attachments with the observed ordering and defaults. |
-| `activity_stream_read` | Partial | Records activity from eligible EventLogEntry writes and supports entity/project/user streams and paging. |
+| `find`, `find_one` | Supported | Supports all known field types and their Shotgun filter variants, dotted paths, sorting, pagination, and fault text. Cloned read permissions are enforced; see [Finding and filtering records](#finding-and-filtering-records). |
+| `summarize` | Supported | Supports all summary types (`record_count`, `count`, `sum`, `minimum`, `maximum`, `average`, `earliest`, `latest`, `checked`, `unchecked`, `status_list`, `status_percentage`, `status_percentage_as_float`, `percentage`), nested grouping, multi-entity and dotted-field grouping/summaries, archived-project toggle, permissions, and Shotgun fault text. |
+| `text_search` | Supported | Searches display names and linked entity names (and `HumanUser` logins), applies per-entity filters, `project_ids`, archived-project exclusion, retired/draft filtering, ranking, `limit`, HTML term escaping, permissions, and Shotgun fault text. |
+| `note_thread_read` | Supported | Reads Notes, Replies, and active attachments with the observed ordering and defaults. |
+| `activity_stream_read` | Supported | Records activity from eligible EventLogEntry writes and supports entity/project/user streams and paging. |
 
 ### Creating, updating, and deleting
 
@@ -62,9 +62,9 @@ differences.
 | `work_schedule_read`, `work_schedule_update` | Supported | Project and user queries, and all updates, need a full-data clone. With cloned permissions, updates need `create_entity` on `WorkDayRule`, even for days that already have a rule. See [Task scheduling and workday calendars](#task-scheduling-and-workday-calendars). |
 | `preferences_read` | Supported | Returns API-visible and hidden whitelisted site preferences matching Shotgun's whitelists and yes/no boolean coercion. |
 | `follow`, `unfollow`, `followers`, `following` | Supported | Matches Shotgun's response shapes, ordering, filters, faults, retirement/revival visibility, and auto-follow side effects for Task assignees, Notes, and Replies. With cloned permissions, `follow()` refuses records the follower (not the caller) can't see, as observed. Existing follow relationships are not copied during cloning. |
-| `user_subscriptions_read`, `user_subscriptions_create` | Partial | Stored locally in SQLite matching `shotgun_api3`'s contract (`humanUserId` / `subscription` entries, hiding retired users). Self-hosted Shotgun servers without Autodesk cloud subscription management return `Not Found`. |
-| `nav_expand`, `nav_search_entity`, `nav_search_string` | Partial | Expands cloned project navigation chains and supports entity and substring searches. |
-| `export_page` | Partial | Exports configured Page layouts as CSV when `enable_export_csv_api` is `yes`; see [Page export layouts](UNOFFICIAL_APIS.md#page-export-layouts). |
+| `user_subscriptions_read`, `user_subscriptions_create` | Supported | Stored locally in SQLite matching `shotgun_api3`'s contract (`humanUserId` / `subscription` entries, hiding retired users). |
+| `nav_expand`, `nav_search_entity`, `nav_search_string` | Supported | Expands cloned project navigation chains and supports entity and substring searches. |
+| `export_page` | Supported | Exports configured Page layouts as CSV when `enable_export_csv_api` is `yes`; see [Page export layouts](UNOFFICIAL_APIS.md#page-export-layouts). |
 | `update_project_last_accessed` | Supported | Stores access times for the effective caller or requested HumanUser without changing the Project record. |
 
 ### Notes, activity, navigation, and exports
@@ -186,7 +186,6 @@ single-entity paths. A sort path through a multi-entity hop fails with
   retaining link IDs. Text search excludes inaccessible entities and records,
   but still evaluates hidden-field filters and searches supported linked names.
   Multi-link user names alone do not produce text-search matches, as observed.
-  Other summary and search cases remain unverified.
   Caller identities are only authenticated when the server is started with
   authentication.
   `POST /page/set_permissions` edits entity, field, conditional, status
