@@ -678,6 +678,14 @@ impl SitePreferences {
             .filter(|name| !name.is_empty())
     }
 
+    /// Return the configured entity types for a comma-separated `has_*` preference
+    /// (`has_tasks`, `has_notes`, `has_versions`, `has_publishes`), or `None` when
+    /// the preference is not present in the database.
+    pub fn has_feature_entities(&self, pref_key: &str) -> Option<Vec<String>> {
+        let raw = self.raw_value(pref_key)?.as_str()?;
+        Some(parse_csv_list(raw))
+    }
+
     /// Return the comma-separated list of API-visible whitelisted preference names.
     pub fn api_visible_whitelisted_prefs(&self) -> Vec<String> {
         parse_csv_list(self.str_pref("api_visible_whitelisted_prefs", DEFAULT_VISIBLE_WHITELIST))

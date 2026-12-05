@@ -191,6 +191,264 @@ fn field_schema_with_visibility(
     value
 }
 
+/// Return whether `field_name` is a pipeline step pivot column (`step_<digits>`).
+fn is_step_pivot_field(field_name: &str) -> bool {
+    field_name
+        .strip_prefix("step_")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Return whether `entity_name` is listed in a configured `has_*` preference.
+fn has_pref_includes(prefs: &SitePreferences, pref_key: &str, entity_name: &str) -> Option<bool> {
+    prefs
+        .has_feature_entities(pref_key)
+        .map(|entities| entities.iter().any(|item| item == entity_name))
+}
+
+/// Return whether a field should be hidden from `schema_read` / `schema_field_read`
+/// because its entity is excluded from `has_tasks`, `has_notes`, `has_versions`,
+/// or `has_publishes`.
+fn is_field_hidden_by_has_prefs(
+    prefs: &SitePreferences,
+    entity_name: &str,
+    field_name: &str,
+) -> bool {
+    if field_name == "tasks" {
+        if !matches!(entity_name, "Note" | "Version")
+            && has_pref_includes(prefs, "has_tasks", entity_name) == Some(false)
+        {
+            return true;
+        }
+    } else if field_name == "task_template" {
+        if !matches!(
+            entity_name,
+            "Attachment" | "ProjectTaskTemplateConnection" | "Task" | "Version"
+        ) && has_pref_includes(prefs, "has_tasks", entity_name) == Some(false)
+        {
+            return true;
+        }
+    } else if is_step_pivot_field(field_name) {
+        if has_pref_includes(prefs, "has_tasks", entity_name) == Some(false) {
+            return true;
+        }
+    } else if matches!(field_name, "notes" | "open_notes" | "open_notes_count") {
+        if !matches!(entity_name, "Attachment" | "Task")
+            && has_pref_includes(prefs, "has_notes", entity_name) == Some(false)
+        {
+            return true;
+        }
+    } else if field_name == "sg_versions" {
+        if entity_name != "Task"
+            && has_pref_includes(prefs, "has_versions", entity_name) == Some(false)
+        {
+            return true;
+        }
+    } else if field_name == "sg_published_files"
+        && has_pref_includes(prefs, "has_publishes", entity_name) == Some(false)
+    {
+        return true;
+    }
+    false
+}
+
+/// Build or clone a template official field schema for a field enabled via `has_*` preferences
+/// when the entity did not have that field at clone time.
+fn template_has_feature_field(schema: &Schema, field_name: &str) -> Value {
+    for source_entity in ["Shot", "Asset"] {
+        if let Some(official) = schema
+            .entities
+            .get(source_entity)
+            .and_then(|entity| entity.fields.get(field_name))
+            .and_then(Field::official_schema)
+        {
+            return official.clone();
+        }
+    }
+    for entity in schema.entities.values() {
+        if let Some(official) = entity
+            .fields
+            .get(field_name)
+            .and_then(Field::official_schema)
+        {
+            return official.clone();
+        }
+    }
+    match field_name {
+        "tasks" => json!({
+            "data_type": {"editable": false, "value": "multi_entity"},
+            "description": {"editable": true, "value": ""},
+            "editable": {"editable": false, "value": true},
+            "entity_type": {"editable": false, "value": null},
+            "mandatory": {"editable": false, "value": false},
+            "name": {"editable": true, "value": "Tasks"},
+            "properties": {"valid_types": {"editable": false, "value": ["Task"]}},
+            "visible": {"editable": true, "value": true}
+        }),
+        "task_template" => json!({
+            "data_type": {"editable": false, "value": "entity"},
+            "description": {"editable": true, "value": ""},
+            "editable": {"editable": false, "value": true},
+            "entity_type": {"editable": false, "value": null},
+            "mandatory": {"editable": false, "value": false},
+            "name": {"editable": true, "value": "Task Template"},
+            "properties": {"valid_types": {"editable": false, "value": ["TaskTemplate"]}},
+            "visible": {"editable": true, "value": true}
+        }),
+        "step_0" => json!({
+            "data_type": {"editable": false, "value": "pivot_column"},
+            "description": {"editable": false, "value": ""},
+            "editable": {"editable": false, "value": false},
+            "entity_type": {"editable": false, "value": null},
+            "mandatory": {"editable": false, "value": false},
+            "name": {"editable": false, "value": "No Step"},
+            "properties": {},
+            "visible": {"editable": true, "value": true}
+        }),
+        "notes" => json!({
+            "data_type": {"editable": false, "value": "multi_entity"},
+            "description": {"editable": true, "value": ""},
+            "editable": {"editable": false, "value": true},
+            "entity_type": {"editable": false, "value": null},
+            "mandatory": {"editable": false, "value": false},
+            "name": {"editable": true, "value": "Notes"},
+            "properties": {"valid_types": {"editable": false, "value": ["Note"]}},
+            "visible": {"editable": true, "value": true}
+        }),
+        "open_notes" => json!({
+            "data_type": {"editable": false, "value": "multi_entity"},
+            "description": {"editable": true, "value": ""},
+            "editable": {"editable": false, "value": false},
+            "entity_type": {"editable": false, "value": null},
+            "mandatory": {"editable": false, "value": false},
+            "name": {"editable": true, "value": "Open Notes"},
+            "properties": {"valid_types": {"editable": false, "value": ["Note"]}},
+            "visible": {"editable": true, "value": true}
+        }),
+        "open_notes_count" => json!({
+            "data_type": {"editable": false, "value": "summary"},
+            "description": {"editable": true, "value": ""},
+            "editable": {"editable": false, "value": false},
+            "entity_type": {"editable": false, "value": null},
+            "mandatory": {"editable": false, "value": false},
+            "name": {"editable": true, "value": "Open Notes Count"},
+            "properties": {},
+            "visible": {"editable": true, "value": true}
+        }),
+        "sg_versions" => json!({
+            "data_type": {"editable": false, "value": "multi_entity"},
+            "description": {"editable": true, "value": ""},
+            "editable": {"editable": false, "value": true},
+            "entity_type": {"editable": false, "value": null},
+            "mandatory": {"editable": false, "value": false},
+            "name": {"editable": true, "value": "Versions"},
+            "properties": {"valid_types": {"editable": false, "value": ["Version"]}},
+            "visible": {"editable": true, "value": true}
+        }),
+        _ => json!({
+            "data_type": {"editable": false, "value": "multi_entity"},
+            "description": {"editable": true, "value": ""},
+            "editable": {"editable": false, "value": true},
+            "entity_type": {"editable": false, "value": null},
+            "mandatory": {"editable": false, "value": false},
+            "name": {"editable": true, "value": "Published Files"},
+            "properties": {"valid_types": {"editable": false, "value": ["PublishedFile"]}},
+            "visible": {"editable": true, "value": true}
+        }),
+    }
+}
+
+/// Return the synthetic field names enabled on `entity_name` by `has_*` preferences.
+fn enabled_has_feature_fields(prefs: &SitePreferences, entity_name: &str) -> Vec<&'static str> {
+    let mut fields = Vec::new();
+    if has_pref_includes(prefs, "has_tasks", entity_name) == Some(true) {
+        fields.extend(["tasks", "task_template", "step_0"]);
+    }
+    if has_pref_includes(prefs, "has_notes", entity_name) == Some(true) {
+        fields.extend(["notes", "open_notes", "open_notes_count"]);
+    }
+    if has_pref_includes(prefs, "has_versions", entity_name) == Some(true) {
+        fields.push("sg_versions");
+    }
+    if has_pref_includes(prefs, "has_publishes", entity_name) == Some(true) {
+        fields.push("sg_published_files");
+    }
+    fields
+}
+
+/// Update `valid_types` on `Task.entity`, `Note.note_links`, `Version.entity`, and
+/// `PublishedFile.entity` to match the corresponding `has_*` site preference.
+fn apply_has_prefs_valid_types(
+    schema: &Schema,
+    prefs: &SitePreferences,
+    entity_name: &str,
+    field_name: &str,
+    field_schema: &mut Value,
+) {
+    let pref_key = match (entity_name, field_name) {
+        ("Task", "entity") => "has_tasks",
+        ("Note", "note_links") => "has_notes",
+        ("Version", "entity") => "has_versions",
+        ("PublishedFile", "entity") => "has_publishes",
+        _ => return,
+    };
+    let Some(configured) = prefs.has_feature_entities(pref_key) else {
+        return;
+    };
+    let mut seen = BTreeSet::new();
+    let valid_types: Vec<Value> = configured
+        .into_iter()
+        .filter(|etype| {
+            seen.insert(etype.clone())
+                && prefs.is_entity_enabled(etype)
+                && schema
+                    .entities
+                    .get(etype)
+                    .is_some_and(|entity| entity.official_schema.is_some())
+        })
+        .map(Value::String)
+        .collect();
+    if let Some(valid_types_obj) = field_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .and_then(|props| props.get_mut("valid_types"))
+        .and_then(Value::as_object_mut)
+    {
+        valid_types_obj.insert("value".to_owned(), Value::Array(valid_types));
+    }
+}
+
+/// Build the full official field map for one entity, applying visibility overrides and
+/// `has_tasks` / `has_notes` / `has_versions` / `has_publishes` preferences.
+fn build_entity_fields_schema(
+    schema: &Schema,
+    prefs: &SitePreferences,
+    entity_name: &str,
+    entity: &Entity,
+    visibility: Option<&BTreeMap<(String, String), bool>>,
+) -> Map<String, Value> {
+    let mut fields_map = Map::new();
+    for (field_name, field) in &entity.fields {
+        if is_field_hidden_by_has_prefs(prefs, entity_name, field_name) {
+            continue;
+        }
+        if let Some(official) = field.official_schema() {
+            let mut field_val =
+                field_schema_with_visibility(official, entity_name, field_name, visibility);
+            apply_has_prefs_valid_types(schema, prefs, entity_name, field_name, &mut field_val);
+            fields_map.insert(field_name.clone(), field_val);
+        }
+    }
+    for field_name in enabled_has_feature_fields(prefs, entity_name) {
+        if !fields_map.contains_key(field_name) {
+            let template = template_has_feature_field(schema, field_name);
+            let field_val =
+                field_schema_with_visibility(&template, entity_name, field_name, visibility);
+            fields_map.insert(field_name.to_owned(), field_val);
+        }
+    }
+    fields_map
+}
+
 /// Handle `schema_entity_read`: return all enabled API-visible entity types and display names.
 pub(super) fn schema_entity_read(
     schema: &Schema,
@@ -234,20 +492,8 @@ pub(super) fn schema_read(
         if entity.official_schema.is_none() || !prefs.is_entity_enabled(entity_name) {
             continue;
         }
-        let mut fields_map = Map::new();
-        for (field_name, field) in &entity.fields {
-            if let Some(official) = field.official_schema() {
-                fields_map.insert(
-                    field_name.clone(),
-                    field_schema_with_visibility(
-                        official,
-                        entity_name,
-                        field_name,
-                        visibility.as_ref(),
-                    ),
-                );
-            }
-        }
+        let fields_map =
+            build_entity_fields_schema(schema, &prefs, entity_name, entity, visibility.as_ref());
         result.insert(entity_name.clone(), Value::Object(fields_map));
     }
     Ok(Value::Object(result))
@@ -269,44 +515,26 @@ pub(super) fn schema_field_read(
         .map(|pid| load_project_field_visibility(&conn, pid, Some(entity_name)))
         .transpose()?;
 
+    let mut all_fields =
+        build_entity_fields_schema(schema, &prefs, entity_name, entity, visibility.as_ref());
+
     if let Some(field_name) = params
         .get("field_name")
         .and_then(Value::as_str)
         .filter(|name| !name.is_empty())
     {
-        let Some(official) = entity
-            .fields
-            .get(field_name)
-            .and_then(Field::official_schema)
-        else {
+        let Some(field_val) = all_fields.remove(field_name) else {
             return Err(fault(format!(
                 "API schema_field_read() {entity_name}.{field_name} doesn't exist:\n{}",
                 ruby_value(params)
             )));
         };
         let mut result = Map::new();
-        result.insert(
-            field_name.to_owned(),
-            field_schema_with_visibility(official, entity_name, field_name, visibility.as_ref()),
-        );
+        result.insert(field_name.to_owned(), field_val);
         return Ok(Value::Object(result));
     }
 
-    let mut result = Map::new();
-    for (field_name, field) in &entity.fields {
-        if let Some(official) = field.official_schema() {
-            result.insert(
-                field_name.clone(),
-                field_schema_with_visibility(
-                    official,
-                    entity_name,
-                    field_name,
-                    visibility.as_ref(),
-                ),
-            );
-        }
-    }
-    Ok(Value::Object(result))
+    Ok(Value::Object(all_fields))
 }
 
 /// Return the list of valid property names accepted by Shotgun for a field data type.

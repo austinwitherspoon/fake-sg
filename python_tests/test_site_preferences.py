@@ -1005,3 +1005,108 @@ def test_generate_events_on_join_model_deletion(tmp_path: Path) -> None:
     ]
     assert not any("Retirement" in e["event_type"] for e in tag_evts)
     assert not any("Tagging" in e["event_type"] for e in tag_evts)
+
+
+def test_has_feature_preferences_dynamic_toggle(tmp_path: Path) -> None:
+    """Toggling `has_tasks`, `has_notes`, `has_versions`, and `has_publishes` via
+    `/preferences/update_prefs` updates `schema_read` and `schema_field_read` immediately.
+    """
+    from fake_sg import start_server
+
+    db_path = tmp_path / "has_prefs.sqlite"
+    _build_preferences_db(db_path)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        # Ensure Shot has step_0, sg_versions, sg_published_files and PublishedFile exists.
+        conn.execute(
+            "INSERT OR IGNORE INTO _fake_sg_entities (name, official_schema, javascript_schema, inferred_schema, javascript_position) "
+            "VALUES ('PublishedFile', ?, NULL, NULL, 999)",
+            (json.dumps({"name": {"value": "Published File"}}),),
+        )
+        conn.execute(
+            'CREATE TABLE IF NOT EXISTS "PublishedFile" ("id" INTEGER PRIMARY KEY, "entity_type" TEXT, "entity_id" INTEGER)'
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO _fake_sg_display_columns "
+            "(entity_type, name, data_type, value_column, entity_type_column, entity_id_column, official_schema) "
+            "VALUES ('PublishedFile', 'entity', 'entity', NULL, 'entity_type', 'entity_id', ?)",
+            (
+                json.dumps(
+                    {
+                        "data_type": {"value": "entity"},
+                        "editable": {"value": True},
+                        "name": {"value": "Link"},
+                        "properties": {"valid_types": {"value": ["Asset", "Shot"]}},
+                        "visible": {"value": True},
+                    }
+                ),
+            ),
+        )
+        for pref_key, val in [
+            ("has_tasks", "Asset,Shot"),
+            ("has_notes", "Asset,Shot,Sequence"),
+            ("has_versions", "Asset,Shot"),
+            ("has_publishes", "Asset,Shot"),
+        ]:
+            conn.execute(
+                "INSERT OR REPLACE INTO _fake_sg_site_preferences_data (key, entry_json) VALUES (?, ?)",
+                (
+                    pref_key,
+                    json.dumps(
+                        {
+                            "value": val,
+                            "default_value": val,
+                            "options": "text",
+                            "display_name": pref_key,
+                            "description": None,
+                        }
+                    ),
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    port = start_server(str(db_path))
+    url = f"http://127.0.0.1:{port}"
+    sg = Shotgun(url, script_name="prefs_test", api_key="secret")
+
+    # Initially Shot has tasks/task_template/step_0, notes/open_notes/open_notes_count,
+    # sg_versions, sg_published_files; Sequence only has notes.
+    shot_fields = sg.schema_field_read("Shot")
+    for fname in ("tasks", "task_template", "step_0", "notes", "open_notes", "open_notes_count", "sg_versions", "sg_published_files"):
+        assert fname in shot_fields
+
+    # Remove Shot from has_tasks and add Sequence to has_tasks.
+    _update_prefs(url, has_tasks="Asset,Sequence")
+    shot_fields = sg.schema_field_read("Shot")
+    for fname in ("tasks", "task_template", "step_0"):
+        assert fname not in shot_fields
+    with pytest.raises(Fault, match=r"Shot\.tasks doesn't exist"):
+        sg.schema_field_read("Shot", "tasks")
+    seq_fields = sg.schema_field_read("Sequence")
+    for fname in ("tasks", "task_template", "step_0"):
+        assert fname in seq_fields
+    assert sg.schema_field_read("Task", "entity")["entity"]["properties"]["valid_types"]["value"] == ["Asset", "Sequence"]
+    # Built-in non-has_tasks fields like Note.tasks remain intact.
+    assert "tasks" in sg.schema_field_read("Note")
+
+    # Remove Shot from has_notes.
+    _update_prefs(url, has_notes="Asset,Sequence")
+    shot_fields = sg.schema_field_read("Shot")
+    for fname in ("notes", "open_notes", "open_notes_count"):
+        assert fname not in shot_fields
+    assert sg.schema_field_read("Note", "note_links")["note_links"]["properties"]["valid_types"]["value"] == ["Asset", "Sequence"]
+    # Built-in Task.notes remains intact.
+    assert "notes" in sg.schema_field_read("Task")
+
+    # Toggle has_versions and has_publishes.
+    _update_prefs(url, has_versions="Asset,Sequence", has_publishes="Asset,Sequence")
+    full_schema = sg.schema_read()
+    assert "sg_versions" not in full_schema["Shot"]
+    assert "sg_published_files" not in full_schema["Shot"]
+    assert "sg_versions" in full_schema["Sequence"]
+    assert "sg_published_files" in full_schema["Sequence"]
+    assert full_schema["Version"]["entity"]["properties"]["valid_types"]["value"] == ["Asset", "Sequence"]
+    assert full_schema["PublishedFile"]["entity"]["properties"]["valid_types"]["value"] == ["Asset", "Sequence"]
