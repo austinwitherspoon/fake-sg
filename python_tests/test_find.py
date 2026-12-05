@@ -1878,6 +1878,11 @@ def test_update_prefs_permissions_payload(permission_clients):
     assert send("abc") == (400, json.dumps({"status": "error", "error": "Invalid JSON in parameter(s)"},
                                            separators=(",", ":")))
     assert send({}) == (200, " ")
+    # The API enforces the edited rules on the next request.
+    assert sg.find("Asset", [["id", "is", 9000011]], ["code"])
+    assert send({"Asset": {"see": [["synthetic", False]]}}) == (200, " ")
+    with pytest.raises(Fault):
+        sg.find("Asset", [["id", "is", 9000011]], ["code"])
 
 
 def test_permissions_for_entity_type_http(permission_clients):

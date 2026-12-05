@@ -295,7 +295,8 @@ for the session's caller (`src/shotgun_api/web.rs`).
 - [x] Support the `permissions` payload in `POST /preferences/update_prefs`,
   and apply `display_name_*` preferences to the permission page's entity
   names and order (`schema_entity_read` already applies them).
-- [ ] Keep the engine's in-memory rules in sync after every web write.
+- [x] Keep the engine in sync after every web write: callers' roles and rules
+  are read from SQLite on each request, so edits apply to the next request.
 
 ### 8. Tests and documentation
 
