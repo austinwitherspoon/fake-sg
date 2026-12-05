@@ -17,6 +17,7 @@ pub type SharedSchema = Arc<RwLock<Schema>>;
 mod shotgun_api;
 
 pub mod credentials;
+pub mod file_storage;
 mod permissions;
 pub mod preferences;
 pub mod schema;
@@ -26,7 +27,7 @@ pub mod schema_clone;
 mod python;
 
 /// Settings chosen when a server starts.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ServerOptions {
     /// Check passwords and script keys against their stored salted hashes.
     ///
@@ -34,13 +35,18 @@ pub struct ServerOptions {
     /// clients can connect without credentials stored in the database. Session
     /// tokens are always checked and expire either way.
     pub authentication: bool,
+    /// Where uploaded files and thumbnails keep their bytes.
+    ///
+    /// SQLite by default, with a 64 MiB limit per upload. A storage directory
+    /// removes the limit, and the server then reads file bytes only from it.
+    pub file_storage: file_storage::FileStorage,
 }
 
 /// Build shared web routes using the loaded schema and its SQLite database.
 pub fn app(schema: SharedSchema, database: PathBuf, options: ServerOptions) -> Router {
     Router::new()
         .route("/", get(|| async { "Server running" }))
-        .merge(shotgun_api::routes())
+        .merge(shotgun_api::routes(&options.file_storage))
         .layer(Extension(schema))
         .layer(Extension(database))
         .layer(Extension(options))

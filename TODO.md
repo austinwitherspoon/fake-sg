@@ -346,10 +346,6 @@ These preferences had no API effect in the tests:
 
 ## Files, uploads, and thumbnails
 
-- [ ] Implement S3-style cloud uploads: `/upload/api_get_upload_link_info`,
-  `/upload/api_get_upload_link_for_part`, `/upload/api_complete_multipart_upload`,
-  and `/upload/api_link_file`, with local storage in place of S3. Advertise them
-  in `info()` once they work.
 - [ ] Remove or raise the 64 MiB per-request limit to match Shotgun.
 - [ ] Implement the legacy `/upload/get_thumbnail_url` route.
 - [ ] Add an optional clone mode that downloads Attachment files, thumbnails, and

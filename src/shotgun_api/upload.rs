@@ -1,4 +1,8 @@
-//! Accept and serve uploaded Attachment files and thumbnails stored in SQLite.
+//! Accept uploaded Attachment files and thumbnails and serve their stored bytes.
+//!
+//! The server's [`FileStorage`] keeps the bytes: in SQLite by default, with a
+//! 64 MiB limit per upload, or in a storage directory with no limit. Thumbnail
+//! type checks and rendering live in `crate::thumbnail`.
 
 use std::{
     collections::BTreeMap,
@@ -16,9 +20,14 @@ use axum::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 
 use super::{identity, permissions::ReadPermissions, read::ReadError, write};
-use crate::{ServerOptions, SharedSchema, preferences::SitePreferences};
+use crate::{
+    ServerOptions, SharedSchema,
+    file_storage::{Contents, FileStorage, SQLITE_FILE_LIMIT, StoredFile},
+    preferences::SitePreferences,
+};
 
 const STORED_URL_PREFIX: &str = "/_fake_sg/upload/";
 const THUMBNAIL_PREFIX: &str = "/_fake_sg/thumbnail/";
@@ -100,16 +109,17 @@ pub(super) struct Upload {
     pub content_type: String,
     pub created_at: Option<String>,
     pub tag_list: Option<String>,
-    pub bytes: Vec<u8>,
+    pub contents: Contents,
 }
 
-/// A decoded thumbnail upload and its target entity.
+/// A checked thumbnail upload and its target entity.
 pub(super) struct Thumbnail {
     pub entity_type: String,
     pub entity_id: i64,
     pub filmstrip: bool,
     pub content_type: String,
-    pub bytes: Vec<u8>,
+    /// The bytes to serve, or `None` for an accepted image that couldn't be rendered.
+    pub bytes: Option<Vec<u8>>,
 }
 
 /// Multipart metadata and one file received from the Python client.
@@ -117,7 +127,17 @@ struct UploadForm {
     fields: BTreeMap<String, String>,
     filename: String,
     content_type: String,
-    bytes: Vec<u8>,
+    contents: Contents,
+}
+
+/// Explain that SQLite storage can't hold a file this large, and how to store it.
+fn too_large() -> Response {
+    format!(
+        "0:Upload is larger than the {} MiB limit for files stored in SQLite; \
+         start fake-sg with a file storage directory to upload larger files",
+        SQLITE_FILE_LIMIT / (1024 * 1024)
+    )
+    .into_response()
 }
 
 /// Authenticate an upload form with the same credentials as JSON-RPC requests.
@@ -127,7 +147,7 @@ struct UploadForm {
 async fn form_claim(
     schema: &SharedSchema,
     database: &std::path::Path,
-    options: ServerOptions,
+    authentication: bool,
     fields: &BTreeMap<String, String>,
 ) -> Result<Option<identity::Claim>, Response> {
     let schema = schema.clone();
@@ -135,7 +155,7 @@ async fn form_claim(
     let fields = fields.clone();
     let result = tokio::task::spawn_blocking(move || {
         let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-        identity::authenticate_form(&schema, &database, options.authentication, &fields)
+        identity::authenticate_form(&schema, &database, authentication, &fields)
     })
     .await;
     match result {
@@ -237,11 +257,11 @@ pub(super) async fn upload_file(
     Extension(options): Extension<ServerOptions>,
     multipart: Multipart,
 ) -> Response {
-    let form = match parse_form(multipart, "file").await {
+    let form = match parse_form(multipart, "file", &options.file_storage).await {
         Ok(form) => form,
         Err(response) => return response,
     };
-    let claim = match form_claim(&schema, &database, options, &form.fields).await {
+    let claim = match form_claim(&schema, &database, options.authentication, &form.fields).await {
         Ok(claim) => claim,
         Err(response) => return response,
     };
@@ -269,7 +289,7 @@ pub(super) async fn upload_file(
             content_type: form.content_type,
             created_at: form.fields.get("created_at").cloned(),
             tag_list: form.fields.get("tag_list").cloned(),
-            bytes: form.bytes,
+            contents: form.contents,
         })
     };
     let upload = match parsed() {
@@ -278,7 +298,13 @@ pub(super) async fn upload_file(
     };
     match tokio::task::spawn_blocking(move || {
         let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-        write::upload(&schema, &database, upload, claim.as_ref())
+        write::upload(
+            &schema,
+            &database,
+            upload,
+            claim.as_ref(),
+            &options.file_storage,
+        )
     })
     .await
     {
@@ -296,14 +322,33 @@ pub(super) async fn upload_file(
 }
 
 /// Read a multipart form with exactly one nonempty named file.
-async fn parse_form(mut multipart: Multipart, file_field: &str) -> Result<UploadForm, Response> {
+///
+/// With a storage directory the file is streamed to a temporary file there,
+/// so its size isn't limited by memory. SQLite storage reads it into memory
+/// and rejects files over [`SQLITE_FILE_LIMIT`] with an explanation.
+async fn parse_form(
+    mut multipart: Multipart,
+    file_field: &str,
+    storage: &FileStorage,
+) -> Result<UploadForm, Response> {
+    let bad_request = |error: axum::extract::multipart::MultipartError| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            too_large()
+        } else {
+            (StatusCode::BAD_REQUEST, error.body_text()).into_response()
+        }
+    };
+    let internal = |error: std::io::Error| {
+        eprintln!("Shotgun upload storage error: {error}");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    };
     let mut fields = BTreeMap::new();
     let mut file = None;
     loop {
-        let field = match multipart.next_field().await {
+        let mut field = match multipart.next_field().await {
             Ok(Some(field)) => field,
             Ok(None) => break,
-            Err(error) => return Err((StatusCode::BAD_REQUEST, error.to_string()).into_response()),
+            Err(error) => return Err(bad_request(error)),
         };
         let Some(name) = field.name().map(str::to_owned) else {
             return Err((StatusCode::BAD_REQUEST, "Missing upload field name").into_response());
@@ -317,50 +362,66 @@ async fn parse_form(mut multipart: Multipart, file_field: &str) -> Result<Upload
                 .unwrap_or("application/octet-stream")
                 .to_owned();
             let filename = field.file_name().unwrap_or("").to_owned();
-            let bytes = match field.bytes().await {
-                Ok(bytes) => bytes.to_vec(),
-                Err(error) => {
-                    return Err((StatusCode::BAD_REQUEST, error.to_string()).into_response());
+            let contents = match storage.temporary_file().map_err(internal)? {
+                Some(temporary) => {
+                    let mut writer =
+                        tokio::fs::File::from_std(temporary.reopen().map_err(internal)?);
+                    while let Some(chunk) = field.chunk().await.map_err(bad_request)? {
+                        writer.write_all(&chunk).await.map_err(internal)?;
+                    }
+                    writer.flush().await.map_err(internal)?;
+                    Contents::File(temporary.into_temp_path())
+                }
+                None => {
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = field.chunk().await.map_err(bad_request)? {
+                        if bytes.len() + chunk.len() > SQLITE_FILE_LIMIT {
+                            return Err(too_large());
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Contents::Bytes(bytes)
                 }
             };
-            file = Some((filename, content_type, bytes));
+            file = Some((filename, content_type, contents));
         } else {
-            let value = match field.text().await {
-                Ok(value) => value,
-                Err(error) => {
-                    return Err((StatusCode::BAD_REQUEST, error.to_string()).into_response());
-                }
-            };
+            let value = field.text().await.map_err(bad_request)?;
             if fields.insert(name, value).is_some() {
                 return Err((StatusCode::BAD_REQUEST, "Duplicate upload field").into_response());
             }
         }
     }
-    let (filename, content_type, bytes) =
+    let (filename, content_type, contents) =
         file.ok_or_else(|| "0:Missing upload file".into_response())?;
-    if bytes.is_empty() {
+    if contents.len().map_err(internal)? == 0 {
         return Err("0:Upload file is empty".into_response());
     }
     Ok(UploadForm {
         fields,
         filename,
         content_type,
-        bytes,
+        contents,
     })
 }
 
 /// Publish a directly uploaded image or filmstrip for the requested entity.
+///
+/// Like the source, a file whose contents aren't an image type it accepts is
+/// rejected with `Error(s) in creating thumbnail: ...`. An accepted image that
+/// can't be decoded, such as a PNG with a bad checksum, still becomes the
+/// entity's thumbnail, but its URL serves `404 File not found`. Filmstrips
+/// keep the uploaded bytes; static images are rendered like the source.
 pub(super) async fn publish_thumbnail(
     Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
     Extension(options): Extension<ServerOptions>,
     multipart: Multipart,
 ) -> Response {
-    let form = match parse_form(multipart, "thumb_image").await {
+    let form = match parse_form(multipart, "thumb_image", &options.file_storage).await {
         Ok(form) => form,
         Err(response) => return response,
     };
-    let claim = match form_claim(&schema, &database, options, &form.fields).await {
+    let claim = match form_claim(&schema, &database, options.authentication, &form.fields).await {
         Ok(claim) => claim,
         Err(response) => return response,
     };
@@ -384,20 +445,22 @@ pub(super) async fn publish_thumbnail(
         .fields
         .get("filmstrip")
         .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1");
-    let result = tokio::task::spawn_blocking(move || -> Result<i64, ReadError> {
-        let reader = image::ImageReader::new(std::io::Cursor::new(&form.bytes))
-            .with_guessed_format()
-            .map_err(|error| ReadError::Fault(format!("Invalid thumbnail: {error}")))?;
-        let format = reader
-            .format()
-            .ok_or_else(|| ReadError::Fault("Unsupported thumbnail image".into()))?;
-        let image = reader
-            .decode()
-            .map_err(|error| ReadError::Fault(format!("Invalid thumbnail: {error}")))?;
-        let (content_type, bytes) = if filmstrip {
-            (format.to_mime_type().to_owned(), form.bytes)
+    let storage = options.file_storage.clone();
+    let contents = form.contents;
+    let result = tokio::task::spawn_blocking(move || -> Result<Result<i64, String>, ReadError> {
+        let bytes = match contents {
+            Contents::Bytes(bytes) => bytes,
+            Contents::File(path) => {
+                std::fs::read(&path).map_err(|error| ReadError::Internal(error.into()))?
+            }
+        };
+        if let Err(message) = crate::thumbnail::check_type(&bytes) {
+            return Ok(Err(message));
+        }
+        let bytes = if filmstrip {
+            Some(bytes)
         } else {
-            ("image/jpeg".to_owned(), render_thumbnail(image)?)
+            crate::thumbnail::render(&bytes)
         };
         let schema = schema.read().unwrap_or_else(|e| e.into_inner());
         write::upload_thumbnail(
@@ -407,15 +470,22 @@ pub(super) async fn publish_thumbnail(
                 entity_type,
                 entity_id,
                 filmstrip,
-                content_type,
+                content_type: "image/jpeg".to_owned(),
                 bytes,
             },
             claim.as_ref(),
+            &storage,
         )
+        .map(Ok)
     })
     .await;
     match result {
-        Ok(Ok(id)) => format!("1:{id}").into_response(),
+        Ok(Ok(Ok(id))) => format!("1:{id}").into_response(),
+        Ok(Ok(Err(message))) => {
+            format!("0
+Error(s) in creating thumbnail: {message}
+").into_response()
+        }
         Ok(Err(ReadError::Fault(message))) => format!("0:{message}").into_response(),
         Ok(Err(ReadError::Internal(error))) => {
             eprintln!("Shotgun thumbnail internal error: {error}");
@@ -428,38 +498,6 @@ pub(super) async fn publish_thumbnail(
     }
 }
 
-/// Render a static image at the source's observed width and JPEG quality.
-fn render_thumbnail(image: image::DynamicImage) -> Result<Vec<u8>, ReadError> {
-    let width = u64::from(image.width());
-    let height = u64::from(image.height());
-    if width == 0 || height == 0 {
-        return Err(ReadError::Fault(
-            "Thumbnail dimensions cannot be zero".into(),
-        ));
-    }
-    let target_height = ((height * 232 + width / 2) / width).max(1);
-    let target_height = u16::try_from(target_height)
-        .map(u32::from)
-        .map_err(|_| ReadError::Fault("Thumbnail dimensions exceed JPEG limits".into()))?;
-    let rgba = image
-        .resize_exact(232, target_height, image::imageops::FilterType::Lanczos3)
-        .to_rgba8();
-    let rgb = image::RgbImage::from_fn(232, target_height, |x, y| {
-        let pixel = rgba.get_pixel(x, y).0;
-        let alpha = u16::from(pixel[3]);
-        image::Rgb([
-            ((u16::from(pixel[0]) * alpha + 127) / 255) as u8,
-            ((u16::from(pixel[1]) * alpha + 127) / 255) as u8,
-            ((u16::from(pixel[2]) * alpha + 127) / 255) as u8,
-        ])
-    });
-    let mut bytes = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
-        .encode_image(&rgb)
-        .map_err(|error| ReadError::Fault(format!("Could not encode thumbnail: {error}")))?;
-    Ok(bytes)
-}
-
 /// Share an existing thumbnail using the form submitted by `Shotgun.share_thumbnail`.
 pub(super) async fn share_thumbnail(
     Extension(schema): Extension<SharedSchema>,
@@ -467,7 +505,7 @@ pub(super) async fn share_thumbnail(
     Extension(options): Extension<ServerOptions>,
     Form(form): Form<BTreeMap<String, String>>,
 ) -> Response {
-    let claim = match form_claim(&schema, &database, options, &form).await {
+    let claim = match form_claim(&schema, &database, options.authentication, &form).await {
         Ok(claim) => claim,
         Err(response) => return response,
     };
@@ -502,6 +540,7 @@ pub(super) async fn share_thumbnail(
             targets,
             filmstrip,
             claim.as_ref(),
+            &options.file_storage,
         )
     })
     .await
@@ -549,6 +588,7 @@ pub(super) async fn download_attachment(
     Path(id): Path<i64>,
 ) -> Response {
     let token = super::web::cookie(&headers, "_session_id").map(str::to_owned);
+    let storage = options.file_storage.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<_, ReadError> {
         let schema = schema.read().unwrap_or_else(|e| e.into_inner());
         let caller = match token {
@@ -605,16 +645,7 @@ pub(super) async fn download_attachment(
         {
             return Ok(Err(Some(Unavailable::Hidden)));
         }
-        if !table_exists("_fake_sg_uploads")? {
-            return Ok(Err(Some(Unavailable::NoFile)));
-        }
-        let file: Option<(String, Vec<u8>)> = connection
-            .query_row(
-                "SELECT content_type, contents FROM _fake_sg_uploads WHERE attachment_id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        let file = storage.attachment(&connection, id)?;
         Ok(file.ok_or(Some(Unavailable::NoFile)))
     })
     .await;
@@ -627,7 +658,7 @@ pub(super) async fn download_attachment(
             .into_response()
     };
     match result {
-        Ok(Ok(Ok(file))) => file_response(file),
+        Ok(Ok(Ok((content_type, file)))) => file_response(&content_type, file).await,
         Ok(Ok(Err(None))) => super::web::login_redirect(&headers, &uri),
         Ok(Ok(Err(Some(Unavailable::Missing)))) => {
             html(StatusCode::NOT_FOUND, "ERROR: Attachment not found.")
@@ -639,7 +670,7 @@ pub(super) async fn download_attachment(
             StatusCode::FORBIDDEN,
             "User does not have permission to view Attachment.",
         ),
-        Ok(Ok(Err(Some(Unavailable::NoFile)))) => html(StatusCode::NOT_FOUND, "File not found"),
+        Ok(Ok(Err(Some(Unavailable::NoFile)))) => file_not_found(),
         Ok(Err(error)) => {
             eprintln!("Shotgun download internal error: {error:?}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -651,15 +682,50 @@ pub(super) async fn download_attachment(
     }
 }
 
-/// Return an uploaded file using its validated stored content type.
-fn file_response((content_type, bytes): (String, Vec<u8>)) -> Response {
-    match header::HeaderValue::from_str(&content_type) {
-        Ok(content_type) => {
-            ([(header::CONTENT_TYPE, content_type)], Body::from(bytes)).into_response()
-        }
+/// Answer like the source when a known file has no stored bytes: `404 File not found`.
+fn file_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        "File not found",
+    )
+        .into_response()
+}
+
+/// Return stored bytes with their content type, streaming files from a storage directory.
+async fn file_response(content_type: &str, file: StoredFile) -> Response {
+    let content_type = match header::HeaderValue::from_str(content_type) {
+        Ok(content_type) => content_type,
         Err(error) => {
             eprintln!("Invalid stored upload content type: {error}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    match file {
+        StoredFile::Bytes(bytes) => {
+            ([(header::CONTENT_TYPE, content_type)], Body::from(bytes)).into_response()
+        }
+        StoredFile::Path(path) => {
+            let opened = async {
+                let file = tokio::fs::File::open(&path).await?;
+                let length = file.metadata().await?.len();
+                Ok::<_, std::io::Error>((file, length))
+            };
+            match opened.await {
+                Ok((file, length)) => (
+                    [
+                        (header::CONTENT_TYPE, content_type),
+                        (header::CONTENT_LENGTH, header::HeaderValue::from(length)),
+                    ],
+                    Body::from_stream(tokio_util::io::ReaderStream::new(file)),
+                )
+                    .into_response(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => file_not_found(),
+                Err(error) => {
+                    eprintln!("Stored file read error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
         }
     }
 }
@@ -695,6 +761,7 @@ fn verify_thumbnail_signature(
 /// Serve a thumbnail by its generated ID after validating its signed URL parameters.
 pub(super) async fn thumbnail_image(
     Extension(database): Extension<PathBuf>,
+    Extension(options): Extension<ServerOptions>,
     Path(id): Path<i64>,
     Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
@@ -702,21 +769,27 @@ pub(super) async fn thumbnail_image(
     if let Err(error) = verify_thumbnail_signature(&path, &query) {
         return error.into_response();
     }
-    thumbnail_response(database, None, id).await
+    thumbnail_response(database, options.file_storage, None, id).await
 }
 
 /// Serve the current filmstrip associated with a specific entity.
 pub(super) async fn thumbnail_filmstrip(
     Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
+    Extension(options): Extension<ServerOptions>,
     Path((entity_type, id)): Path<(String, i64)>,
 ) -> Response {
-    thumbnail_response(database, Some((schema, entity_type)), id).await
+    thumbnail_response(database, options.file_storage, Some((schema, entity_type)), id).await
 }
 
 /// Look up thumbnail bytes without exposing SQL errors as missing images.
+///
+/// A static thumbnail whose upload couldn't be rendered answers like the
+/// source: `404 File not found`. Thumbnails are served as `image/jpeg`, which
+/// the source also reports for filmstrips whatever their format.
 async fn thumbnail_response(
     database: PathBuf,
+    storage: FileStorage,
     entity_type: Option<(SharedSchema, String)>,
     id: i64,
 ) -> Response {
@@ -731,7 +804,7 @@ async fn thumbnail_response(
             if !exists {
                 return Ok(None);
             }
-            let row: Option<(String, Vec<u8>)> = if let Some((schema, entity_type)) = entity_type {
+            let row: Option<i64> = if let Some((schema, entity_type)) = entity_type {
                 let schema = schema.read().unwrap_or_else(|e| e.into_inner());
                 let Some(column) = schema.entities.get(&entity_type)
                     .and_then(|entity| entity.fields.get("filmstrip_image"))
@@ -751,21 +824,25 @@ async fn thumbnail_response(
                     return Ok(None);
                 }
                 connection.query_row(
-                    "SELECT content_type, contents FROM _fake_sg_thumbnails WHERE entity_type = ?1 AND entity_id = ?2 AND filmstrip = 1 ORDER BY id DESC LIMIT 1",
+                    "SELECT id FROM _fake_sg_thumbnails WHERE entity_type = ?1 AND entity_id = ?2 AND filmstrip = 1 ORDER BY id DESC LIMIT 1",
                     (&entity_type, id),
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| row.get(0),
                 ).optional()?
             } else {
                 connection.query_row(
-                    "SELECT content_type, contents FROM _fake_sg_thumbnails WHERE id = ?1 AND filmstrip = 0",
+                    "SELECT id FROM _fake_sg_thumbnails WHERE id = ?1 AND filmstrip = 0",
                     [id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| row.get(0),
                 ).optional()?
             };
-            Ok(row)
+            let Some(stored) = row else {
+                return Ok(None);
+            };
+            Ok(Some(storage.thumbnail(&connection, stored)?))
         }).await;
     match result {
-        Ok(Ok(Some(file))) => file_response(file),
+        Ok(Ok(Some(Some(file)))) => file_response("image/jpeg", file).await,
+        Ok(Ok(Some(None))) => file_not_found(),
         Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
         Ok(Err(error)) => {
             eprintln!("Shotgun thumbnail download error: {error}");
@@ -775,49 +852,5 @@ async fn thumbnail_response(
             eprintln!("Shotgun thumbnail download task failed: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    //! Check the source-observed static thumbnail format and dimensions.
-
-    use super::*;
-
-    /// Resize source-observed aspect ratios to JPEG without changing their shape.
-    #[test]
-    fn static_thumbnail_geometry_matches_source() {
-        for (width, height, expected_height) in [
-            (512, 300, 136),
-            (512, 512, 232),
-            (100, 300, 696),
-            (500, 100, 46),
-            (1, 1, 232),
-            (100, 1, 2),
-            (100, 50, 116),
-        ] {
-            let image = image::DynamicImage::new_rgb8(width, height);
-            let bytes = render_thumbnail(image).unwrap();
-            assert_eq!(
-                image::guess_format(&bytes).unwrap(),
-                image::ImageFormat::Jpeg
-            );
-            let rendered = image::load_from_memory(&bytes).unwrap();
-            assert_eq!(
-                (rendered.width(), rendered.height()),
-                (232, expected_height)
-            );
-        }
-    }
-
-    /// Flatten transparent pixels onto black and reject dimensions JPEG cannot encode.
-    #[test]
-    fn static_thumbnail_handles_transparency_and_size_limits() {
-        let rgba = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 0]));
-        let bytes = render_thumbnail(image::DynamicImage::ImageRgba8(rgba)).unwrap();
-        let rendered = image::load_from_memory(&bytes).unwrap().to_rgb8();
-        assert_eq!(rendered.get_pixel(0, 0).0, [0, 0, 0]);
-        let too_tall = image::DynamicImage::new_rgb8(1, 283);
-        assert!(render_thumbnail(too_tall).is_err());
     }
 }
