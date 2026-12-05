@@ -8,25 +8,6 @@ changing the reference site without an explicitly isolated test setup.
 
 ## Reliability and compatibility
 
-### Follow operations under write contention
-
-`follow` and `unfollow` in [follow.rs](src/shotgun_api/follow.rs) start
-deferred transactions, read records, and then write. In a synthetic test,
-`follow` failed immediately with a client `ProtocolError` while another
-connection held a write transaction; the same request succeeded after the
-lock was released. This has not been compared under load with the reference
-server.
-
-- [ ] Use an appropriate write-transaction and busy-wait policy, consistent
-  with the immediate transactions used by ordinary mutations, without
-  changing follow permissions, results, or fault precedence.
-- [ ] Add a deterministic contention regression test: hold a competing write
-  lock, start a follow operation, release the lock, and verify that the
-  operation completes and its result persists. Cover `unfollow` as well.
-- [ ] Verify idempotency, concurrent follow ordering, and existing retirement,
-  revival, and automatic-follow behavior with the related tests in
-  [test_follow_subscriptions.py](python_tests/test_follow_subscriptions.py).
-
 ### Subscription behavior on the reference server
 
 The configured reference server returned `Not Found` for

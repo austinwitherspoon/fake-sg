@@ -4,12 +4,15 @@ Verifies ``follow``, ``unfollow``, ``followers``, ``following``,
 ``user_subscriptions_read``, and ``user_subscriptions_create`` through
 ``shotgun_api3`` against a live ``fake-sg`` server built from the standard
 schema, including fault messages, retirement/revival visibility, and automatic
-follow side effects on Tasks, Notes, and Replies.
+follow side effects on Tasks, Notes, and Replies, and waiting for competing
+SQLite writers.
 """
 
 from __future__ import annotations
 
 import json
+import sqlite3
+import threading
 import urllib.request
 from pathlib import Path
 
@@ -235,6 +238,69 @@ def test_follow_retirement_and_revival_side_effects(sg_env):
 
     sg.revive("Project", proj_ret["id"])
     assert sg.following(u1, project=proj_ret) == [{"type": "Shot", "id": shot_cascade["id"]}]
+
+
+def run_while_write_locked(db_path: Path, operation):
+    """Run ``operation`` in a thread while another connection holds the SQLite write lock.
+
+    The lock is held long enough for the request to reach the server and wait on it,
+    then released by rolling back. Returns the operation's result, or re-raises its
+    exception, so tests can check that the request waited instead of failing.
+    """
+    outcome: dict = {}
+
+    def target():
+        """Record the operation's result or exception for the main thread."""
+        try:
+            outcome["result"] = operation()
+        except Exception as error:  # noqa: BLE001 - re-raised below
+            outcome["error"] = error
+
+    lock = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        lock.execute("BEGIN IMMEDIATE")
+        worker = threading.Thread(target=target)
+        worker.start()
+        worker.join(timeout=1.0)
+        assert worker.is_alive(), f"operation finished while the database was locked: {outcome}"
+        lock.execute("ROLLBACK")
+        worker.join(timeout=10.0)
+        assert not worker.is_alive()
+    finally:
+        lock.close()
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["result"]
+
+
+def test_follow_and_unfollow_wait_for_competing_writer(sg_env, tmp_path: Path):
+    """Verify follow and unfollow wait for another connection's write lock and then persist."""
+    sg, base_url, _auth, _caller = sg_env
+    db_path = tmp_path / "follow_subs.sqlite"
+    proj = sg.create("Project", {"name": "Contention Proj"})
+    user = sg.create("HumanUser", {"login": "lock_u1", "name": "Lock User"})
+    shot = sg.create("Shot", {"code": "LCK01", "project": proj})
+
+    def client() -> Shotgun:
+        """Create a separate client so the worker thread does not share a connection."""
+        return Shotgun(base_url, script_name="setup", api_key="key")
+
+    followed = run_while_write_locked(db_path, lambda: client().follow(user, shot))
+    assert followed == {
+        "followed": True,
+        "user": {"type": "HumanUser", "id": user["id"]},
+        "entity": {"type": "Shot", "id": shot["id"]},
+    }
+    assert [f["id"] for f in sg.followers(shot)] == [user["id"]]
+
+    unfollowed = run_while_write_locked(db_path, lambda: client().unfollow(user, shot))
+    assert unfollowed == {
+        "unfollowed": True,
+        "user": {"type": "HumanUser", "id": user["id"]},
+        "entity": {"type": "Shot", "id": shot["id"]},
+    }
+    assert sg.followers(shot) == []
+    assert sg.following(user) == []
 
 
 def test_auto_follow_side_effects_on_tasks_notes_and_replies(sg_env):

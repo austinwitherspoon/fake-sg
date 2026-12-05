@@ -6,9 +6,11 @@
 //! CRUD hooks in `write.rs` maintain Shotgun's automatic follows for Task
 //! assignees, Notes, and Replies.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde_json::{Map, Value, json};
 
 use crate::schema::{self, Schema};
@@ -204,6 +206,17 @@ pub(super) fn on_retire_or_revive(
     Ok(())
 }
 
+/// Open a read-write connection for `follow` or `unfollow`.
+///
+/// Like ordinary mutations, the connection waits up to five seconds for a
+/// competing writer instead of failing at once, so callers can then start an
+/// immediate transaction that takes the write lock before reading records.
+fn open_write_connection(database: &Path) -> Result<Connection, ReadError> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    Ok(connection)
+}
+
 /// Validate a `HumanUser` hash parameter for `follow`, `unfollow`, or `following`.
 fn parse_user_hash(
     schema: &Schema,
@@ -238,8 +251,8 @@ pub(super) fn follow(
 ) -> Result<Value, ReadError> {
     let user_id = parse_user_hash(schema, "follow", params)?;
     let (entity_type, entity_id) = parse_entity_hash(schema, "follow", params)?;
-    let mut conn = Connection::open(database)?;
-    let transaction = conn.transaction()?;
+    let mut conn = open_write_connection(database)?;
+    let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !record_exists(&transaction, "HumanUser", user_id)? {
         return Err(fault(format!(
             "API follow() user not found: HumanUser {user_id}"
@@ -276,8 +289,8 @@ pub(super) fn unfollow(
 ) -> Result<Value, ReadError> {
     let user_id = parse_user_hash(schema, "unfollow", params)?;
     let (entity_type, entity_id) = parse_entity_hash(schema, "unfollow", params)?;
-    let mut conn = Connection::open(database)?;
-    let transaction = conn.transaction()?;
+    let mut conn = open_write_connection(database)?;
+    let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if !record_exists(&transaction, "HumanUser", user_id)? {
         return Err(fault(format!(
             "API unfollow() user not found: HumanUser {user_id}"
@@ -304,7 +317,7 @@ pub(super) fn followers(
     params: Option<&Value>,
 ) -> Result<Value, ReadError> {
     let (entity_type, entity_id) = parse_entity_hash(schema, "followers", params)?;
-    let conn = Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     if !record_exists(&conn, entity_type, entity_id)? {
         return Err(fault(format!(
             "API followers() entity not found: {entity_type}"
@@ -413,7 +426,7 @@ pub(super) fn following(
             Some(id)
         }
     };
-    let conn = Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     if !record_exists(&conn, "HumanUser", user_id)? {
         return Err(fault(format!(
             "API following() user not found: HumanUser {user_id}"
