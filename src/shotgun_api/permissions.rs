@@ -275,12 +275,20 @@ impl ReadPermissions {
     }
 
     /// Check the observed visibility and create-entity rules for a direct create request.
-    pub(super) fn check_create(&self, entity: &str) -> ReadResult<()> {
+    ///
+    /// `toolkit_event` marks an `EventLogEntry` whose `event_type` starts with
+    /// `Toolkit_`. The source lets an allowing `create_toolkit_events` rule
+    /// create those even when `create_entity` denies EventLogEntry; other
+    /// events, and Toolkit events without that rule, follow `create_entity`.
+    pub(super) fn check_create(&self, entity: &str, toolkit_event: bool) -> ReadResult<()> {
         if let Some(rule) = self.entity_rule(entity)? {
             return Err(fault(format!(
                 "API create() CRUD ERROR #9: Entity of type {entity} can not be accessed by this user. {}",
                 self.rule_description("see_entity", rule)?
             )));
+        }
+        if toolkit_event && self.allows("create_toolkit_events")? {
+            return Ok(());
         }
         let Some(rule) = self.rule("create_entity", entity, None)? else {
             return Err(fault(format!(

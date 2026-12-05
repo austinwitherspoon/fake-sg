@@ -165,8 +165,10 @@ fails with `CRUD ERROR #10`, like Shotgun.
   Current-user field tokens in entity values are compared as literal links, as
   observed on the tested site. A numeric `logged_in_user_token.id` condition
   resolves a sole zero value to the caller's ID; other condition-level field
-  tokens fault. Other advanced visibility rules and inheritance edge cases are
-  not yet emulated. With `sudo_as_login`, the target user's role applies.
+  tokens fault. The `api_access`, `bulk_import`, and `export_csv` advanced rules
+  had no observed effect on API calls (logins, sessions, reads, `summarize`,
+  creates, and batches) and are stored without being enforced; other advanced
+  rules only affect the web UI. With `sudo_as_login`, the target user's role applies.
   Summaries enforce entity, record, and field visibility, ignoring hidden-field
   filters and blanking inaccessible single- and multi-link group names while
   retaining link IDs. Text search excludes inaccessible entities and records,
@@ -222,7 +224,10 @@ Booking and Contract date rules, and `url` writes that create linked Attachments
   faults with `invalid/missing array 'fields'`.
 - **Site permission rules:** When cloned catalogs are available, standalone and
   batch creates check the claimed caller's entity visibility and create-entity
-  rules. For project-scoped types, they also check the supplied Project's
+  rules. An allowing `create_toolkit_events` rule also lets the caller create an
+  `EventLogEntry` whose `event_type` starts with `Toolkit_` (case-sensitive)
+  when `create_entity` denies EventLogEntry, as observed. For project-scoped
+  types, creates also check the supplied Project's
   existence and visibility, including assigned-project restrictions; this was
   confirmed for all project-scoped types in `fake-sg`. A Task created from a
   TaskTemplate can be projectless even when the caller cannot see Projects.
@@ -418,7 +423,9 @@ Such a rule may affect site-wide precedence if the calendar can't tell it apart.
   (`Cannot 'sudo' - inactive user account: '<login>'`). A non-string login
   reproduces the source's uncaught Ruby error. With authentication off, only
   the session and empty-login checks apply. Script roles without a `sudo` rule
-  are refused like human roles, which is not verified on the source.
+  are refused with `The script does not have permission to 'sudo': <name>`;
+  the source names the script by a hidden internal login that the API never
+  returns, so `fake-sg` uses the script's name.
 - **Caller identity:** Author and per-user fields use the claimed `login` (ASCII
   case-insensitive) or `script_name` (case-sensitive), matched against active
   `HumanUser` or `ApiUser` records. Unknown callers leave author fields unset and

@@ -1897,7 +1897,15 @@ fn create_with_schedule_mode(
     if check_permissions
         && let Some(permissions) = super::permissions::ReadPermissions::load(schema, transaction)?
     {
-        permissions.check_create(name)?;
+        let toolkit_event = name == "EventLogEntry"
+            && fields.iter().any(|entry| {
+                entry.get("field_name").and_then(Value::as_str) == Some("event_type")
+                    && entry
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| value.starts_with("Toolkit_"))
+            });
+        permissions.check_create(name, toolkit_event)?;
         if requires_project(name)
             && let Some(project_id) = fields.iter().find_map(|entry| {
                 (entry.get("field_name").and_then(Value::as_str) == Some("project"))

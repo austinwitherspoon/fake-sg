@@ -660,6 +660,11 @@ def client(snapshot, tmp_path_factory):
                 "VALUES (?, 'id', 'number', 'id')",
                 (kind,),
             )
+        database.execute('ALTER TABLE "EventLogEntry" ADD COLUMN event_type TEXT')
+        database.execute(
+            "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column) "
+            "VALUES ('EventLogEntry', 'event_type', 'text', 'event_type')"
+        )
         database.execute('CREATE TABLE "PublishedFileType" (id INTEGER PRIMARY KEY, code TEXT)')
         database.execute(
             "INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('PublishedFileType', '{}')"
@@ -2730,6 +2735,45 @@ def test_asset_retirement_cascade_ignores_child_retirement_rules(permission_clie
         ("Task", task), ("Version", version), ("Note", note), ("Reply", reply),
     ):
         assert sg.find_one(entity, [["id", "is", record["id"]]], retired_only=True)
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_create_toolkit_events_allows_toolkit_event_log_entries(permission_clients, kind):
+    """Let `create_toolkit_events` create `Toolkit_` events that `create_entity` denies.
+
+    The reference allowed `Toolkit_` events (case-sensitive, including in
+    batches) when only that rule allowed them, refused every event when neither
+    rule did, and allowed every event when `create_entity` did.
+    """
+    clients, path = permission_clients
+    sg = clients[kind]
+    denial = (
+        "API create() CRUD ERROR #7: Entity of type EventLogEntry cannot be created by this user. "
+        "Rule: Synthetic role -- PermissionRule 43: DENY create_entity FOR entity_type => EventLogEntry"
+    )
+    set_read_rules(path, kind, "create_entity", [
+        {"id": 12, "allow": True, "parameter_1": None},
+        {"id": 43, "allow": False, "parameter_1": "EventLogEntry"},
+    ])
+
+    def create(event_type):
+        """Create one event and return its type, or the fault text."""
+        try:
+            return sg.create("EventLogEntry", {"event_type": event_type})["event_type"]
+        except Fault as error:
+            return str(error)
+
+    set_read_rules(path, kind, "create_toolkit_events", [{"id": 44, "allow": True, "parameter_1": None}])
+    assert create("Toolkit_App_Startup") == "Toolkit_App_Startup"
+    assert create("toolkit_lower") == denial
+    assert create("Probe_Custom_Event") == denial
+    batch = sg.batch([{"request_type": "create", "entity_type": "EventLogEntry",
+                       "data": {"event_type": "Toolkit_Batch"}}])
+    assert batch[0]["event_type"] == "Toolkit_Batch"
+    set_read_rules(path, kind, "create_toolkit_events", [{"id": 44, "allow": False, "parameter_1": None}])
+    assert create("Toolkit_App_Startup") == denial
+    set_read_rules(path, kind, "create_entity", [{"id": 12, "allow": True, "parameter_1": None}])
+    assert create("Probe_Custom_Event") == "Probe_Custom_Event"
 
 
 @pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])

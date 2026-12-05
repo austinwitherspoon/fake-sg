@@ -141,12 +141,16 @@ field visibility denials do not change schema-read metadata.
   Investigate `update_field_values` transitions and remaining write cases.
   One known format is
   `API {method}() CRUD ERROR #4: Entity of type X can not be {verb} by this user. Rule: <Role> -- PermissionRule <id>: DENY <rule_type> FOR <params>`.
-- [ ] Script (`ApiUser`) permissions: capture the observed read behavior and
-  investigate remaining rules, including whether script roles without a `sudo`
-  rule are refused `sudo_as_login`.
-- [ ] Advanced rules that affect the API: `api_access` (refusing API logins),
-  `create_toolkit_events`, `bulk_import`, `export_csv`. Rules that only
-  affect the UI can be stored without being enforced.
+- [ ] Script (`ApiUser`) permissions: capture the observed read behavior.
+  Script roles without a `sudo` rule are refused `sudo_as_login` with
+  `The script does not have permission to 'sudo': <hidden login>` (fake-sg
+  uses the script name).
+- [x] Advanced rules that affect the API: `api_access`, `bulk_import`, and
+  `export_csv` had no API effect for human or script callers (logins,
+  existing sessions, reads, summaries, creates, batches). An allowing
+  `create_toolkit_events` rule lets a caller create `Toolkit_`-prefixed
+  (case-sensitive) EventLogEntries, including in batches, even when
+  `create_entity` denies EventLogEntry; other events follow `create_entity`.
 - [ ] Capture the observed immediate effect of rule edits on existing sessions
   and investigate caching of role assignments and inherited rules.
 

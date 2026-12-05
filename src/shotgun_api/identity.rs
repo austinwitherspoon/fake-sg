@@ -420,8 +420,11 @@ fn sudo(
             .and_then(|role| role.map_or(Ok(true), |role| role.allows_sudo()))
             .map_err(|error| AuthError::Internal(format!("{error:?}")))?;
         if !allowed {
+            // The source names a script by a hidden internal login that the API
+            // never returns, so fake-sg uses the script's name instead.
+            let who = if kind == "ApiUser" { "script" } else { "user" };
             return Err(AuthError::Denied(format!(
-                "The user does not have permission to 'sudo': {name}"
+                "The {who} does not have permission to 'sudo': {name}"
             )));
         }
     }

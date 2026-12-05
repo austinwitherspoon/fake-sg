@@ -222,6 +222,35 @@ def test_sudo_follows_the_callers_role(database):
     assert tag["created_by"]["id"] == tag["updated_by"]["id"] == target["id"]
 
 
+def test_script_sudo_needs_the_sudo_rule(database):
+    """Refuse sudo for a script whose role lacks the sudo rule, naming it as a script.
+
+    The source names the script by a hidden internal login; fake-sg uses its name.
+    """
+    import fake_sg
+
+    url = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    client = Shotgun(url, login=CALLER_LOGIN, password=CALLER_PASSWORD)
+    client.create("HumanUser", {"login": "target", "name": "Sudo Target"})
+    script = client.create("ApiUser", {"firstname": "sudo script", "salted_password": "script-key"})
+    groups = [{"rule_type": "see_entity", "rules": [
+        {"id": 30, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None},
+    ]}]
+    payload = {
+        "permission_rule_sets": {"script": {"set_id": 3, "display_name": "Script", "rule_groups": groups}},
+        "reset_to_default": [],
+    }
+    with sqlite3.connect(database) as connection:
+        write_permission_catalog(connection, "ApiUser", payload)
+        connection.execute(
+            "UPDATE ApiUser SET permission_rule_set__type = 'PermissionRuleSet', permission_rule_set__id = 3 "
+            "WHERE id = ?", (script["id"],),
+        )
+    acting = Shotgun(url, script_name="sudo script", api_key="script-key", sudo_as_login="target")
+    with pytest.raises(AuthenticationFault, match="The script does not have permission to 'sudo': sudo script"):
+        acting.find_one("HumanUser", [])
+
+
 def test_sudo_without_authentication(database):
     """Act as any named human without checks, but keep the structural sudo faults."""
     import fake_sg
