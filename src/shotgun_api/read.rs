@@ -3973,6 +3973,129 @@ pub(super) fn read(
     Ok(result)
 }
 
+/// Lowercase text the way Shotgun's PostgreSQL `LOWER()` does.
+fn shotgun_lower(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(|character| {
+            if character == '\u{130}' {
+                'i'.to_lowercase()
+            } else {
+                character.to_lowercase()
+            }
+        })
+        .collect()
+}
+
+/// Map a lowercased character to its Latin base primary weights and secondary diacritic weight.
+///
+/// Returns `None` for variable punctuation/whitespace (which are ignored at primary and
+/// secondary levels and compared by position and code point at the quaternary level).
+fn collation_weights(ch: char) -> Option<(Vec<u32>, u16)> {
+    use unicode_general_category::{GeneralCategory, get_general_category};
+
+    // Match glibc `en_US.UTF-8`: ASCII punctuation, spaces, and non-currency symbols
+    // are variable; `$` is a currency symbol that sorts after punctuation and before digits.
+    if ch.is_ascii() {
+        return match ch {
+            '$' => Some((vec![0x0100], 1)),
+            '0'..='9' => Some((vec![0x0200 + u32::from(ch as u8 - b'0')], 1)),
+            'a'..='z' => Some((vec![0x0300 + u32::from(ch as u8 - b'a')], 1)),
+            _ => None,
+        };
+    }
+
+    // Common Latin-1 / Latin Extended accented letters and expansions in `en_US.UTF-8` order.
+    let latin = |base: char, sec: u16| Some((vec![0x0300 + u32::from(base as u8 - b'a')], sec));
+    match ch {
+        'á' => return latin('a', 2),
+        'à' => return latin('a', 3),
+        'â' => return latin('a', 5),
+        'ã' => return latin('a', 6),
+        'ä' => return latin('a', 7),
+        'å' => return latin('a', 8),
+        'æ' => return Some((vec![0x0300, 0x0304], 16)),
+        'ç' => return latin('c', 9),
+        'é' => return latin('e', 2),
+        'è' => return latin('e', 3),
+        'ê' => return latin('e', 5),
+        'ë' => return latin('e', 7),
+        'í' => return latin('i', 2),
+        'ì' => return latin('i', 3),
+        'î' => return latin('i', 5),
+        'ï' => return latin('i', 7),
+        'ñ' => return latin('n', 6),
+        'ó' => return latin('o', 2),
+        'ò' => return latin('o', 3),
+        'ô' => return latin('o', 5),
+        'õ' => return latin('o', 6),
+        'ö' => return latin('o', 7),
+        'ø' => return latin('o', 10),
+        'œ' => return Some((vec![0x030E, 0x0304], 16)),
+        'ß' => return Some((vec![0x0312, 0x0312], 16)),
+        'ú' => return latin('u', 2),
+        'ù' => return latin('u', 3),
+        'û' => return latin('u', 5),
+        'ü' => return latin('u', 7),
+        'ý' => return latin('y', 2),
+        'ÿ' => return latin('y', 7),
+        _ => {}
+    }
+
+    match get_general_category(ch) {
+        GeneralCategory::CurrencySymbol => Some((vec![0x0101 + (ch as u32 & 0xFFFF)], 1)),
+        GeneralCategory::SpaceSeparator
+        | GeneralCategory::LineSeparator
+        | GeneralCategory::ParagraphSeparator
+        | GeneralCategory::Control
+        | GeneralCategory::Format
+        | GeneralCategory::ConnectorPunctuation
+        | GeneralCategory::DashPunctuation
+        | GeneralCategory::OpenPunctuation
+        | GeneralCategory::ClosePunctuation
+        | GeneralCategory::InitialPunctuation
+        | GeneralCategory::FinalPunctuation
+        | GeneralCategory::OtherPunctuation
+        | GeneralCategory::MathSymbol
+        | GeneralCategory::ModifierSymbol
+        | GeneralCategory::OtherSymbol => None,
+        _ => Some((vec![0x0400 + ch as u32], 1)),
+    }
+}
+
+/// Build a byte-comparable sort key matching Shotgun's PostgreSQL `LOWER(col)` `en_US.UTF-8` collation.
+///
+/// Primary weights ignore variable punctuation and compare currency, digits, and base letters;
+/// secondary weights distinguish diacritics and expansions (`á < à < â < ä`, `ss < ß`);
+/// quaternary weights record variable punctuation by position and code point (`-ab < _ab < a-b < ab < ab-`).
+/// Case differences fold away before weighting so case-only variants tie for secondary sorts.
+pub(super) fn text_sort_key(value: &str) -> Vec<u8> {
+    let lowered = shotgun_lower(value);
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    let mut quaternary = Vec::new();
+
+    for ch in lowered.chars() {
+        if let Some((primaries, sec)) = collation_weights(ch) {
+            for p in primaries {
+                primary.extend_from_slice(&p.to_be_bytes());
+                secondary.extend_from_slice(&sec.to_be_bytes());
+            }
+            quaternary.extend_from_slice(&u32::MAX.to_be_bytes());
+        } else {
+            quaternary.extend_from_slice(&(ch as u32).to_be_bytes());
+        }
+    }
+
+    let mut key = Vec::with_capacity(primary.len() + secondary.len() + quaternary.len() + 6);
+    key.extend_from_slice(&primary);
+    key.extend_from_slice(&[0, 0, 0, 0]);
+    key.extend_from_slice(&secondary);
+    key.extend_from_slice(&[0, 0]);
+    key.extend_from_slice(&quaternary);
+    key
+}
+
 /// Register custom SQLite scalar functions required by Shotgun filter and read queries.
 pub(super) fn register_read_functions(transaction: &Connection) -> ReadResult<()> {
     transaction.create_scalar_function(
@@ -3982,18 +4105,16 @@ pub(super) fn register_read_functions(transaction: &Connection) -> ReadResult<()
         // Nulls stay null so sorts can still place them last.
         |context| {
             let value: Option<String> = context.get(0)?;
-            Ok(value.map(|value| {
-                value
-                    .chars()
-                    .flat_map(|character| {
-                        if character == '\u{130}' {
-                            'i'.to_lowercase()
-                        } else {
-                            character.to_lowercase()
-                        }
-                    })
-                    .collect::<String>()
-            }))
+            Ok(value.map(|value| shotgun_lower(&value)))
+        },
+    )?;
+    transaction.create_scalar_function(
+        "fake_sg_sort_key",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let value: Option<String> = context.get(0)?;
+            Ok(value.map(|value| text_sort_key(&value)))
         },
     )?;
     for (name, contains) in [
@@ -4883,7 +5004,7 @@ fn sort_expression(
                         SqlExpr::raw(format!("WHEN {alias}.{} IS ", schema::quote(kind_column)));
                     choice.push_param(SqlValue::Text(target.to_owned()));
                     choice.push_sql(&format!(
-                        " THEN (SELECT fake_sg_lower(j.{display}) FROM {} j WHERE j.id = {alias}.{})",
+                        " THEN (SELECT fake_sg_sort_key(j.{display}) FROM {} j WHERE j.id = {alias}.{})",
                         schema::quote(target),
                         schema::quote(id_column)
                     ));
@@ -4911,7 +5032,7 @@ fn sort_expression(
                     let mut choice = SqlExpr::raw(format!("WHEN c.{target_type_col} IS "));
                     choice.push_param(SqlValue::Text(target.to_owned()));
                     choice.push_sql(&format!(
-                        " THEN (SELECT fake_sg_lower(j.{display}) FROM {} j WHERE j.id = c.{target_id_col})",
+                        " THEN (SELECT fake_sg_sort_key(j.{display}) FROM {} j WHERE j.id = c.{target_id_col})",
                         schema::quote(target),
                     ));
                     choices.push(choice);
@@ -4951,7 +5072,7 @@ fn sort_expression(
             | FieldType::List(_)
             | FieldType::StatusList(_)
             | FieldType::EntityType(_) => Ok(Some(SqlExpr::raw(format!(
-                "fake_sg_lower({alias}.{})",
+                "fake_sg_sort_key({alias}.{})",
                 schema::quote(scalar_column(entity, name)?)
             )))),
             _ => Ok(Some(SqlExpr::raw(format!(
@@ -5573,5 +5694,45 @@ mod tests {
             row["parents"],
             json!([{"type": "Parent", "id": 999, "name": null}])
         );
+    }
+
+    /// Verify `text_sort_key` matches Shotgun's PostgreSQL `LOWER(col)` `en_US.UTF-8` collation.
+    #[test]
+    fn text_sort_key_matches_shotgun_collation() {
+        // Case-only variants produce identical sort keys so secondary sorts break ties.
+        assert_eq!(text_sort_key("a"), text_sort_key("A"));
+        assert_eq!(text_sort_key("Ab"), text_sort_key("aB"));
+        assert_eq!(text_sort_key("Á"), text_sort_key("á"));
+
+        // Shifted punctuation, position weights, digits, currency, and diacritics.
+        let expected_punct = [
+            "!", "!!", "01", "02", "1", "10", "2", "!a", "a", "a!", "a$b", "a0b", "a-1", "a_1",
+            "a1", "a1-", "a1b", "aab", "-ab", "_ab", "a-b", "a_b", "ab", "ab-", "ab_", "a-b-c",
+            "a-bc", "ab-c", "abc", "e-a", "ea", "é-a", "éa", "e-b",
+        ];
+        let mut actual_punct = expected_punct;
+        actual_punct.reverse();
+        actual_punct.sort_by_key(|value| text_sort_key(value));
+        assert_eq!(actual_punct, expected_punct);
+
+        // Single ASCII characters: punctuation in ASCII order, then $, then digits, then letters.
+        let expected_ascii = [
+            "!", "#", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/", ":", ";", "<", "=",
+            ">", "?", "@", "[", "\\", "]", "^", "_", "`", "{", "|", "}", "~", "$", "0", "9", "a",
+            "z",
+        ];
+        let mut actual_ascii = expected_ascii;
+        actual_ascii.reverse();
+        actual_ascii.sort_by_key(|value| text_sort_key(value));
+        assert_eq!(actual_ascii, expected_ascii);
+
+        // Accented Latin letters and sharp-s expansion.
+        let expected_unicode = [
+            "a", "á", "à", "â", "ä", "b", "e", "é", "è", "ê", "f", "n", "ñ", "o", "ss", "ß", "z",
+        ];
+        let mut actual_unicode = expected_unicode;
+        actual_unicode.reverse();
+        actual_unicode.sort_by_key(|value| text_sort_key(value));
+        assert_eq!(actual_unicode, expected_unicode);
     }
 }

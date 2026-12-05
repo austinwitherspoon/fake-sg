@@ -122,17 +122,18 @@ rejects `in`, `not_in`, and `None` filters with `CRUD ERROR #10`.
 
 Sorting ignores unknown fields, `summary` fields, and paths that don't resolve
 to an allowed type, puts nulls last in both directions, breaks ties by
-ascending ID, sorts entity fields by the linked record's display name, sorts
-multi-entity fields by the minimum (ascending) or maximum (descending) active
-linked display name, and follows dotted single-entity paths. A sort path
-through a multi-entity hop fails with `CRUD ERROR #10`, like Shotgun.
+ascending ID, sorts text fields using Shotgun's case-insensitive `en_US.UTF-8`
+collation (folding case so case-only variants tie, shifting punctuation, and
+ordering accents and `$` like PostgreSQL), sorts entity fields by the linked
+record's display name, sorts multi-entity fields by the minimum (ascending) or
+maximum (descending) active linked display name, and follows dotted
+single-entity paths. A sort path through a multi-entity hop fails with
+`CRUD ERROR #10`, like Shotgun.
 
 ### Differences
 
-- **Sorting:** Text sorts compare lowercase values, which approximates
-  Shotgun's database collation but may order punctuation and ties differently.
-  When a query also sorts by a `calculated` field, dotted sort paths are
-  ignored.
+- **Sorting:** When a query also sorts by a `calculated` field, dotted sort
+  paths are ignored.
 - **Site permission rules:** Cloning attempts to copy the human and script
   permission catalogs. If successful, reads resolve the claimed caller against
   copied `HumanUser` or `ApiUser` records and apply entity and field visibility

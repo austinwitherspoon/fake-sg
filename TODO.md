@@ -6,8 +6,6 @@ item is finished, remove it here and update that file.
 
 ## Filtering and sorting
 
-- [ ] Match Shotgun's text sort collation exactly. `fake-sg` compares lowercase
-  values.
 - [ ] Apply dotted sorts when a query also sorts by a `calculated` field.
   Those queries sort in memory and ignore dotted sort paths.
 

@@ -236,3 +236,56 @@ def test_sort_by_multi_entity_fields(client, records):
         order=[{"field_name": "entity.Shot.assets", "direction": "desc"}],
     )
     assert [r["content"] for r in dot_desc] == ["task_c", "task_a", "task_empty"]
+
+
+def test_text_sort_collation_matches_shotgun(client, records):
+    """Order punctuation, currency, accents, and case-folded ties like Shotgun."""
+    project = records["project"]
+    values = [
+        ("c01", "a-b"),
+        ("c02", "a_b"),
+        ("c03", "ab"),
+        ("c04", "Ab"),
+        ("c05", "a b"),
+        ("c06", "a.b"),
+        ("c07", "aa"),
+        ("c08", "a$b"),
+        ("c09", "a0b"),
+        ("c10", "e-a"),
+        ("c11", "ea"),
+        ("c12", "é-a"),
+        ("c13", "éa"),
+        ("c14", "ss"),
+        ("c15", "ß"),
+    ]
+    created_ids = []
+    for code, desc in values:
+        asset = client.create("Asset", {"project": project, "code": f"col_{code}", "description": desc})
+        created_ids.append(asset["id"])
+
+    scope = ["id", "in", created_ids]
+    asc = client.find(
+        "Asset",
+        [scope],
+        ["code", "description"],
+        order=[
+            {"field_name": "description", "direction": "asc"},
+            {"field_name": "code", "direction": "asc"},
+        ],
+    )
+    assert [r["description"] for r in asc] == [
+        "a$b", "a0b", "aa", "a b", "a-b", "a.b", "a_b", "ab", "Ab", "e-a", "ea", "é-a", "éa", "ss", "ß",
+    ]
+    # Case-only variants ("ab" and "Ab") tie in both directions so secondary sort ("code asc") decides.
+    desc = client.find(
+        "Asset",
+        [scope],
+        ["code", "description"],
+        order=[
+            {"field_name": "description", "direction": "desc"},
+            {"field_name": "code", "direction": "asc"},
+        ],
+    )
+    assert [r["description"] for r in desc] == [
+        "ß", "ss", "éa", "é-a", "ea", "e-a", "ab", "Ab", "a_b", "a.b", "a-b", "a b", "aa", "a0b", "a$b",
+    ]
