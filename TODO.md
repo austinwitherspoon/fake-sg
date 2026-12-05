@@ -289,9 +289,9 @@ for the session's caller (`src/shotgun_api/web.rs`).
   `rename_permission_group`, `reset_group` / `reset_permission_group`, and
   `retire_permission_group` with user retargeting, keeping `PermissionRuleSet`
   records in step (`src/shotgun_api/web/roles.rs`).
-- [ ] Reject an empty role name and a null-entity `update_field_condition`,
-  instead of copying the real server's broken results. Note both in
-  `COMPATIBILITY.md`.
+- [x] Reject an empty role name and a null-entity `update_field_condition`
+  instead of copying the real server's broken results (noted in
+  `COMPATIBILITY.md`).
 - [ ] Support the `permissions` payload in `POST /preferences/update_prefs`
   and remaining `display_name_*` effects on schema reads. The preference
   endpoints and `use_*` handling are already implemented.

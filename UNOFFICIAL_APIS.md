@@ -743,4 +743,7 @@ fake-sg recomputes the summaries from the current rules, as for
   ID can be found there and removed with `delete_permission_rule`, which fixes
   it. Other junk rules tested did not break either read: unknown entities,
   unknown fields, null-entity `see_entity_condition` and
-  `retire_entity_condition`, and null-entity `update_field`.
+  `retire_entity_condition`, and null-entity `update_field`. fake-sg refuses
+  a null or `"*"` entity for `update_field_condition` with
+  `{"error_message": "Invalid rule type update_field_condition"}`, and an
+  empty role name as described under `new_group`.

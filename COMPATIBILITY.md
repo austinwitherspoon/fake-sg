@@ -176,7 +176,9 @@ fails with `CRUD ERROR #10`, like Shotgun.
   roles (moving their users) and delete rules, keeping `PermissionRuleSet`
   records in step. Unlike the source, an empty role name is rejected with
   `400 Role name can't be blank` instead of creating a role that breaks the
-  permission pages.
+  permission pages, and `set_permissions` refuses an `update_field_condition`
+  without an entity type (`Invalid rule type update_field_condition`) instead
+  of storing a rule that breaks `/permissions/fields_data`.
 - **Date range limits:** Relative date ranges longer than 1,000 years (or the
   same span in smaller units) and calendar-week offsets over 52,000 return a fault.
 - **Symmetric links:** Self-referencing multi-entity links are read in both

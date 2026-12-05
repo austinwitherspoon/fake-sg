@@ -131,7 +131,18 @@ fn apply(
         "see_entity_condition" | "retire_entity_condition" => {
             (rule_type.to_owned(), [entity, None, None], condition())
         }
-        "update_field_condition" => (rule_type.to_owned(), [entity, field, value], condition()),
+        "update_field_condition" => {
+            // The source stores a null-entity condition, which then breaks
+            // `/permissions/fields_data` for the role; refuse it instead.
+            let Some(entity) = entity else {
+                return Ok(Err(format!("Invalid rule type {rule_type}")));
+            };
+            (
+                rule_type.to_owned(),
+                [Some(entity), field, value],
+                condition(),
+            )
+        }
         "update_field_values" => {
             return transitions(connection, set_id, entity, field, change);
         }

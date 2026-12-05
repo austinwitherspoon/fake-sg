@@ -1588,6 +1588,12 @@ def test_set_permissions_rule_mapping_and_errors(permission_clients):
         ([{"rule_type": "bogus", "allow": True}], "Invalid rule type bogus"),
         ([{"rule_type": "see_field_condition", "entity_type": "Shot"}],
          "Invalid rule type see_field_condition"),
+        # fake-sg refuses the null-entity condition that breaks the source's field page.
+        ([{"rule_type": "update_field_condition", "entity_type": None, "field_name": "code",
+           "conditions": {"path": "id", "relation": "is", "values": [1]}}],
+         "Invalid rule type update_field_condition"),
+        ([{"rule_type": "update_field_condition", "entity_type": "*", "conditions": None}],
+         "Invalid rule type update_field_condition"),
         ([{"rule_type": "see_entity", "entity_type": "Shot", "allow": True}],
          "Invalid rule arguments: {}"),
         ([{"rule_type": "import_csv", "entity_type": "Shot", "allow": True}],
