@@ -816,7 +816,69 @@ def test_calculated_fields_and_formulas(sg_client):
     assert [(r["id"], r["workload"]) for r in asc] == [(302, 0), (301, 3600), (300, 4200), (303, None)]
 
     desc = sg_client.find("Task", [], ["workload"], order=[{"field_name": "workload", "direction": "desc"}])
-    assert [(r["id"], r["workload"]) for r in desc] == [(303, None), (300, 4200), (301, 3600), (302, 0)]
+    assert [(r["id"], r["workload"]) for r in desc] == [(300, 4200), (301, 3600), (302, 0), (303, None)]
+
+    # Combine calculated sorting with dotted single-entity sort paths (nulls last in both directions).
+    proj = {"type": "Project", "id": 1}
+    sh_b = sg_client.create("Shot", {"project": proj, "code": "calc_dot_B"})
+    sh_a = sg_client.create("Shot", {"project": proj, "code": "calc_dot_A"})
+    t_b1 = sg_client.create("Task", {"project": proj, "content": "t_b1", "entity": sh_b, "duration": 480})
+    t_a1 = sg_client.create("Task", {"project": proj, "content": "t_a1", "entity": sh_a, "duration": 480})
+    t_n1 = sg_client.create("Task", {"project": proj, "content": "t_n1", "duration": 480})
+    t_b2 = sg_client.create("Task", {"project": proj, "content": "t_b2", "entity": sh_b, "duration": 960})
+    t_a2 = sg_client.create("Task", {"project": proj, "content": "t_a2", "entity": sh_a, "duration": 960})
+    t_bn = sg_client.create("Task", {"project": proj, "content": "t_bn", "entity": sh_b})
+    t_an = sg_client.create("Task", {"project": proj, "content": "t_an", "entity": sh_a})
+    tids = [t["id"] for t in (t_b1, t_a1, t_n1, t_b2, t_a2, t_bn, t_an)]
+    try:
+        rows = sg_client.find(
+            "Task",
+            [["id", "in", tids]],
+            ["content"],
+            order=[
+                {"field_name": "workload", "direction": "asc"},
+                {"field_name": "entity.Shot.code", "direction": "asc"},
+            ],
+        )
+        assert [r["content"] for r in rows] == ["t_a1", "t_b1", "t_n1", "t_a2", "t_b2", "t_an", "t_bn"]
+
+        rows = sg_client.find(
+            "Task",
+            [["id", "in", tids]],
+            ["content"],
+            order=[
+                {"field_name": "workload", "direction": "asc"},
+                {"field_name": "entity.Shot.code", "direction": "desc"},
+            ],
+        )
+        assert [r["content"] for r in rows] == ["t_b1", "t_a1", "t_n1", "t_b2", "t_a2", "t_bn", "t_an"]
+
+        rows = sg_client.find(
+            "Task",
+            [["id", "in", tids]],
+            ["content"],
+            order=[
+                {"field_name": "workload", "direction": "desc"},
+                {"field_name": "entity.Shot.code", "direction": "desc"},
+            ],
+        )
+        assert [r["content"] for r in rows] == ["t_b2", "t_a2", "t_b1", "t_a1", "t_n1", "t_bn", "t_an"]
+
+        rows = sg_client.find(
+            "Task",
+            [["id", "in", tids]],
+            ["content"],
+            order=[
+                {"field_name": "entity.Shot.code", "direction": "desc"},
+                {"field_name": "workload", "direction": "desc"},
+            ],
+        )
+        assert [r["content"] for r in rows] == ["t_b2", "t_b1", "t_bn", "t_a2", "t_a1", "t_an", "t_n1"]
+    finally:
+        for tid in tids:
+            sg_client.delete("Task", tid)
+        sg_client.delete("Shot", sh_b["id"])
+        sg_client.delete("Shot", sh_a["id"])
 
 
 def test_uuid_filters_match_shotgun(sg_client):

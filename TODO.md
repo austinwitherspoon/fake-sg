@@ -4,11 +4,6 @@ Changes needed before `fake-sg` behaves exactly like a real Shotgun server. Each
 item matches a difference listed in [COMPATIBILITY.md](COMPATIBILITY.md). When an
 item is finished, remove it here and update that file.
 
-## Filtering and sorting
-
-- [ ] Apply dotted sorts when a query also sorts by a `calculated` field.
-  Those queries sort in memory and ignore dotted sort paths.
-
 ## Site permission rules
 
 `fake-sg` clones the human and script permission catalogs, including default

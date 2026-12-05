@@ -4554,6 +4554,7 @@ pub(super) fn read_in_transaction(
 
     // Shotgun puts nulls last in both directions and breaks ties by ascending ID.
     let mut has_calculated_sort = false;
+    let mut sort_exprs: Vec<Option<SqlExpr>> = Vec::with_capacity(request.sorts.len());
     let mut order = Vec::new();
     for sort in &request.sorts {
         match entity
@@ -4562,9 +4563,13 @@ pub(super) fn read_in_transaction(
             .map(|field| &field.data_type)
         {
             // Shotgun silently ignores ordering on summary fields.
-            Some(FieldType::Summary(_)) => continue,
+            Some(FieldType::Summary(_)) => {
+                sort_exprs.push(None);
+                continue;
+            }
             Some(FieldType::Calculated(_)) => {
                 has_calculated_sort = true;
+                sort_exprs.push(None);
                 continue;
             }
             _ => {}
@@ -4580,14 +4585,31 @@ pub(super) fn read_in_transaction(
             has_retired_table,
         )?
         else {
+            sort_exprs.push(None);
             continue;
         };
+        sort_exprs.push(Some(expression.clone()));
         let mut key = SqlExpr::wrap("(", expression.clone(), ") IS NULL, (");
         key.push_expr(expression);
         key.push_sql(&format!(") {}", sort.direction.as_sql()));
         order.push(key);
     }
     order.push(SqlExpr::raw("t.id ASC"));
+    // When sorting in memory for a calculated field, evaluate all non-calculated sort
+    // expressions (including dotted, entity, multi-entity, and text collation sorts) in SQL.
+    let mut sort_key_columns: Vec<Option<usize>> = Vec::new();
+    if has_calculated_sort {
+        sort_key_columns.reserve(sort_exprs.len());
+        for expr in sort_exprs {
+            if let Some(expr) = expr {
+                let col_idx = select_columns.len();
+                select_columns.push(expr);
+                sort_key_columns.push(Some(col_idx));
+            } else {
+                sort_key_columns.push(None);
+            }
+        }
+    }
     let size = request.paging.entities_per_page;
     let page = request.paging.current_page;
     let offset = request.paging.offset;
@@ -4606,7 +4628,7 @@ pub(super) fn read_in_transaction(
     }
 
     let mut entities = Vec::new();
-    let mut sort_keys: Vec<(i64, Vec<Value>)> = Vec::new();
+    let mut sort_keys: Vec<(i64, Vec<SqlValue>)> = Vec::new();
     let filter_links = |mut value: Value| -> ReadResult<Value> {
         if let Some(permissions) = &permissions {
             permissions.filter_links(schema, transaction, &mut value, &clock, has_retired_table)?;
@@ -4879,46 +4901,29 @@ pub(super) fn read_in_transaction(
             }
             if has_calculated_sort {
                 let mut keys = Vec::with_capacity(request.sorts.len());
-                for sort in &request.sorts {
-                    if sort.field_name == "id" {
-                        keys.push(json!(record_id));
-                    } else if !entity.fields.contains_key(sort.field_name) {
-                        // Unknown fields are ignored; dotted sorts aren't applied here.
-                        keys.push(Value::Null);
+                for (sort_idx, sort) in request.sorts.iter().enumerate() {
+                    if let Some(col_idx) = sort_key_columns[sort_idx] {
+                        keys.push(row.get::<_, SqlValue>(col_idx)?);
+                    } else if let Some(FieldType::Calculated(metadata)) = entity
+                        .fields
+                        .get(sort.field_name)
+                        .map(|field| &field.data_type)
+                    {
+                        let computed = super::computed::evaluate_calculated(
+                            schema,
+                            transaction,
+                            name,
+                            entity,
+                            record_id,
+                            sort.field_name,
+                            metadata,
+                            &clock,
+                            has_retired_table,
+                            request.include_archived_projects,
+                        )?;
+                        keys.push(json_to_sort_sql_value(&computed));
                     } else {
-                        match &field(entity, sort.field_name)?.data_type {
-                            FieldType::Summary(_) => keys.push(Value::Null),
-                            FieldType::Calculated(metadata) => {
-                                keys.push(super::computed::evaluate_calculated(
-                                    schema,
-                                    transaction,
-                                    name,
-                                    entity,
-                                    record_id,
-                                    sort.field_name,
-                                    metadata,
-                                    &clock,
-                                    has_retired_table,
-                                    request.include_archived_projects,
-                                )?);
-                            }
-                            _ => {
-                                let col = schema::quote(scalar_column(entity, sort.field_name)?);
-                                let raw: SqlValue = transaction.query_row(
-                                    &format!("SELECT {col} FROM {table} WHERE id = ?1"),
-                                    [record_id],
-                                    |r| r.get(0),
-                                )?;
-                                keys.push(decode_scalar_value(
-                                    schema,
-                                    transaction,
-                                    sort.field_name,
-                                    Some(&field(entity, sort.field_name)?.data_type),
-                                    raw,
-                                    &prefs,
-                                )?);
-                            }
-                        }
+                        keys.push(SqlValue::Null);
                     }
                 }
                 sort_keys.push((record_id, keys));
@@ -5136,32 +5141,43 @@ fn sort_expression(
     Ok(Some(expr))
 }
 
-/// Compare two JSON sort values using Shotgun's null ordering (nulls last in ASC, first in DESC).
+/// Convert an in-memory JSON calculated value into a comparable `SqlValue` sort key.
+fn json_to_sort_sql_value(value: &Value) -> SqlValue {
+    match value {
+        Value::Null => SqlValue::Null,
+        Value::Bool(flag) => SqlValue::Integer(i64::from(*flag)),
+        Value::Number(number) => {
+            if let Some(int) = number.as_i64() {
+                SqlValue::Integer(int)
+            } else {
+                SqlValue::Real(number.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(text) => SqlValue::Blob(text_sort_key(text)),
+        other => SqlValue::Text(other.to_string()),
+    }
+}
+
+/// Compare two SQLite sort key values using Shotgun's null ordering (nulls last in both directions).
 fn compare_sort_values(
-    left: &Value,
-    right: &Value,
+    left: &SqlValue,
+    right: &SqlValue,
     direction: SortDirection,
 ) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (left, right) {
-        (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => match direction {
-            SortDirection::Asc => Ordering::Greater,
-            SortDirection::Desc => Ordering::Less,
-        },
-        (_, Value::Null) => match direction {
-            SortDirection::Asc => Ordering::Less,
-            SortDirection::Desc => Ordering::Greater,
-        },
+        (SqlValue::Null, SqlValue::Null) => Ordering::Equal,
+        (SqlValue::Null, _) => Ordering::Greater,
+        (_, SqlValue::Null) => Ordering::Less,
         _ => {
             let base = match (left, right) {
-                (Value::Number(a), Value::Number(b)) => a
-                    .as_f64()
-                    .unwrap_or(0.0)
-                    .total_cmp(&b.as_f64().unwrap_or(0.0)),
-                (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
-                (Value::String(a), Value::String(b)) => a.cmp(b),
-                _ => left.to_string().cmp(&right.to_string()),
+                (SqlValue::Integer(a), SqlValue::Integer(b)) => a.cmp(b),
+                (SqlValue::Real(a), SqlValue::Real(b)) => a.total_cmp(b),
+                (SqlValue::Integer(a), SqlValue::Real(b)) => (*a as f64).total_cmp(b),
+                (SqlValue::Real(a), SqlValue::Integer(b)) => a.total_cmp(&(*b as f64)),
+                (SqlValue::Text(a), SqlValue::Text(b)) => a.cmp(b),
+                (SqlValue::Blob(a), SqlValue::Blob(b)) => a.cmp(b),
+                _ => format!("{left:?}").cmp(&format!("{right:?}")),
             };
             match direction {
                 SortDirection::Asc => base,

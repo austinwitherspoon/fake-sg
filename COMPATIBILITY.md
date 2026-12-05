@@ -132,8 +132,6 @@ single-entity paths. A sort path through a multi-entity hop fails with
 
 ### Differences
 
-- **Sorting:** When a query also sorts by a `calculated` field, dotted sort
-  paths are ignored.
 - **Site permission rules:** Cloning attempts to copy the human and script
   permission catalogs. If successful, reads resolve the claimed caller against
   copied `HumanUser` or `ApiUser` records and apply entity and field visibility
