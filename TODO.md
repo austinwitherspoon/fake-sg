@@ -186,11 +186,15 @@ token. It also checks entity and field rules using the observed precedence.
 The engine needs a trustworthy caller. This depends on
 [Server info and authentication](#server-info-and-authentication).
 
-- [ ] Extend claimed-caller enforcement beyond supported reads. Identities
-  (including `sudo_as_login` targets) are authenticated only when the server is
-  started with authentication.
-- [ ] Decide which identity is used by direct HTTP routes (uploads, thumbnails,
-  web endpoints) and by `_session_id` cookies.
+- [x] Extend claimed-caller enforcement beyond reads and writes: schema field
+  edits check `DisplayColumn` rules, `work_schedule_update` checks
+  `create_entity` on `WorkDayRule`, and `follow` checks the follower's
+  visibility, as observed. Identities (including `sudo_as_login` targets) are
+  authenticated only when the server is started with authentication.
+- [x] Direct HTTP routes: uploads use their form credentials, web pages and
+  `/file_serve` use the `_session_id` cookie (downloads without one stay open
+  because `shotgun_api3` never sends it to a server on a port), and thumbnail
+  URLs need no caller.
 
 ### 5. Enforce writes
 

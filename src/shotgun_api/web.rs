@@ -80,7 +80,7 @@ async fn not_found() -> StatusCode {
 }
 
 /// Find one cookie's value in a request's `Cookie` headers.
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(super) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
@@ -131,7 +131,7 @@ fn redirect(headers: &HeaderMap, target: &str) -> Response {
 ///
 /// The source's `return_path` leaves out the role type segment of
 /// `/permissions/data/{type}` and `/permissions/fields_data/{type}`.
-fn login_redirect(headers: &HeaderMap, uri: &Uri) -> Response {
+pub(super) fn login_redirect(headers: &HeaderMap, uri: &Uri) -> Response {
     let path = uri.path();
     let path = ["/permissions/data/", "/permissions/fields_data/"]
         .iter()

@@ -211,6 +211,45 @@ impl ReadPermissions {
         self.allows("sudo")
     }
 
+    /// Tell whether the role's most specific rule of a type without field
+    /// parameters allows an entity, such as `create_entity` on `DisplayColumn`.
+    ///
+    /// An entity rule beats a wildcard one; a role without either is refused.
+    pub(super) fn entity_allows(&self, kind: &str, entity: &str) -> ReadResult<bool> {
+        let Some(group) = self
+            .role
+            .get("rule_groups")
+            .and_then(Value::as_array)
+            .ok_or_else(|| fault("Cannot evaluate permissions: invalid rule groups"))?
+            .iter()
+            .find(|group| group.get("rule_type").and_then(Value::as_str) == Some(kind))
+        else {
+            return Ok(false);
+        };
+        let mut wildcard = None;
+        for rule in group
+            .get("rules")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let parameter = |index: u8| {
+                rule.get(format!("parameter_{index}"))
+                    .unwrap_or(&Value::Null)
+            };
+            if !parameter(2).is_null() || !parameter(3).is_null() {
+                continue;
+            }
+            let allow = rule.get("allow").and_then(Value::as_bool) == Some(true);
+            match parameter(1).as_str() {
+                Some(name) if name == entity => return Ok(allow),
+                None if wildcard.is_none() => wildcard = Some(allow),
+                _ => {}
+            }
+        }
+        Ok(wildcard.unwrap_or(false))
+    }
+
     /// Check the entity visibility rule and return its denial, if any.
     pub(super) fn entity_rule(&self, entity: &str) -> ReadResult<Option<&Value>> {
         let rule = self.rule("see_entity", entity, None)?.ok_or_else(|| {
@@ -717,6 +756,21 @@ impl ReadPermissions {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Tell whether the caller can see one record: its entity type and any
+    /// record condition, evaluated on `database` at the current time.
+    pub(super) fn can_view(
+        &self,
+        schema: &schema::Schema,
+        database: &Connection,
+        entity: &str,
+        id: i64,
+    ) -> ReadResult<bool> {
+        super::read::register_read_functions(database)?;
+        let has_retired_table = super::read::has_retired_table(database)?;
+        let clock: String = database.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+        self.record_visible(schema, database, entity, id, &clock, has_retired_table)
     }
 
     /// Check a linked record against type and conditional visibility rules.

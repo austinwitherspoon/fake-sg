@@ -2141,6 +2141,118 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def test_attachment_downloads_check_the_session_caller(permission_clients, tmp_path):
+    """Check a session cookie's caller on file downloads, with the source's responses."""
+    clients, path = permission_clients
+    sg = clients["HumanUser"]
+    base = sg.base_url
+    upload = tmp_path / "notes.txt"
+    upload.write_bytes(b"synthetic contents")
+    attachment_id = sg.upload("Asset", 9000011, str(upload))
+
+    def fetch(attachment, cookie=True):
+        """Download an Attachment by ID, with or without the caller's session; return status and body."""
+        request = Request(f"{base}/file_serve/attachment/{attachment}")
+        if cookie is True:
+            request.add_header("Cookie", f"_session_id={sg.get_session_token()}")
+        elif cookie:
+            request.add_header("Cookie", cookie)
+        try:
+            with build_opener(NoRedirect).open(request) as response:
+                return response.status, response.read()
+        except HTTPError as error:
+            return error.code, error.read()
+
+    assert fetch(attachment_id) == (200, b"synthetic contents")
+    assert sg.download_attachment(attachment_id) == b"synthetic contents"
+    assert fetch(99999999) == (404, b"ERROR: Attachment not found.")
+    # A visible Attachment without stored bytes, like a cloned one.
+    assert fetch(9000022) == (404, b"File not found")
+    status, _ = fetch(attachment_id, "_session_id=not-a-session")
+    assert status == 302
+    set_read_rules(path, "HumanUser", "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 18, "allow": False, "parameter_1": "Attachment"},
+    ])
+    assert fetch(attachment_id) == (403, b"User does not have permission to view Attachment.")
+    # shotgun_api3 never sends its cookie to a server on an explicit port, so
+    # requests without one are served without a caller check.
+    assert fetch(attachment_id, cookie=None) == (200, b"synthetic contents")
+    assert sg.download_attachment(attachment_id) == b"synthetic contents"
+    set_read_rules(path, "HumanUser", "see_entity", [{"id": 10, "allow": True, "parameter_1": None}])
+    set_read_rules(path, "HumanUser", "see_entity_condition", [
+        {"id": 19, "allow": False, "parameter_1": "Attachment",
+         "retrieve_value": json.dumps({"path": "id", "relation": "is", "values": [0]})},
+    ])
+    assert fetch(attachment_id)[0] == 403
+    set_read_rules(path, "HumanUser", "see_entity_condition", [])
+    sg.delete("Attachment", attachment_id)
+    assert fetch(attachment_id) == (404, b"Attachment deleted.")
+    assert fetch(attachment_id, cookie=None) == (404, b"Attachment deleted.")
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_schema_field_and_work_schedule_permissions(permission_clients, kind):
+    """Check DisplayColumn rules for schema edits and WorkDayRule creation for schedules."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    allow_all = {"id": 12, "allow": True, "parameter_1": None}
+    field = sg.schema_field_create("Asset", "text", "Permission Probe")
+    assert sg.schema_field_update("Asset", field, {"description": "allowed"})
+    assert sg.work_schedule_update("2026-01-05", False, user={"type": "HumanUser", "id": 9000001})
+    set_read_rules(path, kind, "create_entity", [
+        allow_all, {"id": 40, "allow": False, "parameter_1": "DisplayColumn"},
+        {"id": 44, "allow": False, "parameter_1": "WorkDayRule"},
+    ])
+    with pytest.raises(Fault, match=r"^API schema_field_create\(\) RuntimeError: "
+                                    r"User doesn't have permission to create a Field$"):
+        sg.schema_field_create("Asset", "text", "Permission Refused")
+    assert "sg_permission_refused" not in sg.schema_field_read("Asset")
+    with pytest.raises(Fault, match=r"^Entity of type WorkDayRule cannot be created by this user\.$"):
+        sg.work_schedule_update("2026-01-05", False, user={"type": "HumanUser", "id": 9000001})
+    # A field-specific rule doesn't govern schema updates; the generic one does.
+    set_read_rules(path, kind, "update_field", [
+        {"id": 13, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None},
+        {"id": 41, "allow": True, "parameter_1": "DisplayColumn", "parameter_2": "description",
+         "parameter_3": None},
+        {"id": 42, "allow": False, "parameter_1": "DisplayColumn", "parameter_2": None,
+         "parameter_3": None},
+    ])
+    with pytest.raises(Fault, match=r"^API schema_field_update\(\) RuntimeError: "
+                                    r"User doesn't have permission to configure Field properties\.$"):
+        sg.schema_field_update("Asset", field, {"description": "refused"})
+    set_read_rules(path, kind, "retire_entity", [
+        {"id": 14, "allow": True, "parameter_1": None},
+        {"id": 43, "allow": False, "parameter_1": "DisplayColumn"},
+    ])
+    with pytest.raises(Fault, match=r"^API schema_field_delete\(\) RuntimeError: "
+                                    r"User doesn't have permission to retire a Field$"):
+        sg.schema_field_delete("Asset", field)
+    assert sg.schema_field_read("Asset", field)[field]["description"]["value"] == "allowed"
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_follow_checks_the_followers_visibility(permission_clients, kind):
+    """Refuse follows of records the follower can't see, whoever calls, like the source."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    follower = {"type": "HumanUser", "id": 9000003}
+    asset = {"type": "Asset", "id": 9000011}
+    with pytest.raises(Fault, match=r"^API follow\(\) entity not found: Asset 9000003$"):
+        sg.follow(follower, {"type": "Asset", "id": 99999999})
+    assert sg.follow(follower, asset)["followed"] is True
+    # The follower's role (the human role) decides, not the caller's.
+    set_read_rules(path, "HumanUser", "see_entity_condition", [
+        {"id": 50, "allow": False, "parameter_1": "Asset",
+         "retrieve_value": json.dumps({"path": "id", "relation": "is", "values": [0]})},
+    ])
+    with pytest.raises(Fault) as error:
+        sg.follow(follower, {"type": "Asset", "id": 9000013})
+    assert str(error.value) == "API follow() HumanUser 9000003 doesn't have permission to see  "
+    # Unfollowing has no check.
+    assert sg.unfollow(follower, asset)["unfollowed"] is True
+
+
 def test_web_pages_require_a_session(permission_clients):
     """Redirect requests without a valid session cookie to the login page, like the source."""
     clients, _ = permission_clients

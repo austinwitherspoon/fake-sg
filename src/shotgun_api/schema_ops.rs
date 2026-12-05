@@ -852,6 +852,27 @@ fn display_column_id(tx: &Transaction<'_>, entity_type: &str, field_name: &str) 
     Ok(allocated)
 }
 
+/// Refuse a schema field edit when the caller's role lacks the governing
+/// `DisplayColumn` rule: `create_entity` to create, the generic `update_field`
+/// to update, and `retire_entity` to delete, as observed on the source. Its
+/// fault for deletes also carries a Ruby backtrace, which fake-sg leaves out.
+fn check_field_permission(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    rule_type: &str,
+    method: &str,
+    action: &str,
+) -> ReadResult<()> {
+    if let Some(permissions) = super::permissions::ReadPermissions::load(schema, transaction)?
+        && !permissions.entity_allows(rule_type, "DisplayColumn")?
+    {
+        return Err(fault(format!(
+            "API {method}() RuntimeError: User doesn't have permission to {action}"
+        )));
+    }
+    Ok(())
+}
+
 /// Handle `schema_field_create`: validate parameters, alter SQLite, and update schema metadata.
 pub(super) fn schema_field_create(
     schema: &mut Schema,
@@ -1520,6 +1541,13 @@ pub(super) fn schema_field_create(
     }
 
     super::write::initialize_actor(schema, &tx, claim)?;
+    check_field_permission(
+        schema,
+        &tx,
+        "create_entity",
+        "schema_field_create",
+        "create a Field",
+    )?;
     super::event_log::initialize_session(&tx, session_uuid)?;
     let dc_id = display_column_id(&tx, &entity_type, &field_name)?;
     super::event_log::log_display_column_new(schema, &tx, dc_id, &field_name)?;
@@ -1958,6 +1986,13 @@ pub(super) fn schema_field_update(
     }
 
     super::write::initialize_actor(schema, &tx, claim)?;
+    check_field_permission(
+        schema,
+        &tx,
+        "update_field",
+        "schema_field_update",
+        "configure Field properties.",
+    )?;
     super::event_log::initialize_session(&tx, session_uuid)?;
     let dc_id = display_column_id(&tx, &entity_type, &field_name)?;
     let old_name = existing_field
@@ -2227,6 +2262,13 @@ pub(super) fn schema_field_delete(
     }
 
     super::write::initialize_actor(schema, &tx, claim)?;
+    check_field_permission(
+        schema,
+        &tx,
+        "retire_entity",
+        "schema_field_delete",
+        "retire a Field",
+    )?;
     super::event_log::initialize_session(&tx, session_uuid)?;
     let dc_id = display_column_id(&tx, &entity_type, &field_name)?;
     tx.execute_batch(

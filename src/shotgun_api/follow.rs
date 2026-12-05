@@ -250,6 +250,15 @@ pub(super) fn follow(
             "API follow() entity not found: {entity_type} {user_id}"
         )));
     }
+    // The source checks that the follower, not the caller, can see the entity.
+    if let Some(permissions) =
+        super::permissions::ReadPermissions::for_actor(schema, &transaction, "HumanUser", user_id)?
+        && !permissions.can_view(schema, &transaction, entity_type, entity_id)?
+    {
+        return Err(fault(format!(
+            "API follow() HumanUser {user_id} doesn't have permission to see  "
+        )));
+    }
     add_follow(&transaction, user_id, entity_type, entity_id)?;
     transaction.commit()?;
     Ok(json!({

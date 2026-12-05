@@ -6,13 +6,13 @@ use axum::{
     Extension,
     body::Body,
     extract::{Form, Multipart, Path},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 
-use super::{identity, read::ReadError, write};
+use super::{identity, permissions::ReadPermissions, read::ReadError, write};
 use crate::{ServerOptions, SharedSchema};
 
 const STORED_URL_PREFIX: &str = "/_fake_sg/upload/";
@@ -431,33 +431,126 @@ pub(super) async fn share_thumbnail(
     }
 }
 
-/// Serve a stored uploaded file, rejecting absent or retired Attachments.
+/// Why an Attachment's file can't be served, with the source's responses.
+enum Unavailable {
+    /// No Attachment has the ID: `404 ERROR: Attachment not found.`
+    Missing,
+    /// The Attachment is retired: `404 Attachment deleted.`
+    Retired,
+    /// The session's caller can't see the Attachment: `403`.
+    Hidden,
+    /// The Attachment has no stored file, as for cloned ones: `404 File not found`.
+    NoFile,
+}
+
+/// Serve a stored uploaded file like the source's `/file_serve/attachment/{id}`.
+///
+/// The source requires a `_session_id` cookie and checks that its caller can
+/// see the Attachment. `shotgun_api3` sets that cookie for the server's host
+/// including its port, which `urllib` never sends to a server on an explicit
+/// port, so fake-sg serves requests without the cookie as before. A request
+/// that sends one is checked like the source: an invalid session is sent to
+/// the login page, and a caller who can't see the Attachment gets `403`.
 pub(super) async fn download_attachment(
+    Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
+    Extension(options): Extension<ServerOptions>,
+    headers: HeaderMap,
+    uri: Uri,
     Path(id): Path<i64>,
 ) -> Response {
+    let token = super::web::cookie(&headers, "_session_id").map(str::to_owned);
     let result = tokio::task::spawn_blocking(move || -> Result<_, ReadError> {
+        let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+        let caller = match token {
+            None => None,
+            Some(token) => match identity::authenticate_session(
+                &schema,
+                &database,
+                options.authentication,
+                &token,
+            ) {
+                Ok(caller) => Some(caller),
+                Err(identity::AuthError::Internal(error)) => {
+                    return Err(ReadError::Internal(error.into()));
+                }
+                Err(_) => return Ok(Err(None)),
+            },
+        };
         let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_fake_sg_uploads')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Ok(None);
+        let table_exists = |name: &str| -> rusqlite::Result<bool> {
+            connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                [name],
+                |row| row.get(0),
+            )
+        };
+        if schema.entities.contains_key("Attachment") {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM Attachment WHERE id = ?1)",
+                [id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Ok(Err(Some(Unavailable::Missing)));
+            }
         }
-        let row: Option<(String, Vec<u8>)> = connection.query_row(
-            "SELECT content_type, contents FROM _fake_sg_uploads u WHERE attachment_id = ?1 \
-             AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = 'Attachment' AND r.entity_id = u.attachment_id)",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ).optional()?;
-        Ok(row)
-    }).await;
+        if table_exists("_fake_sg_retired_entities")?
+            && connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities \
+                 WHERE entity_type = 'Attachment' AND entity_id = ?1)",
+                [id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(Err(Some(Unavailable::Retired)));
+        }
+        if let Some(identity::Caller {
+            claim,
+            user_id: Some(user),
+        }) = &caller
+            && let Some(permissions) =
+                ReadPermissions::for_actor(&schema, &connection, claim.kind(), *user)?
+            && !permissions.can_view(&schema, &connection, "Attachment", id)?
+        {
+            return Ok(Err(Some(Unavailable::Hidden)));
+        }
+        if !table_exists("_fake_sg_uploads")? {
+            return Ok(Err(Some(Unavailable::NoFile)));
+        }
+        let file: Option<(String, Vec<u8>)> = connection
+            .query_row(
+                "SELECT content_type, contents FROM _fake_sg_uploads WHERE attachment_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(file.ok_or(Some(Unavailable::NoFile)))
+    })
+    .await;
+    let html = |status: StatusCode, body: &'static str| {
+        (
+            status,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            body,
+        )
+            .into_response()
+    };
     match result {
-        Ok(Ok(Some(file))) => file_response(file),
-        Ok(Ok(None)) => (StatusCode::BAD_REQUEST, "Attachment is unavailable").into_response(),
+        Ok(Ok(Ok(file))) => file_response(file),
+        Ok(Ok(Err(None))) => super::web::login_redirect(&headers, &uri),
+        Ok(Ok(Err(Some(Unavailable::Missing)))) => {
+            html(StatusCode::NOT_FOUND, "ERROR: Attachment not found.")
+        }
+        Ok(Ok(Err(Some(Unavailable::Retired)))) => {
+            html(StatusCode::NOT_FOUND, "Attachment deleted.")
+        }
+        Ok(Ok(Err(Some(Unavailable::Hidden)))) => html(
+            StatusCode::FORBIDDEN,
+            "User does not have permission to view Attachment.",
+        ),
+        Ok(Ok(Err(Some(Unavailable::NoFile)))) => html(StatusCode::NOT_FOUND, "File not found"),
         Ok(Err(error)) => {
             eprintln!("Shotgun download internal error: {error:?}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

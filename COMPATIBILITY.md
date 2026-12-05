@@ -58,10 +58,10 @@ differences.
 | --- | --- | --- |
 | `schema_read`, `schema_entity_read`, `schema_field_read` | Supported | Returns cloned and dynamically modified entity and field schemas, including per-project field visibility overrides and `use_<entity>s` / `display_name_<entity>` site preferences. |
 | `entity_types`, `schema` | Supported | Deprecated in `shotgun_api3`, which raises `ShotgunError` locally without calling the server. |
-| `schema_field_create`, `schema_field_update`, `schema_field_delete` | Supported | Updates both SQLite tables/columns and schema metadata atomically, including custom `entity` reverse fields, `multi_entity` Connection tables, retired-field name tombstones, and per-project `visible` overrides. |
-| `work_schedule_read`, `work_schedule_update` | Supported | Project and user queries, and all updates, need a full-data clone. See [Task scheduling and workday calendars](#task-scheduling-and-workday-calendars). |
+| `schema_field_create`, `schema_field_update`, `schema_field_delete` | Supported | Updates both SQLite tables/columns and schema metadata atomically, including custom `entity` reverse fields, `multi_entity` Connection tables, retired-field name tombstones, and per-project `visible` overrides. With cloned permissions, the caller's role needs `create_entity`, the generic `update_field`, or `retire_entity` on `DisplayColumn`, as observed. |
+| `work_schedule_read`, `work_schedule_update` | Supported | Project and user queries, and all updates, need a full-data clone. With cloned permissions, updates need `create_entity` on `WorkDayRule`, even for days that already have a rule. See [Task scheduling and workday calendars](#task-scheduling-and-workday-calendars). |
 | `preferences_read` | Supported | Returns API-visible and hidden whitelisted site preferences matching Shotgun's whitelists and yes/no boolean coercion. |
-| `follow`, `unfollow`, `followers`, `following` | Supported | Matches Shotgun's response shapes, ordering, filters, faults, retirement/revival visibility, and auto-follow side effects for Task assignees, Notes, and Replies. Site permission checks on `follow()` are not emulated, and existing follow relationships are not copied during cloning. |
+| `follow`, `unfollow`, `followers`, `following` | Supported | Matches Shotgun's response shapes, ordering, filters, faults, retirement/revival visibility, and auto-follow side effects for Task assignees, Notes, and Replies. With cloned permissions, `follow()` refuses records the follower (not the caller) can't see, as observed. Existing follow relationships are not copied during cloning. |
 | `user_subscriptions_read`, `user_subscriptions_create` | Partial | Stored locally in SQLite matching `shotgun_api3`'s contract (`humanUserId` / `subscription` entries, hiding retired users). Self-hosted Shotgun servers without Autodesk cloud subscription management return `Not Found`. |
 | `nav_expand`, `nav_search_entity`, `nav_search_string` | Not supported | Returns `501`. |
 | `export_page`, `update_project_last_accessed` | Not supported | Returns `501`. |
@@ -272,8 +272,18 @@ and Connection rules match Shotgun. The differences are:
   `/upload/api_link_file`) and the legacy `/upload/get_thumbnail_url` route
   return `501`.
 - **Cloned files:** Cloning doesn't copy file bytes. Cloned Attachments can't be
-  downloaded, cloned filmstrips can't be shared, and cloned `image` URLs may
-  still point to the original site.
+  downloaded (`404 File not found`), cloned filmstrips can't be shared, and
+  cloned `image` URLs may still point to the original site.
+- **Download identity:** Shotgun's `/file_serve/attachment/{id}` requires the
+  `_session_id` cookie and checks that its caller can see the Attachment.
+  `shotgun_api3` scopes that cookie to the host and port, and `urllib` never
+  sends such a cookie to a server on an explicit port, so `fake-sg` serves
+  requests without the cookie. Requests that send one are checked like the
+  source: invalid sessions are redirected to the login page, callers who can't
+  see the Attachment get `403 User does not have permission to view
+  Attachment.`, and missing or retired Attachments get the source's `404`
+  messages. Upload routes authenticate their form credentials, and thumbnail
+  URLs need no caller, standing in for the source's signed URLs.
 - **Thumbnail processing:** Static thumbnails are resized to 232px-wide JPEGs,
   like Shotgun, but pixel values can differ slightly. Images that can't be
   decoded return an error; Shotgun accepts them.

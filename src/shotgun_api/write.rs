@@ -1073,6 +1073,15 @@ fn apply_work_schedule_update(
             ));
         }
     }
+    // The source replaces the day's rule, so even changing an existing day
+    // needs `create_entity` on WorkDayRule; its fault names no rule.
+    if let Some(permissions) = super::permissions::ReadPermissions::load(schema, transaction)?
+        && !permissions.entity_allows("create_entity", "WorkDayRule")?
+    {
+        return Err(fault(
+            "Entity of type WorkDayRule cannot be created by this user.",
+        ));
+    }
     let weekday = super::schedule::weekday_of_date(transaction, request.date)?;
     super::schedule::retire_matching_schedule_rules(
         schema,
