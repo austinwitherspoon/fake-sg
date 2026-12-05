@@ -499,7 +499,7 @@ async fn get_permissions(Extension(database): Extension<PathBuf>, body: Bytes) -
     }
 }
 
-/// Apply entity-level permission checkbox edits to the cloned role catalogs.
+/// Apply permission editor changes to the stored rules (see `permissions::set_permissions`).
 async fn set_permissions(
     Extension(schema): Extension<SharedSchema>,
     Extension(database): Extension<PathBuf>,
@@ -522,29 +522,20 @@ async fn set_permissions(
         .query_pairs()
         .find(|(key, _)| key == "permission_changes")
         .and_then(|(_, value)| serde_json::from_str::<Value>(&value).ok());
-    let Some(changes) = changes.filter(Value::is_array) else {
+    let Some(changes) = changes else {
         return invalid();
     };
     let result = tokio::task::spawn_blocking(
         move || -> crate::schema::Result<Result<Option<Value>, String>> {
             let mut connection = Connection::open(&database)?;
-            let transaction = connection.transaction()?;
-            let Some(human) = permission_store::load(&transaction, "HumanUser")? else {
+            if !permission_store::has_data(&connection)? {
                 return Ok(Ok(None));
-            };
-            let Some(script) = permission_store::load(&transaction, "ApiUser")? else {
-                return Ok(Ok(None));
-            };
-            let mut catalogs = vec![human, script];
-            let response = match permission_store::set_entity_permissions(&mut catalogs, &changes) {
-                Ok(response) => response,
-                Err(error) => return Ok(Err(error)),
-            };
-            for (entity_type, catalog) in ["HumanUser", "ApiUser"].into_iter().zip(&catalogs) {
-                permission_store::save(&transaction, entity_type, catalog)?;
             }
+            let transaction = connection.transaction()?;
+            let response = permission_store::set_permissions(&transaction, &changes)?;
+            // The source keeps the changes before a failing one, so commit either way.
             transaction.commit()?;
-            Ok(Ok(Some(response)))
+            Ok(response.map(Some))
         },
     )
     .await;

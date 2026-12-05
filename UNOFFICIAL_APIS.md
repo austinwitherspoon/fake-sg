@@ -278,13 +278,11 @@ apps pages also use it.
 ]
 ```
 
-### `POST /page/set_permissions` (observed)
+### `POST /page/set_permissions` (observed, implemented)
 
 This is the main write endpoint. It creates or replaces rules for existing roles.
-`fake-sg` currently supports only the entity-level `see`, `create`, and `retire`
-checkbox changes for cloned roles. It updates the stored catalogs atomically,
-and subsequent API requests use those changes. Other mappings below remain
-unsupported.
+fake-sg implements every mapping, response, and error below
+(`src/permissions/editing.rs`), and API requests use the changes immediately.
 
 Form parameter `permission_changes` is a JSON array of change objects:
 
@@ -336,23 +334,41 @@ The checkbox state for `hide_page_filters_in_filter_panel`,
 stored rule value, not the checkbox state.
 
 Success returns a JSON array containing the updated rule set for each changed
-role code:
+role code, in request order (`[]` for an empty change list):
 
 ```json
 [{"set_id": 8, "code": "artist", "display_name": "Artist", "rule_groups": [ ... ]}]
 ```
 
-Errors are HTTP `200` with `error_message`:
+Each role has only these four keys. Its rules are those it had before the
+request: rules updated in place show their new values, but rules the request
+created are missing until the next read. Only a JSON `true` `allow` allows;
+an omitted, `null`, `"true"`, or `1` value stores a denial. Simple rule types
+(those without parameters, such as `export_csv` or `cannot_see_globalnav`)
+ignore `entity_type` and store no parameters.
+
+Errors are HTTP `200` with `error_message`. Changes are applied in order and
+not rolled back: changes before the failing one stay saved.
 
 - `invalid permission_changes` (body is not JSON)
-- `Invalid permission rule set code nope`
+- `no implicit conversion of String into Integer` (a JSON object instead of an array)
+- `Invalid permission rule set code nope`; a missing code or a change that is
+  not an object reports an empty code
 - `Invalid rule type bogus`
 - `Invalid rule arguments: {}` (for example, `rule_type: "see_entity"`; use `see`)
+- `Invalid rule arguments: {}` also for `create_entity`, `retire_entity`, and
+  other parameterized rule types without a request mapping, such as `import_csv`
 - `Invalid rule type see` / `create` / `retire` when `entity_type` is `"*"` or
   `null` (these need a concrete entity type)
+- `Invalid rule type see_field_condition` / `create_entity_condition`
+- `no implicit conversion of nil into Array` when `update_field_values` has a
+  null `update_from` or `update_to`
 
 Each change is an upsert. A rule is identified by its stored rule type and
-parameters (entity type, field name, field value). If a matching rule already
+parameters (entity type, field name, field value). `"*"` and `null` entity
+types and field names store null parameters; `see_app`, `see_admin_settings`,
+and `use_connected_workflow` store `app_code`, `setting_code`, and
+`workflow_code` as `parameter_1`. If a matching rule already
 exists, the server updates its `allow` or condition in place and keeps the same
 `id`. Otherwise, it creates a new rule. For example, sending
 `see_entity_condition` for `Shot` twice replaced the first condition.
@@ -436,6 +452,25 @@ breaks `fields_data` (see [Known hazards](#known-hazards)).
 on `Shot` showed `"see": false, "see_restricted": "special_rules"`. A status
 value rule appears in `update_field_generic_exceptions.allow` as
 `"sg_status_list (ip)"`.
+
+**Status transitions.** `update_field_values` (with `entity_type`,
+`field_name`, `update_from`, and `update_to`; `field_value` is ignored)
+replaces the field's rules. It deletes the field's `update_field` rule and all
+its `update_field_condition` rules, then creates, in this order:
+
+1. `update_field` for the field, allowed when `update_to` is not empty;
+2. a condition without a value,
+   `{"path":"id","relation":"is","values":[-1],"system_field_update_deny_rule":true}`;
+3. one condition per `update_to` value (`$BLANK$` for null) whose
+   `retrieve_value` is an `or` of `{"path": field, "relation": "is", "values": [from]}`
+   for each `update_from` value.
+
+If the field had its own custom condition (without a value), its members
+(the `and` group's conditions, or the condition itself) are kept: the hidden
+rule and the target conditions become `and` groups that start with them. An
+entity-wide `update_field_condition` (no field) stays as it is and is also
+prepended to the target conditions. With an empty `update_to`, only the
+denied `update_field` rule and the custom condition (as an `and` group) remain.
 
 ### `POST /page/get_permissions` (observed, partially implemented)
 

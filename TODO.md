@@ -282,10 +282,9 @@ for the session's caller (`src/shotgun_api/web.rs`).
   default roles and fake-to-fake cloning.
 - [x] Recompute the `/permissions/data` and `/permissions/fields_data` summaries
   from the rules and the current schema (`src/permissions/summaries.rs`).
-- [x] Partially implement `POST /page/set_permissions` entity-level `see`,
-  `create`, and `retire` checkbox upserts, reflected immediately in API rules.
-- [ ] Extend `set_permissions` to field, conditional, and advanced rules, and
-  match all documented `error_message` cases.
+- [x] Implement `POST /page/set_permissions` for entity, field, conditional,
+  status transition, app, admin menu, and advanced rules, with the source's
+  responses, error messages, and partial application.
 - [ ] Other writes: `POST /page/delete_permission_rule`,
   `POST /permissions/new_group` and
   `/page/new_permission_group`, `POST /page/rename_permission_group`,

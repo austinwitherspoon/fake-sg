@@ -165,10 +165,9 @@ fails with `CRUD ERROR #10`, like Shotgun.
   Other summary and search cases remain unverified.
   Caller identities are only authenticated when the server is started with
   authentication.
-  `POST /page/set_permissions` can upsert entity-level `see`, `create`, and
-  `retire` checkbox rules for cloned roles, and API permission checks use the
-  updated catalogs immediately. Field, conditional, and advanced permission
-  edits are not implemented. The role summaries in `/permissions/data` and
+  `POST /page/set_permissions` edits entity, field, conditional, status
+  transition, app, admin menu, and advanced rules as the source does, and API
+  permission checks use the changes immediately. The role summaries in `/permissions/data` and
   `/permissions/fields_data` are recomputed from the current rules and schema,
   keeping the cloned layout (listed entity types, fields, apps, and advanced
   rules); fields added after cloning are inserted by display name. Field update

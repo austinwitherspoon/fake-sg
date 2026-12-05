@@ -1382,14 +1382,11 @@ def test_get_permissions_http(permission_clients):
 def test_set_entity_permissions_http(permission_clients):
     """Upsert entity checkbox rules and apply them to both caller types immediately."""
     clients, _ = permission_clients
-
-    def urlopen(request):
-        """Open a web page with the caller's session cookie."""
-        return web_open(request, clients["HumanUser"])
-
-    base = clients["HumanUser"].base_url
+    sg = clients["HumanUser"]
+    base = sg.base_url
 
     def set_rule(rule_type, allow):
+        """Send one entity checkbox change for the synthetic human role."""
         changes = [{
             "permission_rule_set_code": "synthetic",
             "rule_type": rule_type,
@@ -1400,90 +1397,225 @@ def test_set_entity_permissions_http(permission_clients):
             base + "/site/page/set_permissions",
             data=urlencode({"permission_changes": json.dumps(changes)}).encode(),
         )
-        with urlopen(request) as response:
+        with web_open(request, sg) as response:
             return json.load(response)
 
-    def rule_ids(response, stored_type):
-        return {
-            role["set_id"]: next(
-                rule["id"]
-                for group in role["rule_groups"]
-                if group["rule_type"] == stored_type
-                for rule in group["rules"]
-                if rule["parameter_1"] == "Asset"
-            )
-            for role in response
+    def asset_rule(stored_type):
+        """Read the human role's stored rule of one type for Asset."""
+        with web_open(base + "/permissions/data/HumanUser", sg) as response:
+            role = json.load(response)["permission_rule_sets"]["synthetic"]
+        return next(
+            rule
+            for group in role["rule_groups"]
+            if group["rule_type"] == stored_type
+            for rule in group["rules"]
+            if rule["parameter_1"] == "Asset"
+        )
+
+    created = set_rule("see", False)
+    # The response is the role as loaded before the request created its rule.
+    assert [role["code"] for role in created] == ["synthetic"]
+    assert set(created[0]) == {"set_id", "code", "display_name", "rule_groups"}
+    assert all(
+        rule["parameter_1"] != "Asset"
+        for group in created[0]["rule_groups"]
+        if group["rule_type"] == "see_entity"
+        for rule in group["rules"]
+    )
+    denied = asset_rule("see_entity")
+    with pytest.raises(Fault, match="Entity of type Asset can not be accessed"):
+        sg.find_one("Asset", [["id", "is", 9000011]])
+    assert clients["ApiUser"].find_one("Asset", [["id", "is", 9000011]])["id"] == 9000011
+
+    updated = set_rule("see", True)
+    # Rules updated in place appear with their new values and keep their IDs.
+    assert {**denied, "allow": True} in next(
+        group["rules"] for group in updated[0]["rule_groups"] if group["rule_type"] == "see_entity"
+    )
+    assert sg.find_one("Asset", [["id", "is", 9000011]])["id"] == 9000011
+
+    project = {"type": "Project", "id": 9000015}
+    set_rule("create", False)
+    with pytest.raises(Fault, match="cannot be created by this user"):
+        sg.create("Asset", {"project": project, "code": "blocked-by-web-rule"})
+    set_rule("create", True)
+    assert asset_rule("create_entity")["allow"] is True
+
+    set_rule("retire", False)
+    with pytest.raises(Fault, match="can not be deleted by this user"):
+        sg.delete("Asset", 9000011)
+    set_rule("retire", True)
+    assert asset_rule("retire_entity")["allow"] is True
+
+
+def test_set_permissions_rule_mapping_and_errors(permission_clients):
+    """Map every observed change type to stored rules and match the source's errors."""
+    clients, path = permission_clients
+    sg = clients["HumanUser"]
+    base = sg.base_url
+    with sqlite3.connect(path) as database:
+        payload = read_permission_catalog(database, "HumanUser")
+        groups = payload["permission_rule_sets"]["synthetic"]["rule_groups"]
+        groups.append({"rule_type": "see_app", "parameter_names": ["app_code"], "rules": [
+            {"id": 60, "allow": True, "parameter_1": "media_app"},
+        ]})
+        groups.append({"rule_type": "see_admin_settings", "parameter_names": ["setting_code"],
+                       "rules": [{"id": 61, "allow": False, "parameter_1": "trash"}]})
+        groups.append({"rule_type": "import_csv", "parameter_names": ["entity_type"], "rules": []})
+        groups.append({"rule_type": "update_field_condition", "rules": [
+            {"id": 62, "allow": False, "parameter_1": "Task", "parameter_2": "sg_status_list",
+             "retrieve_value": json.dumps({"logical_operator": "and", "conditions": [
+                 {"path": "task_assignees", "relation": "is", "values": [0]}]})},
+            {"id": 63, "allow": False, "parameter_1": "Note",
+             "retrieve_value": json.dumps({"path": "user", "relation": "is", "values": [0]})},
+        ]})
+        payload["advanced_permissions"] = {"synthetic": {"permissions": [
+            {"rule_type": "cannot_see_globalnav", "display_name": "hide global nav", "allow": False},
+        ]}}
+        write_permission_catalog(database, "HumanUser", payload)
+
+    def send(*changes):
+        """Send changes for the synthetic human role and return the JSON response."""
+        changes = [{"permission_rule_set_code": "synthetic", **change} for change in changes]
+        request = Request(base + "/page/set_permissions",
+                          data=urlencode({"permission_changes": json.dumps(changes)}).encode())
+        with web_open(request, sg) as response:
+            return json.load(response)
+
+    def stored(rule_type, *parameters):
+        """Return the synthetic role's rule of a type with exactly these parameters, if any."""
+        parameters = (*parameters, None, None, None)[:3]
+        with web_open(base + "/permissions/data/HumanUser", sg) as response:
+            role = json.load(response)["permission_rule_sets"]["synthetic"]
+        matches = [
+            rule
+            for group in role["rule_groups"]
+            if group["rule_type"] == rule_type
+            for rule in group["rules"]
+            if (rule["parameter_1"], rule["parameter_2"], rule["parameter_3"]) == parameters
+        ]
+        assert len(matches) <= 1
+        return matches[0] if matches else None
+
+    condition = {"path": "code", "relation": "is", "values": ["x"]}
+    send(
+        {"rule_type": "see_field", "entity_type": "Shot", "field_name": "description", "allow": True},
+        {"rule_type": "see_field", "entity_type": "Shot", "field_name": "*"},
+        {"rule_type": "see_field", "entity_type": "*", "field_name": "code", "allow": True},
+        {"rule_type": "update_field", "entity_type": "Shot", "field_name": "sg_status_list",
+         "field_value": "ip", "allow": False},
+        {"rule_type": "update_field_generic", "entity_type": None, "allow": False},
+        {"rule_type": "see_entity_condition", "entity_type": "Shot", "allow": True,
+         "conditions": condition},
+        {"rule_type": "retire_entity_condition", "entity_type": "*"},
+        {"rule_type": "update_field_condition", "entity_type": "Shot", "field_name": "code",
+         "field_value": "v", "conditions": condition},
+        {"rule_type": "cannot_see_globalnav", "entity_type": "Shot", "allow": True},
+        {"rule_type": "see_app", "app_code": "media_app", "allow": False},
+        {"rule_type": "see_admin_settings", "setting_code": "trash", "allow": True},
+        {"rule_type": "use_connected_workflow", "workflow_code": "wf", "allow": "true"},
+    )
+    assert stored("see_field", "Shot", "description")["allow"] is True
+    # A missing or non-boolean `allow` stores a denial.
+    assert stored("see_field", "Shot")["allow"] is False
+    assert stored("see_field", None, "code")["allow"] is True
+    assert stored("update_field", "Shot", "sg_status_list", "ip")["allow"] is False
+    assert stored("update_field")["allow"] is False
+    see_condition = stored("see_entity_condition", "Shot")
+    assert see_condition["allow"] is False
+    assert json.loads(see_condition["retrieve_value"]) == condition
+    assert stored("retire_entity_condition")["retrieve_value"] == "null"
+    assert stored("update_field_condition", "Shot", "code", "v")["allow"] is False
+    assert stored("cannot_see_globalnav")["allow"] is True
+    assert stored("see_app", "media_app")["id"] == 60
+    assert stored("see_app", "media_app")["allow"] is False
+    assert stored("see_admin_settings", "trash") == {
+        "id": 61, "allow": True, "parameter_1": "trash", "parameter_2": None,
+        "parameter_3": None, "parameter_4": None, "retrieve_value": None,
+    }
+    assert stored("use_connected_workflow", "wf")["allow"] is False
+
+    # Upserting a condition replaces it in place.
+    first_id = see_condition["id"]
+    send({"rule_type": "see_entity_condition", "entity_type": "Shot", "conditions": {"path": "id"}})
+    assert stored("see_entity_condition", "Shot") == {**see_condition, "retrieve_value": '{"path":"id"}'}
+    assert stored("see_entity_condition", "Shot")["id"] == first_id
+
+    # Status transitions rebuild the field's rules; field-level custom conditions are kept.
+    send({"rule_type": "update_field_values", "entity_type": "Task", "field_name": "sg_status_list",
+          "update_from": [None, "ip"], "update_to": ["fin", None]})
+    custom = [{"path": "task_assignees", "relation": "is", "values": [0]}]
+    sources = {"logical_operator": "or", "conditions": [
+        {"path": "sg_status_list", "relation": "is", "values": [None]},
+        {"path": "sg_status_list", "relation": "is", "values": ["ip"]},
+    ]}
+    system = {"path": "id", "relation": "is", "values": [-1], "system_field_update_deny_rule": True}
+    assert stored("update_field", "Task", "sg_status_list")["allow"] is True
+    assert json.loads(stored("update_field_condition", "Task", "sg_status_list")["retrieve_value"]) == {
+        "logical_operator": "and", "conditions": [*custom, system],
+    }
+    for target in ("fin", "$BLANK$"):
+        rule = stored("update_field_condition", "Task", "sg_status_list", target)
+        assert json.loads(rule["retrieve_value"]) == {
+            "logical_operator": "and", "conditions": [*custom, sources],
         }
+    send({"rule_type": "update_field_values", "entity_type": "Task", "field_name": "sg_status_list",
+          "update_from": ["ip"], "update_to": []})
+    assert stored("update_field", "Task", "sg_status_list")["allow"] is False
+    assert stored("update_field_condition", "Task", "sg_status_list", "fin") is None
+    assert json.loads(stored("update_field_condition", "Task", "sg_status_list")["retrieve_value"]) == {
+        "logical_operator": "and", "conditions": custom,
+    }
+    # An entity-wide condition joins only the target conditions.
+    send({"rule_type": "update_field_values", "entity_type": "Note", "field_name": "sg_status_list",
+          "update_from": ["opn"], "update_to": ["clsd"]})
+    assert json.loads(stored("update_field_condition", "Note", "sg_status_list")["retrieve_value"]) == system
+    assert json.loads(stored("update_field_condition", "Note", "sg_status_list", "clsd")["retrieve_value"]) == {
+        "logical_operator": "and", "conditions": [
+            {"path": "user", "relation": "is", "values": [0]},
+            {"logical_operator": "or", "conditions": [
+                {"path": "sg_status_list", "relation": "is", "values": ["opn"]}]},
+        ],
+    }
+    # Transition rules are enforced by the API right away.
+    with pytest.raises(Fault):
+        sg.update("Note", 9000025, {"sg_status_list": "clsd"})
 
-    denied = set_rule("see", False)
-    assert set(rule_ids(denied, "see_entity")) == {1, 2}
-    for sg in clients.values():
-        with pytest.raises(Fault, match="Entity of type Asset can not be accessed"):
-            sg.find_one("Asset", [["id", "is", 9000011]])
+    assert send() == []
+    for changes, message in [
+        ([{"rule_type": "see", "entity_type": "*", "allow": True}], "Invalid rule type see"),
+        ([{"rule_type": "create", "allow": True}], "Invalid rule type create"),
+        ([{"rule_type": "bogus", "allow": True}], "Invalid rule type bogus"),
+        ([{"rule_type": "see_field_condition", "entity_type": "Shot"}],
+         "Invalid rule type see_field_condition"),
+        ([{"rule_type": "see_entity", "entity_type": "Shot", "allow": True}],
+         "Invalid rule arguments: {}"),
+        ([{"rule_type": "import_csv", "entity_type": "Shot", "allow": True}],
+         "Invalid rule arguments: {}"),
+        ([{"rule_type": "update_field_values", "entity_type": "Asset",
+           "field_name": "sg_status_list", "update_from": None, "update_to": []}],
+         "no implicit conversion of nil into Array"),
+    ]:
+        assert send(*changes) == {"error_message": message}
 
-    assert rule_ids(set_rule("see", True), "see_entity") == rule_ids(denied, "see_entity")
-    asset = {"type": "Project", "id": 9000015}
-    for sg in clients.values():
-        assert sg.find_one("Asset", [["id", "is", 9000011]])["id"] == 9000011
+    def raw(value):
+        """Send a raw `permission_changes` value."""
+        request = Request(base + "/page/set_permissions",
+                          data=urlencode({"permission_changes": value}).encode())
+        with web_open(request, sg) as response:
+            return json.load(response)
 
-    denied_create = set_rule("create", False)
-    assert set(rule_ids(denied_create, "create_entity")) == {1, 2}
-    for sg in clients.values():
-        with pytest.raises(Fault, match="cannot be created by this user"):
-            sg.create("Asset", {"project": asset, "code": "blocked-by-web-rule"})
-    assert rule_ids(set_rule("create", True), "create_entity") == rule_ids(
-        denied_create, "create_entity",
-    )
+    assert raw('[{"rule_type": "see"}]') == {"error_message": "Invalid permission rule set code "}
+    assert raw('["x"]') == {"error_message": "Invalid permission rule set code "}
+    assert raw('{"a": 1}') == {"error_message": "no implicit conversion of String into Integer"}
+    assert raw("not json") == {"error_message": "invalid permission_changes"}
 
-    denied_retire = set_rule("retire", False)
-    assert set(rule_ids(denied_retire, "retire_entity")) == {1, 2}
-    for sg in clients.values():
-        with pytest.raises(Fault, match="can not be deleted by this user"):
-            sg.delete("Asset", 9000011)
-    assert rule_ids(set_rule("retire", True), "retire_entity") == rule_ids(
-        denied_retire, "retire_entity",
-    )
-
-    invalid = [{
-        "permission_rule_set_code": "not-a-role",
-        "rule_type": "see",
-        "entity_type": "Asset",
-        "allow": False,
-    }]
-    request = Request(
-        base + "/page/set_permissions",
-        data=urlencode({"permission_changes": json.dumps(invalid)}).encode(),
-    )
-    with urlopen(request) as response:
-        assert json.load(response) == {
-            "error_message": "Invalid permission rule set code not-a-role",
-        }
-
-    changes = [
-        {
-            "permission_rule_set_code": "synthetic",
-            "rule_type": rule_type,
-            "entity_type": "Asset",
-            "allow": False,
-        }
-        for rule_type in ("see", "create")
-    ]
-    request = Request(
-        base + "/page/set_permissions",
-        data=urlencode({"permission_changes": json.dumps(changes)}).encode(),
-    )
-    with urlopen(request) as response:
-        updated_roles = json.load(response)
-    for role in updated_roles:
-        for stored_type in ("see_entity", "create_entity"):
-            rule = next(
-                rule
-                for group in role["rule_groups"]
-                if group["rule_type"] == stored_type
-                for rule in group["rules"]
-                if rule["parameter_1"] == "Asset"
-            )
-            assert rule["allow"] is False
+    # Changes before an invalid one stay applied.
+    assert send(
+        {"rule_type": "see", "entity_type": "Sequence", "allow": False},
+        {"rule_type": "bogus"},
+    ) == {"error_message": "Invalid rule type bogus"}
+    assert stored("see_entity", "Sequence")["allow"] is False
 
 
 def test_permissions_for_entity_type_http(permission_clients):
