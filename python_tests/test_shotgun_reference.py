@@ -22,7 +22,7 @@ from scripts import capture_shotgun_queries
 from scripts.capture_shotgun_queries import (
     DEFAULT_QUERY_FILE, FILTER_OPERATORS, VALID_FILTERS, add_server_arguments,
     check_public_data, make_filter_matrix, make_queries, private_connection_values,
-    shotgun_settings,
+    render_query_matrix, shotgun_settings, write_query_matrix,
 )
 
 
@@ -121,6 +121,22 @@ def test_queries_cover_documented_filters(query_results: dict[str, Any]) -> None
         assert {
             operator for operator, valid in details["operators"].items() if valid
         } == set(VALID_FILTERS.get(kind, ()))
+
+
+def test_query_matrix_is_deterministic_and_overwrites_file(tmp_path: Path) -> None:
+    """Write the same static filter matrix on each run, replacing old file contents."""
+    path = tmp_path / "TEST_QUERIES.md"
+    path.write_text("stale content", encoding="utf-8")
+
+    write_query_matrix(path)
+    first = path.read_text(encoding="utf-8")
+    write_query_matrix(path)
+
+    assert first == render_query_matrix() == path.read_text(encoding="utf-8")
+    assert "results or faults captured from a real Shotgun server" in first
+    assert "| `checkbox` | `is`, `is_not` |" in first
+    assert "| `password` | None |" in first
+    assert "stale content" not in first
 
 
 def test_queries_stay_in_seed_project(query_results: dict[str, Any]) -> None:

@@ -42,6 +42,7 @@ from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunErr
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_QUERY_FILE = ROOT / "python_tests" / "test_data" / "shotgun_queries.pkl"
+DEFAULT_QUERY_MATRIX_FILE = ROOT / "TEST_QUERIES.md"
 THUMBNAIL_FIXTURE_SOURCES = (
     "gray.png",
     "half-alpha.png",
@@ -279,6 +280,42 @@ def make_filter_matrix(
         }
         for kind in sorted(field_types)
     }
+
+
+def render_query_matrix() -> str:
+    """Render the static filter test matrix without server-specific data."""
+    lines = [
+        "# Shotgun Query Test Matrix",
+        "",
+        "The reference pickle at `python_tests/test_data/shotgun_queries.pkl` stores query inputs,",
+        "replayable synthetic seed data, and results or faults captured from a real Shotgun server.",
+        "Tests replay the queries against fake-sg with that seed data to compare behavior.",
+        "",
+        "Each supported field-type/operator pair is captured for both `find` and `find_one`.",
+        "This table is generated from the script's static filter definitions; it does not depend on",
+        "the server, its schema, or capture timestamps.",
+        "",
+        "| Field type | Supported filter operators |",
+        "| --- | --- |",
+    ]
+    for kind, operators in sorted(VALID_FILTERS.items()):
+        supported = ", ".join(f"`{operator}`" for operator in operators) or "None"
+        lines.append(f"| `{kind}` | {supported} |")
+    lines.extend(
+        [
+            "",
+            "Additional queries cover filter combinations, sorting, pagination, retired and archived",
+            "records, dotted and reverse fields, Connection relationships, and invalid requests.",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def write_query_matrix(path: Path = DEFAULT_QUERY_MATRIX_FILE) -> None:
+    """Overwrite the generated matrix file using platform-independent line endings."""
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(render_query_matrix())
 
 
 def filter_arguments(
@@ -5665,6 +5702,7 @@ def main() -> None:
         help="Capture JPEG references for the known synthetic thumbnail source fixtures",
     )
     args = parser.parse_args()
+    write_query_matrix()
     if args.section and args.thumbnail_fixtures:
         parser.error("--section and --thumbnail-fixtures cannot be combined")
     server, settings = shotgun_settings(args)
