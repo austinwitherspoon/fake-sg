@@ -1308,8 +1308,12 @@ def test_simple_global_permissions_http(permission_clients, kind):
             {"id": 67, "allow": True, "parameter_1": "media_app"},
             {"id": 68, "allow": False, "parameter_1": "inbox_app"},
         ]})
+        role["rule_groups"].append({"rule_type": "export_csv", "rules": [
+            {"id": 69, "allow": True, "parameter_1": None},
+        ]})
         advanced = [{"rule_type": "export_csv", "display_name": "export", "allow": False}]
         payload["advanced_permissions"] = {"synthetic": {"permissions": advanced}}
+        advanced = [{**advanced[0], "allow": True}]
         write_permission_catalog(database, kind, payload)
     expected = [{
         "set_id": role["set_id"], "code": "synthetic", "display_name": "Synthetic role",
@@ -1483,28 +1487,26 @@ def test_set_entity_permissions_http(permission_clients):
 
 
 def test_permissions_for_entity_type_http(permission_clients):
-    """Return human-role summaries for enabled entities and reject unknown types."""
+    """Return human-role summaries derived from the rules and reject unknown types."""
     clients, path = permission_clients
 
     def urlopen(request):
         """Open a web page with the caller's session cookie."""
         return web_open(request, clients["HumanUser"])
 
-    expected = [
-        {"set_id": 1, "code": "alpha", "display_name": "Alpha", "see": True},
-        {"set_id": 2, "code": "zeta", "display_name": "Zeta", "see": False},
-    ]
     with sqlite3.connect(path) as database:
         payload = read_permission_catalog(database, "HumanUser")
         payload["entity_permissions"] = {
-            entry["code"]: [{"entity_type": "Asset", "permissions": entry}]
-            for entry in reversed(expected)
+            "synthetic": [{"entity_type": "Asset", "display_name": "Asset", "permissions": {}}],
         }
         write_permission_catalog(database, "HumanUser", payload)
     base = clients["HumanUser"].base_url
     request = Request(base + "/site/page/permissions_for_entity_type", data=urlencode({"entity_type": "Asset"}).encode())
     with urlopen(request) as response:
-        assert json.load(response) == expected
+        assert json.load(response) == [{
+            "set_id": 1, "code": "synthetic", "display_name": "Synthetic role",
+            "see": True, "create": True, "retire": True, "update_field_generic": True,
+        }]
     request = Request(base + "/page/permissions_for_entity_type", data=urlencode({"entity_type": "NoSuchEntity"}).encode())
     with pytest.raises(HTTPError) as error:
         urlopen(request)
@@ -1513,6 +1515,118 @@ def test_permissions_for_entity_type_http(permission_clients):
         "status": "error",
         "error": "Invalid entity type or user doesn't have permission. NoSuchEntity",
     }
+
+
+def test_permission_summaries_follow_rule_edits(permission_clients):
+    """Recompute /permissions/data summaries from the current rules, as the source does.
+
+    The cloned layout (listed entity types, apps, and advanced rule types) is
+    kept, while values, role identity, and admin menu items come from the rules.
+    """
+    clients, path = permission_clients
+    sg = clients["HumanUser"]
+    base = sg.base_url
+    with sqlite3.connect(path) as database:
+        payload = read_permission_catalog(database, "HumanUser")
+        groups = payload["permission_rule_sets"]["synthetic"]["rule_groups"]
+        groups += [
+            {"rule_type": "see_admin_settings", "rules": [
+                {"id": 31, "allow": True, "parameter_1": "trash"},
+                {"id": 30, "allow": False, "parameter_1": "people"},
+            ]},
+            {"rule_type": "see_app", "rules": [
+                {"id": 32, "allow": False, "parameter_1": "media_app"},
+                {"id": 33, "allow": True, "parameter_1": "inbox_app"},
+            ]},
+            {"rule_type": "export_csv", "rules": [{"id": 34, "allow": True, "parameter_1": None}]},
+        ]
+        update = next(group for group in groups if group["rule_type"] == "update_field")
+        update["rules"] += [
+            {"id": 36, "allow": False, "parameter_1": "Asset", "parameter_2": "sg_status_list",
+             "parameter_3": "$BLANK$"},
+            {"id": 35, "allow": False, "parameter_1": "Asset", "parameter_2": "code"},
+            {"id": 37, "allow": True, "parameter_1": None, "parameter_2": "description"},
+        ]
+        groups.append({"rule_type": "see_entity_condition", "rules": [
+            {"id": 38, "allow": True, "parameter_1": "Asset", "retrieve_value": "{}"},
+        ]})
+        layout = {"set_id": 99, "code": "stale", "display_name": "Stale"}
+        advanced = [
+            {"rule_type": "export_csv", "display_name": "export records", "allow": False},
+            {"rule_type": "save_shared_page", "display_name": "save shared pages", "allow": True,
+             "restricted": False},
+        ]
+        payload |= {
+            "entity_permissions": {"gone": [
+                {"entity_type": "Asset", "display_name": "Asset", "permissions": {}},
+                {"entity_type": "Phase", "display_name": "Phase", "permissions": {}},
+            ]},
+            "connected_workflow_permissions": {
+                "gone": {**layout, "use_connected_workflow_permissions": []},
+            },
+            "app_permissions": {"gone": {
+                "crew": {**layout, "permissions": advanced, "booking_permissions": {}},
+                "project_timeline": {**layout, "phase_permissions": {}, "see_app_permissions": []},
+            }},
+            "advanced_permissions": {"gone": {**layout, "permissions": advanced}},
+            "advanced_admin_menu_items": {"gone": []},
+        }
+        write_permission_catalog(database, "HumanUser", payload)
+
+    def data():
+        """Read the human permission page as the test caller."""
+        with web_open(base + "/permissions/data/HumanUser", sg) as response:
+            return json.load(response)
+
+    role = {"set_id": 1, "code": "synthetic", "display_name": "Synthetic role"}
+    plain = {"see": True, "create": True, "retire": True, "update_field_generic": True}
+    restricted = {"update_field_generic_restricted": "special_rules"}
+    asset = {
+        **role, **plain, "see_restricted": "special_rules", **restricted,
+        "update_field_generic_exceptions": {
+            "allow": ["description"], "deny": ["code", "sg_status_list (blank)"],
+        },
+    }
+    phase = {
+        **role, **plain, **restricted,
+        "update_field_generic_exceptions": {"allow": ["description"], "deny": []},
+    }
+    flags = [
+        {"rule_type": "export_csv", "display_name": "export records", "allow": True},
+        {"rule_type": "save_shared_page", "display_name": "save shared pages", "allow": False,
+         "restricted": False},
+    ]
+    apps = [{"app_code": "inbox_app", "allow": True}, {"app_code": "media_app", "allow": False}]
+    page = data()
+    assert page["entity_permissions"] == {"synthetic": [
+        {"entity_type": "Asset", "display_name": "Asset", "permissions": asset},
+        {"entity_type": "Phase", "display_name": "Phase", "permissions": phase},
+    ]}
+    assert page["connected_workflow_permissions"] == {
+        "synthetic": {**role, "use_connected_workflow_permissions": []},
+    }
+    assert page["app_permissions"] == {"synthetic": {
+        "crew": {**role, "permissions": flags, "booking_permissions": {**role, **plain, **restricted,
+            "update_field_generic_exceptions": {"allow": ["description"], "deny": []}}},
+        "project_timeline": {**role, "phase_permissions": phase, "see_app_permissions": apps},
+    }}
+    assert page["advanced_permissions"] == {"synthetic": {**role, "permissions": flags}}
+    assert page["advanced_admin_menu_items"] == {"synthetic": [
+        {"setting_code": "people", "allow": False}, {"setting_code": "trash", "allow": True},
+    ]}
+
+    changes = [{"permission_rule_set_code": "synthetic", "rule_type": "see",
+                "entity_type": "Asset", "allow": False}]
+    request = Request(base + "/page/set_permissions",
+                      data=urlencode({"permission_changes": json.dumps(changes)}).encode())
+    with web_open(request, sg) as response:
+        assert response.status == 200
+    summary = data()["entity_permissions"]["synthetic"][0]["permissions"]
+    assert summary["see"] is False
+    request = Request(base + "/page/permissions_for_entity_type",
+                      data=urlencode({"entity_type": "Asset"}).encode())
+    with web_open(request, sg) as response:
+        assert json.load(response) == [summary]
 
 
 class NoRedirect(HTTPRedirectHandler):

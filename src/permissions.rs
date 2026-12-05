@@ -6,6 +6,8 @@ use std::{collections::BTreeMap, io};
 
 use crate::schema;
 
+mod summaries;
+
 /// Validate the role collections needed to retain a permission-page response.
 pub(crate) fn validate(data: &Value) -> schema::Result<()> {
     if !data
@@ -294,7 +296,8 @@ pub(crate) fn has_data(connection: &Connection) -> schema::Result<bool> {
 
 /// Load a complete permission-page response for one role type.
 ///
-/// Roles are keyed and ordered by code, rule groups are ordered by rule type,
+/// The per-role summaries are recomputed from the stored rules, so they
+/// reflect rule edits. Roles are keyed and ordered by code, rule groups are ordered by rule type,
 /// and rules by their parameters with nulls last, as the source orders them.
 /// Returns `None` when the database has no permission data for the type.
 pub(crate) fn load(connection: &Connection, entity_type: &str) -> schema::Result<Option<Value>> {
@@ -311,7 +314,7 @@ pub(crate) fn load(connection: &Connection, entity_type: &str) -> schema::Result
     let Some(payload) = payload else {
         return Ok(None);
     };
-    let rest: serde_json::Map<String, Value> = serde_json::from_str(&payload)?;
+    let mut rest: serde_json::Map<String, Value> = serde_json::from_str(&payload)?;
     let roles: Vec<(i64, bool)> = {
         let mut statement = connection.prepare(
             "SELECT set_id, is_default FROM _fake_sg_permission_roles
@@ -337,6 +340,7 @@ pub(crate) fn load(connection: &Connection, entity_type: &str) -> schema::Result
             active.insert(code, role);
         }
     }
+    summaries::refresh(&mut rest, &active);
     let mut data = serde_json::Map::new();
     data.insert("permission_rule_sets".to_owned(), Value::Object(active));
     data.insert("reset_to_default".to_owned(), Value::Array(defaults));

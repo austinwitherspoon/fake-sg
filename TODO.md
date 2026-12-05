@@ -275,8 +275,6 @@ but not the hazards that corrupt data. Web pages require the `_session_id`
 cookie, ignore `csrf_token`, and check `set_permissions` / `admin_ui_access`
 for the session's caller (`src/shotgun_api/web.rs`).
 
-- [ ] Extend `GET /permissions/data/{entity_type}` beyond preserved cloned
-  responses to reflect edits and authenticated web sessions.
 - [x] Serve `GET|POST /page/simple_global_permissions` from cloned catalogs.
 - [x] Serve `POST /page/get_permissions` from cloned rule groups.
 - [x] Serve `POST /page/permissions_for_entity_type` from cloned summaries.
@@ -286,9 +284,10 @@ for the session's caller (`src/shotgun_api/web.rs`).
   `create`, and `retire` checkbox upserts, reflected immediately in API rules.
 - [ ] Extend `set_permissions` to field, conditional, and advanced rules, and
   match all documented `error_message` cases.
-- [ ] Recompute field summaries after schema or permission changes and derive
-  the summary maps (`entity_permissions`, `*_restricted`,
-  `update_field_generic_exceptions`, field `see` / `update`) from raw rules.
+- [ ] Recompute field summaries (`/permissions/fields_data`: `see`, `update`,
+  `*_restricted`, `update_exceptions`, status lists) after schema or permission
+  changes. The `/permissions/data` summary maps are already recomputed from the
+  rules (`src/permissions/summaries.rs`).
 - [ ] Other writes: `POST /page/delete_permission_rule`,
   `POST /permissions/new_group` and
   `/page/new_permission_group`, `POST /page/rename_permission_group`,

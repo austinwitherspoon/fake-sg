@@ -90,7 +90,8 @@ planned features as already implemented.
 - `src/credentials.rs`: password and script key hashing, and clone-time
   account password replacement.
 - `src/permissions.rs`: stored permission roles, rule types, and rules, and the
-  permission-page responses built from them. `python_tests/permission_catalog.py`
+  permission-page responses built from them; `src/permissions/summaries.rs`
+  recomputes their per-role summaries from the rules. `python_tests/permission_catalog.py`
   mirrors its tables for tests.
 - `src/schema.rs` and `src/schema/field_type.rs`: typed in-memory schema and lossless SQLite serialization and loading.
 - `src/schema_clone.rs` and `src/schema_clone/`: isolated site schema and record cloning to SQLite.
