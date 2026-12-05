@@ -645,6 +645,16 @@ impl SitePreferences {
         self.bool_pref("generate_events_on_join_model_deletion", false)
     }
 
+    /// Return `enable_ssl_urls` (default `false`).
+    pub fn enable_ssl_urls(&self) -> bool {
+        self.bool_pref("enable_ssl_urls", false)
+    }
+
+    /// Return `media_expiration` in minutes (default `15`, clamped to non-negative).
+    pub fn media_expiration(&self) -> i64 {
+        self.int_pref("media_expiration", 15).max(0)
+    }
+
     /// Return `user_default_permission_rule_set_id` when positive.
     pub fn user_default_permission_rule_set_id(&self) -> Option<i64> {
         let id = self.int_pref("user_default_permission_rule_set_id", -1);

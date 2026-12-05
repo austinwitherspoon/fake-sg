@@ -1,22 +1,95 @@
 //! Accept and serve uploaded Attachment files and thumbnails stored in SQLite.
 
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Extension,
     body::Body,
-    extract::{Form, Multipart, Path},
+    extract::{Form, Multipart, Path, Query},
     http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::{identity, permissions::ReadPermissions, read::ReadError, write};
-use crate::{ServerOptions, SharedSchema};
+use crate::{ServerOptions, SharedSchema, preferences::SitePreferences};
 
 const STORED_URL_PREFIX: &str = "/_fake_sg/upload/";
 const THUMBNAIL_PREFIX: &str = "/_fake_sg/thumbnail/";
+const DEFAULT_MEDIA_ACCESS_KEY: &str = "fake_sg_media_key";
+const MEDIA_SIGNING_SECRET: &str = "fake_sg_media_signing_secret";
+
+/// Site-preference options controlling how uploaded attachment and thumbnail URLs are formatted.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct UrlOptions {
+    /// Whether to force `https://` on returned attachment and thumbnail URLs (`enable_ssl_urls`).
+    pub enable_ssl_urls: bool,
+    /// Signed thumbnail URL lifetime in minutes (`media_expiration`).
+    pub media_expiration_minutes: i64,
+}
+
+impl UrlOptions {
+    /// Load `enable_ssl_urls` and `media_expiration` from the database's site preferences.
+    pub(super) fn load(database: &std::path::Path) -> Self {
+        let Ok(conn) = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        else {
+            return Self::default();
+        };
+        let prefs = SitePreferences::load(&conn);
+        Self {
+            enable_ssl_urls: prefs.enable_ssl_urls(),
+            media_expiration_minutes: prefs.media_expiration(),
+        }
+    }
+}
+
+impl Default for UrlOptions {
+    fn default() -> Self {
+        Self {
+            enable_ssl_urls: false,
+            media_expiration_minutes: 15,
+        }
+    }
+}
+
+/// Return the current Unix timestamp in seconds.
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64)
+}
+
+/// Apply `enable_ssl_urls` to a request origin (`http://...` -> `https://...`).
+fn effective_origin(origin: &str, enable_ssl_urls: bool) -> String {
+    if enable_ssl_urls && let Some(rest) = origin.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        origin.to_owned()
+    }
+}
+
+/// Compute a deterministic hex SHA-256 signature for a thumbnail path and expiration timestamp.
+fn sign_thumbnail_path(path: &str, expires: i64) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(MEDIA_SIGNING_SECRET.as_bytes());
+    hasher.update(b":");
+    hasher.update(path.as_bytes());
+    hasher.update(b":");
+    hasher.update(expires.to_string().as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
 
 /// The metadata and bytes submitted by a direct, non-thumbnail upload.
 pub(super) struct Upload {
@@ -102,12 +175,17 @@ pub(super) fn stored_thumbnail_url(
     }
 }
 
-/// Expand server-owned upload URLs in a JSON response using the request's origin.
-pub(super) fn expand_urls(value: &mut Value, origin: Option<&str>) -> Result<(), &'static str> {
+/// Expand server-owned upload and thumbnail URLs in a JSON response using the
+/// request's origin and site URL preferences (`enable_ssl_urls`, `media_expiration`).
+pub(super) fn expand_urls(
+    value: &mut Value,
+    origin: Option<&str>,
+    options: UrlOptions,
+) -> Result<(), &'static str> {
     match value {
         Value::Array(values) => {
             for value in values {
-                expand_urls(value, origin)?;
+                expand_urls(value, origin, options)?;
             }
         }
         Value::Object(object) => {
@@ -119,6 +197,7 @@ pub(super) fn expand_urls(value: &mut Value, origin: Option<&str>) -> Result<(),
                 && id.parse::<i64>().is_ok()
             {
                 let origin = origin.ok_or("A valid Host header is required for uploaded URLs")?;
+                let origin = effective_origin(origin, options.enable_ssl_urls);
                 *url = Value::String(format!("{origin}/file_serve/attachment/{id}"));
             }
             let entity_record = object.get("type").and_then(Value::as_str).is_some()
@@ -131,9 +210,19 @@ pub(super) fn expand_urls(value: &mut Value, origin: Option<&str>) -> Result<(),
                 {
                     let origin =
                         origin.ok_or("A valid Host header is required for thumbnail URLs")?;
-                    *value = Value::String(format!("{origin}/thumbnail/{path}"));
+                    let origin = effective_origin(origin, options.enable_ssl_urls);
+                    if path.starts_with("api_image/") {
+                        let expires =
+                            now_unix_secs().saturating_add(options.media_expiration_minutes * 60);
+                        let signature = sign_thumbnail_path(path, expires);
+                        *value = Value::String(format!(
+                            "{origin}/thumbnail/{path}?AccessKeyId={DEFAULT_MEDIA_ACCESS_KEY}&Expires={expires}&Signature={signature}"
+                        ));
+                    } else {
+                        *value = Value::String(format!("{origin}/thumbnail/{path}"));
+                    }
                 }
-                expand_urls(value, origin)?;
+                expand_urls(value, origin, options)?;
             }
         }
         _ => {}
@@ -575,11 +664,44 @@ fn file_response((content_type, bytes): (String, Vec<u8>)) -> Response {
     }
 }
 
-/// Serve a thumbnail by its generated ID.
+/// Validate `AccessKeyId`, `Expires`, and `Signature` query parameters on a thumbnail URL.
+///
+/// Matches Shotgun's HTTP 403 responses: `"Forbidden"` when parameters are missing,
+/// `"Url Expired"` when `Expires` is in the past, and `"Signature did not match"` when
+/// the signature does not match the path and expiration timestamp.
+fn verify_thumbnail_signature(
+    path: &str,
+    query: &BTreeMap<String, String>,
+) -> Result<(), (StatusCode, &'static str)> {
+    let (Some(access_key), Some(expires_raw), Some(signature)) = (
+        query.get("AccessKeyId"),
+        query.get("Expires"),
+        query.get("Signature"),
+    ) else {
+        return Err((StatusCode::FORBIDDEN, "Forbidden"));
+    };
+    let Ok(expires) = expires_raw.parse::<i64>() else {
+        return Err((StatusCode::FORBIDDEN, "Url Expired"));
+    };
+    if expires < now_unix_secs() {
+        return Err((StatusCode::FORBIDDEN, "Url Expired"));
+    }
+    if access_key != DEFAULT_MEDIA_ACCESS_KEY || signature != &sign_thumbnail_path(path, expires) {
+        return Err((StatusCode::FORBIDDEN, "Signature did not match"));
+    }
+    Ok(())
+}
+
+/// Serve a thumbnail by its generated ID after validating its signed URL parameters.
 pub(super) async fn thumbnail_image(
     Extension(database): Extension<PathBuf>,
     Path(id): Path<i64>,
+    Query(query): Query<BTreeMap<String, String>>,
 ) -> Response {
+    let path = format!("api_image/{id}");
+    if let Err(error) = verify_thumbnail_signature(&path, &query) {
+        return error.into_response();
+    }
     thumbnail_response(database, None, id).await
 }
 

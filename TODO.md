@@ -329,11 +329,12 @@ for the session's caller (`src/shotgun_api/web.rs`).
 
 ## Site preferences
 
-Cloning now copies all site preferences from `/preferences/get_prefs` (redacting
+Cloning copies all site preferences from `/preferences/get_prefs` (redacting
 sensitive values such as serial keys, credentials, certificates, and email
-addresses), serves `GET|POST /preferences/get_prefs`, `POST /preferences/update_prefs`,
-and `preferences_read`, and enforces `hours_per_day`, `api_max_entities_per_page`,
-`format_footage_fields`, `frames_per_foot`, `enable_tag_list_translation`,
+addresses), serves `GET|POST /preferences/get_prefs`, `POST /preferences/update_prefs`
+(including the `permissions` payload), and `preferences_read`, and enforces
+`hours_per_day`, `api_max_entities_per_page`, `format_footage_fields`,
+`frames_per_foot`, `enable_tag_list_translation`,
 `enable_strong_and_multi_entity_filtering`,
 `field_to_recalculate_on_task_schedule_changes`,
 `enable_task_splits_with_zero_duration`,
@@ -341,14 +342,8 @@ and `preferences_read`, and enforces `hours_per_day`, `api_max_entities_per_page
 `enable_projects_checks_on_entity_field_updates`,
 `bookings_link_people_to_projects`, `generate_events_on_join_model_deletion`,
 `user_default_permission_rule_set_id`, `script_default_permission_rule_set_id`,
-`has_tasks`, `has_notes`, `has_versions`, `has_publishes`, and `use_<entity>s`
-on reads and writes.
-
-Remaining preference-related items that depend on unimplemented features:
-
-- [ ] `enable_ssl_urls` and `media_expiration`: `fake-sg` keeps using the
-  request scheme (`http`) so local attachment/thumbnail downloads work without
-  TLS; decide if signed/expiring URLs should ever be emulated.
+`has_tasks`, `has_notes`, `has_versions`, `has_publishes`, `enable_ssl_urls`,
+`media_expiration`, and `use_<entity>s` on reads and writes.
 
 These preferences had no API effect in the tests:
 - `duration_units` and `week_end_day`

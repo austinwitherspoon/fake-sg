@@ -336,13 +336,10 @@ API behaviors dynamically follow the stored preferences: `hours_per_day`,
 `bookings_link_people_to_projects`, `generate_events_on_join_model_deletion`,
 `user_default_permission_rule_set_id`, `script_default_permission_rule_set_id`,
 `display_name_<entity>` (in `schema_entity_read`), `has_tasks`, `has_notes`,
-`has_versions`, `has_publishes` (in `schema_read` and `schema_field_read`), and
-`use_<entity>s` (on reads, writes, and schema methods).
-
-Differences:
-- `enable_ssl_urls` and `media_expiration` are stored but not applied: `fake-sg`
-  keeps using the request's HTTP scheme so local attachment and thumbnail
-  downloads work without TLS.
+`has_versions`, `has_publishes` (in `schema_read` and `schema_field_read`),
+`enable_ssl_urls`, `media_expiration` (signed thumbnail URLs with expiry and
+signature enforcement), and `use_<entity>s` (on reads, writes, and schema
+methods).
 
 ---
 

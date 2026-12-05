@@ -278,6 +278,8 @@ def _build_preferences_db(db_path: Path) -> None:
             "enable_projects_checks_on_entity_field_updates": {"value": "no", "default_value": "no", "options": ["yes", "no"], "display_name": "Project Checks", "description": None},
             "bookings_link_people_to_projects": {"value": "yes", "default_value": "yes", "options": ["yes", "no"], "display_name": "Bookings Link People", "description": None},
             "generate_events_on_join_model_deletion": {"value": "no", "default_value": "no", "options": ["yes", "no"], "display_name": "Generate Events On Join Model Deletion", "description": None},
+            "enable_ssl_urls": {"value": "no", "default_value": "no", "options": ["yes", "no"], "display_name": "Enable SSL URLs", "description": None},
+            "media_expiration": {"value": 15, "default_value": 15, "options": "number", "display_name": "Media Expiration", "description": None},
             "user_default_permission_rule_set_id": {"value": 8, "default_value": -1, "options": "number", "display_name": "Default User Role", "description": None},
             "script_default_permission_rule_set_id": {"value": 6, "default_value": -1, "options": "number", "display_name": "Default Script Role", "description": None},
             "support_local_storage": {"value": "yes", "default_value": "no", "options": ["yes", "no"], "display_name": "Support Local Storage", "description": None},
@@ -1110,3 +1112,97 @@ def test_has_feature_preferences_dynamic_toggle(tmp_path: Path) -> None:
     assert "sg_published_files" in full_schema["Sequence"]
     assert full_schema["Version"]["entity"]["properties"]["valid_types"]["value"] == ["Asset", "Sequence"]
     assert full_schema["PublishedFile"]["entity"]["properties"]["valid_types"]["value"] == ["Asset", "Sequence"]
+
+
+def test_enable_ssl_urls_and_media_expiration(tmp_path: Path) -> None:
+    """`enable_ssl_urls` switches returned attachment and thumbnail URLs between `http://`
+    and `https://`, and `media_expiration` controls signed thumbnail URL expiry and validation.
+    """
+    import time
+    from urllib.parse import parse_qs, urlsplit
+
+    from fake_sg import start_server
+    from python_tests.test_event_log_entry import PNG_1X1
+
+    db_path = tmp_path / "ssl_media.sqlite"
+    _build_preferences_db(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        cols = {row[1] for row in conn.execute('PRAGMA table_info("Shot")').fetchall()}
+        if "image" not in cols:
+            conn.execute('ALTER TABLE "Shot" ADD COLUMN "image" TEXT')
+        conn.execute(
+            "UPDATE _fake_sg_display_columns SET value_column = 'image' "
+            "WHERE entity_type = 'Shot' AND name = 'image'"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    port = start_server(str(db_path))
+    url = f"http://127.0.0.1:{port}"
+    sg = Shotgun(url, script_name="prefs_test", api_key="secret")
+
+    proj = sg.create("Project", {"name": "SslMediaProj"})
+    shot = sg.create("Shot", {"code": "SslMediaShot", "project": proj})
+
+    txt_path = tmp_path / "hello.txt"
+    txt_path.write_text("hello world", encoding="utf-8")
+    png_path = tmp_path / "tiny.png"
+    png_path.write_bytes(PNG_1X1)
+
+    att_id = sg.upload("Shot", shot["id"], str(txt_path))
+    sg.upload_thumbnail("Shot", shot["id"], str(png_path))
+
+    # Default: enable_ssl_urls=no, media_expiration=15 (minutes).
+    now = int(time.time())
+    att = sg.find_one("Attachment", [["id", "is", att_id]], ["this_file"])
+    sh = sg.find_one("Shot", [["id", "is", shot["id"]]], ["image"])
+    assert att["this_file"]["url"].startswith("http://")
+    assert sh["image"].startswith("http://")
+
+    parsed = urlsplit(sh["image"])
+    qs = parse_qs(parsed.query)
+    assert "AccessKeyId" in qs
+    assert "Expires" in qs
+    assert "Signature" in qs
+    exp_15 = int(qs["Expires"][0])
+    assert now + 15 * 60 - 10 <= exp_15 <= now + 15 * 60 + 10
+
+    # Valid signed URL downloads the thumbnail JPEG.
+    with urlopen(sh["image"]) as resp:
+        assert resp.status == 200
+        assert resp.read().startswith(b"\xff\xd8")
+
+    # Unsigned, tampered, and expired thumbnail URLs return Shotgun's exact 403 errors.
+    base_thumb_url = sh["image"].split("?")[0]
+    for bad_url, expected_body in [
+        (base_thumb_url, "Forbidden"),
+        (sh["image"].rsplit("Signature=", 1)[0] + "Signature=invalid", "Signature did not match"),
+        (
+            f"{base_thumb_url}?AccessKeyId={qs['AccessKeyId'][0]}&Expires=1000000000&Signature={qs['Signature'][0]}",
+            "Url Expired",
+        ),
+    ]:
+        with pytest.raises(HTTPError) as exc_info:
+            urlopen(bad_url)
+        assert exc_info.value.code == 403
+        assert exc_info.value.read().decode("utf-8") == expected_body
+
+    # Updating media_expiration to 60 increases Expires by ~45 minutes.
+    _update_prefs(url, media_expiration="60")
+    sh_60 = sg.find_one("Shot", [["id", "is", shot["id"]]], ["image"])
+    exp_60 = int(parse_qs(urlsplit(sh_60["image"]).query)["Expires"][0])
+    assert 44 * 60 <= exp_60 - exp_15 <= 46 * 60
+
+    # Enabling enable_ssl_urls switches returned URLs to https://.
+    _update_prefs(url, enable_ssl_urls="yes")
+    att_ssl = sg.find_one("Attachment", [["id", "is", att_id]], ["this_file"])
+    sh_ssl = sg.find_one("Shot", [["id", "is", shot["id"]]], ["image"])
+    assert att_ssl["this_file"]["url"].startswith("https://")
+    assert sh_ssl["image"].startswith("https://")
+
+    # Disabling enable_ssl_urls switches back to http://.
+    _update_prefs(url, enable_ssl_urls="no")
+    att_http = sg.find_one("Attachment", [["id", "is", att_id]], ["this_file"])
+    assert att_http["this_file"]["url"].startswith("http://")

@@ -505,14 +505,18 @@ async fn dispatch(
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
                 let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+                let url_options = upload::UrlOptions::load(&database);
                 read::read(&schema, &database, params.as_ref(), claim.as_ref())
+                    .map(|value| (value, url_options))
             })
             .await;
             match result {
-                Ok(Ok(mut value)) => match upload::expand_urls(&mut value, origin.as_deref()) {
-                    Ok(()) => Json(json!({"results": value})).into_response(),
-                    Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
-                },
+                Ok(Ok((mut value, url_options))) => {
+                    match upload::expand_urls(&mut value, origin.as_deref(), url_options) {
+                        Ok(()) => Json(json!({"results": value})).into_response(),
+                        Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+                    }
+                }
                 Ok(Err(read::ReadError::Fault(message))) => Json(json!({
                     "exception": true, "error_code": 104, "message": message
                 }))
@@ -546,7 +550,7 @@ async fn dispatch(
             let write_origin = origin.clone();
             let result = tokio::task::spawn_blocking(move || {
                 let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                write::write(
+                let value = write::write(
                     &schema,
                     &database,
                     method,
@@ -554,14 +558,18 @@ async fn dispatch(
                     write_origin.as_deref(),
                     claim.as_ref(),
                     session_uuid.as_deref(),
-                )
+                )?;
+                let url_options = upload::UrlOptions::load(&database);
+                Ok::<_, read::ReadError>((value, url_options))
             })
             .await;
             match result {
-                Ok(Ok(mut value)) => match upload::expand_urls(&mut value, origin.as_deref()) {
-                    Ok(()) => Json(json!({"results": value})).into_response(),
-                    Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
-                },
+                Ok(Ok((mut value, url_options))) => {
+                    match upload::expand_urls(&mut value, origin.as_deref(), url_options) {
+                        Ok(()) => Json(json!({"results": value})).into_response(),
+                        Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+                    }
+                }
                 Ok(Err(read::ReadError::Fault(message))) => Json(json!({
                     "exception": true, "error_code": 104, "message": message
                 }))
@@ -749,14 +757,18 @@ async fn dispatch(
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
                 let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+                let url_options = upload::UrlOptions::load(&database);
                 text_search::text_search(&schema, &database, params.as_ref(), claim.as_ref())
+                    .map(|value| (value, url_options))
             })
             .await;
             match result {
-                Ok(Ok(mut value)) => match upload::expand_urls(&mut value, origin.as_deref()) {
-                    Ok(()) => Json(json!({"results": value})).into_response(),
-                    Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
-                },
+                Ok(Ok((mut value, url_options))) => {
+                    match upload::expand_urls(&mut value, origin.as_deref(), url_options) {
+                        Ok(()) => Json(json!({"results": value})).into_response(),
+                        Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
+                    }
+                }
                 Ok(Err(read::ReadError::Fault(message))) => Json(json!({
                     "exception": true, "error_code": 104, "message": message
                 }))

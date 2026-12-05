@@ -7175,15 +7175,15 @@ def test_thumbnail_uploads_through_create_and_update(client, snapshot, tmp_path)
         with urlopen(asset["filmstrip_image"]) as response:
             assert response.read() == contents
         result = client.update("Asset", asset["id"], {"image": str(path)})
-        assert result["image"] != asset["image"]
+        assert result["image"].split("?")[0] != asset["image"].split("?")[0]
         row = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
-        assert row["image"] == result["image"]
+        assert row["image"].split("?")[0] == result["image"].split("?")[0]
         assert row["filmstrip_image"] == asset["filmstrip_image"]
         bad = tmp_path / "invalid.png"
         bad.write_bytes(b"not an image")
         with pytest.raises(ShotgunError):
             client.upload_thumbnail("Asset", asset["id"], str(bad))
-        assert client.find_one("Asset", [["id", "is", asset["id"]]], ["image"])["image"] == result["image"]
+        assert client.find_one("Asset", [["id", "is", asset["id"]]], ["image"])["image"].split("?")[0] == result["image"].split("?")[0]
         with pytest.raises(ShotgunError):
             client.upload_thumbnail("Asset", 2_000_000_000, str(path))
         client.update("Asset", asset["id"], {"image": None})
@@ -7235,7 +7235,7 @@ def test_share_thumbnails_and_filmstrips(client, snapshot, tmp_path):
             "invalid_is_atomic": target_before["image"] is None,
             "image_id_matches": shared_image == image_id,
             "film_id_matches": shared_film == film_id,
-            "image_url_matches": target_row["image"] == source_row["image"],
+            "image_url_matches": target_row["image"].split("?")[0] == source_row["image"].split("?")[0],
             "film_url_targets_entity": target_row["filmstrip_image"].endswith(f"/Asset/{target['id']}"),
             "chained_film_id_matches": chained_film == film_id,
             "empty_clears_only_image": empty_result is None and cleared["image"] is None
@@ -7246,8 +7246,8 @@ def test_share_thumbnails_and_filmstrips(client, snapshot, tmp_path):
             client.find_one("Asset", [["id", "is", asset["id"]]], ["image"])["image"]
             for asset in (target, second)
         ]
-        assert shared[0] == shared[1]
-        assert shared[0].endswith(f"/{upload_id}")
+        assert shared[0].split("?")[0] == shared[1].split("?")[0]
+        assert shared[0].split("?")[0].endswith(f"/{upload_id}")
         with sqlite3.connect(client._fake_sg_test_database) as database:
             database.execute(
                 "UPDATE Asset SET filmstrip_image = ? WHERE id = ?",
