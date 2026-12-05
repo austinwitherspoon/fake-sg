@@ -497,19 +497,24 @@ To save an edit, the editor first deletes the old rule IDs with
 `delete_permission_rule`. It then sends the new rules with `set_permissions`.
 The two requests are not atomic.
 
-### `POST /page/delete_permission_rule` (observed)
+### `POST /page/delete_permission_rule` (observed, implemented)
 
 Deletes custom rules by rule ID. The custom rule editor calls this and then
 `set_permissions` when editing an existing rule.
 
 - `permission_rule_ids`: a JSON array string, for example `[3021, 3022]`.
 
-Returns `{"success": "SUCCESS"}`. A bare integer or repeated form keys return
+Returns `{"success": "SUCCESS"}`, including for `[]`. A bare integer or
+repeated form keys return
 `{"error_message": "undefined method 'each' for an instance of Integer"}`, and
-`permission_rule_ids[]` returns `{"error_message": "invalid permission_rule_ids"}`.
-Each response is HTTP `200`.
+`permission_rule_ids[]`, a missing value, or text that is not JSON returns
+`{"error_message": "invalid permission_rule_ids"}`. A JSON object returns
+`undefined method 'to_i' for an instance of Array`, as does a nested array.
+IDs are deleted in order from any role; an unknown ID returns
+`{"error_message": "Permission Rule not found"}` and keeps the earlier
+deletions. Each response is HTTP `200`.
 
-### `POST /permissions/new_group` (observed)
+### `POST /permissions/new_group` (observed, implemented)
 
 Creates a role by copying an existing one (used for "Create a new role" and
 "Duplicate role" when the `enable_new_permissions_search` feature flag is on).
@@ -535,23 +540,35 @@ Returns the new role together with every permission section for it:
 
 These sections have the same shape as the per-role values from
 `/permissions/data` and `/permissions/fields_data`. `parent_set_id` is the
-template's ID. Duplicate display names are allowed and receive unique codes.
-An empty `new_name` returned `500` but still created a broken role (see
-[Known hazards](#known-hazards)).
+template's ID, and the new role's caller type is the template's, whatever
+`entity_type` says. The template's rules are copied under new rule IDs above
+every existing one. The code keeps lowercase ASCII letters and digits and turns
+every other character into `_` (`A-B  C (d/e)` becomes `a_b__c__d_e_`). Duplicate
+display names are allowed: a taken code, including one used by a retired role,
+receives `_1`, `_2`, and so on. An unknown or non-numeric `set_id` returns
+`400 {"status":"error","error":"Invalid rule set id: <value>"}`. An empty
+`new_name` returned `500` but still created a broken role (see
+[Known hazards](#known-hazards)); fake-sg returns
+`400 {"status":"error","error":"Role name can't be blank"}` instead.
 
-### `POST /page/new_permission_group` (observed)
+### `POST /page/new_permission_group` (observed, implemented)
 
 The legacy version of `new_group`, used when the feature flag is off. It accepts
 the same parameters and returns only the new rule set object (no permission
-sections).
+sections). The source refused it (and the legacy reset page) for a copy of the
+admin role that had every rule `new_group` needs, but allowed the `admin` role
+itself, so fake-sg also requires the caller's role code to be `admin`.
 
-### `POST /page/rename_permission_group` (observed)
+### `POST /page/rename_permission_group` (observed, implemented)
 
 - `set_id`, `new_name`, `new_description`
 
-Returns `text/html` containing the new name. `code` does not change.
+Returns `text/html` containing the HTML-escaped new name. `code` does not
+change. A missing `new_description` keeps the description and an empty one
+clears it; an empty `new_name` clears the display name. An unknown or
+non-numeric `set_id` returns `400 {"status":"error","error":"Invalid rule set id: <value>"}`.
 
-### `POST /permissions/reset_group` (observed)
+### `POST /permissions/reset_group` (observed, implemented)
 
 Replaces a role's rules with a copy of another rule set, normally a system
 default template.
@@ -560,18 +577,25 @@ default template.
 - `copy_permission_group_code`: code to copy from, for example
   `manager_system_default` (see `reset_to_default` in `/permissions/data`)
 
-Returns the same structure as `/permissions/new_group`. The legacy
-`POST /page/reset_permission_group` takes the same parameters and, according to
-the source, returns only the rule set.
+Returns the same structure as `/permissions/new_group`. Any stored role can be
+the source, including an active role or another caller type's template; the
+copied rules get new IDs. An unknown code returns
+`400 {"status":"error","error":"Invalid rule set code: <code>"}`. The legacy
+`POST /page/reset_permission_group` takes the same parameters and returns only
+`set_id`, `code`, `display_name`, and `rule_groups`.
 
-### `POST /page/retire_permission_group` (observed)
+### `POST /page/retire_permission_group` (observed, implemented)
 
 Retires a role.
 
 - `set_id`: role ID (numeric; a string returned `400 {"status":"error","error":"Invalid rule set id: "}`)
 - `retarget_set_id`: role to move assigned users to, or `-1` for none
 
-Returns `text/html` `SUCCESS`. Before retiring, the UI counts users assigned to
+Returns `text/html` `SUCCESS`, and moves the role's users to `retarget_set_id`
+or clears their role for `-1`. Retiring an already retired role succeeds again.
+A missing, unknown, or non-numeric `retarget_set_id` returns
+`400 {"status":"error","error":"Invalid rule set id: <value>"}`. The check uses
+`admin_ui_access`, not `set_permissions`. Before retiring, the UI counts users assigned to
 the role through a normal CRUD summary. If the count is nonzero, it asks the
 user to choose `retarget_set_id`.
 

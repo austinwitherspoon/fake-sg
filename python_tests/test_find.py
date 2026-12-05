@@ -1618,6 +1618,201 @@ def test_set_permissions_rule_mapping_and_errors(permission_clients):
     assert stored("see_entity", "Sequence")["allow"] is False
 
 
+def test_role_management_pages(permission_clients):
+    """Create, rename, reset, and retire roles and delete rules like the source's role pages."""
+    from fake_sg import start_server
+
+    _, original = permission_clients
+    path = original.parent / "roles.sqlite"
+    with sqlite3.connect(original) as source, sqlite3.connect(path) as database:
+        source.backup(database)
+        database.executescript("""
+            CREATE TABLE PermissionRuleSet (
+                id INTEGER PRIMARY KEY, code TEXT, display_name TEXT, cached_display_name TEXT,
+                entity_type TEXT, description TEXT, parent_set__type TEXT, parent_set__id INTEGER
+            );
+            INSERT INTO _fake_sg_entities (name, official_schema) VALUES ('PermissionRuleSet', '{}');
+            INSERT INTO _fake_sg_display_columns
+                (entity_type, name, data_type, value_column, entity_type_column, entity_id_column)
+                VALUES ('PermissionRuleSet', 'code', 'text', 'code', NULL, NULL),
+                       ('PermissionRuleSet', 'display_name', 'text', 'display_name', NULL, NULL),
+                       ('PermissionRuleSet', 'cached_display_name', 'text', 'cached_display_name', NULL, NULL),
+                       ('PermissionRuleSet', 'entity_type', 'text', 'entity_type', NULL, NULL),
+                       ('PermissionRuleSet', 'description', 'text', 'description', NULL, NULL),
+                       ('PermissionRuleSet', 'parent_set', 'entity', NULL,
+                        'parent_set__type', 'parent_set__id');
+            INSERT INTO PermissionRuleSet (id, code, display_name, entity_type)
+                VALUES (1, 'synthetic', 'Synthetic role', 'HumanUser'),
+                       (2, 'synthetic', 'Synthetic role', 'ApiUser'),
+                       (3, 'manager_system_default', 'Manager', 'HumanUser'),
+                       (40, 'taken', 'Taken by a record', 'HumanUser');
+            UPDATE PermissionRuleSet SET cached_display_name = display_name;
+        """)
+        payload = read_permission_catalog(database, "HumanUser")
+        payload["reset_to_default"].append({
+            "set_id": 3, "code": "manager_system_default", "display_name": "Manager",
+            "rule_groups": [{"rule_type": "see_entity", "rules": [
+                {"id": 30, "allow": False, "parameter_1": "Shot"},
+                {"id": 31, "allow": True, "parameter_1": None},
+            ]}],
+        })
+        write_permission_catalog(database, "HumanUser", payload)
+    sg = Shotgun(f"http://127.0.0.1:{start_server(str(path))}", login="permission-human",
+                 password="unchecked")
+    base = sg.base_url
+
+    def post(page, fields, expect=200):
+        """Post a form to a role page; return the decoded JSON or text body."""
+        request = Request(base + page, data=urlencode(fields).encode())
+        try:
+            with web_open(request, sg) as response:
+                status, body = response.status, response.read().decode()
+        except HTTPError as error:
+            status, body = error.code, error.read().decode()
+        assert status == expect, body
+        try:
+            return json.loads(body)
+        except ValueError:
+            return body
+
+    def rule_ids(rule_set):
+        """List a rule set's rule IDs in response order."""
+        return [rule["id"] for group in rule_set["rule_groups"] for rule in group["rules"]]
+
+    def record(set_id, retired=False):
+        """Read a role's PermissionRuleSet record through the API."""
+        fields = ["code", "display_name", "description", "parent_set", "entity_type"]
+        found = sg.find("PermissionRuleSet", [["id", "is", set_id]], fields,
+                        retired_only=retired)
+        return found[0] if found else None
+
+    def role_of(user):
+        """Read a user's assigned role link."""
+        value = sg.find_one("HumanUser", [["id", "is", user]], ["permission_rule_set"])
+        return value["permission_rule_set"]
+
+    created = post("/permissions/new_group", {
+        "set_id": 1, "new_name": "A-B  Ünï (d/e)", "new_description": "about", "entity_type": "ApiUser",
+    })
+    template_ids = rule_ids(post("/permissions/new_group", {
+        "set_id": 1, "new_name": "Probe", "entity_type": "HumanUser"})["rule_set"])
+    assert list(created) == [
+        "rule_set", "entity_permissions", "app_permissions", "advanced_admin_menu_items",
+        "field_permissions", "advanced_permissions", "connected_workflow_permissions",
+    ]
+    rule_set = created["rule_set"]
+    assert list(rule_set) == ["set_id", "code", "display_name", "description", "rule_groups",
+                              "parent_set_id"]
+    # The code keeps lowercase ASCII letters and digits; the caller type follows the template.
+    assert rule_set["code"] == "a_b___n___d_e_"
+    assert (rule_set["display_name"], rule_set["description"], rule_set["parent_set_id"]) == (
+        "A-B  Ünï (d/e)", "about", 1)
+    assert rule_set["set_id"] == 41
+    assert len(rule_ids(rule_set)) == len(template_ids)
+    assert min(rule_ids(rule_set)) > 31  # New IDs follow every stored rule.
+    assert min(template_ids) > max(rule_ids(rule_set))
+    assert created["advanced_permissions"]["code"] == "a_b___n___d_e_"
+    assert record(41) == {
+        "type": "PermissionRuleSet", "id": 41, "code": "a_b___n___d_e_",
+        "display_name": "A-B  Ünï (d/e)", "description": "about",
+        "parent_set": {"type": "PermissionRuleSet", "id": 1, "name": "Synthetic role"},
+        "entity_type": "HumanUser",
+    }
+    # Taken codes, including record-only ones, get numbered suffixes.
+    assert post("/permissions/new_group", {"set_id": 1, "new_name": "Probe"})["rule_set"]["code"] == "probe_1"
+    assert post("/permissions/new_group", {"set_id": 1, "new_name": "Taken"})["rule_set"]["code"] == "taken_1"
+    for fields, message in (
+        ({"set_id": 999, "new_name": "x"}, "Invalid rule set id: 999"),
+        ({"set_id": "abc", "new_name": "x"}, "Invalid rule set id: abc"),
+        ({"new_name": "x"}, "Invalid rule set id: "),
+        ({"set_id": 1, "new_name": ""}, "Role name can't be blank"),
+    ):
+        assert post("/permissions/new_group", fields, 400) == {"status": "error", "error": message}
+
+    # Rename returns the escaped name; an empty description clears it, a missing one keeps it.
+    assert post("/page/rename_permission_group",
+                {"set_id": 41, "new_name": "Renamed <b>&", "new_description": "d2"}) == (
+        "Renamed &lt;b&gt;&amp;")
+    assert post("/page/rename_permission_group", {"set_id": 41, "new_name": "Again"}) == "Again"
+    assert (record(41)["code"], record(41)["display_name"], record(41)["description"]) == (
+        "a_b___n___d_e_", "Again", "d2")
+    assert post("/page/rename_permission_group", {"set_id": "abc", "new_name": "x"}, 400) == {
+        "status": "error", "error": "Invalid rule set id: abc"}
+
+    # Reset copies another role's rules, templates included, under new IDs.
+    reset = post("/permissions/reset_group", {
+        "reset_permission_group_code": "a_b___n___d_e_",
+        "copy_permission_group_code": "manager_system_default",
+    })
+    assert list(reset) == list(created)
+    groups = {group["rule_type"]: group["rules"] for group in reset["rule_set"]["rule_groups"]}
+    assert [(rule["allow"], rule["parameter_1"]) for rule in groups["see_entity"]] == [
+        (False, "Shot"), (True, None)]
+    assert all(not rules for rule_type, rules in groups.items() if rule_type != "see_entity")
+    assert reset["rule_set"]["display_name"] == "Again"
+    for fields, code in (
+        ({"reset_permission_group_code": "nope", "copy_permission_group_code": "synthetic"}, "nope"),
+        ({"reset_permission_group_code": "probe", "copy_permission_group_code": "nope"}, "nope"),
+    ):
+        assert post("/permissions/reset_group", fields, 400) == {
+            "status": "error", "error": f"Invalid rule set code: {code}"}
+
+    # The legacy pages need the admin role code as well as set_permissions.
+    legacy = {"set_id": 1, "new_name": "Legacy"}
+    denied = {"status": "error", "error": "User doesn't have permission to set permissions."}
+    assert post("/page/new_permission_group", legacy, 400) == denied
+    with sqlite3.connect(path) as database:
+        database.execute("UPDATE _fake_sg_permission_roles SET code = 'admin' WHERE set_id = 1")
+    assert list(post("/page/new_permission_group", legacy)) == [
+        "set_id", "code", "display_name", "description", "rule_groups", "parent_set_id"]
+    assert list(post("/page/reset_permission_group", {
+        "reset_permission_group_code": "probe", "copy_permission_group_code": "admin",
+    })) == ["set_id", "code", "display_name", "rule_groups"]
+
+    # Rules are deleted in order; an unknown ID stops after earlier deletions.
+    first, second = rule_ids(reset["rule_set"])
+    assert post("/page/delete_permission_rule",
+                {"permission_rule_ids": json.dumps([first, 99999999, second])}) == {
+        "error_message": "Permission Rule not found"}
+    with sqlite3.connect(path) as database:
+        left = [row[0] for row in database.execute(
+            "SELECT id FROM _fake_sg_permission_rules WHERE set_id = 41")]
+    assert left == [second]
+    for value, message in (
+        ("[]", None),
+        ("abc", "invalid permission_rule_ids"),
+        (None, "invalid permission_rule_ids"),
+        ('{"a": 1}', "undefined method 'to_i' for an instance of Array"),
+        ("7", "undefined method 'each' for an instance of Integer"),
+        ("[[1]]", "undefined method 'to_i' for an instance of Array"),
+    ):
+        fields = {} if value is None else {"permission_rule_ids": value}
+        expected = {"success": "SUCCESS"} if message is None else {"error_message": message}
+        assert post("/page/delete_permission_rule", fields) == expected
+
+    # Retiring moves users to another role, or to none for -1, and can repeat.
+    with sqlite3.connect(path) as database:
+        database.execute("UPDATE HumanUser SET permission_rule_set__type = 'PermissionRuleSet', "
+                         "permission_rule_set__id = 41 WHERE id = 9000003")
+    assert post("/page/retire_permission_group", {"set_id": 41, "retarget_set_id": 999}, 400) == {
+        "status": "error", "error": "Invalid rule set id: 999"}
+    assert post("/page/retire_permission_group", {"set_id": 41}, 400) == {
+        "status": "error", "error": "Invalid rule set id: "}
+    probe = 42
+    assert post("/page/retire_permission_group", {"set_id": 41, "retarget_set_id": probe}) == "SUCCESS"
+    assert role_of(9000003)["id"] == probe
+    assert record(41) is None and record(41, retired=True)["code"] == "a_b___n___d_e_"
+    assert post("/page/retire_permission_group", {"set_id": 41, "retarget_set_id": -1}) == "SUCCESS"
+    assert post("/page/retire_permission_group", {"set_id": probe, "retarget_set_id": -1}) == "SUCCESS"
+    assert role_of(9000003) is None
+    assert post("/page/retire_permission_group", {"set_id": 999, "retarget_set_id": -1}, 400) == {
+        "status": "error", "error": "Invalid rule set id: 999"}
+    with web_open(base + "/permissions/data/HumanUser", sg) as response:
+        codes = set(json.load(response)["permission_rule_sets"])
+    assert "probe" not in codes and "a_b___n___d_e_" not in codes and "probe_1" in codes
+    sg.close()
+
+
 def test_permissions_for_entity_type_http(permission_clients):
     """Return human-role summaries derived from the rules and reject unknown types."""
     clients, path = permission_clients

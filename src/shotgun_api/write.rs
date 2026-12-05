@@ -376,7 +376,11 @@ fn fill_attachment_display_name(
 }
 
 /// Check whether a record is currently retired.
-fn is_retired(transaction: &Transaction<'_>, name: &str, id: i64) -> Result<bool, ReadError> {
+pub(super) fn is_retired(
+    transaction: &Transaction<'_>,
+    name: &str,
+    id: i64,
+) -> Result<bool, ReadError> {
     let table: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
         [],
@@ -772,7 +776,7 @@ fn initialize_id_sequence(transaction: &Transaction<'_>, name: &str) -> Result<(
 }
 
 /// Allocate an ID without reusing IDs of physically removed connection rows.
-fn next_id(transaction: &Transaction<'_>, name: &str) -> Result<i64, ReadError> {
+pub(super) fn next_id(transaction: &Transaction<'_>, name: &str) -> Result<i64, ReadError> {
     initialize_id_sequence(transaction, name)?;
     let previous: i64 = transaction.query_row(
         "SELECT last_id FROM _fake_sg_id_sequences WHERE entity_type = ?1",
@@ -5968,6 +5972,31 @@ fn record_retirement_time(
         (kind, id),
     )?;
     Ok(())
+}
+
+/// Mark a record retired and record when, without retirement side effects.
+///
+/// Used for records the web pages retire directly, such as `PermissionRuleSet`.
+pub(super) fn mark_retired(
+    transaction: &Transaction<'_>,
+    kind: &str,
+    id: i64,
+) -> Result<(), ReadError> {
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _fake_sg_retired_entities (
+            entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
+            PRIMARY KEY (entity_type, entity_id)
+        );
+        CREATE TABLE IF NOT EXISTS _fake_sg_retirement_times (
+            entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL, retired_at INTEGER NOT NULL,
+            PRIMARY KEY (entity_type, entity_id)
+        )",
+    )?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO _fake_sg_retired_entities (entity_type, entity_id) VALUES (?1, ?2)",
+        (kind, id),
+    )?;
+    record_retirement_time(transaction, kind, id)
 }
 
 /// Retire observed project-owned entities and restore them when the project is revived.

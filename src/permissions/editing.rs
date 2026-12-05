@@ -68,7 +68,7 @@ pub(crate) fn set_permissions(
             .get("permission_rule_set_code")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let Some(set_id) = role_id(connection, code)? else {
+        let Some(set_id) = super::roles::by_code(connection, code)?.map(|role| role.set_id) else {
             return Ok(Err(format!("Invalid permission rule set code {code}")));
         };
         if !touched.iter().any(|(known, _)| known == code) {
@@ -163,18 +163,6 @@ fn wildcard(change: &Map<String, Value>, key: &str) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|value| *value != "*")
         .map(str::to_owned)
-}
-
-/// Find a stored role, active or default template, by code.
-fn role_id(connection: &Connection, code: &str) -> schema::Result<Option<i64>> {
-    Ok(connection
-        .query_row(
-            "SELECT set_id FROM _fake_sg_permission_roles WHERE code = ?1
-             ORDER BY is_default, set_id LIMIT 1",
-            [code],
-            |row| row.get(0),
-        )
-        .optional()?)
 }
 
 /// List a role's current rule IDs.

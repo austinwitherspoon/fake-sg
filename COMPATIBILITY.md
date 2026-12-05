@@ -172,7 +172,11 @@ fails with `CRUD ERROR #10`, like Shotgun.
   keeping the cloned layout (listed entity types, fields, apps, and advanced
   rules); fields added after cloning are inserted by display name. Field update
   exceptions are listed in rule ID order, where the source's order is
-  unpredictable.
+  unpredictable. The role pages create, duplicate, rename, reset, and retire
+  roles (moving their users) and delete rules, keeping `PermissionRuleSet`
+  records in step. Unlike the source, an empty role name is rejected with
+  `400 Role name can't be blank` instead of creating a role that breaks the
+  permission pages.
 - **Date range limits:** Relative date ranges longer than 1,000 years (or the
   same span in smaller units) and calendar-week offsets over 52,000 return a fault.
 - **Symmetric links:** Self-referencing multi-entity links are read in both

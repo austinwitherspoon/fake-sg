@@ -27,6 +27,8 @@ use crate::{
     schema::Schema,
 };
 
+mod roles;
+
 /// The caller identified by a request's `_session_id` cookie.
 #[derive(Clone)]
 pub(super) struct WebCaller(pub identity::Caller);
@@ -58,6 +60,7 @@ pub(super) fn routes() -> Router {
             page(get(get_prefs).post(get_prefs)),
         )
         .route("/preferences/update_prefs", page(post(update_prefs)))
+        .merge(roles::routes())
         .route_layer(middleware::from_fn(require_session))
 }
 

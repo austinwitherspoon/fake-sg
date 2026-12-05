@@ -285,11 +285,10 @@ for the session's caller (`src/shotgun_api/web.rs`).
 - [x] Implement `POST /page/set_permissions` for entity, field, conditional,
   status transition, app, admin menu, and advanced rules, with the source's
   responses, error messages, and partial application.
-- [ ] Other writes: `POST /page/delete_permission_rule`,
-  `POST /permissions/new_group` and
-  `/page/new_permission_group`, `POST /page/rename_permission_group`,
-  `POST /permissions/reset_group` and `/page/reset_permission_group`,
-  `POST /page/retire_permission_group` (with retargeting users).
+- [x] Implement `delete_permission_rule`, `new_group` / `new_permission_group`,
+  `rename_permission_group`, `reset_group` / `reset_permission_group`, and
+  `retire_permission_group` with user retargeting, keeping `PermissionRuleSet`
+  records in step (`src/shotgun_api/web/roles.rs`).
 - [ ] Reject an empty role name and a null-entity `update_field_condition`,
   instead of copying the real server's broken results. Note both in
   `COMPATIBILITY.md`.

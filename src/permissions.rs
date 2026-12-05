@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, io};
 use crate::schema;
 
 mod editing;
+pub(crate) mod roles;
 mod summaries;
 
 pub(crate) use editing::set_permissions;

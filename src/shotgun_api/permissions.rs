@@ -21,6 +21,37 @@ pub(super) struct ReadPermissions {
     actor_id: i64,
 }
 
+/// Read the role ID linked from a caller's `permission_rule_set` field.
+///
+/// Fails when the caller type has no role field or the caller has no role.
+pub(super) fn assigned_role(
+    schema: &schema::Schema,
+    database: &Connection,
+    kind: &str,
+    id: i64,
+) -> ReadResult<i64> {
+    let (type_column, id_column) = schema
+        .entities
+        .get(kind)
+        .and_then(|entity| entity.fields.get("permission_rule_set"))
+        .and_then(|field| field.storage.entity_columns())
+        .ok_or_else(|| fault("Cannot evaluate permissions: caller role field is unavailable"))?;
+    let sql = format!(
+        "SELECT {}, {} FROM {} WHERE id = ?1",
+        schema::quote(type_column),
+        schema::quote(id_column),
+        schema::quote(kind)
+    );
+    let (role_type, role_id): (Option<String>, Option<i64>) =
+        database.query_row(&sql, [id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    match (role_type.as_deref(), role_id) {
+        (Some("PermissionRuleSet"), Some(id)) => Ok(id),
+        _ => Err(fault(
+            "Cannot evaluate permissions: caller has no valid role",
+        )),
+    }
+}
+
 impl ReadPermissions {
     /// Resolve the caller's role when permission metadata is present.
     pub(super) fn load(schema: &schema::Schema, database: &Connection) -> ReadResult<Option<Self>> {
@@ -53,30 +84,7 @@ impl ReadPermissions {
             return Ok(None);
         }
         let kind = kind.to_owned();
-        let (type_column, id_column) = schema
-            .entities
-            .get(&kind)
-            .and_then(|entity| entity.fields.get("permission_rule_set"))
-            .and_then(|field| field.storage.entity_columns())
-            .ok_or_else(|| {
-                fault("Cannot evaluate permissions: caller role field is unavailable")
-            })?;
-        let sql = format!(
-            "SELECT {}, {} FROM {} WHERE id = ?1",
-            schema::quote(type_column),
-            schema::quote(id_column),
-            schema::quote(&kind)
-        );
-        let (role_type, role_id): (Option<String>, Option<i64>) =
-            database.query_row(&sql, [id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        let role_id = match (role_type.as_deref(), role_id) {
-            (Some("PermissionRuleSet"), Some(id)) => id,
-            _ => {
-                return Err(fault(
-                    "Cannot evaluate permissions: caller has no valid role",
-                ));
-            }
-        };
+        let role_id = assigned_role(schema, database, &kind, id)?;
         let role_kind: Option<String> = database
             .query_row(
                 "SELECT entity_type FROM _fake_sg_permission_roles WHERE set_id = ?1",

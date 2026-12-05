@@ -84,7 +84,8 @@ planned features as already implemented.
   smart cut fields consistent, and `user_state.rs` stores per-caller fields
   such as `read_by_current_user` and `current_user_favorite`.
 - `src/shotgun_api/web.rs`: session-cookie web pages (permissions, preferences,
-  schema) documented in `UNOFFICIAL_APIS.md`.
+  schema) documented in `UNOFFICIAL_APIS.md`; `web/roles.rs` serves the role
+  create, rename, reset, retire, and rule deletion pages.
 - `src/shotgun_api/footage.rs`: Ruby-compatible footage parsing and formatting
   shared by writes, filters, and cloning.
 - `src/credentials.rs`: password and script key hashing, and clone-time
@@ -92,7 +93,8 @@ planned features as already implemented.
 - `src/permissions.rs`: stored permission roles, rule types, and rules, and the
   permission-page responses built from them; `src/permissions/summaries.rs`
   recomputes their per-role summaries from the rules, and
-  `src/permissions/editing.rs` applies `set_permissions` changes. `python_tests/permission_catalog.py`
+  `src/permissions/editing.rs` applies `set_permissions` changes, and
+  `src/permissions/roles.rs` stores role edits. `python_tests/permission_catalog.py`
   mirrors its tables for tests.
 - `src/schema.rs` and `src/schema/field_type.rs`: typed in-memory schema and lossless SQLite serialization and loading.
 - `src/schema_clone.rs` and `src/schema_clone/`: isolated site schema and record cloning to SQLite.
@@ -120,7 +122,7 @@ planned features as already implemented.
   `python_tests/test_authentication.py` replays `authentication_queries`. Recapture these standalone
   sections with `uv run --script scripts/capture_shotgun_queries.py --section <name>`.
 - `UNOFFICIAL_APIS.md`: observed web-app-only endpoints (permissions, site
-  preferences) that `shotgun_api3` does not expose; none are implemented yet.
+  preferences) that `shotgun_api3` does not expose, each marked implemented or not.
 - `Cargo.toml`: Rust dependencies and build targets. The internal library is
   named `fake_sg_core` to avoid Windows debug-symbol collisions with the binary.
 - `pyproject.toml`: Maturin extension build and uv test dependencies. Python
