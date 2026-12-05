@@ -1,4 +1,5 @@
-//! Store uploaded files and thumbnails, and their Attachment and image-field side effects, in one write transaction.
+//! Store uploaded files and thumbnails, and their Attachment and image-field side effects, in one
+//! write transaction.
 
 use std::time::Duration;
 

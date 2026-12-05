@@ -1,4 +1,5 @@
-//! Validate and convert scalar write values (text, numbers, dates, JSON, colors, URLs, credentials) into their stored SQLite form, with the source's faults.
+//! Validate and convert scalar write values (text, numbers, dates, JSON, colors, URLs, credentials)
+//! into their stored SQLite form, with the source's faults.
 
 use rusqlite::{Transaction, types::Value as SqlValue};
 use serde_json::{Value, json};

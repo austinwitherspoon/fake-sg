@@ -1,4 +1,5 @@
-//! Order read results like Shotgun: text collation keys, sort expressions, and null-last comparisons.
+//! Order read results like Shotgun: text collation keys, sort expressions, and null-last
+//! comparisons.
 
 use rusqlite::types::Value as SqlValue;
 use serde_json::Value;

@@ -1,4 +1,5 @@
-//! Decode stored SQLite values into the field values Shotgun returns, including display names and multi-entity links.
+//! Decode stored SQLite values into the field values Shotgun returns, including display names and
+//! multi-entity links.
 
 use rusqlite::{Connection, OptionalExtension, types::Value as SqlValue};
 use serde_json::{Value, json};

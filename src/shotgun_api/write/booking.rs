@@ -1,4 +1,5 @@
-//! Validate and synchronize Booking and Contract writes: date ranges, overlaps, and the user-project links they imply.
+//! Validate and synchronize Booking and Contract writes: date ranges, overlaps, and the
+//! user-project links they imply.
 
 use rusqlite::{OptionalExtension, Transaction};
 use serde_json::{Value, json};

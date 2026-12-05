@@ -12,10 +12,12 @@
 //!   relation", so records without links match them.
 //! - Returned fields through a multi-entity link are left out of the result.
 
+use super::filter::{
+    LinkContext, entity_filter, multi_filter, null_type_relation, ruby_condition, scalar_filter,
+};
 use super::{
-    EntityRelation, LinkContext, MultiRoute, ParsedRelation, ReadResult, Relation, SqlExpr,
-    connection_visibility, entity_columns, entity_filter, fault, field, multi_filter, multi_route,
-    null_type_relation, route_source, ruby_condition, scalar_column, scalar_filter,
+    EntityRelation, MultiRoute, ParsedRelation, ReadResult, Relation, SqlExpr,
+    connection_visibility, entity_columns, fault, field, multi_route, route_source, scalar_column,
 };
 use crate::schema::{self, Entity, FieldType, Schema};
 use rusqlite::types::Value as SqlValue;
