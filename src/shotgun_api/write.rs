@@ -232,6 +232,20 @@ fn validate_fields(
                 }
                 entity_hash(schema, method, value)?;
             }
+            FieldType::Image(_) if !value.is_null() => {
+                if !value.is_object() {
+                    return Err(fault(format!(
+                        "API {method}() {name}.{field_name} expected {} data type(s) but got {}:\n{}",
+                        super::ruby::pretty_names(&ENTITY_VALUE_CLASSES),
+                        ruby_class(value),
+                        super::read::ruby_value(value)
+                    )));
+                }
+                entity_hash(schema, method, value)?;
+                return Err(fault(format!(
+                    "API {method}(): Write access of the 'image' data type ({name}.{field_name}) not yet supported in API"
+                )));
+            }
             FieldType::Checkbox(_) if !value.is_boolean() => {
                 return Err(fault(format!(
                     "API {method}() {name}.{field_name} expected [FalseClass, TrueClass] data type(s) but got {}:\n{}",

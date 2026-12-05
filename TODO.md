@@ -4,11 +4,6 @@ Changes needed before `fake-sg` behaves exactly like a real Shotgun server. Each
 item matches a difference listed in [COMPATIBILITY.md](COMPATIBILITY.md). When an
 item is finished, remove it here and update that file.
 
-## Fault text
-
-- [ ] Check the remaining `... is not implemented` faults against Shotgun and use
-  its text wherever Shotgun also rejects the request.
-
 ## Filtering and sorting
 
 - [ ] Sort by multi-entity fields. Shotgun accepts these sorts, but the order

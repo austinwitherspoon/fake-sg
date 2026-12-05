@@ -1237,6 +1237,9 @@ fn filter(
                     values,
                     SqlExpr::raw(schema::quote(scalar_column(entity, name)?)),
                 ),
+                FieldType::PivotColumn(_) => Err(fault(
+                    "API read() of data type 'pivot_column' not supported in API",
+                )),
                 FieldType::Url(_)
                 | FieldType::Serializable(_)
                 | FieldType::Password(_)
@@ -1245,7 +1248,6 @@ fn filter(
                 | FieldType::SystemTaskType(_)
                 | FieldType::Calculated(_)
                 | FieldType::Summary(_)
-                | FieldType::PivotColumn(_)
                 | FieldType::Unknown(_) => Err(fault(format!(
                     "Filtering field {name:?} is not implemented"
                 ))),
@@ -1671,6 +1673,9 @@ fn scalar_filter(
             values,
             column.ok_or_else(|| fault("Missing dotted column"))?,
         ),
+        FieldType::PivotColumn(_) => Err(fault(
+            "API read() of data type 'pivot_column' not supported in API",
+        )),
         FieldType::Url(_)
         | FieldType::Serializable(_)
         | FieldType::Password(_)
@@ -1681,7 +1686,6 @@ fn scalar_filter(
         | FieldType::SystemTaskType(_)
         | FieldType::Calculated(_)
         | FieldType::Summary(_)
-        | FieldType::PivotColumn(_)
         | FieldType::Unknown(_) => Err(fault("Dotted field type is not implemented")),
     }
 }

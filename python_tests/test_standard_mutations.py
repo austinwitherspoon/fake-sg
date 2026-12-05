@@ -638,3 +638,130 @@ def test_raw_create_missing_and_empty_fields(tmp_path) -> None:
     )
     assert batch_empty["exception"] is True
     assert "API create() invalid/missing array 'fields':" in batch_empty["message"]
+
+
+def test_pivot_column_and_image_fault_text(tmp_path) -> None:
+    """Verify pivot_column filter faults and image write faults match Shotgun's text."""
+    import urllib.request
+    from shotgun_api3 import Fault
+    import fake_sg
+
+    db_path = tmp_path / "fault_text.sqlite"
+    with sqlite3.connect(db_path) as db:
+        db.executescript("""
+            CREATE TABLE _fake_sg_entities (
+                name TEXT PRIMARY KEY, official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT,
+                javascript_position INTEGER UNIQUE
+            );
+            CREATE TABLE _fake_sg_display_columns (
+                entity_type TEXT NOT NULL, name TEXT NOT NULL, display_column_id INTEGER,
+                data_type TEXT NOT NULL, display_name TEXT, description TEXT,
+                value_column TEXT, entity_type_column TEXT, entity_id_column TEXT,
+                official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT,
+                PRIMARY KEY (entity_type, name)
+            );
+            CREATE TABLE _fake_sg_retired_entities (
+                entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
+                PRIMARY KEY (entity_type, entity_id)
+            );
+            CREATE TABLE Project (id INTEGER PRIMARY KEY, name TEXT, cached_display_name TEXT);
+            CREATE TABLE Asset (id INTEGER PRIMARY KEY, code TEXT, image TEXT, project_type TEXT, project_id INTEGER, cached_display_name TEXT);
+            CREATE TABLE Task (id INTEGER PRIMARY KEY, content TEXT, entity_type TEXT, entity_id INTEGER, project_type TEXT, project_id INTEGER, cached_display_name TEXT);
+            CREATE TABLE Attachment (id INTEGER PRIMARY KEY, name TEXT, cached_display_name TEXT);
+            INSERT INTO Project VALUES (1, 'Proj', 'Proj');
+            INSERT INTO Asset VALUES (1, 'Hero', 'http://example.com/a.jpg', 'Project', 1, 'Hero');
+            INSERT INTO Task VALUES (1, 'Model', 'Asset', 1, 'Project', 1, 'Model');
+        """)
+        for et in ("Project", "Asset", "Task", "Attachment"):
+            db.execute(
+                "INSERT INTO _fake_sg_entities VALUES "
+                "(?, '{}', '{}', NULL, (SELECT count(*) FROM _fake_sg_entities))",
+                (et,),
+            )
+        ed_text = json.dumps({"data_type": {"value": "text"}, "editable": {"value": True}, "properties": {}})
+        ro_text = json.dumps({"data_type": {"value": "text"}, "editable": {"value": False}, "properties": {}})
+        ed_img = json.dumps({"data_type": {"value": "image"}, "editable": {"value": True}, "properties": {}})
+        pivot = json.dumps({"data_type": {"value": "pivot_column"}, "editable": {"value": False}, "properties": {}})
+        proj_link = json.dumps({
+            "data_type": {"value": "entity"},
+            "editable": {"value": True},
+            "properties": {"valid_types": {"value": ["Project"]}},
+        })
+        entity_link = json.dumps({
+            "data_type": {"value": "entity"},
+            "editable": {"value": True},
+            "properties": {"valid_types": {"value": ["Asset"]}},
+        })
+        db.executemany(
+            "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column, entity_type_column, entity_id_column, official_schema) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("Project", "name", "text", "name", None, None, ed_text),
+                ("Project", "cached_display_name", "text", "cached_display_name", None, None, ro_text),
+                ("Asset", "code", "text", "code", None, None, ed_text),
+                ("Asset", "image", "image", "image", None, None, ed_img),
+                ("Asset", "step_0", "pivot_column", None, None, None, pivot),
+                ("Asset", "project", "entity", None, "project_type", "project_id", proj_link),
+                ("Asset", "cached_display_name", "text", "cached_display_name", None, None, ro_text),
+                ("Task", "content", "text", "content", None, None, ed_text),
+                ("Task", "entity", "entity", None, "entity_type", "entity_id", entity_link),
+                ("Task", "project", "entity", None, "project_type", "project_id", proj_link),
+                ("Task", "cached_display_name", "text", "cached_display_name", None, None, ro_text),
+                ("Attachment", "name", "text", "name", None, None, ed_text),
+                ("Attachment", "cached_display_name", "text", "cached_display_name", None, None, ro_text),
+            ],
+        )
+
+    port = fake_sg.start_server(str(db_path))
+    sg = Shotgun(f"http://127.0.0.1:{port}", script_name="test", api_key="key")
+    try:
+        # Direct and dotted pivot_column filters return Shotgun's exact fault.
+        for etype, path in [("Asset", "step_0"), ("Task", "entity.Asset.step_0")]:
+            with pytest.raises(Fault) as exc:
+                sg.find(etype, [[path, "is", None]], ["id"])
+            assert str(exc.value) == "API read() of data type 'pivot_column' not supported in API"
+
+        def raw_update_image(val: object) -> dict:
+            payload = {
+                "method_name": "update",
+                "params": [
+                    {"script_name": "test", "script_key": "key"},
+                    {"type": "Asset", "id": 1, "fields": [{"field_name": "image", "value": val}]},
+                ],
+            }
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api3/json",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        # Writing non-hash to image field reports expected Hash/NilClass types.
+        res = raw_update_image("http://example.com/a.png")
+        assert res["exception"] is True
+        assert "API update() Asset.image expected [Hash," in res["message"]
+        assert 'data type(s) but got String:\n"http://example.com/a.png"' in res["message"]
+
+        # Writing malformed entity hash to image field reports entity hash error.
+        res = raw_update_image({})
+        assert res["exception"] is True
+        assert "API update() invalid/missing entity hash string 'type':" in res["message"]
+
+        res = raw_update_image({"type": "Attachment", "id": "bad"})
+        assert res["exception"] is True
+        assert "API update() invalid/missing entity hash integer 'id':" in res["message"]
+
+        # Writing a valid entity hash to image field reports Shotgun's unsupported write fault.
+        res = raw_update_image({"type": "Attachment", "id": 999})
+        assert res["exception"] is True
+        assert (
+            res["message"]
+            == "API update(): Write access of the 'image' data type (Asset.image) not yet supported in API"
+        )
+
+        # Clearing image with None succeeds.
+        updated = sg.update("Asset", 1, {"image": None})
+        assert updated["image"] is None
+    finally:
+        sg.close()
