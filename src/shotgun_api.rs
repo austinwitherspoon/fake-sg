@@ -26,6 +26,7 @@ use crate::{
 mod computed;
 mod decimal;
 mod dependency;
+mod event_log;
 mod follow;
 pub(crate) mod footage;
 mod identity;
@@ -252,6 +253,18 @@ async fn server_info(database: PathBuf) -> Response {
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
+}
+
+/// Extract the optional `session_uuid` from the JSON-RPC authentication object.
+fn request_session_uuid(payload: &Value) -> Option<String> {
+    payload
+        .get("params")
+        .and_then(Value::as_array)
+        .and_then(|params| params.first())
+        .and_then(|auth| auth.get("session_uuid"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 /// Handle JSON-RPC requests carrying a `method_name` and parameters.
@@ -534,6 +547,7 @@ async fn dispatch(
             | RpcMethod::Revive
             | RpcMethod::Batch,
         ) => {
+            let session_uuid = request_session_uuid(&payload);
             let params = read_params(&payload).cloned();
             let method = match method {
                 Some(RpcMethod::Create) => "create",
@@ -552,6 +566,7 @@ async fn dispatch(
                     params.as_ref(),
                     write_origin.as_deref(),
                     claim.as_ref(),
+                    session_uuid.as_deref(),
                 )
             })
             .await;
@@ -598,10 +613,17 @@ async fn dispatch(
             }
         }
         Some(RpcMethod::WorkScheduleUpdate) => {
+            let session_uuid = request_session_uuid(&payload);
             let params = read_params(&payload).cloned();
             let result = tokio::task::spawn_blocking(move || {
                 let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                write::work_schedule_update(&schema, &database, params.as_ref(), claim.as_ref())
+                write::work_schedule_update(
+                    &schema,
+                    &database,
+                    params.as_ref(),
+                    claim.as_ref(),
+                    session_uuid.as_deref(),
+                )
             })
             .await;
             match result {
@@ -662,6 +684,7 @@ async fn dispatch(
             | RpcMethod::SchemaFieldUpdate
             | RpcMethod::SchemaFieldDelete,
         ) => {
+            let session_uuid = request_session_uuid(&payload);
             let params = read_params(&payload).cloned();
             let method_kind = rpc_method;
             let method_name = match method_kind {
@@ -672,13 +695,27 @@ async fn dispatch(
             let result = tokio::task::spawn_blocking(move || {
                 let mut schema = schema.write().unwrap_or_else(|e| e.into_inner());
                 match method_kind {
-                    RpcMethod::SchemaFieldCreate => {
-                        schema_ops::schema_field_create(&mut schema, &database, params.as_ref())
-                    }
-                    RpcMethod::SchemaFieldUpdate => {
-                        schema_ops::schema_field_update(&mut schema, &database, params.as_ref())
-                    }
-                    _ => schema_ops::schema_field_delete(&mut schema, &database, params.as_ref()),
+                    RpcMethod::SchemaFieldCreate => schema_ops::schema_field_create(
+                        &mut schema,
+                        &database,
+                        params.as_ref(),
+                        claim.as_ref(),
+                        session_uuid.as_deref(),
+                    ),
+                    RpcMethod::SchemaFieldUpdate => schema_ops::schema_field_update(
+                        &mut schema,
+                        &database,
+                        params.as_ref(),
+                        claim.as_ref(),
+                        session_uuid.as_deref(),
+                    ),
+                    _ => schema_ops::schema_field_delete(
+                        &mut schema,
+                        &database,
+                        params.as_ref(),
+                        claim.as_ref(),
+                        session_uuid.as_deref(),
+                    ),
                 }
             })
             .await;

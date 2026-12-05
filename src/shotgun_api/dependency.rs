@@ -605,13 +605,26 @@ pub(super) fn refresh(
     } else {
         dates.pinned && placement.violated
     };
-    transaction.execute(
+    let updated = transaction.execute(
         &format!(
             "UPDATE \"Task\" SET {column} = ?1 WHERE id = ?2 AND {column} IS NOT ?1",
             column = schema::quote(column)
         ),
         params![violation, task_id],
     )?;
+    if updated > 0 {
+        super::event_log::log_attribute_change(
+            schema,
+            transaction,
+            "Task",
+            task_id,
+            "dependency_violation",
+            Some("checkbox"),
+            serde_json::json!(!violation),
+            serde_json::json!(violation),
+            false,
+        )?;
+    }
     Ok(())
 }
 

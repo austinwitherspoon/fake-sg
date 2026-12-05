@@ -3593,6 +3593,25 @@ pub(super) fn lookup_display_name(
     kind: &str,
     id: i64,
 ) -> ReadResult<Option<String>> {
+    if !schema.entities.contains_key(kind) {
+        if kind == "DisplayColumn" {
+            let has_table: bool = database.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_display_column_ids')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_table {
+                return Ok(database
+                    .query_row(
+                        "SELECT field_name FROM _fake_sg_display_column_ids WHERE display_column_id = ?1",
+                        [id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?);
+            }
+        }
+        return Ok(None);
+    }
     let column = schema::quote(display_column(schema, kind)?);
     let display: Option<Option<String>> = database
         .query_row(

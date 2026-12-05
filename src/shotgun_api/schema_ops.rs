@@ -11,10 +11,15 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde_json::{Map, Value, json};
 
-use super::read::{ReadResult, fault, ruby_value};
+use super::{
+    identity::Claim,
+    read::{ReadResult, fault, ruby_value},
+};
 use crate::{
     preferences::SitePreferences,
     schema::{self, Entity, Field, FieldStorage, FieldType, Metadata, Schema},
@@ -817,11 +822,43 @@ fn build_single_entity_reverse_field(
     })
 }
 
+/// Look up or allocate a stable synthetic `DisplayColumn` ID for `(entity_type, field_name)`.
+fn display_column_id(tx: &Transaction<'_>, entity_type: &str, field_name: &str) -> ReadResult<i64> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _fake_sg_display_column_ids (
+            entity_type TEXT NOT NULL,
+            field_name TEXT NOT NULL,
+            display_column_id INTEGER NOT NULL,
+            PRIMARY KEY (entity_type, field_name)
+        )",
+    )?;
+    if let Some(existing) = tx
+        .query_row(
+            "SELECT display_column_id FROM _fake_sg_display_column_ids \
+             WHERE entity_type = ?1 AND field_name = ?2",
+            params![entity_type, field_name],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        return Ok(existing);
+    }
+    let allocated = super::event_log::next_sequence_id(tx, "DisplayColumn")?;
+    tx.execute(
+        "INSERT INTO _fake_sg_display_column_ids (entity_type, field_name, display_column_id) \
+         VALUES (?1, ?2, ?3)",
+        params![entity_type, field_name, allocated],
+    )?;
+    Ok(allocated)
+}
+
 /// Handle `schema_field_create`: validate parameters, alter SQLite, and update schema metadata.
 pub(super) fn schema_field_create(
     schema: &mut Schema,
     database: &Path,
     params: Option<&Value>,
+    claim: Option<&Claim>,
+    session_uuid: Option<&str>,
 ) -> ReadResult<Value> {
     let mut conn = Connection::open(database)?;
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -1482,6 +1519,11 @@ pub(super) fn schema_field_create(
         upsert_display_column(&tx, rev_entity, rev_name, rev_field)?;
     }
 
+    super::write::initialize_actor(schema, &tx, claim)?;
+    super::event_log::initialize_session(&tx, session_uuid)?;
+    let dc_id = display_column_id(&tx, &entity_type, &field_name)?;
+    super::event_log::log_display_column_new(schema, &tx, dc_id, &field_name)?;
+
     tx.commit()?;
 
     // Update the in-memory schema only after SQLite commits.
@@ -1522,6 +1564,8 @@ pub(super) fn schema_field_update(
     schema: &mut Schema,
     database: &Path,
     params: Option<&Value>,
+    claim: Option<&Claim>,
+    session_uuid: Option<&str>,
 ) -> ReadResult<Value> {
     let mut conn = Connection::open(database)?;
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -1913,6 +1957,48 @@ pub(super) fn schema_field_update(
         )?;
     }
 
+    super::write::initialize_actor(schema, &tx, claim)?;
+    super::event_log::initialize_session(&tx, session_uuid)?;
+    let dc_id = display_column_id(&tx, &entity_type, &field_name)?;
+    let old_name = existing_field
+        .official_schema()
+        .and_then(|v| v.pointer("/name/value"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let new_name = updated_field
+        .official_schema()
+        .and_then(|v| v.pointer("/name/value"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    super::event_log::log_display_column_change(
+        schema,
+        &tx,
+        dc_id,
+        &field_name,
+        "name",
+        old_name,
+        new_name,
+    )?;
+    let old_desc = existing_field
+        .official_schema()
+        .and_then(|v| v.pointer("/description/value"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let new_desc = updated_field
+        .official_schema()
+        .and_then(|v| v.pointer("/description/value"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    super::event_log::log_display_column_change(
+        schema,
+        &tx,
+        dc_id,
+        &field_name,
+        "description",
+        old_desc,
+        new_desc,
+    )?;
+
     tx.commit()?;
 
     // Update in-memory schema after commit.
@@ -1987,6 +2073,8 @@ pub(super) fn schema_field_delete(
     schema: &mut Schema,
     database: &Path,
     params: Option<&Value>,
+    claim: Option<&Claim>,
+    session_uuid: Option<&str>,
 ) -> ReadResult<Value> {
     let mut conn = Connection::open(database)?;
     conn.busy_timeout(Duration::from_secs(5))?;
@@ -2137,6 +2225,22 @@ pub(super) fn schema_field_delete(
         )?;
         tx.execute("DELETE FROM _fake_sg_entities WHERE name = ?1", [conn_name])?;
     }
+
+    super::write::initialize_actor(schema, &tx, claim)?;
+    super::event_log::initialize_session(&tx, session_uuid)?;
+    let dc_id = display_column_id(&tx, &entity_type, &field_name)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _fake_sg_retired_entities (
+            entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
+            PRIMARY KEY (entity_type, entity_id)
+        )",
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO _fake_sg_retired_entities (entity_type, entity_id) VALUES ('DisplayColumn', ?1)",
+        [dc_id],
+    )?;
+    let ret_utc = super::event_log::now_retirement_utc();
+    super::event_log::log_display_column_retirement(schema, &tx, dc_id, &field_name, &ret_utc)?;
 
     tx.commit()?;
 

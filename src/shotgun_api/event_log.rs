@@ -1,0 +1,1790 @@
+//! Automatically record Shotgun-compatible `EventLogEntry` rows for mutations.
+//!
+//! Real Shotgun servers create `EventLogEntry` records inside the same
+//! transaction as entity creation, updates, retirement, revival, schema
+//! modifications, and file/thumbnail uploads. This module builds and inserts
+//! matching `EventLogEntry` rows (including `meta`, `description`, `entity`,
+//! `project`, `user`, `session_uuid`, and reverse-field change events) while
+//! silently skipping logging when the database schema does not include an
+//! `EventLogEntry` table.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chrono::{DateTime, NaiveDate};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::{Map, Value, json};
+
+use crate::schema::{self, Entity, Field, FieldType, Schema};
+
+use super::read::ReadError;
+
+/// SQLite temporary table holding the caller's optional `session_uuid`.
+const SESSION_TABLE: &str = "_fake_sg_session";
+
+/// Record the caller's optional `session_uuid` for the current SQLite connection.
+///
+/// The table is connection-local (`TEMP`) so every `EventLogEntry` emitted
+/// during the request automatically inherits the caller's `session_uuid`
+/// without threading it through every mutation helper.
+pub(super) fn initialize_session(
+    connection: &Connection,
+    session_uuid: Option<&str>,
+) -> Result<(), ReadError> {
+    connection.execute_batch(&format!(
+        "CREATE TEMP TABLE IF NOT EXISTS {SESSION_TABLE} (session_uuid TEXT);
+         DELETE FROM {SESSION_TABLE};"
+    ))?;
+    if let Some(uuid) = session_uuid.filter(|value| !value.is_empty()) {
+        connection.execute(
+            &format!("INSERT INTO {SESSION_TABLE} (session_uuid) VALUES (?1)"),
+            [uuid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Read the active request's `session_uuid`, if one was set via `set_session_uuid`.
+fn current_session_uuid(connection: &Connection) -> Result<Option<String>, ReadError> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name=?1)",
+        [SESSION_TABLE],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    Ok(connection
+        .query_row(
+            &format!("SELECT session_uuid FROM {SESSION_TABLE} LIMIT 1"),
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Read the active caller `(entity_type, entity_id)` from `temp._fake_sg_actor`.
+fn current_actor(connection: &Connection) -> Result<Option<(String, i64)>, ReadError> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='_fake_sg_actor')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    Ok(connection
+        .query_row(
+            "SELECT entity_type, entity_id FROM temp._fake_sg_actor LIMIT 1",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?)
+}
+
+/// Check whether `EventLogEntry` is enabled for the database and the current caller.
+///
+/// Returns `false` if the `EventLogEntry` table or required columns are absent,
+/// or if the active caller is an `ApiUser` whose `generate_event_log_entries`
+/// checkbox is `false` (`0`).
+pub(super) fn is_enabled(schema: &Schema, connection: &Connection) -> Result<bool, ReadError> {
+    let Some(entity) = schema.entities.get("EventLogEntry") else {
+        return Ok(false);
+    };
+    if !entity.fields.contains_key("event_type")
+        || !entity.fields.contains_key("attribute_name")
+        || !entity.fields.contains_key("meta")
+        || !entity.fields.contains_key("entity")
+        || !entity.fields.contains_key("project")
+        || !entity.fields.contains_key("user")
+        || !entity.fields.contains_key("session_uuid")
+    {
+        return Ok(false);
+    }
+    let has_column: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('EventLogEntry') WHERE name = 'event_type')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_column {
+        return Ok(false);
+    }
+    if let Some((actor_type, actor_id)) = current_actor(connection)?
+        && actor_type == "ApiUser"
+        && let Some(column) = schema
+            .entities
+            .get("ApiUser")
+            .and_then(|api_user| api_user.fields.get("generate_event_log_entries"))
+            .and_then(|field| field.storage.scalar_column())
+    {
+        let generate: Option<i64> = connection
+            .query_row(
+                &format!(
+                    "SELECT {} FROM \"ApiUser\" WHERE id = ?1",
+                    schema::quote(column)
+                ),
+                [actor_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        if generate == Some(0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Allocate the next monotonic ID for an entity table or synthetic sequence.
+pub(super) fn next_sequence_id(
+    transaction: &Transaction<'_>,
+    name: &str,
+) -> Result<i64, ReadError> {
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _fake_sg_id_sequences (
+            entity_type TEXT PRIMARY KEY, last_id INTEGER NOT NULL
+        )",
+    )?;
+    let has_table: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |row| row.get(0),
+    )?;
+    let max_existing: i64 = if has_table {
+        transaction.query_row(
+            &format!("SELECT COALESCE(MAX(id), 0) FROM {}", schema::quote(name)),
+            [],
+            |row| row.get(0),
+        )?
+    } else {
+        0
+    };
+    transaction.execute(
+        "INSERT OR IGNORE INTO _fake_sg_id_sequences (entity_type, last_id) VALUES (?1, ?2)",
+        (name, max_existing),
+    )?;
+    transaction.execute(
+        "UPDATE _fake_sg_id_sequences SET last_id = MAX(last_id, ?1) WHERE entity_type = ?2",
+        (max_existing, name),
+    )?;
+    let previous: i64 = transaction.query_row(
+        "SELECT last_id FROM _fake_sg_id_sequences WHERE entity_type = ?1",
+        [name],
+        |row| row.get(0),
+    )?;
+    let next = previous + 1;
+    transaction.execute(
+        "UPDATE _fake_sg_id_sequences SET last_id = ?1 WHERE entity_type = ?2",
+        (next, name),
+    )?;
+    Ok(next)
+}
+
+/// Return the current UTC Unix timestamp in seconds.
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() as i64)
+}
+
+/// Format a UTC timestamp as Shotgun's `EventLogEntry.created_at` ISO-8601 string.
+fn now_iso_utc() -> String {
+    DateTime::from_timestamp(now_unix_secs(), 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
+/// Format a UTC Unix timestamp as Shotgun's `retirement_date` string (`YYYY-MM-DD HH:MM:SS UTC`).
+pub(super) fn format_retirement_utc(timestamp_secs: i64) -> String {
+    DateTime::from_timestamp(timestamp_secs, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%d %H:%M:%S UTC")
+        .to_string()
+}
+
+/// Return the current UTC time formatted as `YYYY-MM-DD HH:MM:SS UTC`.
+pub(super) fn now_retirement_utc() -> String {
+    format_retirement_utc(now_unix_secs())
+}
+
+/// Read the human-readable display label for an entity type from its schema metadata.
+fn entity_type_label(schema: &Schema, entity_type: &str) -> String {
+    schema
+        .entities
+        .get(entity_type)
+        .and_then(|entity| entity.official_schema.as_ref())
+        .and_then(|official| official.get("name"))
+        .and_then(|name| name.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or(entity_type)
+        .to_owned()
+}
+
+/// Read the human-readable display label for a field from its schema metadata.
+fn field_label(entity: Option<&Entity>, field_name: &str) -> String {
+    entity
+        .and_then(|entity| entity.fields.get(field_name))
+        .and_then(Field::official_schema)
+        .and_then(|official| official.get("name"))
+        .and_then(|name| name.get("value"))
+        .and_then(Value::as_str)
+        .unwrap_or(field_name)
+        .to_owned()
+}
+
+/// Read a record's display name for descriptions and entity references.
+pub(super) fn entity_display_name(
+    schema: &Schema,
+    connection: &Connection,
+    entity_type: &str,
+    id: i64,
+) -> Result<String, ReadError> {
+    let Some(entity) = schema.entities.get(entity_type) else {
+        return Ok(String::new());
+    };
+    let table = schema::quote(entity_type);
+    for candidate in [
+        "cached_display_name",
+        "name",
+        "code",
+        "content",
+        "subject",
+        "filename",
+        "description",
+        "firstname",
+    ] {
+        let Some(column) = entity
+            .fields
+            .get(candidate)
+            .and_then(|field| field.storage.scalar_column())
+        else {
+            continue;
+        };
+        let value: Option<String> = connection
+            .query_row(
+                &format!(
+                    "SELECT {} FROM {table} WHERE id = ?1",
+                    schema::quote(column)
+                ),
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(text) = value.filter(|text| !text.is_empty()) {
+            return Ok(text);
+        }
+    }
+    Ok(String::new())
+}
+
+/// Read the caller's display name for `EventLogEntry.description`.
+fn actor_display_name(
+    schema: &Schema,
+    connection: &Connection,
+    actor: Option<&(String, i64)>,
+) -> Result<String, ReadError> {
+    let Some((actor_type, actor_id)) = actor else {
+        return Ok(String::new());
+    };
+    entity_display_name(schema, connection, actor_type, *actor_id)
+}
+
+/// Read the `project` ID linked to a record, returning `None` for `Project` itself.
+pub(super) fn entity_project_id(
+    schema: &Schema,
+    connection: &Connection,
+    entity_type: &str,
+    id: i64,
+) -> Result<Option<i64>, ReadError> {
+    if entity_type == "Project" {
+        return Ok(None);
+    }
+    let Some((_, id_col)) = schema
+        .entities
+        .get(entity_type)
+        .and_then(|entity| entity.fields.get("project"))
+        .and_then(|field| field.storage.entity_columns())
+    else {
+        return Ok(None);
+    };
+    let project_id = connection
+        .query_row(
+            &format!(
+                "SELECT {} FROM {} WHERE id = ?1",
+                schema::quote(id_col),
+                schema::quote(entity_type)
+            ),
+            [id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(project_id)
+}
+
+/// Build the rich entity reference object stored inside `EventLogEntry.meta`.
+pub(super) fn entity_ref_meta(
+    schema: &Schema,
+    connection: &Connection,
+    entity_type: &str,
+    id: i64,
+) -> Result<Value, ReadError> {
+    let name = entity_display_name(schema, connection, entity_type, id)?;
+    let mut map = Map::new();
+    map.insert("id".to_owned(), json!(id));
+    map.insert("name".to_owned(), json!(name));
+    map.insert("type".to_owned(), json!(entity_type));
+    map.insert("valid".to_owned(), json!("valid"));
+    if let Some(entity) = schema.entities.get(entity_type) {
+        let table = schema::quote(entity_type);
+        if let Some(col) = entity
+            .fields
+            .get("sg_status_list")
+            .and_then(|field| field.storage.scalar_column())
+            && let Some(status) = connection
+                .query_row(
+                    &format!("SELECT {} FROM {table} WHERE id = ?1", schema::quote(col)),
+                    [id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+        {
+            map.insert("status".to_owned(), json!(status));
+        }
+        if let Some(col) = entity
+            .fields
+            .get("uuid")
+            .and_then(|field| field.storage.scalar_column())
+            && let Some(uuid) = connection
+                .query_row(
+                    &format!("SELECT {} FROM {table} WHERE id = ?1", schema::quote(col)),
+                    [id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+        {
+            map.insert("uuid".to_owned(), json!(uuid));
+        }
+    }
+    Ok(Value::Object(map))
+}
+
+/// Insert one `EventLogEntry` row into SQLite and return its newly allocated ID.
+#[allow(clippy::too_many_arguments)]
+fn insert_event(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    event_type: &str,
+    attribute_name: Option<&str>,
+    description: &str,
+    entity: Option<(&str, i64)>,
+    project_id: Option<i64>,
+    meta: &Value,
+) -> Result<Option<i64>, ReadError> {
+    if !is_enabled(schema, transaction)? {
+        return Ok(None);
+    }
+    let id = next_sequence_id(transaction, "EventLogEntry")?;
+    let created_at = now_iso_utc();
+    let actor = current_actor(transaction)?;
+    let session_uuid = current_session_uuid(transaction)?;
+    let (entity_type, entity_id) = match entity {
+        Some((kind, eid)) => (Some(kind), Some(eid)),
+        None => (None, None),
+    };
+    let (project_type, project_id_val) = match project_id {
+        Some(pid) => (Some("Project"), Some(pid)),
+        None => (None, None),
+    };
+    let (user_type, user_id) = match actor.as_ref() {
+        Some((kind, uid)) => (Some(kind.as_str()), Some(*uid)),
+        None => (None, None),
+    };
+    let meta_json =
+        serde_json::to_string(meta).map_err(|error| ReadError::Internal(Box::new(error)))?;
+    transaction.execute(
+        "INSERT INTO \"EventLogEntry\" \
+         (\"id\", \"event_type\", \"attribute_name\", \"created_at\", \"description\", \
+          \"entity__type\", \"entity__id\", \"project__type\", \"project__id\", \
+          \"user__type\", \"user__id\", \"session_uuid\", \"meta\") \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            id,
+            event_type,
+            attribute_name,
+            created_at,
+            description,
+            entity_type,
+            entity_id,
+            project_type,
+            project_id_val,
+            user_type,
+            user_id,
+            session_uuid,
+            meta_json,
+        ],
+    )?;
+    Ok(Some(id))
+}
+
+/// Format a field value as it appears inside `EventLogEntry.description`.
+fn format_display_value(field_name: &str, data_type: Option<&str>, value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::Bool(flag) => {
+            if *flag {
+                "x".to_owned()
+            } else {
+                " ".to_owned()
+            }
+        }
+        Value::String(text) => {
+            if data_type == Some("date")
+                && let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d")
+            {
+                return date.format("%b %d %y").to_string();
+            }
+            if field_name == "read_by_current_user" {
+                return match text.as_str() {
+                    "read" => "Read".to_owned(),
+                    "unread" => "Unread".to_owned(),
+                    _ => text.clone(),
+                };
+            }
+            if matches!(
+                field_name,
+                "viewed_by_current_user" | "media_center_viewed_by_current_user"
+            ) {
+                return match text.as_str() {
+                    "read" => "Viewed".to_owned(),
+                    "unread" => "Unviewed".to_owned(),
+                    _ => text.clone(),
+                };
+            }
+            text.clone()
+        }
+        Value::Number(num) => {
+            if data_type == Some("duration")
+                && let Some(mins) = num.as_i64()
+                && mins > 0
+                && mins % 480 == 0
+            {
+                let days = mins / 480;
+                return if days == 1 {
+                    "1 day".to_owned()
+                } else {
+                    format!("{days} days")
+                };
+            }
+            num.to_string()
+        }
+        Value::Object(map) => map
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => Some(text.as_str()),
+                Value::Object(map) => map.get("name").and_then(Value::as_str),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+/// Map a `FieldType` to Shotgun's `field_data_type` string used in `EventLogEntry.meta`.
+pub(super) fn field_data_type_name(data_type: &FieldType) -> Option<&'static str> {
+    Some(match data_type {
+        FieldType::Checkbox(_) => "checkbox",
+        FieldType::Color(_) => "color",
+        FieldType::Currency(_) => "currency",
+        FieldType::Date(_) => "date",
+        FieldType::DateTime(_) => "date_time",
+        FieldType::Duration(_) => "duration",
+        FieldType::Entity(_) => "entity",
+        FieldType::Float(_) => "float",
+        FieldType::Footage(_) => "footage",
+        FieldType::Image(_) => "image",
+        FieldType::List(_) => "list",
+        FieldType::MultiEntity(_) | FieldType::Addressing(_) | FieldType::TagList(_) => {
+            "multi_entity"
+        }
+        FieldType::Number(_) => "number",
+        FieldType::Password(_) => "password",
+        FieldType::Percent(_) => "percent",
+        FieldType::Serializable(_) => "serializable",
+        FieldType::StatusList(_) => "status_list",
+        FieldType::Text(_) => "text",
+        FieldType::Timecode(_) => "timecode",
+        FieldType::Url(_) => "url",
+        FieldType::Uuid(_) => "uuid",
+        _ => return None,
+    })
+}
+
+/// Resolve the reverse multi-entity field name on `target_type` for `owner_type.field_name`.
+fn resolve_reverse_field(
+    schema: &Schema,
+    owner_type: &str,
+    field_name: &str,
+    target_type: &str,
+) -> Option<String> {
+    let field = schema
+        .entities
+        .get(owner_type)
+        .and_then(|entity| entity.fields.get(field_name))?;
+    let target_entity = schema.entities.get(target_type)?;
+    // 1. Explicit polymorphic `reverse_fields` mapping on single-entity fields.
+    if let FieldType::Entity(meta) = &field.data_type
+        && let Ok(Some(reverse_map)) = meta.javascript_reverse_fields()
+        && let Some(rev) = reverse_map.get(target_type).and_then(Value::as_str)
+        && target_entity.fields.contains_key(rev)
+    {
+        return Some(rev.to_owned());
+    }
+    // 2. Inverse association metadata on entity or multi-entity fields.
+    let inverses = match &field.data_type {
+        FieldType::Entity(meta) => meta
+            .javascript_inverse_associations()
+            .ok()
+            .flatten()
+            .or_else(|| meta.inferred_inverse_associations().ok().flatten()),
+        FieldType::MultiEntity(meta) => meta
+            .javascript_inverse_associations()
+            .ok()
+            .flatten()
+            .or_else(|| meta.inferred_inverse_associations().ok().flatten()),
+        FieldType::Addressing(meta) => meta
+            .javascript_inverse_associations()
+            .ok()
+            .flatten()
+            .or_else(|| meta.inferred_inverse_associations().ok().flatten()),
+        FieldType::TagList(meta) => meta
+            .javascript_inverse_associations()
+            .ok()
+            .flatten()
+            .or_else(|| meta.inferred_inverse_associations().ok().flatten()),
+        _ => None,
+    };
+    if let Some(inverses) = inverses {
+        for candidate in inverses {
+            let rev_name = candidate
+                .split_once('.')
+                .and_then(|(prefix, name)| (prefix == target_type).then_some(name))
+                .unwrap_or(candidate);
+            if target_entity.fields.contains_key(rev_name) {
+                return Some(rev_name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Emit `Shotgun_{EntityType}_New` when a new entity record is created.
+pub(super) fn log_entity_new(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+    project_id: Option<i64>,
+) -> Result<Option<i64>, ReadError> {
+    if entity_type == "EventLogEntry" || !is_enabled(schema, transaction)? {
+        return Ok(None);
+    }
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let type_label = entity_type_label(schema, entity_type);
+    let display = entity_display_name(schema, transaction, entity_type, id)?;
+    let description = format!("{actor_name} created new {type_label} {display}");
+    let effective_project = if entity_type == "Project" {
+        None
+    } else {
+        project_id
+    };
+    let meta = json!({
+        "type": "new_entity",
+        "entity_type": entity_type,
+        "entity_id": id,
+    });
+    insert_event(
+        schema,
+        transaction,
+        &format!("Shotgun_{entity_type}_New"),
+        None,
+        &description,
+        Some((entity_type, id)),
+        effective_project,
+        &meta,
+    )
+}
+
+/// Emit `Shotgun_{EntityType}_Change` for a scalar or single-entity attribute change.
+///
+/// For single-entity link changes whose field defines a reverse association on
+/// the old or new target, also emits the corresponding reverse
+/// `Shotgun_{TargetType}_Change` events linking back to this event via
+/// `original_event_log_entry_id`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn log_attribute_change(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+    field_name: &str,
+    field_data_type: Option<&str>,
+    old_value: Value,
+    new_value: Value,
+    in_create: bool,
+) -> Result<Option<i64>, ReadError> {
+    if entity_type == "EventLogEntry" || old_value == new_value || !is_enabled(schema, transaction)?
+    {
+        return Ok(None);
+    }
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let entity = schema.entities.get(entity_type);
+    let type_label = entity_type_label(schema, entity_type);
+    let attr_label = field_label(entity, field_name);
+    let entity_name = entity_display_name(schema, transaction, entity_type, id)?;
+    let old_display = format_display_value(field_name, field_data_type, &old_value);
+    let new_display = format_display_value(field_name, field_data_type, &new_value);
+    let description = format!(
+        "{actor_name} changed \"{attr_label}\" from \"{old_display}\" to \"{new_display}\" on {type_label} {entity_name}"
+    );
+    let project_id = entity_project_id(schema, transaction, entity_type, id)?;
+    let mut meta = Map::new();
+    meta.insert("type".to_owned(), json!("attribute_change"));
+    meta.insert("attribute_name".to_owned(), json!(field_name));
+    meta.insert("entity_type".to_owned(), json!(entity_type));
+    meta.insert("entity_id".to_owned(), json!(id));
+    if let Some(dt) = field_data_type {
+        meta.insert("field_data_type".to_owned(), json!(dt));
+    }
+    if in_create {
+        meta.insert("in_create".to_owned(), json!(true));
+    }
+    meta.insert("old_value".to_owned(), old_value.clone());
+    meta.insert("new_value".to_owned(), new_value.clone());
+    let primary_id = insert_event(
+        schema,
+        transaction,
+        &format!("Shotgun_{entity_type}_Change"),
+        Some(field_name),
+        &description,
+        Some((entity_type, id)),
+        project_id,
+        &Value::Object(meta),
+    )?;
+    // Emit reverse multi-entity change events for single-entity link fields.
+    if field_data_type == Some("entity")
+        && let Some(orig_id) = primary_id
+    {
+        let self_ref = entity_ref_meta(schema, transaction, entity_type, id)?;
+        if let Some((old_type, old_id)) = extract_entity_ref(&old_value)
+            && let Some(rev_field) =
+                resolve_reverse_field(schema, entity_type, field_name, old_type)
+        {
+            emit_reverse_multi_change(
+                schema,
+                transaction,
+                old_type,
+                old_id,
+                &rev_field,
+                &[],
+                std::slice::from_ref(&self_ref),
+                &format!("{entity_type}.{field_name}"),
+                orig_id,
+                in_create,
+            )?;
+        }
+        if let Some((new_type, new_id)) = extract_entity_ref(&new_value)
+            && let Some(rev_field) =
+                resolve_reverse_field(schema, entity_type, field_name, new_type)
+        {
+            emit_reverse_multi_change(
+                schema,
+                transaction,
+                new_type,
+                new_id,
+                &rev_field,
+                std::slice::from_ref(&self_ref),
+                &[],
+                &format!("{entity_type}.{field_name}"),
+                orig_id,
+                in_create,
+            )?;
+        }
+    }
+    Ok(primary_id)
+}
+
+/// Extract `(entity_type, id)` from a JSON entity reference object.
+fn extract_entity_ref(value: &Value) -> Option<(&str, i64)> {
+    let map = value.as_object()?;
+    let kind = map.get("type")?.as_str()?;
+    let id = map.get("id")?.as_i64()?;
+    Some((kind, id))
+}
+
+/// Emit a reverse `Shotgun_{TargetType}_Change` event caused by a link change on another entity.
+#[allow(clippy::too_many_arguments)]
+fn emit_reverse_multi_change(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    target_type: &str,
+    target_id: i64,
+    reverse_field: &str,
+    added: &[Value],
+    removed: &[Value],
+    actual_attribute_changed: &str,
+    original_event_log_entry_id: i64,
+    in_create: bool,
+) -> Result<Option<i64>, ReadError> {
+    if target_type == "EventLogEntry" || (added.is_empty() && removed.is_empty()) {
+        return Ok(None);
+    }
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let target_entity = schema.entities.get(target_type);
+    let attr_label = field_label(target_entity, reverse_field);
+    let target_name = entity_display_name(schema, transaction, target_type, target_id)?;
+    let summary = format_added_removed_quoted(added, removed);
+    let description = format!("{actor_name} changed \"{attr_label}\" on {target_name}: {summary}");
+    let project_id = entity_project_id(schema, transaction, target_type, target_id)?;
+    let mut meta = Map::new();
+    meta.insert("type".to_owned(), json!("attribute_change"));
+    meta.insert("attribute_name".to_owned(), json!(reverse_field));
+    meta.insert("entity_type".to_owned(), json!(target_type));
+    meta.insert("entity_id".to_owned(), json!(target_id));
+    meta.insert("field_data_type".to_owned(), json!("multi_entity"));
+    meta.insert("added".to_owned(), Value::Array(added.to_vec()));
+    meta.insert("removed".to_owned(), Value::Array(removed.to_vec()));
+    meta.insert(
+        "actual_attribute_changed".to_owned(),
+        json!(actual_attribute_changed),
+    );
+    meta.insert(
+        "original_event_log_entry_id".to_owned(),
+        json!(original_event_log_entry_id),
+    );
+    if in_create {
+        meta.insert("in_create".to_owned(), json!(true));
+    }
+    insert_event(
+        schema,
+        transaction,
+        &format!("Shotgun_{target_type}_Change"),
+        Some(reverse_field),
+        &description,
+        Some((target_type, target_id)),
+        project_id,
+        &Value::Object(meta),
+    )
+}
+
+/// Format added/removed item names for reverse multi-entity change descriptions.
+fn format_added_removed_quoted(added: &[Value], removed: &[Value]) -> String {
+    let names = |items: &[Value]| {
+        items
+            .iter()
+            .map(|item| {
+                let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                format!("\"{name}\"")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (!added.is_empty(), !removed.is_empty()) {
+        (true, false) => format!("added {}.", names(added)),
+        (false, true) => format!("removed {}.", names(removed)),
+        (true, true) => format!("added {}; removed {}.", names(added), names(removed)),
+        (false, false) => String::new(),
+    }
+}
+
+/// Format added/removed item names for primary multi-entity change descriptions.
+fn format_added_removed_plain(added: &[Value], removed: &[Value]) -> String {
+    let names = |items: &[Value]| {
+        items
+            .iter()
+            .map(|item| item.get("name").and_then(Value::as_str).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match (!added.is_empty(), !removed.is_empty()) {
+        (true, false) => format!("added {}.", names(added)),
+        (false, true) => format!("removed {}.", names(removed)),
+        (true, true) => format!("added {}; removed {}.", names(added), names(removed)),
+        (false, false) => String::new(),
+    }
+}
+
+/// Emit `Shotgun_{EntityType}_Change` for a multi-entity field diff and its reverse fields.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn log_multi_entity_change(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+    field_name: &str,
+    added_links: &[(String, i64)],
+    removed_links: &[(String, i64)],
+    in_create: bool,
+) -> Result<Option<i64>, ReadError> {
+    if entity_type == "EventLogEntry"
+        || (added_links.is_empty() && removed_links.is_empty())
+        || !is_enabled(schema, transaction)?
+    {
+        return Ok(None);
+    }
+    let mut added = Vec::with_capacity(added_links.len());
+    for (target_type, target_id) in added_links {
+        added.push(entity_ref_meta(
+            schema,
+            transaction,
+            target_type,
+            *target_id,
+        )?);
+    }
+    let mut removed = Vec::with_capacity(removed_links.len());
+    for (target_type, target_id) in removed_links {
+        removed.push(entity_ref_meta(
+            schema,
+            transaction,
+            target_type,
+            *target_id,
+        )?);
+    }
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let entity = schema.entities.get(entity_type);
+    let type_label = entity_type_label(schema, entity_type);
+    let attr_label = field_label(entity, field_name);
+    let entity_name = entity_display_name(schema, transaction, entity_type, id)?;
+    let summary = format_added_removed_plain(&added, &removed);
+    let description =
+        format!("{actor_name} changed \"{attr_label}\" on {type_label} {entity_name}: {summary}");
+    let project_id = entity_project_id(schema, transaction, entity_type, id)?;
+    let mut meta = Map::new();
+    meta.insert("type".to_owned(), json!("attribute_change"));
+    meta.insert("attribute_name".to_owned(), json!(field_name));
+    meta.insert("entity_type".to_owned(), json!(entity_type));
+    meta.insert("entity_id".to_owned(), json!(id));
+    meta.insert("field_data_type".to_owned(), json!("multi_entity"));
+    meta.insert("added".to_owned(), Value::Array(added));
+    meta.insert("removed".to_owned(), Value::Array(removed));
+    if in_create {
+        meta.insert("in_create".to_owned(), json!(true));
+    }
+    let primary_id = insert_event(
+        schema,
+        transaction,
+        &format!("Shotgun_{entity_type}_Change"),
+        Some(field_name),
+        &description,
+        Some((entity_type, id)),
+        project_id,
+        &Value::Object(meta),
+    )?;
+    if let Some(orig_id) = primary_id {
+        let self_ref = entity_ref_meta(schema, transaction, entity_type, id)?;
+        let actual = format!("{entity_type}.{field_name}");
+        for (target_type, target_id) in added_links {
+            if let Some(rev_field) =
+                resolve_reverse_field(schema, entity_type, field_name, target_type)
+            {
+                emit_reverse_multi_change(
+                    schema,
+                    transaction,
+                    target_type,
+                    *target_id,
+                    &rev_field,
+                    std::slice::from_ref(&self_ref),
+                    &[],
+                    &actual,
+                    orig_id,
+                    in_create,
+                )?;
+            }
+        }
+        for (target_type, target_id) in removed_links {
+            if let Some(rev_field) =
+                resolve_reverse_field(schema, entity_type, field_name, target_type)
+            {
+                emit_reverse_multi_change(
+                    schema,
+                    transaction,
+                    target_type,
+                    *target_id,
+                    &rev_field,
+                    &[],
+                    std::slice::from_ref(&self_ref),
+                    &actual,
+                    orig_id,
+                    in_create,
+                )?;
+            }
+        }
+    }
+    Ok(primary_id)
+}
+
+/// Emit `Shotgun_Reading_Change` followed by `Shotgun_{EntityType}_Change` for read/viewed state.
+pub(super) fn log_reading_change(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+    field_name: &str,
+    old_state: &str,
+    new_state: &str,
+) -> Result<(), ReadError> {
+    if old_state == new_state || !is_enabled(schema, transaction)? {
+        return Ok(());
+    }
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let project_id = entity_project_id(schema, transaction, entity_type, id)?;
+    let reading_desc = format!("{actor_name} {new_state} {entity_type} {id}");
+    let reading_meta = json!({
+        "type": "attribute_change",
+        "attribute_name": field_name,
+        "old_value": null,
+        "new_value": new_state,
+    });
+    insert_event(
+        schema,
+        transaction,
+        "Shotgun_Reading_Change",
+        Some(field_name),
+        &reading_desc,
+        Some((entity_type, id)),
+        project_id,
+        &reading_meta,
+    )?;
+    log_attribute_change(
+        schema,
+        transaction,
+        entity_type,
+        id,
+        field_name,
+        Some("list"),
+        json!(old_state),
+        json!(new_state),
+        false,
+    )?;
+    Ok(())
+}
+
+/// Emit `Shotgun_User_PasswordChange` when a `HumanUser` password is updated.
+pub(super) fn log_password_change(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    target_user_id: i64,
+    target_login: &str,
+) -> Result<(), ReadError> {
+    if !is_enabled(schema, transaction)? {
+        return Ok(());
+    }
+    let actor = current_actor(transaction)?;
+    let entity = actor
+        .as_ref()
+        .map(|(kind, uid)| (kind.as_str(), *uid))
+        .unwrap_or(("HumanUser", target_user_id));
+    let description = format!("{target_login} changed password");
+    let meta = json!({
+        "change_reason": null,
+        "old_password_strength": null,
+        "user_id": target_user_id,
+        "user_type": "HumanUser",
+    });
+    insert_event(
+        schema,
+        transaction,
+        "Shotgun_User_PasswordChange",
+        None,
+        &description,
+        Some(entity),
+        None,
+        &meta,
+    )?;
+    Ok(())
+}
+
+/// Emit `Shotgun_{EntityType}_Change` (`retirement_date`) and `Shotgun_{EntityType}_Retirement`.
+pub(super) fn log_entity_retirement(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+    retirement_utc: &str,
+) -> Result<(), ReadError> {
+    if entity_type == "EventLogEntry" || !is_enabled(schema, transaction)? {
+        return Ok(());
+    }
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let type_label = entity_type_label(schema, entity_type);
+    let display_name = entity_display_name(schema, transaction, entity_type, id)?;
+    let project_id = entity_project_id(schema, transaction, entity_type, id)?;
+    let change_desc = format!(
+        "{actor_name} changed \"Retirement Date\" from \"\" to \"{retirement_utc}\" on {type_label} {display_name}"
+    );
+    let change_meta = json!({
+        "type": "attribute_change",
+        "attribute_name": "retirement_date",
+        "entity_type": entity_type,
+        "entity_id": id,
+        "old_value": null,
+        "new_value": retirement_utc,
+    });
+    insert_event(
+        schema,
+        transaction,
+        &format!("Shotgun_{entity_type}_Change"),
+        Some("retirement_date"),
+        &change_desc,
+        Some((entity_type, id)),
+        project_id,
+        &change_meta,
+    )?;
+    let retire_desc = format!("{actor_name} retired {entity_type} \"{display_name}\"");
+    let retire_meta = json!({
+        "type": "entity_retirement",
+        "class_name": entity_type,
+        "display_name": display_name,
+        "entity_type": entity_type,
+        "entity_id": id,
+        "id": id,
+        "retirement_date": retirement_utc,
+    });
+    insert_event(
+        schema,
+        transaction,
+        &format!("Shotgun_{entity_type}_Retirement"),
+        None,
+        &retire_desc,
+        Some((entity_type, id)),
+        project_id,
+        &retire_meta,
+    )?;
+    Ok(())
+}
+
+/// Emit `Shotgun_{EntityType}_Change` (`retirement_date`) and `Shotgun_{EntityType}_Revival`.
+pub(super) fn log_entity_revival(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+    previous_retirement_utc: Option<&str>,
+) -> Result<(), ReadError> {
+    if entity_type == "EventLogEntry" || !is_enabled(schema, transaction)? {
+        return Ok(());
+    }
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let type_label = entity_type_label(schema, entity_type);
+    let display_name = entity_display_name(schema, transaction, entity_type, id)?;
+    let project_id = entity_project_id(schema, transaction, entity_type, id)?;
+    let old_str = previous_retirement_utc.unwrap_or("");
+    let change_desc = format!(
+        "{actor_name} changed \"Retirement Date\" from \"{old_str}\" to \"\" on {type_label} {display_name}"
+    );
+    let change_meta = json!({
+        "type": "attribute_change",
+        "attribute_name": "retirement_date",
+        "entity_type": entity_type,
+        "entity_id": id,
+        "old_value": previous_retirement_utc,
+        "new_value": null,
+    });
+    insert_event(
+        schema,
+        transaction,
+        &format!("Shotgun_{entity_type}_Change"),
+        Some("retirement_date"),
+        &change_desc,
+        Some((entity_type, id)),
+        project_id,
+        &change_meta,
+    )?;
+    let revive_desc = format!("{actor_name} revived {entity_type} \"{display_name}\"");
+    let revive_meta = json!({
+        "type": "entity_revival",
+        "class_name": entity_type,
+        "display_name": display_name,
+        "entity_type": entity_type,
+        "entity_id": id,
+        "id": id,
+    });
+    insert_event(
+        schema,
+        transaction,
+        &format!("Shotgun_{entity_type}_Revival"),
+        None,
+        &revive_desc,
+        Some((entity_type, id)),
+        project_id,
+        &revive_meta,
+    )?;
+    Ok(())
+}
+
+/// Emit `Shotgun_DisplayColumn_New` when a custom schema field is created.
+pub(super) fn log_display_column_new(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    display_column_id: i64,
+    field_name: &str,
+) -> Result<(), ReadError> {
+    if !is_enabled(schema, transaction)? {
+        return Ok(());
+    }
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let description = format!("{actor_name} created new Field {field_name}");
+    let meta = json!({
+        "type": "new_entity",
+        "entity_type": "DisplayColumn",
+        "entity_id": display_column_id,
+    });
+    insert_event(
+        schema,
+        transaction,
+        "Shotgun_DisplayColumn_New",
+        None,
+        &description,
+        Some(("DisplayColumn", display_column_id)),
+        None,
+        &meta,
+    )?;
+    Ok(())
+}
+
+/// Emit `Shotgun_DisplayColumn_Change` when a schema field property is updated.
+pub(super) fn log_display_column_change(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    display_column_id: i64,
+    field_name: &str,
+    attribute_name: &str,
+    old_value: Value,
+    new_value: Value,
+) -> Result<(), ReadError> {
+    if old_value == new_value || !is_enabled(schema, transaction)? {
+        return Ok(());
+    }
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let label = match attribute_name {
+        "name" => "Field Name",
+        "description" => "Description",
+        "properties" => "Properties",
+        other => other,
+    };
+    let old_display = format_display_value(attribute_name, None, &old_value);
+    let new_display = format_display_value(attribute_name, None, &new_value);
+    let description = format!(
+        "{actor_name} changed \"{label}\" from \"{old_display}\" to \"{new_display}\" on Field {field_name}"
+    );
+    let mut meta = Map::new();
+    meta.insert("type".to_owned(), json!("attribute_change"));
+    meta.insert("attribute_name".to_owned(), json!(attribute_name));
+    meta.insert("entity_type".to_owned(), json!("DisplayColumn"));
+    meta.insert("entity_id".to_owned(), json!(display_column_id));
+    if matches!(attribute_name, "name" | "description") {
+        meta.insert("field_data_type".to_owned(), json!("text"));
+    }
+    meta.insert("old_value".to_owned(), old_value);
+    meta.insert("new_value".to_owned(), new_value);
+    insert_event(
+        schema,
+        transaction,
+        "Shotgun_DisplayColumn_Change",
+        Some(attribute_name),
+        &description,
+        Some(("DisplayColumn", display_column_id)),
+        None,
+        &Value::Object(meta),
+    )?;
+    Ok(())
+}
+
+/// Emit `Shotgun_DisplayColumn_Change` (`retirement_date`) and `Shotgun_DisplayColumn_Retirement`.
+pub(super) fn log_display_column_retirement(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    display_column_id: i64,
+    field_name: &str,
+    retirement_utc: &str,
+) -> Result<(), ReadError> {
+    if !is_enabled(schema, transaction)? {
+        return Ok(());
+    }
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let change_desc = format!(
+        "{actor_name} changed \"Retirement Date\" from \"\" to \"{retirement_utc}\" on Field {field_name}"
+    );
+    let change_meta = json!({
+        "type": "attribute_change",
+        "attribute_name": "retirement_date",
+        "entity_type": "DisplayColumn",
+        "entity_id": display_column_id,
+        "old_value": null,
+        "new_value": retirement_utc,
+    });
+    insert_event(
+        schema,
+        transaction,
+        "Shotgun_DisplayColumn_Change",
+        Some("retirement_date"),
+        &change_desc,
+        Some(("DisplayColumn", display_column_id)),
+        None,
+        &change_meta,
+    )?;
+    let retire_desc = format!("{actor_name} retired DisplayColumn \"{field_name}\"");
+    let retire_meta = json!({
+        "type": "entity_retirement",
+        "class_name": "DisplayColumn",
+        "display_name": field_name,
+        "entity_type": "DisplayColumn",
+        "entity_id": display_column_id,
+        "id": display_column_id,
+        "retirement_date": retirement_utc,
+    });
+    insert_event(
+        schema,
+        transaction,
+        "Shotgun_DisplayColumn_Retirement",
+        None,
+        &retire_desc,
+        Some(("DisplayColumn", display_column_id)),
+        None,
+        &retire_meta,
+    )?;
+    Ok(())
+}
+
+/// Emit `Shotgun_{EntityType}_Change` when an entity's thumbnail or filmstrip image changes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn log_image_change(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+    field_name: &str,
+    old_value: Value,
+    new_value: Value,
+    old_url: &str,
+    new_url: &str,
+) -> Result<(), ReadError> {
+    if entity_type == "EventLogEntry" || old_value == new_value || !is_enabled(schema, transaction)?
+    {
+        return Ok(());
+    }
+    let actor = current_actor(transaction)?;
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
+    let entity = schema.entities.get(entity_type);
+    let type_label = entity_type_label(schema, entity_type);
+    let attr_label = field_label(entity, field_name);
+    let entity_name = entity_display_name(schema, transaction, entity_type, id)?;
+    let description = format!(
+        "{actor_name} changed \"{attr_label}\" from \"{old_url}\" to \"{new_url}\" on {type_label} {entity_name}"
+    );
+    let project_id = entity_project_id(schema, transaction, entity_type, id)?;
+    let meta = json!({
+        "type": "attribute_change",
+        "attribute_name": field_name,
+        "entity_type": entity_type,
+        "entity_id": id,
+        "field_data_type": "image",
+        "is_transient": false,
+        "old_value": old_value,
+        "new_value": new_value,
+    });
+    insert_event(
+        schema,
+        transaction,
+        &format!("Shotgun_{entity_type}_Change"),
+        Some(field_name),
+        &description,
+        Some((entity_type, id)),
+        project_id,
+        &meta,
+    )?;
+    Ok(())
+}
+
+/// Snapshot of an entity's tracked field values taken before a mutation applies.
+pub(super) struct EventSnapshot {
+    scalar_before: Vec<(String, Value, bool)>,
+    user_state_before: Vec<(String, super::user_state::Kind, Value)>,
+    multi_before: Vec<(String, Vec<(String, i64)>)>,
+    tag_names_before: Option<Vec<String>>,
+    password_updated: bool,
+}
+
+/// Read the current JSON value of a scalar or single-entity field for event diffing.
+fn read_field_value(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity: &Entity,
+    entity_type: &str,
+    id: i64,
+    field_name: &str,
+) -> Result<Value, ReadError> {
+    let Some(field) = entity.fields.get(field_name) else {
+        return Ok(Value::Null);
+    };
+    let table = schema::quote(entity_type);
+    if let Some((type_col, id_col)) = field.storage.entity_columns() {
+        let pair: Option<(Option<String>, Option<i64>)> = transaction
+            .query_row(
+                &format!(
+                    "SELECT {}, {} FROM {table} WHERE id = ?1",
+                    schema::quote(type_col),
+                    schema::quote(id_col)
+                ),
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        return match pair {
+            Some((Some(kind), Some(target_id))) => {
+                entity_ref_meta(schema, transaction, &kind, target_id)
+            }
+            _ => Ok(Value::Null),
+        };
+    }
+    let Some(column) = field.storage.scalar_column() else {
+        return Ok(Value::Null);
+    };
+    let col = schema::quote(column);
+    match &field.data_type {
+        FieldType::Checkbox(_) => {
+            let val: Option<i64> = transaction
+                .query_row(
+                    &format!("SELECT {col} FROM {table} WHERE id = ?1"),
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(json!(val.unwrap_or(0) != 0))
+        }
+        FieldType::Number(_)
+        | FieldType::Duration(_)
+        | FieldType::Percent(_)
+        | FieldType::Timecode(_)
+        | FieldType::Footage(_) => {
+            let val: Option<i64> = transaction
+                .query_row(
+                    &format!("SELECT {col} FROM {table} WHERE id = ?1"),
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(val.map_or(Value::Null, |v| json!(v)))
+        }
+        FieldType::Float(_) | FieldType::Currency(_) => {
+            let val: Option<f64> = transaction
+                .query_row(
+                    &format!("SELECT {col} FROM {table} WHERE id = ?1"),
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(val.map_or(Value::Null, |v| json!(v)))
+        }
+        FieldType::Serializable(_) | FieldType::Url(_) | FieldType::Jsonb(_) => {
+            let raw: Option<String> = transaction
+                .query_row(
+                    &format!("SELECT {col} FROM {table} WHERE id = ?1"),
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(match raw {
+                Some(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+                None => Value::Null,
+            })
+        }
+        _ => {
+            let raw: Option<String> = transaction
+                .query_row(
+                    &format!("SELECT {col} FROM {table} WHERE id = ?1"),
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(raw.map_or(Value::Null, Value::String))
+        }
+    }
+}
+
+/// Read the caller's current value for a per-user state field (`read_by_current_user`, etc.).
+fn read_user_state_value(
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+    field_name: &str,
+    kind: super::user_state::Kind,
+) -> Result<Value, ReadError> {
+    let flagged: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM temp._fake_sg_user_flag_state \
+         WHERE entity_type = ?1 AND field = ?2 AND entity_id = ?3)",
+        params![entity_type, field_name, id],
+        |row| row.get(0),
+    )?;
+    Ok(match kind {
+        super::user_state::Kind::ReadState => {
+            if flagged {
+                json!("read")
+            } else {
+                json!("unread")
+            }
+        }
+        super::user_state::Kind::Favorite => json!(flagged),
+        super::user_state::Kind::LastAccessed => Value::Null,
+    })
+}
+
+/// Read the sorted names of Tags currently linked to a record via its `tags` multi-entity field.
+fn read_tag_names(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    links: &[(String, i64)],
+) -> Result<Vec<String>, ReadError> {
+    let mut names = Vec::with_capacity(links.len());
+    for (kind, target_id) in links {
+        let name = entity_display_name(schema, transaction, kind, *target_id)?;
+        if !name.is_empty() {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// Return true if a field should never produce an `attribute_change` event.
+fn is_ignored_event_field(field_name: &str, creating: bool) -> bool {
+    matches!(
+        field_name,
+        "id" | "created_at"
+            | "updated_at"
+            | "created_by"
+            | "updated_by"
+            | "cached_display_name"
+            | "password_proxy"
+    ) || (creating && field_name == "project")
+}
+
+/// Capture an entity's pre-mutation values so `emit_after` can log exact diffs.
+pub(super) fn capture_before(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity: &Entity,
+    entity_type: &str,
+    id: i64,
+    fields: &[Value],
+    creating: bool,
+) -> Result<Option<EventSnapshot>, ReadError> {
+    if entity_type == "EventLogEntry" || !is_enabled(schema, transaction)? {
+        return Ok(None);
+    }
+    let mut scalar_names: Vec<(String, bool)> = Vec::new();
+    let mut push_scalar = |name: &str, explicit: bool| {
+        if is_ignored_event_field(name, creating) {
+            return;
+        }
+        if let Some(field) = entity.fields.get(name)
+            && !matches!(
+                field.data_type,
+                FieldType::MultiEntity(_)
+                    | FieldType::Addressing(_)
+                    | FieldType::TagList(_)
+                    | FieldType::Password(_)
+            )
+            && super::user_state::kind(entity_type, name).is_none()
+            && !scalar_names.iter().any(|(existing, _)| existing == name)
+        {
+            scalar_names.push((name.to_owned(), explicit));
+        }
+    };
+    let mut user_state_before = Vec::new();
+    let mut multi_before = Vec::new();
+    let mut tag_names_before = None;
+    let mut password_updated = false;
+
+    for entry in fields {
+        let Some(field_name) = entry.get("field_name").and_then(Value::as_str) else {
+            continue;
+        };
+        if entity_type == "HumanUser" && field_name == "password_proxy" && !creating {
+            password_updated = true;
+            continue;
+        }
+        if let Some(kind) = super::user_state::kind(entity_type, field_name) {
+            if !creating && !user_state_before.iter().any(|(n, _, _)| n == field_name) {
+                let before = read_user_state_value(transaction, entity_type, id, field_name, kind)?;
+                user_state_before.push((field_name.to_owned(), kind, before));
+            }
+            continue;
+        }
+        if let Some(field) = entity.fields.get(field_name)
+            && matches!(field.data_type, FieldType::MultiEntity(_))
+        {
+            if !multi_before.iter().any(|(n, _)| n == field_name) {
+                let links = if creating {
+                    Vec::new()
+                } else {
+                    super::write::read_multi_links(
+                        schema,
+                        transaction,
+                        entity_type,
+                        id,
+                        field_name,
+                    )?
+                    .unwrap_or_default()
+                };
+                if field_name == "tags" && entity.fields.contains_key("tag_list") {
+                    tag_names_before = Some(read_tag_names(schema, transaction, &links)?);
+                }
+                multi_before.push((field_name.to_owned(), links));
+            }
+            continue;
+        }
+        push_scalar(field_name, true);
+    }
+
+    // Track default-populated and side-effect scalar fields.
+    if creating {
+        for default_field in [
+            "sg_status_list",
+            "color",
+            "sg_shot_type",
+            "precedence",
+            "day_of_week",
+            "duration",
+            "start_date",
+            "due_date",
+            "inventory_date",
+        ] {
+            push_scalar(default_field, false);
+        }
+    }
+    if entity_type == "Task" {
+        for task_field in [
+            "start_date",
+            "due_date",
+            "duration",
+            "inventory_date",
+            "pinned",
+            "dependency_violation",
+        ] {
+            push_scalar(task_field, false);
+        }
+    } else if entity_type == "Shot" {
+        for cut_field in [
+            "sg_cut_in",
+            "sg_cut_out",
+            "sg_cut_duration",
+            "sg_head_in",
+            "sg_head_duration",
+            "sg_tail_out",
+            "sg_tail_duration",
+            "sg_working_duration",
+        ] {
+            push_scalar(cut_field, false);
+        }
+    } else if entity_type == "HumanUser" {
+        for name_field in ["name", "firstname", "lastname"] {
+            push_scalar(name_field, false);
+        }
+    }
+
+    let mut scalar_before = Vec::with_capacity(scalar_names.len());
+    for (field_name, explicit) in scalar_names {
+        let before = if creating {
+            if entity_type == "WorkDayRule"
+                && matches!(field_name.as_str(), "precedence" | "day_of_week")
+            {
+                json!(0)
+            } else {
+                Value::Null
+            }
+        } else {
+            read_field_value(schema, transaction, entity, entity_type, id, &field_name)?
+        };
+        scalar_before.push((field_name, before, explicit));
+    }
+
+    Ok(Some(EventSnapshot {
+        scalar_before,
+        user_state_before,
+        multi_before,
+        tag_names_before,
+        password_updated,
+    }))
+}
+
+/// Diff the entity's post-mutation state against `snapshot` and emit `EventLogEntry` rows.
+pub(super) fn emit_after(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity: &Entity,
+    entity_type: &str,
+    id: i64,
+    snapshot: EventSnapshot,
+    creating: bool,
+) -> Result<(), ReadError> {
+    for (field_name, kind, old_val) in snapshot.user_state_before {
+        let new_val = read_user_state_value(transaction, entity_type, id, &field_name, kind)?;
+        if old_val == new_val {
+            continue;
+        }
+        match kind {
+            super::user_state::Kind::ReadState => {
+                let old_str = old_val.as_str().unwrap_or("unread");
+                let new_str = new_val.as_str().unwrap_or("read");
+                log_reading_change(
+                    schema,
+                    transaction,
+                    entity_type,
+                    id,
+                    &field_name,
+                    old_str,
+                    new_str,
+                )?;
+            }
+            super::user_state::Kind::Favorite => {
+                // Shotgun only logs `current_user_favorite` when toggled to True.
+                if new_val == json!(true) {
+                    log_attribute_change(
+                        schema,
+                        transaction,
+                        entity_type,
+                        id,
+                        &field_name,
+                        Some("checkbox"),
+                        old_val,
+                        new_val,
+                        false,
+                    )?;
+                }
+            }
+            super::user_state::Kind::LastAccessed => {}
+        }
+    }
+
+    if snapshot.password_updated {
+        let login = entity
+            .fields
+            .get("login")
+            .and_then(|field| field.storage.scalar_column())
+            .map(|col| {
+                transaction
+                    .query_row(
+                        &format!(
+                            "SELECT {} FROM \"HumanUser\" WHERE id = ?1",
+                            schema::quote(col)
+                        ),
+                        [id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .optional()
+            })
+            .transpose()?
+            .flatten()
+            .flatten()
+            .unwrap_or_default();
+        log_password_change(schema, transaction, id, &login)?;
+    }
+
+    for (field_name, old_val, explicit) in snapshot.scalar_before {
+        let new_val = read_field_value(schema, transaction, entity, entity_type, id, &field_name)?;
+        if old_val == new_val {
+            continue;
+        }
+        if creating && !explicit && (new_val.is_null() || new_val == json!(false)) {
+            continue;
+        }
+        let data_type = entity
+            .fields
+            .get(&field_name)
+            .and_then(|field| field_data_type_name(&field.data_type));
+        log_attribute_change(
+            schema,
+            transaction,
+            entity_type,
+            id,
+            &field_name,
+            data_type,
+            old_val,
+            new_val,
+            creating,
+        )?;
+    }
+
+    for (field_name, old_links) in snapshot.multi_before {
+        let new_links =
+            super::write::read_multi_links(schema, transaction, entity_type, id, &field_name)?
+                .unwrap_or_default();
+        let added: Vec<(String, i64)> = new_links
+            .iter()
+            .filter(|link| !old_links.contains(link))
+            .cloned()
+            .collect();
+        let removed: Vec<(String, i64)> = old_links
+            .iter()
+            .filter(|link| !new_links.contains(link))
+            .cloned()
+            .collect();
+        if added.is_empty() && removed.is_empty() {
+            continue;
+        }
+        log_multi_entity_change(
+            schema,
+            transaction,
+            entity_type,
+            id,
+            &field_name,
+            &added,
+            &removed,
+            creating,
+        )?;
+        if field_name == "tags"
+            && let Some(old_tags) = snapshot.tag_names_before.as_ref()
+        {
+            let new_tags = read_tag_names(schema, transaction, &new_links)?;
+            if old_tags != &new_tags {
+                log_attribute_change(
+                    schema,
+                    transaction,
+                    entity_type,
+                    id,
+                    "tag_list",
+                    Some("multi_entity"),
+                    json!(old_tags),
+                    json!(new_tags),
+                    creating,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}

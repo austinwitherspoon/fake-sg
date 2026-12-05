@@ -918,6 +918,7 @@ pub(super) fn write(
     params: Option<&Value>,
     origin: Option<&str>,
     claim: Option<&Claim>,
+    session_uuid: Option<&str>,
 ) -> Result<Value, ReadError> {
     let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     database.busy_timeout(Duration::from_secs(5))?;
@@ -927,6 +928,7 @@ pub(super) fn write(
     let result = crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)
         .map_err(ReadError::from)
         .and_then(|()| initialize_actor(schema, &transaction, claim))
+        .and_then(|()| super::event_log::initialize_session(&transaction, session_uuid))
         .and_then(|()| super::user_state::ensure_table(&transaction))
         .and_then(|()| super::user_state::initialize(&transaction))
         .and_then(|()| mutate(schema, &transaction, method, params, origin));
@@ -965,6 +967,7 @@ pub(super) fn work_schedule_update(
     path: &Path,
     params: Option<&Value>,
     claim: Option<&Claim>,
+    session_uuid: Option<&str>,
 ) -> Result<Value, ReadError> {
     let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     database.busy_timeout(Duration::from_secs(5))?;
@@ -974,6 +977,7 @@ pub(super) fn work_schedule_update(
     let result = crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)
         .map_err(ReadError::from)
         .and_then(|()| initialize_actor(schema, &transaction, claim))
+        .and_then(|()| super::event_log::initialize_session(&transaction, session_uuid))
         .and_then(|()| apply_work_schedule_update(schema, &transaction, params));
     match result {
         Ok(result) => {
@@ -1334,6 +1338,23 @@ pub(super) fn upload_thumbnail(
         (&thumbnail.entity_type, thumbnail.entity_id, thumbnail.filmstrip, &thumbnail.content_type, &thumbnail.bytes),
     )?;
     let id = transaction.last_insert_rowid();
+    let old_url: Option<String> = transaction
+        .query_row(
+            &format!(
+                "SELECT {} FROM {} WHERE id = ?1",
+                schema::quote(column),
+                schema::quote(&thumbnail.entity_type)
+            ),
+            [thumbnail.entity_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let old_val = old_url
+        .as_deref()
+        .and_then(|u| u.rsplit('/').next())
+        .and_then(|s| s.parse::<i64>().ok())
+        .map_or(Value::Null, |v| json!(v));
     let url = super::upload::stored_thumbnail_url(
         id,
         &thumbnail.entity_type,
@@ -1353,6 +1374,17 @@ pub(super) fn upload_thumbnail(
         &transaction,
         &thumbnail.entity_type,
         thumbnail.entity_id,
+    )?;
+    super::event_log::log_image_change(
+        schema,
+        &transaction,
+        &thumbnail.entity_type,
+        thumbnail.entity_id,
+        name,
+        old_val,
+        json!(id),
+        old_url.as_deref().unwrap_or(""),
+        &url,
     )?;
     transaction.commit()?;
     Ok(id)
@@ -2001,6 +2033,19 @@ fn create_with_schedule_mode(
     {
         defaults.push((column, SqlValue::Text(format!("Booking {id}"))));
     }
+    if name == "ApiUser"
+        && !supplied.contains("generate_event_log_entries")
+        && let Some(column) = entity
+            .fields
+            .get("generate_event_log_entries")
+            .and_then(|field| field.storage.scalar_column())
+    {
+        if let Some((_, existing)) = defaults.iter_mut().find(|(col, _)| *col == column) {
+            *existing = SqlValue::Integer(1);
+        } else {
+            defaults.push((column, SqlValue::Integer(1)));
+        }
+    }
     if matches!(name, "HumanUser" | "ApiUser")
         && !supplied.contains("permission_rule_set")
         && let Some(role_id) = if name == "HumanUser" {
@@ -2130,6 +2175,18 @@ fn create_with_schedule_mode(
     {
         super::follow::add_follow(transaction, actor_id, "Note", id)?;
     }
+    let initial_project_id = fields.iter().find_map(|entry| {
+        if entry.get("field_name").and_then(Value::as_str) == Some("project") {
+            entry
+                .get("value")
+                .and_then(Value::as_object)
+                .and_then(|obj| obj.get("id"))
+                .and_then(Value::as_i64)
+        } else {
+            None
+        }
+    });
+    super::event_log::log_entity_new(schema, transaction, name, id, initial_project_id)?;
     update(
         schema,
         transaction,
@@ -2560,6 +2617,8 @@ fn update_with(
             entry.get("field_name").and_then(Value::as_str) == Some("splits")
                 && entry.get("value").is_some_and(|value| !value.is_null())
         });
+    let event_snapshot =
+        super::event_log::capture_before(schema, transaction, entity, name, id, fields, creating)?;
     let mut assignments = Vec::new();
     let mut changed_columns = Vec::new();
     let mut values = Vec::new();
@@ -3195,6 +3254,9 @@ fn update_with(
             )?;
         }
     }
+    if let Some(snapshot) = event_snapshot {
+        super::event_log::emit_after(schema, transaction, entity, name, id, snapshot, creating)?;
+    }
     let mut task_pinned = false;
     if name == "Task" {
         task_pinned = apply_task_dependencies(
@@ -3209,6 +3271,19 @@ fn update_with(
             &downstream_before,
         )?;
         changed |= task_pinned;
+        if task_pinned {
+            super::event_log::log_attribute_change(
+                schema,
+                transaction,
+                "Task",
+                id,
+                "pinned",
+                Some("checkbox"),
+                json!(false),
+                json!(true),
+                creating,
+            )?;
+        }
     }
     if name == "TaskDependency" {
         apply_dependency_write(
@@ -4653,6 +4728,17 @@ fn update_multi(
                 if route.join == "TaskDependency" {
                     super::dependency::initialize_connection(schema, transaction, connection_id)?;
                 }
+                if is_api_entity(schema, route.join) {
+                    let conn_project =
+                        super::event_log::entity_project_id(schema, transaction, owner, owner_id)?;
+                    super::event_log::log_entity_new(
+                        schema,
+                        transaction,
+                        route.join,
+                        connection_id,
+                        conn_project,
+                    )?;
+                }
             }
             changed = true;
         }
@@ -5099,10 +5185,29 @@ fn retire(
             recalculate_rule_tasks(schema, transaction, id, method == "revive")?;
         }
         if method == "revive" {
+            let prev_utc = retired_at.map(super::event_log::format_retirement_utc);
             transaction.execute(
                 "DELETE FROM _fake_sg_retirement_times WHERE entity_type = ?1 AND entity_id = ?2",
                 (name, id),
             )?;
+            super::event_log::log_entity_revival(
+                schema,
+                transaction,
+                name,
+                id,
+                prev_utc.as_deref(),
+            )?;
+        } else {
+            let ret_utc = transaction
+                .query_row(
+                    "SELECT retired_at FROM _fake_sg_retirement_times WHERE entity_type = ?1 AND entity_id = ?2",
+                    (name, id),
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?
+                .map(super::event_log::format_retirement_utc)
+                .unwrap_or_else(super::event_log::now_retirement_utc);
+            super::event_log::log_entity_retirement(schema, transaction, name, id, &ret_utc)?;
         }
     }
     Ok(json!(changed != 0))
@@ -5932,7 +6037,7 @@ fn retire_project_entities(
                 false
             };
             let changed = if deleting {
-                mark_automatic_retirement(transaction, kind, id, "Project", project_id)?
+                mark_automatic_retirement(schema, transaction, kind, id, "Project", project_id)?
             } else if in_retirement_window {
                 transaction.execute(
                     "DELETE FROM _fake_sg_automatic_retirements WHERE entity_type = ?1 AND entity_id = ?2",
@@ -5950,7 +6055,13 @@ fn retire_project_entities(
                 }
                 restored
             } else {
-                restore_automatic_retirement(transaction, kind, id, Some(("Project", project_id)))?
+                restore_automatic_retirement(
+                    schema,
+                    transaction,
+                    kind,
+                    id,
+                    Some(("Project", project_id)),
+                )?
             };
             if changed {
                 touch_updated_at(entity, transaction, kind, id)?;
@@ -5998,9 +6109,15 @@ fn retire_user_contracts(
     drop(statement);
     for id in ids {
         let changed = if deleting {
-            mark_automatic_retirement(transaction, "Contract", id, "HumanUser", user_id)?
+            mark_automatic_retirement(schema, transaction, "Contract", id, "HumanUser", user_id)?
         } else {
-            restore_automatic_retirement(transaction, "Contract", id, Some(("HumanUser", user_id)))?
+            restore_automatic_retirement(
+                schema,
+                transaction,
+                "Contract",
+                id,
+                Some(("HumanUser", user_id)),
+            )?
         };
         if changed {
             if !deleting {
@@ -6128,9 +6245,15 @@ fn retire_dependents(
             drop(statement);
             for id in ids {
                 let changed = if deleting {
-                    mark_automatic_retirement(transaction, kind, id, parent, parent_id)?
+                    mark_automatic_retirement(schema, transaction, kind, id, parent, parent_id)?
                 } else {
-                    restore_automatic_retirement(transaction, kind, id, Some((parent, parent_id)))?
+                    restore_automatic_retirement(
+                        schema,
+                        transaction,
+                        kind,
+                        id,
+                        Some((parent, parent_id)),
+                    )?
                 };
                 if changed {
                     touch_updated_at(entity, transaction, kind, id)?;
@@ -6182,9 +6305,9 @@ fn retire_dependents(
             |row| row.get(0),
         )?;
         let changed = if deleting && !active_link {
-            mark_automatic_retirement(transaction, "Note", id, parent, parent_id)?
+            mark_automatic_retirement(schema, transaction, "Note", id, parent, parent_id)?
         } else if !deleting && active_link {
-            restore_automatic_retirement(transaction, "Note", id, None)?
+            restore_automatic_retirement(schema, transaction, "Note", id, None)?
         } else {
             false
         };
@@ -6225,9 +6348,9 @@ fn retire_note_replies(
     drop(statement);
     for id in ids {
         let changed = if deleting {
-            mark_automatic_retirement(transaction, "Reply", id, "Note", note_id)?
+            mark_automatic_retirement(schema, transaction, "Reply", id, "Note", note_id)?
         } else {
-            restore_automatic_retirement(transaction, "Reply", id, Some(("Note", note_id)))?
+            restore_automatic_retirement(schema, transaction, "Reply", id, Some(("Note", note_id)))?
         };
         if changed {
             touch_updated_at(reply, transaction, "Reply", id)?;
@@ -6238,6 +6361,7 @@ fn retire_note_replies(
 
 /// Record an automatic retirement only when the dependent was previously active.
 fn mark_automatic_retirement(
+    schema: &Schema,
     transaction: &Transaction<'_>,
     kind: &str,
     id: i64,
@@ -6261,18 +6385,37 @@ fn mark_automatic_retirement(
             "INSERT INTO _fake_sg_automatic_retirements VALUES (?1, ?2, ?3, ?4)",
             (kind, id, parent, parent_id),
         )?;
+        let ret_utc = transaction
+            .query_row(
+                "SELECT retired_at FROM _fake_sg_retirement_times WHERE entity_type = ?1 AND entity_id = ?2",
+                (kind, id),
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(super::event_log::format_retirement_utc)
+            .unwrap_or_else(super::event_log::now_retirement_utc);
+        super::event_log::log_entity_retirement(schema, transaction, kind, id, &ret_utc)?;
     }
     Ok(inserted != 0)
 }
 
 /// Restore a dependent only if it was automatically retired by the relevant cause.
 fn restore_automatic_retirement(
+    schema: &Schema,
     transaction: &Transaction<'_>,
     kind: &str,
     id: i64,
     cause: Option<(&str, i64)>,
 ) -> Result<bool, ReadError> {
     let (parent, parent_id) = cause.map_or((None, None), |(kind, id)| (Some(kind), Some(id)));
+    let prev_utc = transaction
+        .query_row(
+            "SELECT retired_at FROM _fake_sg_retirement_times WHERE entity_type = ?1 AND entity_id = ?2",
+            (kind, id),
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(super::event_log::format_retirement_utc);
     let marker = transaction.execute(
         "DELETE FROM _fake_sg_automatic_retirements WHERE entity_type = ?1 AND entity_id = ?2
          AND (?3 IS NULL OR (cause_type = ?3 AND cause_id = ?4))",
@@ -6287,6 +6430,7 @@ fn restore_automatic_retirement(
             "DELETE FROM _fake_sg_retirement_times WHERE entity_type = ?1 AND entity_id = ?2",
             (kind, id),
         )?;
+        super::event_log::log_entity_revival(schema, transaction, kind, id, prev_utc.as_deref())?;
     }
     Ok(marker != 0)
 }
@@ -6410,9 +6554,10 @@ fn retire_task_dependencies(
     drop(statement);
     for id in ids {
         let changed = if deleting {
-            mark_automatic_retirement(transaction, "TaskDependency", id, "Task", task_id)?
+            mark_automatic_retirement(schema, transaction, "TaskDependency", id, "Task", task_id)?
         } else {
             restore_automatic_retirement(
+                schema,
                 transaction,
                 "TaskDependency",
                 id,
@@ -6455,9 +6600,10 @@ fn retire_task_template_tasks(
     drop(statement);
     for id in ids {
         let changed = if deleting {
-            mark_automatic_retirement(transaction, "Task", id, "TaskTemplate", template_id)?
+            mark_automatic_retirement(schema, transaction, "Task", id, "TaskTemplate", template_id)?
         } else {
             restore_automatic_retirement(
+                schema,
                 transaction,
                 "Task",
                 id,
@@ -6531,9 +6677,15 @@ fn retire_entity_connections(
         drop(statement);
         for id in ids {
             let changed = if deleting {
-                mark_automatic_retirement(transaction, conn_name, id, parent, parent_id)?
+                mark_automatic_retirement(schema, transaction, conn_name, id, parent, parent_id)?
             } else {
-                restore_automatic_retirement(transaction, conn_name, id, Some((parent, parent_id)))?
+                restore_automatic_retirement(
+                    schema,
+                    transaction,
+                    conn_name,
+                    id,
+                    Some((parent, parent_id)),
+                )?
             };
             if changed {
                 touch_updated_at(conn_entity, transaction, conn_name, id)?;
