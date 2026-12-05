@@ -20,6 +20,8 @@ from urllib.request import Request, urlopen
 import pytest
 from shotgun_api3 import Fault, Shotgun
 
+from web_session import web_open
+
 
 def _load_standard_schema() -> dict[str, Any]:
     """Load the tracked standard schema fixture used as a base for test databases."""
@@ -312,10 +314,15 @@ def _build_preferences_db(db_path: Path) -> None:
         conn.close()
 
 
+def _web_client(server_url: str) -> Shotgun:
+    """Return a client whose session cookie opens fake-sg's web pages."""
+    return Shotgun(server_url, script_name="test", api_key="key")
+
+
 def _get_prefs(server_url: str, method: str = "GET") -> dict[str, Any]:
     """Fetch `/preferences/get_prefs` from a running fake-sg server."""
     req = Request(f"{server_url}/preferences/get_prefs", method=method)
-    with urlopen(req) as resp:
+    with web_open(req, _web_client(server_url)) as resp:
         assert resp.status == 200
         return json.loads(resp.read().decode("utf-8"))
 
@@ -331,7 +338,7 @@ def _update_prefs(server_url: str, **kwargs: Any) -> tuple[int, str]:
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         method="POST",
     )
-    with urlopen(req) as resp:
+    with web_open(req, _web_client(server_url)) as resp:
         return resp.status, resp.read().decode("utf-8")
 
 
@@ -369,7 +376,7 @@ def test_http_get_and_update_prefs_and_preferences_read(pref_env) -> None:
         method="POST",
     )
     with pytest.raises(HTTPError) as exc_info:
-        urlopen(bad_req)
+        web_open(bad_req, sg)
     assert exc_info.value.code == 500
 
     # Valid update returns 200 " ", coerces numbers/floats, ignores unknown keys.

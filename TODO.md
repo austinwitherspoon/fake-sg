@@ -271,10 +271,10 @@ including dotted paths.
 
 These let frontend tests and backend containers change rules the same way the
 real UI does. Reproduce the documented request and response shapes and quirks,
-but not the hazards that corrupt data.
+but not the hazards that corrupt data. Web pages require the `_session_id`
+cookie, ignore `csrf_token`, and check `set_permissions` / `admin_ui_access`
+for the session's caller (`src/shotgun_api/web.rs`).
 
-- [ ] Accept the `_session_id` cookie (from `get_session_token`) on non-JSON-RPC
-  routes, and ignore `csrf_token` like the observed server does.
 - [ ] Extend `GET /permissions/data/{entity_type}` beyond preserved cloned
   responses to reflect edits and authenticated web sessions.
 - [x] Serve `GET|POST /page/simple_global_permissions` from cloned catalogs.

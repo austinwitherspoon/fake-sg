@@ -16,6 +16,8 @@ from urllib.request import Request, urlopen
 import pytest
 from shotgun_api3 import Fault, Shotgun, ShotgunError
 
+from web_session import web_open
+
 from fake_sg import start_server
 from python_tests.test_standard_mutations import build_database
 
@@ -94,7 +96,7 @@ def test_reload_schema_tracks_live_relationship_changes(schema_server) -> None:
 
     def javascript_fields():
         """Read the current JavaScript field metadata from the clone endpoint."""
-        with urlopen(f"{url}/page/reload_schema", timeout=5) as response:
+        with web_open(f"{url}/page/reload_schema", sg, timeout=5) as response:
             return json.load(response)["schema"]["entity_fields"]
 
     assert javascript_fields()["Shot"][reverse]["reverse_of"]["name"] == field
@@ -361,7 +363,7 @@ def test_schema_respects_site_preferences(tmp_path: Path) -> None:
         # Disable Shot via /preferences/update_prefs and verify it disappears from schema reads.
         body = urlencode({"pref_type": "site", "use_shots": "no"}).encode()
         req = Request(f"{url}/preferences/update_prefs", data=body, method="POST")
-        with urlopen(req, timeout=5) as resp:
+        with web_open(req, sg, timeout=5) as resp:
             assert resp.status == 200
 
         assert "Shot" not in sg.schema_entity_read()

@@ -37,6 +37,11 @@ pub(super) enum Claim {
 }
 
 impl Claim {
+    /// Return the user entity type this claim refers to: `HumanUser` or `ApiUser`.
+    pub(super) fn kind(&self) -> &'static str {
+        self.parts().0
+    }
+
     /// Return the entity type, name field, and name this claim refers to.
     fn parts(&self) -> (&'static str, &'static str, &str) {
         match self {
@@ -337,6 +342,19 @@ fn check_session(
         )?;
     }
     Ok(Caller { claim, user_id })
+}
+
+/// Resolve a web page's `_session_id` cookie to its caller.
+///
+/// Web sessions are the same tokens `get_session_token` issues, so they expire
+/// and are rechecked exactly like JSON-RPC session tokens.
+pub(super) fn authenticate_session(
+    schema: &Schema,
+    database: &Path,
+    authentication: bool,
+    token: &str,
+) -> Result<Caller, AuthError> {
+    check_session(schema, database, authentication, token)
 }
 
 /// Authenticate one credential, returning the caller it identifies.

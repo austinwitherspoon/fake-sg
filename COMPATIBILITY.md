@@ -168,7 +168,7 @@ fails with `CRUD ERROR #10`, like Shotgun.
   `POST /page/set_permissions` can upsert entity-level `see`, `create`, and
   `retire` checkbox rules for cloned roles, and API permission checks use the
   updated catalogs immediately. Field, conditional, and advanced permission
-  edits and web-session authentication are not implemented.
+  edits are not implemented.
 - **Date range limits:** Relative date ranges longer than 1,000 years (or the
   same span in smaller units) and calendar-week offsets over 52,000 return a fault.
 - **Symmetric links:** Self-referencing multi-entity links are read in both
@@ -397,5 +397,13 @@ Such a rule may affect site-wide precedence if the calendar can't tell it apart.
   startup.
 - **HTTP routes:** `GET /` returns `200 OK` (`Server running`). JSON-RPC requests
   use `POST /api3/json`, which also works under a base URL path prefix such as
-  `/site/api3/json`. Shotgun routes that are not implemented return
-  `501 Not Implemented`.
+  `/site/api3/json`, as do the web pages below. Shotgun routes that are not
+  implemented return `501 Not Implemented`.
+- **Web pages:** The permission, preference, and schema pages in
+  [UNOFFICIAL_APIS.md](UNOFFICIAL_APIS.md) identify the caller by the
+  `_session_id` cookie from `get_session_token`, in both authentication modes.
+  Requests without a valid session get the source's `302` to
+  `/user/login?return_path=...`; `csrf_token` fields are ignored, as observed.
+  When permission data was cloned, role edits need an allowing
+  `set_permissions` rule and site preferences need `admin_ui_access`, with
+  the source's responses for callers without them.

@@ -12,6 +12,8 @@ from urllib.request import urlopen
 
 import pytest
 
+from web_session import web_open
+
 
 def api_field(data_type, name=None):
     """Make an official field definition with the same wrapped values as schema_read."""
@@ -608,6 +610,12 @@ def test_clone_permissions_and_expose_them_for_a_second_clone(shotgun_site, tmp_
     fake_sg.clone_schema(
         f"http://127.0.0.1:{port}/site", str(second), login="tester", password="secret",
     )
+    from shotgun_api3 import Shotgun
+
+    def viewer(served):
+        """Return a client whose session opens the server's permission pages."""
+        return Shotgun(f"http://127.0.0.1:{served}", login="tester", password="secret")
+
     # Standard role and rule keys are always served, as the source always sends them.
     normalized = json.loads(json.dumps(payloads))
     for catalog in normalized.values():
@@ -622,7 +630,7 @@ def test_clone_permissions_and_expose_them_for_a_second_clone(shotgun_site, tmp_
     for path, served in ((first, port), (second, second_port)):
         catalogs = {}
         for kind in payloads:
-            with urlopen(f"http://127.0.0.1:{served}/permissions/data/{kind}") as response:
+            with web_open(f"http://127.0.0.1:{served}/permissions/data/{kind}", viewer(served)) as response:
                 catalogs[kind] = json.load(response)
         assert catalogs == normalized
         with sqlite3.connect(path) as database:
@@ -637,9 +645,9 @@ def test_clone_permissions_and_expose_them_for_a_second_clone(shotgun_site, tmp_
     assert len(field_calls) == 2
     assert all(cookie == "_session_id=test-token" for _, cookie in field_calls)
     assert all(len(parse_qs(urlsplit(path).query)["rs_ids[]"]) == 2 for path, _ in field_calls)
-    with urlopen(f"http://127.0.0.1:{port}/site/permissions/fields_data/HumanUser?rs_ids%5B%5D=101") as response:
+    with web_open(f"http://127.0.0.1:{port}/site/permissions/fields_data/HumanUser?rs_ids%5B%5D=101", viewer(port)) as response:
         assert json.load(response) == {"synthetic_default_HumanUser": fields["HumanUser"]["synthetic_default_HumanUser"]}
-    with urlopen(f"http://127.0.0.1:{port}/permissions/fields_data/HumanUser?rs_ids%5B%5D=999999999") as response:
+    with web_open(f"http://127.0.0.1:{port}/permissions/fields_data/HumanUser?rs_ids%5B%5D=999999999", viewer(port)) as response:
         assert json.load(response) == {}
 
 

@@ -24,8 +24,23 @@ from the official API works:
 2. Send that value as the `_session_id` cookie on every request.
 
 Without a valid session, endpoints return `302` to
-`/user/login?return_path=...`. This is the same approach as
-`SiteClient::fetch_schema` in `src/schema_clone.rs`.
+`/user/login?return_path=...`. The `return_path` is the request path and query,
+except that `/permissions/data/{type}` and `/permissions/fields_data/{type}`
+leave out the type segment. This is the same approach as
+`SiteClient::fetch_schema` in `src/schema_clone.rs`. fake-sg requires the
+cookie on these pages in both authentication modes.
+
+Reads such as `/permissions/data` work for any signed-in user. Role edits
+(`set_permissions`, `delete_permission_rule`, `new_group`, `reset_group`,
+`rename_permission_group`) need an allowing `set_permissions` rule, and site
+preferences and `retire_permission_group` need `admin_ui_access`. A caller
+without the rule gets `{"error_message": "User doesn't have permission to set
+permissions."}` (HTTP 200) from `set_permissions` and `delete_permission_rule`,
+the same text as `{"status": "error", "error": ...}` (HTTP 400) from the other
+role edits, a `302` to `/page/bad_request?...&warning[message_type]=page_forbidden`
+from `get_prefs`, and HTTP `401` with a blank page from `update_prefs`
+(observed). The legacy `new_permission_group` and `reset_permission_group`
+refused a caller that had both rules.
 
 ### CSRF
 
@@ -118,7 +133,7 @@ Loads every active role for the entity type and all non-field permissions. This
 is the page's first request.
 
 fake-sg returns the preserved cloned response for `HumanUser` and `ApiUser`.
-It does not yet support editing these data or authenticating the web session.
+It does not yet reflect edits in these data.
 
 ```json
 {

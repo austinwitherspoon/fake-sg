@@ -184,16 +184,23 @@ impl ReadPermissions {
         Ok(selected.map(|(_, rule)| rule))
     }
 
+    /// Tell whether the role has an allowing global rule, such as `sudo` or `set_permissions`.
+    ///
+    /// A role without a rule of that type is refused.
+    pub(super) fn allows(&self, rule_type: &str) -> ReadResult<bool> {
+        Ok(self
+            .rule(rule_type, "", None)?
+            .and_then(|rule| rule.get("allow"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
     /// Tell whether the role may act as another user through `sudo_as_login`.
     ///
     /// Roles without an allowing `sudo` rule can't; on the source server only
     /// the admin and API admin roles have one by default.
     pub(super) fn allows_sudo(&self) -> ReadResult<bool> {
-        Ok(self
-            .rule("sudo", "", None)?
-            .and_then(|rule| rule.get("allow"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false))
+        self.allows("sudo")
     }
 
     /// Check the entity visibility rule and return its denial, if any.

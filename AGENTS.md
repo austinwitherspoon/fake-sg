@@ -83,6 +83,8 @@ planned features as already implemented.
   echo request values exactly like the source server, `smart_cut.rs` keeps Shot
   smart cut fields consistent, and `user_state.rs` stores per-caller fields
   such as `read_by_current_user` and `current_user_favorite`.
+- `src/shotgun_api/web.rs`: session-cookie web pages (permissions, preferences,
+  schema) documented in `UNOFFICIAL_APIS.md`.
 - `src/shotgun_api/footage.rs`: Ruby-compatible footage parsing and formatting
   shared by writes, filters, and cloning.
 - `src/credentials.rs`: password and script key hashing, and clone-time

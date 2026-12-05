@@ -9,13 +9,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 import pytest
 from shotgun_api3 import Shotgun
 from shotgun_api3.shotgun import Fault, ShotgunError, ShotgunFileDownloadError
 
 from permission_catalog import read_permission_catalog, write_permission_catalog
+from web_session import web_open
 
 
 @pytest.fixture(scope="module")
@@ -937,6 +938,12 @@ def permission_clients(client, tmp_path):
                             {"rule_type": "see_assigned_projects_only", "rules": []},
                             {"rule_type": "see_tasks_with_no_project", "rules": []},
                             {"rule_type": "see_notes_with_no_project", "rules": []},
+                            {"rule_type": "set_permissions", "rules": [
+                                {"id": 16, "allow": True, "parameter_1": None},
+                            ]},
+                            {"rule_type": "admin_ui_access", "rules": [
+                                {"id": 17, "allow": True, "parameter_1": None},
+                            ]},
                         ],
                     },
                 },
@@ -1156,7 +1163,7 @@ def test_create_requires_visible_project(permission_clients, kind, entity, field
     clients, path = permission_clients
     sg = clients[kind]
     set_read_rules(path, kind, "see_assigned_projects_only", [
-        {"id": 13, "allow": True, "parameter_1": None},
+        {"id": 15, "allow": True, "parameter_1": None},
     ])
     assigned = {"type": "Project", "id": 9000015}
     unassigned = {"type": "Project", "id": 9000017}
@@ -1273,7 +1280,7 @@ def test_create_with_retired_project_and_assignment_rule(permission_clients, kin
             "INSERT INTO _fake_sg_retired_entities VALUES ('Project', ?)", (project["id"],),
         )
     set_read_rules(path, kind, "see_assigned_projects_only", [
-        {"id": 13, "allow": True, "parameter_1": None},
+        {"id": 15, "allow": True, "parameter_1": None},
     ])
     with pytest.raises(Fault) as error:
         sg.create("Asset", {"project": project, "code": "retired-project"})
@@ -1289,6 +1296,11 @@ def test_create_with_retired_project_and_assignment_rule(permission_clients, kin
 def test_simple_global_permissions_http(permission_clients, kind):
     """Return cloned advanced and app rules for each role type on GET and POST."""
     clients, path = permission_clients
+
+    def urlopen(request):
+        """Open a web page with the caller's session cookie."""
+        return web_open(request, clients[kind])
+
     with sqlite3.connect(path) as database:
         payload = read_permission_catalog(database, kind)
         role = payload["permission_rule_sets"]["synthetic"]
@@ -1327,6 +1339,11 @@ NULL_PARAMETERS = {"parameter_2": None, "parameter_3": None, "parameter_4": None
 def test_get_permissions_http(permission_clients):
     """Return selected cloned rules in input order, including repeated IDs."""
     clients, path = permission_clients
+
+    def urlopen(request):
+        """Open a web page with the caller's session cookie."""
+        return web_open(request, clients["HumanUser"])
+
     with sqlite3.connect(path) as database:
         for kind, rule_id in (("HumanUser", 9000101), ("ApiUser", 9000102)):
             payload = read_permission_catalog(database, kind)
@@ -1361,6 +1378,11 @@ def test_get_permissions_http(permission_clients):
 def test_set_entity_permissions_http(permission_clients):
     """Upsert entity checkbox rules and apply them to both caller types immediately."""
     clients, _ = permission_clients
+
+    def urlopen(request):
+        """Open a web page with the caller's session cookie."""
+        return web_open(request, clients["HumanUser"])
+
     base = clients["HumanUser"].base_url
 
     def set_rule(rule_type, allow):
@@ -1463,6 +1485,11 @@ def test_set_entity_permissions_http(permission_clients):
 def test_permissions_for_entity_type_http(permission_clients):
     """Return human-role summaries for enabled entities and reject unknown types."""
     clients, path = permission_clients
+
+    def urlopen(request):
+        """Open a web page with the caller's session cookie."""
+        return web_open(request, clients["HumanUser"])
+
     expected = [
         {"set_id": 1, "code": "alpha", "display_name": "Alpha", "see": True},
         {"set_id": 2, "code": "zeta", "display_name": "Zeta", "see": False},
@@ -1486,6 +1513,78 @@ def test_permissions_for_entity_type_http(permission_clients):
         "status": "error",
         "error": "Invalid entity type or user doesn't have permission. NoSuchEntity",
     }
+
+
+class NoRedirect(HTTPRedirectHandler):
+    """Report redirects as errors so tests can inspect them."""
+
+    def redirect_request(self, *args, **kwargs):
+        """Refuse to follow the redirect."""
+        return None
+
+
+def test_web_pages_require_a_session(permission_clients):
+    """Redirect requests without a valid session cookie to the login page, like the source."""
+    clients, _ = permission_clients
+    base = clients["HumanUser"].base_url
+    opener = build_opener(NoRedirect)
+    host = base.removeprefix("http://")
+    for path, return_path in (
+        ("/permissions/data/HumanUser", "%2Fpermissions%2Fdata"),
+        ("/permissions/fields_data/HumanUser?rs_ids[]=8", "%2Fpermissions%2Ffields_data%3Frs_ids%5B%5D%3D8"),
+        ("/page/simple_global_permissions", "%2Fpage%2Fsimple_global_permissions"),
+        ("/preferences/get_prefs", "%2Fpreferences%2Fget_prefs"),
+    ):
+        for cookie in (None, "_session_id=not-a-session"):
+            request = Request(base + path)
+            if cookie:
+                request.add_header("Cookie", cookie)
+            with pytest.raises(HTTPError) as error:
+                opener.open(request)
+            location = f"http://{host}/user/login?return_path={return_path}"
+            assert error.value.code == 302
+            assert error.value.headers["Location"] == location
+            assert error.value.read().decode() == (
+                f'<html><body>You are being <a href="{location}">redirected</a>.</body></html>'
+            )
+
+
+def test_web_pages_check_the_session_callers_role(permission_clients):
+    """Refuse role edits and site preferences to callers whose role lacks the governing rule."""
+    clients, path = permission_clients
+    sg = clients["HumanUser"]
+    base = sg.base_url
+    change = urlencode({
+        "permission_changes": json.dumps([]), "csrf_token": "ignored-like-the-source",
+    }).encode()
+    with web_open(Request(base + "/page/set_permissions", data=change), sg) as response:
+        assert json.load(response) == []
+    set_read_rules(path, "HumanUser", "set_permissions", [])
+    set_read_rules(path, "HumanUser", "admin_ui_access", [{"id": 17, "allow": False, "parameter_1": None}])
+    with web_open(Request(base + "/page/set_permissions", data=change), sg) as response:
+        assert json.load(response) == {"error_message": "User doesn't have permission to set permissions."}
+    opener = build_opener(NoRedirect)
+    request = Request(base + "/preferences/get_prefs")
+    request.add_header("Cookie", f"_session_id={sg.get_session_token()}")
+    with pytest.raises(HTTPError) as error:
+        opener.open(request)
+    assert error.value.code == 302
+    assert error.value.headers["Location"].endswith(
+        "/page/bad_request?json=true&warning%5Bmessage%5D=ERROR%3A+User+does+not+have+permission+to+"
+        "access+site+preferences.&warning%5Bmessage_type%5D=page_forbidden"
+    )
+    update = Request(base + "/preferences/update_prefs", data=b"pref_type=site")
+    with pytest.raises(HTTPError) as error:
+        web_open(update, sg)
+    assert error.value.code == 401
+    assert error.value.read() == b" "
+    # Other methods: /page routes name the method, /permissions routes are not found.
+    with pytest.raises(HTTPError) as error:
+        web_open(base + "/page/set_permissions", sg)
+    assert (error.value.code, error.value.read()) == (405, b"Method 'GET' is not allowed.")
+    with pytest.raises(HTTPError) as error:
+        web_open(Request(base + "/permissions/data/HumanUser", data=b""), sg)
+    assert error.value.code == 404
 
 
 @pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
@@ -1766,7 +1865,7 @@ def test_update_project_visibility(permission_clients, kind):
     assigned = {"type": "Project", "id": 9000015}
     unassigned = {"type": "Project", "id": 9000017}
     set_read_rules(path, kind, "see_assigned_projects_only", [
-        {"id": 13, "allow": True, "parameter_1": None},
+        {"id": 15, "allow": True, "parameter_1": None},
     ])
     with pytest.raises(Fault, match=r"CRUD ERROR #18: Entity can not be accessed"):
         sg.update("Asset", 9000013, {"description": "blocked"})

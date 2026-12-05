@@ -38,5 +38,6 @@ rusqlite = { version = "0.43.0", features = ["bundled", "functions"] }
 serde_json = { version = "1.0.154", features = ["arbitrary_precision", "preserve_order"] }
 sha2 = "0.10"
 tempfile = "3.27.0"
+tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync"] }
 unicode-general-category = "1"
