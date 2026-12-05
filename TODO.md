@@ -167,8 +167,10 @@ The read engine resolves the claimed caller's role on each read and compiles
 supported `see_entity_condition` filters, substituting the plain current-user
 token. It also checks entity and field rules using the observed precedence.
 
-- [ ] Resolve remaining inheritance and precedence cases; add caching and a
-  reload hook if needed for web edits.
+- [x] Resolve inheritance and precedence: copied roles are snapshots (later
+  parent changes don't apply), equally specific allow/deny rules resolve to
+  the deny as the source did for a copied manager template, and copies number
+  rules in listed order. Rules are read per request, so no cache is needed.
 - [ ] Extend rule evaluation beyond supported reads to actions, field values,
   and record conditions, returning matching rules for denial faults.
 - [ ] Investigate condition-level current-user field tokens other than `.id`,

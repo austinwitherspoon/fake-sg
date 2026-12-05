@@ -1660,6 +1660,8 @@ def test_role_management_pages(permission_clients):
             "rule_groups": [{"rule_type": "see_entity", "rules": [
                 {"id": 30, "allow": False, "parameter_1": "Shot"},
                 {"id": 31, "allow": True, "parameter_1": None},
+                {"id": 32, "allow": True, "parameter_1": "Asset"},
+                {"id": 33, "allow": False, "parameter_1": "Asset"},
             ]}],
         })
         write_permission_catalog(database, "HumanUser", payload)
@@ -1752,8 +1754,11 @@ def test_role_management_pages(permission_clients):
     })
     assert list(reset) == list(created)
     groups = {group["rule_type"]: group["rules"] for group in reset["rule_set"]["rule_groups"]}
+    # Copies are numbered in listed order, denials before allows, like the source.
     assert [(rule["allow"], rule["parameter_1"]) for rule in groups["see_entity"]] == [
-        (False, "Shot"), (True, None)]
+        (False, "Asset"), (True, "Asset"), (False, "Shot"), (True, None)]
+    copied = [rule["id"] for rule in groups["see_entity"]]
+    assert copied == sorted(copied) and min(copied) > 33
     assert all(not rules for rule_type, rules in groups.items() if rule_type != "see_entity")
     assert reset["rule_set"]["display_name"] == "Again"
     for fields, code in (
@@ -1776,14 +1781,14 @@ def test_role_management_pages(permission_clients):
     })) == ["set_id", "code", "display_name", "rule_groups"]
 
     # Rules are deleted in order; an unknown ID stops after earlier deletions.
-    first, second = rule_ids(reset["rule_set"])
+    first, second, *rest = rule_ids(reset["rule_set"])
     assert post("/page/delete_permission_rule",
                 {"permission_rule_ids": json.dumps([first, 99999999, second])}) == {
         "error_message": "Permission Rule not found"}
     with sqlite3.connect(path) as database:
         left = [row[0] for row in database.execute(
-            "SELECT id FROM _fake_sg_permission_rules WHERE set_id = 41")]
-    assert left == [second]
+            "SELECT id FROM _fake_sg_permission_rules WHERE set_id = 41 ORDER BY id")]
+    assert left == [second, *rest]
     for value, message in (
         ("[]", None),
         ("abc", "invalid permission_rule_ids"),
@@ -2251,6 +2256,35 @@ def test_follow_checks_the_followers_visibility(permission_clients, kind):
     assert str(error.value) == "API follow() HumanUser 9000003 doesn't have permission to see  "
     # Unfollowing has no check.
     assert sg.unfollow(follower, asset)["unfollowed"] is True
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_same_level_rule_conflicts_deny(permission_clients, kind):
+    """Let the denial win between equally specific allow and deny rules, as the source does."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    set_read_rules(path, kind, "update_field", [
+        {"id": 13, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None},
+        {"id": 45, "allow": True, "parameter_1": "Asset", "parameter_2": "description",
+         "parameter_3": None},
+        {"id": 46, "allow": False, "parameter_1": "Asset", "parameter_2": "description",
+         "parameter_3": None},
+    ])
+    with pytest.raises(Fault) as error:
+        sg.update("Asset", 9000011, {"description": "conflict"})
+    assert str(error.value).startswith(
+        "API update() CRUD ERROR #4: The field is not editable for this user: [Asset.description]. "
+        "Rule: Synthetic role -- PermissionRule 46: DENY update_field FOR entity_type => Asset, "
+        "field_name => description"
+    )
+    assert sg.update("Asset", 9000011, {"code": "synthetic-asset"})["code"] == "synthetic-asset"
+    set_read_rules(path, kind, "see_entity", [
+        {"id": 10, "allow": True, "parameter_1": None},
+        {"id": 47, "allow": True, "parameter_1": "Asset"},
+        {"id": 48, "allow": False, "parameter_1": "Asset"},
+    ])
+    with pytest.raises(Fault, match="PermissionRule 48: DENY see_entity"):
+        sg.find("Asset", [], ["code"])
 
 
 def test_web_pages_require_a_session(permission_clients):

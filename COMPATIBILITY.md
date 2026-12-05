@@ -140,7 +140,10 @@ fails with `CRUD ERROR #10`, like Shotgun.
   an intermediate field in a dotted path is denied. Invalid filters are
   validated before permissions; deferred SQL faults are skipped for hidden
   filters and follow entity visibility checks. A missing caller or role
-  is a fault. Schema-only clones contain no caller records. When the
+  is a fault. The most specific rule applies (entity over wildcard, field over
+  entity, value over field); between equally specific rules, such as a role
+  with both an allow and a deny for one field, the deny wins, as observed.
+  Copied roles keep that order. Schema-only clones contain no caller records. When the
   catalogs cannot be read, cloning warns and read permissions are not enforced.
   Assigned-project restrictions use the copied caller's project links for
   project-bearing entities with a `project` field. Projectless Tasks follow

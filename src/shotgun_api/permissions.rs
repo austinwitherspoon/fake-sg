@@ -107,6 +107,9 @@ impl ReadPermissions {
     }
 
     /// Find a matching rule, preferring entity- and field-specific entries.
+    ///
+    /// Among equally specific rules the first in the role's stored order wins,
+    /// which puts denials before allows, as the source does.
     fn rule(&self, kind: &str, entity: &str, field: Option<&str>) -> ReadResult<Option<&Value>> {
         let groups = self
             .role
@@ -137,14 +140,15 @@ impl ReadPermissions {
                 + u8::from(field.is_some() && !field_param.is_null());
             if selected.is_none_or(|(best, _)| rank > best) {
                 selected = Some((rank, rule));
-            } else if selected.is_some_and(|(best, _)| rank == best) {
-                return Err(fault("Cannot evaluate permissions: conflicting rules"));
             }
         }
         Ok(selected.map(|(_, rule)| rule))
     }
 
     /// Find a field rule matching the target value, preferring more specific parameters.
+    ///
+    /// Ties go to the first rule in stored order, a denial before an allow:
+    /// the source refused an update when a role had both for the same field.
     fn update_rule(
         &self,
         kind: &str,
@@ -183,10 +187,6 @@ impl ReadPermissions {
                 + u8::from(!value_param.is_null());
             if selected.is_none_or(|(best, _)| rank > best) {
                 selected = Some((rank, rule));
-            } else if selected.is_some_and(|(best, _)| rank == best) {
-                return Err(fault(
-                    "Cannot evaluate permissions: conflicting update rules",
-                ));
             }
         }
         Ok(selected.map(|(_, rule)| rule))

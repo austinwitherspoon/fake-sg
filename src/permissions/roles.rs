@@ -88,7 +88,11 @@ pub(crate) fn insert(
     Ok(())
 }
 
-/// Copy every rule of one role into another under new IDs, in rule ID order.
+/// Copy every rule of one role into another under new IDs.
+///
+/// IDs follow the role's listed order (rule type, parameters, denials before
+/// allows), as the source numbers copies, so a copied same-level conflict keeps
+/// its denial first.
 pub(crate) fn copy_rules(connection: &Connection, from: i64, to: i64) -> schema::Result<()> {
     let next: i64 = connection.query_row(
         "SELECT COALESCE(MAX(id), 0) + 1 FROM _fake_sg_permission_rules",
@@ -99,7 +103,12 @@ pub(crate) fn copy_rules(connection: &Connection, from: i64, to: i64) -> schema:
         "INSERT INTO _fake_sg_permission_rules
             (id, set_id, rule_type, allow, parameter_1, parameter_2, parameter_3, parameter_4,
              retrieve_value, payload)
-         SELECT ?1 + ROW_NUMBER() OVER (ORDER BY id) - 1, ?2, rule_type, allow,
+         SELECT ?1 + ROW_NUMBER() OVER (
+                    ORDER BY rule_type,
+                             parameter_1 IS NULL, parameter_1, parameter_2 IS NULL, parameter_2,
+                             parameter_3 IS NULL, parameter_3, parameter_4 IS NULL, parameter_4,
+                             allow, id
+                ) - 1, ?2, rule_type, allow,
                 parameter_1, parameter_2, parameter_3, parameter_4, retrieve_value, payload
          FROM _fake_sg_permission_rules WHERE set_id = ?3",
         params![next, to, from],
