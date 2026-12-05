@@ -79,7 +79,7 @@ impl ReadPermissions {
         };
         let role_kind: Option<String> = database
             .query_row(
-                "SELECT entity_type FROM _fake_sg_permission_roles WHERE set_id = ?1 AND NOT is_default",
+                "SELECT entity_type FROM _fake_sg_permission_roles WHERE set_id = ?1",
                 [role_id],
                 |row| row.get(0),
             )

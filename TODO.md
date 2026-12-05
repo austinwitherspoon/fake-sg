@@ -155,13 +155,11 @@ field visibility denials do not change schema-read metadata.
 Roles, rule types (with their names and `parameter_names`), and rules are
 stored in separate tables (`src/permissions.rs`), and the original
 permission-page responses, including unfamiliar properties, round-trip exactly.
-Field permission summaries are cloned separately when available. Cloning
+Field permission summaries are cloned separately when available. Data clones
+copy human and script role links, including users assigned to default
+templates, and retired `PermissionRuleSet` records. Cloning
 also fetches site preferences from `/preferences/get_prefs`, with a fallback and
 warning if unavailable.
-
-- [ ] Verify copying `ApiUser` role links and retired `PermissionRuleSet`
-  records and links. Generic record copying and fake-to-fake cloning of a
-  human caller and its role are already implemented and tested.
 
 ### 3. Rule engine
 

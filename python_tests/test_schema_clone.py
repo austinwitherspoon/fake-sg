@@ -683,7 +683,12 @@ def test_clone_warns_when_field_permission_data_is_inaccessible(shotgun_site, tm
 
 
 def test_clone_callers_and_roles_from_fake_server(shotgun_site, tmp_path):
-    """Reclone selected caller and role records while the source enforces their permissions."""
+    """Reclone human and script callers, their roles, and retired roles from a fake-sg server.
+
+    The source assigns users to active roles and to read-only default
+    templates, and has a retired role. Every link and retired record must
+    survive both clones while the fake source enforces the caller's role.
+    """
     import fake_sg
 
     source, _, state = shotgun_site
@@ -692,44 +697,92 @@ def test_clone_callers_and_roles_from_fake_server(shotgun_site, tmp_path):
     state["official"]["HumanUser"].update({
         "id": api_field("number"), "login": api_field("text"), "permission_rule_set": role_link,
     })
+    state["official"]["ApiUser"] = {
+        "id": api_field("number"), "firstname": api_field("text"), "permission_rule_set": role_link,
+    }
     state["official"]["PermissionRuleSet"] = {
         "id": api_field("number"), "code": api_field("text"),
         "cached_display_name": api_field("text"),
     }
-    role = {
-        "set_id": 41, "code": "synthetic_admin", "display_name": "Synthetic Admin",
-        "rule_groups": [
-            {"rule_type": "see_entity", "rules": [{"id": 1, "allow": True, "parameter_1": None}]},
-            {"rule_type": "see_field", "rules": [
-                {"id": 2, "allow": True, "parameter_1": None, "parameter_2": None},
-            ]},
-        ],
-    }
+
+    def role(set_id, code, first_rule):
+        """Build a role that can see every entity and field."""
+        return {
+            "set_id": set_id, "code": code, "display_name": code.title(),
+            "rule_groups": [
+                {"rule_type": "see_entity", "rules": [{"id": first_rule, "allow": True, "parameter_1": None}]},
+                {"rule_type": "see_field", "rules": [
+                    {"id": first_rule + 1, "allow": True, "parameter_1": None, "parameter_2": None},
+                ]},
+            ],
+        }
+
     state["permission_data"] = {
-        "HumanUser": {"permission_rule_sets": {"synthetic_admin": role}, "reset_to_default": []},
-        "ApiUser": {"permission_rule_sets": {}, "reset_to_default": []},
+        "HumanUser": {
+            "permission_rule_sets": {"synthetic_admin": role(41, "synthetic_admin", 1)},
+            "reset_to_default": [role(43, "synthetic_default", 5)],
+        },
+        "ApiUser": {"permission_rule_sets": {"synthetic_script": role(42, "synthetic_script", 3)},
+                    "reset_to_default": []},
     }
-    state["records"][("PermissionRuleSet", "active")] = [{
-        "type": "PermissionRuleSet", "id": 41, "code": "synthetic_admin",
-        "cached_display_name": "Synthetic Admin",
-    }]
-    state["records"][("HumanUser", "active")] = [{
-        "type": "HumanUser", "id": 51, "login": "tester", "projects": [],
-        "permission_rule_set": {"type": "PermissionRuleSet", "id": 41},
-    }]
+    state["records"][("PermissionRuleSet", "active")] = [
+        {"type": "PermissionRuleSet", "id": set_id, "code": code, "cached_display_name": code}
+        for set_id, code in ((41, "synthetic_admin"), (42, "synthetic_script"), (43, "synthetic_default"))
+    ]
+    state["records"][("PermissionRuleSet", "retired")] = [
+        {"type": "PermissionRuleSet", "id": 44, "code": "retired_role", "cached_display_name": "Retired"},
+    ]
+
+    def link(set_id):
+        """Link a caller to one synthetic role."""
+        return {"type": "PermissionRuleSet", "id": set_id}
+
+    state["records"][("HumanUser", "active")] = [
+        {"type": "HumanUser", "id": 51, "login": "tester", "projects": [], "permission_rule_set": link(41)},
+        {"type": "HumanUser", "id": 52, "login": "templated", "projects": [], "permission_rule_set": link(43)},
+    ]
+    state["records"][("HumanUser", "retired")] = [
+        {"type": "HumanUser", "id": 53, "login": "gone", "projects": [], "permission_rule_set": link(41)},
+    ]
+    state["records"][("ApiUser", "active")] = [
+        {"type": "ApiUser", "id": 61, "firstname": "pipeline", "permission_rule_set": link(42)},
+    ]
     first, second = tmp_path / "callers.sqlite", tmp_path / "callers-again.sqlite"
-    options = {"login": "tester", "password": "secret", "entity_types": ["HumanUser", "PermissionRuleSet"]}
+    options = {
+        "login": "tester", "password": "secret",
+        "entity_types": ["HumanUser", "ApiUser", "PermissionRuleSet"],
+    }
     fake_sg.clone_schema(source, str(first), **options)
     port = fake_sg.start_server(str(first))
     fake_sg.clone_schema(f"http://127.0.0.1:{port}", str(second), **options)
-    with sqlite3.connect(second) as database:
-        columns = database.execute(
-            "SELECT entity_type_column, entity_id_column FROM _fake_sg_display_columns "
-            "WHERE entity_type='HumanUser' AND name='permission_rule_set'"
-        ).fetchone()
-        assert database.execute(
-            f'SELECT "{columns[0]}", "{columns[1]}" FROM HumanUser WHERE id=51'
-        ).fetchone() == ("PermissionRuleSet", 41)
+    for path in (first, second):
+        with sqlite3.connect(path) as database:
+            links = {}
+            for kind in ("HumanUser", "ApiUser"):
+                columns = database.execute(
+                    "SELECT entity_type_column, entity_id_column FROM _fake_sg_display_columns "
+                    "WHERE entity_type=? AND name='permission_rule_set'", (kind,),
+                ).fetchone()
+                links.update({
+                    (kind, row[0]): (row[1], row[2])
+                    for row in database.execute(f'SELECT id, "{columns[0]}", "{columns[1]}" FROM "{kind}"')
+                })
+            assert links == {
+                ("HumanUser", 51): ("PermissionRuleSet", 41),
+                ("HumanUser", 52): ("PermissionRuleSet", 43),
+                ("HumanUser", 53): ("PermissionRuleSet", 41),
+                ("ApiUser", 61): ("PermissionRuleSet", 42),
+            }
+            retired = database.execute(
+                "SELECT entity_type, entity_id FROM _fake_sg_retired_entities "
+                "WHERE entity_type IN ('HumanUser', 'PermissionRuleSet') ORDER BY 1, 2"
+            ).fetchall()
+            assert retired == [("HumanUser", 53), ("PermissionRuleSet", 44)]
+    # A user assigned to a default template acts with that template's rules.
+    from shotgun_api3 import Shotgun
+
+    templated = Shotgun(f"http://127.0.0.1:{port}", login="templated", password="unchecked")
+    assert templated.find_one("HumanUser", [["id", "is", 52]])["id"] == 52
 
 
 def test_clone_account_passwords_allow_authenticated_logins(shotgun_site, tmp_path, capfd):
