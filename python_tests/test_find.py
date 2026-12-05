@@ -2332,6 +2332,72 @@ def test_page_visibility_follows_current_user_can_see(permission_clients):
     sg.close()
 
 
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_update_condition_precedence_and_connection_side_effects(permission_clients, kind):
+    """Match the source's mix of field rules and entity- and field-level update conditions."""
+    clients, path = permission_clients
+    sg = clients[kind]
+    never = json.dumps({"path": "id", "relation": "is", "values": [0]}, separators=(",", ":"))
+    always = json.dumps({"path": "id", "relation": "is_not", "values": [0]}, separators=(",", ":"))
+    playlist = sg.create("Playlist", {"code": "synthetic-playlist",
+                                      "project": {"type": "Project", "id": 9000015}})
+    version = {"type": "Version", "id": 9000027}
+
+    def condition(rule_id, field, raw):
+        """Build a stored conditional update rule for Asset."""
+        return {"id": rule_id, "allow": False, "parameter_1": "Asset", "parameter_2": field,
+                "parameter_3": None, "retrieve_value": raw}
+
+    def refused(field, value):
+        """Return the fault text of a refused Asset update."""
+        with pytest.raises(Fault) as error:
+            sg.update("Asset", 9000011, {field: value})
+        return str(error.value)
+
+    prefix = "API update() CRUD ERROR #4: The field is not editable for this user: "
+    set_read_rules(path, kind, "update_field", [
+        {"id": 13, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None},
+        {"id": 61, "allow": True, "parameter_1": "Asset", "parameter_2": "code", "parameter_3": None},
+    ])
+    # An entity-level condition applies even to a field with its own allow rule.
+    set_read_rules(path, kind, "update_field_condition", [condition(60, None, never)])
+    assert refused("code", "x") == (
+        f"{prefix}[Asset.code]. Rule: Synthetic role -- PermissionRule 60: update_field_condition "
+        f"FOR entity_type => Asset, field_name => , field_value => .  RULE: {never}"
+    )
+    # A field-level condition replaces the entity-level one for its field.
+    set_read_rules(path, kind, "update_field_condition", [
+        condition(60, None, never), condition(62, "code", always),
+    ])
+    assert sg.update("Asset", 9000011, {"code": "synthetic-asset"})["code"] == "synthetic-asset"
+    set_read_rules(path, kind, "update_field_condition", [
+        condition(60, None, always), condition(62, "code", never),
+    ])
+    assert "PermissionRule 62: update_field_condition" in refused("code", "x")
+    # An explicit denial is reported before any condition.
+    set_read_rules(path, kind, "update_field", [
+        {"id": 13, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None},
+        {"id": 63, "allow": False, "parameter_1": "Asset", "parameter_2": "description",
+         "parameter_3": None},
+    ])
+    assert "PermissionRule 63: DENY update_field" in refused("description", "x")
+    # Multi-entity updates ignore the Connection's own rules and the other side's update rules.
+    set_read_rules(path, kind, "create_entity", [
+        {"id": 12, "allow": True, "parameter_1": None},
+        {"id": 64, "allow": False, "parameter_1": "PlaylistVersionConnection"},
+    ])
+    set_read_rules(path, kind, "retire_entity", [
+        {"id": 14, "allow": True, "parameter_1": None},
+        {"id": 65, "allow": False, "parameter_1": "PlaylistVersionConnection"},
+    ])
+    set_read_rules(path, kind, "update_field", [
+        {"id": 13, "allow": True, "parameter_1": None, "parameter_2": None, "parameter_3": None},
+        {"id": 66, "allow": False, "parameter_1": "Version", "parameter_2": None, "parameter_3": None},
+    ])
+    assert sg.update("Playlist", playlist["id"], {"versions": [version]})["versions"][0]["id"] == 9000027
+    assert sg.update("Playlist", playlist["id"], {"versions": []})["versions"] == []
+
+
 def test_web_pages_require_a_session(permission_clients):
     """Redirect requests without a valid session cookie to the login page, like the source."""
     clients, _ = permission_clients

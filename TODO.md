@@ -236,9 +236,11 @@ The engine needs a trustworthy caller. This depends on
   The reference site used for probing has that preference disabled.
 - [x] `update` project visibility: changing Asset, Episode, or Note to an
   inaccessible Project succeeds and returns the submitted link.
-- [ ] `update`: investigate remaining precedence combinations and non-URL side
-  effects. Verified field and status-value rules are enforced; conditions see
-  earlier fields in request order but the target's old value.
+- [x] `update`: remaining precedence and non-URL side effects. An entity-level
+  update condition still applies to a field with its own allow, a field-level
+  condition replaces the entity-level one, and an explicit deny is reported
+  before conditions. Multi-entity updates ignore the Connection's create and
+  retire rules and the linked side's update rules (`Playlist.versions`).
 - [x] Reject inaccessible targets on multi-entity `set`, `add`, and `remove`
   writes, including `Shot.assets` and polymorphic `Note.note_links`; clearing
   the list remains allowed.

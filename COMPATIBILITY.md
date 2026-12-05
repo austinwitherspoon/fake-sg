@@ -238,8 +238,11 @@ Booking and Contract date rules, and `url` writes that create linked Attachments
   bypass CRUD field and create permissions, including upload-created Attachment
   and Tag records, as observed. The reference site's tag-list translation
   preference was disabled, so permission behavior for Tag creation through
-  `tag_list` is not verified. Other update side effects and remaining
-  transition and precedence cases are not verified.
+  `tag_list` is not verified. An entity-level update condition still applies
+  to a field that has its own allow rule, a field-level condition replaces the
+  entity-level one, and an explicit field deny is reported before conditions.
+  Multi-entity updates such as `Playlist.versions` ignore the Connection's
+  create and retire rules and the linked side's update rules, as observed.
   Delete and revive check entity and record visibility and retirement rules.
 - **Passwords and script keys:** `password` fields and `ApiUser.salted_password`
   are stored as salted PBKDF2-SHA256 hashes. Reads return `"*******"`, or `""`
