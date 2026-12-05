@@ -4180,6 +4180,39 @@ pub(super) enum VisibilityMode {
     Internal,
 }
 
+/// Read every matching record of a request, one page at a time.
+///
+/// The request is a client-style read payload without `paging`. Features
+/// built on reads, such as note threads and page exports, use this to collect
+/// all rows without the client's page size limit.
+pub(super) fn read_all(
+    schema: &Schema,
+    transaction: &Connection,
+    mut request: Value,
+    visibility: VisibilityMode,
+) -> ReadResult<Vec<Map<String, Value>>> {
+    const PAGE_SIZE: usize = 5000;
+    let mut records = Vec::new();
+    for page in 1.. {
+        request["paging"] = json!({"entities_per_page": PAGE_SIZE, "current_page": page});
+        let result = read_in_transaction(schema, transaction, Some(&request), visibility)?;
+        let rows = result
+            .get("entities")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let count = rows.len();
+        records.extend(rows.into_iter().filter_map(|row| match row {
+            Value::Object(object) => Some(object),
+            _ => None,
+        }));
+        if count < PAGE_SIZE {
+            break;
+        }
+    }
+    Ok(records)
+}
+
 /// Read using an existing transaction so writes can project their uncommitted results.
 pub(super) fn read_in_transaction(
     schema: &Schema,

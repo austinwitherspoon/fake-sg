@@ -21,13 +21,17 @@ use serde_json::{Value, json};
 
 use crate::{ServerOptions, SharedSchema, preferences::SitePreferences};
 
+mod activity;
 mod computed;
 mod decimal;
 mod dependency;
 mod event_log;
+mod export_page;
 mod follow;
 pub(crate) mod footage;
 mod identity;
+mod nav;
+mod note_thread;
 mod permissions;
 mod read;
 mod ruby;
@@ -116,6 +120,12 @@ enum RpcMethod {
     Following,
     UserSubscriptionsRead,
     UserSubscriptionsCreate,
+    NoteThreadContents,
+    ActivityStream,
+    NavExpand,
+    NavSearch,
+    ExportPage,
+    UpdateProjectLastAccessed,
 }
 
 impl RpcMethod {
@@ -164,6 +174,14 @@ impl RpcMethod {
             "following" => Some(Self::Following),
             "user_subscriptions_read" => Some(Self::UserSubscriptionsRead),
             "user_subscriptions_create" => Some(Self::UserSubscriptionsCreate),
+            "note_thread_contents" => Some(Self::NoteThreadContents),
+            "activity_stream" => Some(Self::ActivityStream),
+            "nav_expand" => Some(Self::NavExpand),
+            "nav_search" => Some(Self::NavSearch),
+            "export_page" => Some(Self::ExportPage),
+            "update_project_last_accessed_by_current_user" => {
+                Some(Self::UpdateProjectLastAccessed)
+            }
             _ => None,
         }
     }
@@ -914,6 +932,63 @@ async fn dispatch(
                 }
                 Err(error) => {
                     eprintln!("Shotgun user_subscriptions_create task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(
+            RpcMethod::NoteThreadContents
+            | RpcMethod::ActivityStream
+            | RpcMethod::NavExpand
+            | RpcMethod::NavSearch
+            | RpcMethod::ExportPage
+            | RpcMethod::UpdateProjectLastAccessed,
+        ) => {
+            let params = read_params(&payload).cloned();
+            let result = tokio::task::spawn_blocking(move || {
+                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+                let params = params.as_ref();
+                let claim = claim.as_ref();
+                let body = match rpc_method {
+                    RpcMethod::NoteThreadContents => {
+                        note_thread::note_thread_contents(&schema, &database, params, claim)
+                    }
+                    RpcMethod::ActivityStream => {
+                        activity::activity_stream(&schema, &database, params, claim)
+                    }
+                    RpcMethod::NavExpand => nav::nav_expand(&schema, &database, params, claim),
+                    RpcMethod::NavSearch => nav::nav_search(&schema, &database, params, claim),
+                    RpcMethod::ExportPage => {
+                        export_page::export_page(&schema, &database, params, claim)
+                    }
+                    _ => user_state::update_project_last_accessed(
+                        &schema, &database, params, claim,
+                    ),
+                }?;
+                let url_options = upload::UrlOptions::load(&database);
+                Ok::<_, read::ReadError>((body, url_options))
+            })
+            .await;
+            match result {
+                Ok(Ok((mut body, url_options))) => {
+                    if body.get("exception") != Some(&Value::Bool(true))
+                        && let Err(message) =
+                            upload::expand_urls(&mut body, origin.as_deref(), url_options)
+                    {
+                        return (StatusCode::BAD_REQUEST, message).into_response();
+                    }
+                    Json(body).into_response()
+                }
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "message": message, "error_code": 104
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
+                    eprintln!("Shotgun {rpc_method:?} internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun {rpc_method:?} task failed: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
             }

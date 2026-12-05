@@ -21,6 +21,7 @@ import json
 import os
 import pickle
 import re
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -30,6 +31,7 @@ from textwrap import indent
 from time import perf_counter, sleep
 from typing import Any
 from urllib.parse import urlencode, urlsplit
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -4737,7 +4739,829 @@ def capture_permission_queries(client: Shotgun, private_values: list[str | None]
 
 
 # Captures that create their own records, so they can be refreshed on their own.
+def admin_role(client: Shotgun) -> dict[str, Any]:
+    """Return a ``permission_rule_set`` value for the admin role, or nothing if roles are absent."""
+    try:
+        role = client.find_one("PermissionRuleSet", [["code", "is", "admin"]])
+    except Fault:
+        return {}
+    return {"permission_rule_set": role} if role else {}
+
+
+class RawRpcRecorder:
+    """Record raw JSON-RPC responses for the activity, navigation, and export captures.
+
+    Responses are decoded with ``OrderedDict`` so recorded key order is compared
+    too, and faults stay in the body with their ``error_code``. Created records
+    become ``<Type#n>`` placeholders, activity update IDs become ``<Update#n>`` in
+    the order they are first seen, the caller becomes ``<caller>``, and
+    timestamps, UUIDs, the synthetic prefix, and the server origin are replaced
+    so the same steps can be replayed against another server.
+    """
+
+    def __init__(self, client: Shotgun, prefix: str) -> None:
+        """Start an empty record for one client and synthetic name prefix."""
+        self.client = client
+        self.prefix = prefix
+        self.tokens: dict[tuple[str, int], str] = {}
+        self.updates: dict[int, str] = {}
+        self.caller: dict[str, Any] | None = None
+        self.steps: list[dict[str, Any]] = []
+        # Keys whose string values only get name replacement, such as CSV text with dates.
+        self.verbatim_keys: set[str] = set()
+
+    def remember(self, entity: dict[str, Any]) -> dict[str, Any]:
+        """Give a created record a placeholder and return its type and ID."""
+        key = (entity["type"], entity["id"])
+        self.tokens.setdefault(key, f"<{entity['type']}#{len(self.tokens)}>")
+        return {"type": entity["type"], "id": entity["id"]}
+
+    def create(self, entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create a setup record and remember its placeholder."""
+        return self.remember(self.client.create(entity_type, data))
+
+    def rpc(self, method: str, params: Any = None, auth: dict[str, Any] | None = None) -> Any:
+        """Send one JSON-RPC call and return the whole decoded response body."""
+        payload = {"method_name": method, "params": [auth or self.client._auth_params()]}
+        if params is not None:
+            payload["params"].append(params)
+        request = Request(
+            f"{self.client.base_url}/api3/json", data=json.dumps(payload).encode(),
+            headers={"content-type": "application/json; charset=utf-8"}, method="POST",
+        )
+        with urlopen(request) as response:
+            text = response.read().decode("utf-8")
+        return json.loads(text, object_pairs_hook=OrderedDict)
+
+    def update_token(self, value: int) -> str:
+        """Return the placeholder for an activity update ID, assigning one if new."""
+        return self.updates.setdefault(value, f"<Update#{len(self.updates)}>")
+
+    def boundary(self, value: Any) -> Any:
+        """Express a stream boundary ID relative to the activity updates seen so far."""
+        if not isinstance(value, int) or value == 0:
+            return value
+        for offset in (0, 1, -1):
+            if value - offset in self.updates:
+                token = self.updates[value - offset]
+                return token if offset == 0 else f"{token}{offset:+d}"
+        return self.update_token(value)
+
+    def record_id(self, value: int) -> str:
+        """Return a created record's placeholder for a bare ID, or ``<id>``."""
+        matches = [token for (_, record_id), token in self.tokens.items() if record_id == value]
+        if self.caller and value == self.caller["id"]:
+            matches.append("<caller>")
+        return matches[0] if len(matches) == 1 else "<id>"
+
+    def names(self, value: str) -> str:
+        """Replace the caller's name and login and the synthetic prefix inside one string."""
+        if self.caller and self.caller.get("name"):
+            value = value.replace(self.caller["name"], "<caller name>")
+        if self.client.config.user_login:
+            value = value.replace(self.client.config.user_login, "<caller login>")
+        return value.replace(self.prefix, "<prefix>")
+
+    def text(self, value: str) -> str:
+        """Replace timestamps, UUIDs, origins, names, and IDs inside one string."""
+        value = re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", "<datetime>", value)
+        value = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<uuid>", value)
+        value = re.sub(r"https?://[^/\s\"]+/(file_serve|thumbnail)/", r"<origin>/\1/", value)
+        value = self.names(value)
+        return re.sub(
+            r"(?<=/)(\d+)(?=/|$)|(?<=id=)(\d+)|(?<=project: )(\d+)|(?<==> )(\d+)|(?<==> \")(\d+)",
+            lambda match: self.record_id(int(match.group(0))),
+            value,
+        )
+
+    def normalize(self, value: Any, key: str | None = None, kind: str | None = None) -> Any:
+        """Replace site-specific values in a response while keeping its shape and key order."""
+        if isinstance(value, dict):
+            entity_type = value.get("type") if isinstance(value.get("type"), str) else None
+            for update in value.get("updates") or []:
+                if isinstance(update, dict) and isinstance(update.get("id"), int):
+                    self.update_token(update["id"])
+            items = []
+            is_update = "update_type" in value
+            for item_key, item in value.items():
+                if item_key == "id" and isinstance(item, int) and is_update:
+                    items.append((item_key, self.update_token(item)))
+                elif item_key == "id" and isinstance(item, int) and entity_type:
+                    if self.caller and (entity_type, item) == (self.caller["type"], self.caller["id"]):
+                        items.append((item_key, "<caller>"))
+                    else:
+                        items.append((item_key, self.tokens.get((entity_type, item), "<id>")))
+                elif item_key in {"latest_update_id", "earliest_update_id"}:
+                    items.append((item_key, self.boundary(item)))
+                elif item_key == "entity_id" and isinstance(item, int):
+                    kind_name = value.get("entity_type")
+                    items.append((item_key, self.tokens.get((kind_name, item), self.record_id(item))))
+                elif item_key == "original_event_log_entry_id":
+                    items.append((item_key, "<event>"))
+                elif item_key in {"project_id", "page_id", "note_id"} and isinstance(item, int):
+                    items.append((item_key, self.record_id(item)))
+                elif item_key in self.verbatim_keys and isinstance(item, str):
+                    items.append((item_key, self.names(item)))
+                else:
+                    items.append((item_key, self.normalize(item, item_key)))
+            return type(value)(items) if isinstance(value, OrderedDict) else dict(items)
+        if isinstance(value, list):
+            return [self.normalize(item, key) for item in value]
+        if isinstance(value, tuple):
+            return tuple(self.normalize(item, key) for item in value)
+        if isinstance(value, datetime):
+            return "<datetime>"
+        if isinstance(value, str):
+            return self.text(value)
+        return value
+
+    def run(self, label: str, call: Any) -> Any:
+        """Record one response, client result, or client fault and return the raw value."""
+        try:
+            result = call()
+        except AuthenticationFault:
+            raise
+        except Fault as error:
+            self.steps.append({"label": label, "outcome": "error", "message": self.normalize(str(error))})
+            return None
+        self.steps.append({"label": label, "outcome": "result", "result": self.normalize(result)})
+        return result
+
+
+def capture_activity_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture note_thread_read(), activity_stream_read(), and update_project_last_accessed().
+
+    Every record is created in disposable projects here and retired afterwards.
+    Replies and Attachments get explicit creation times so the thread order is
+    reproducible, and activity streams are read with raw JSON-RPC calls so key
+    order and fault codes are part of the record.
+    """
+    previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
+    shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
+    try:
+        return _capture_activity_queries(client, private_values)
+    finally:
+        shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
+
+
+def _capture_activity_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Run the activity capture steps with client entity trimming already disabled."""
+    prefix = f"fsgact{uuid4().hex[:12]}"
+    recorder = RawRpcRecorder(client, prefix)
+    run, rpc, create = recorder.run, recorder.rpc, recorder.create
+    login = client.config.user_login
+    caller = client.find_one("HumanUser", [["login", "is", login]], ["name"])
+    recorder.caller = caller
+    project = create("Project", {"name": f"{prefix} activity"})
+    other_project = create("Project", {"name": f"{prefix} other"})
+    retired_project = create("Project", {"name": f"{prefix} retired"})
+    user = create("HumanUser", {
+        "login": f"{prefix}_user", "firstname": "Activity", "lastname": "Probe",
+        **admin_role(client),
+    })
+    sudo = Shotgun(
+        client.base_url, login=login, password=client.config.user_password,
+        sudo_as_login=f"{prefix}_user", convert_datetimes_to_utc=False,
+    )
+    try:
+        def accessed(shotgun: Shotgun, target: dict[str, Any]) -> Any:
+            """Read whether a Project has a last-accessed time for the calling user."""
+            record = shotgun.find_one("Project", [["id", "is", target["id"]]], ["last_accessed_by_current_user"])
+            return record and isinstance(record["last_accessed_by_current_user"], datetime)
+
+        # update_project_last_accessed: per-user time, user_id override, and argument faults.
+        method = "update_project_last_accessed_by_current_user"
+        run("ula/before", lambda: accessed(client, project))
+        run("ula/client", lambda: client.update_project_last_accessed(project))
+        run("ula/after", lambda: accessed(client, project))
+        run("ula/raw", lambda: rpc(method, {"project_id": project["id"]}))
+        run("ula/other_user", lambda: rpc(method, {"project_id": other_project["id"], "user_id": user["id"]}))
+        run("ula/other_user_caller_view", lambda: accessed(client, other_project))
+        run("ula/other_user_own_view", lambda: accessed(sudo, other_project))
+        run("ula/sudo_default", lambda: rpc(
+            method, {"project_id": project["id"]}, {**client._auth_params(), "sudo_as_login": f"{prefix}_user"},
+        ))
+        run("ula/sudo_view", lambda: accessed(sudo, project))
+        run("ula/filter", lambda: [
+            recorder.tokens.get(("Project", record["id"]), "<id>") for record in client.find(
+                "Project",
+                [["name", "starts_with", prefix], ["last_accessed_by_current_user", "is_not", None]],
+                ["id"], order=[{"field_name": "id", "direction": "asc"}],
+            )
+        ])
+        client.delete("Project", retired_project["id"])
+        run("ula/retired_project", lambda: rpc(method, {"project_id": retired_project["id"]}))
+        client.revive("Project", retired_project["id"])
+        run("ula/revived_project", lambda: accessed(client, retired_project))
+        run("ula/unknown_user", lambda: rpc(method, {"project_id": project["id"], "user_id": 2_000_000_000}))
+        for label, params in (
+            ("missing", {}),
+            ("string", {"project_id": str(project["id"])}),
+            ("float", {"project_id": project["id"] + 0.5}),
+            ("null", {"project_id": None}),
+            ("bool", {"project_id": True}),
+            ("unknown", {"project_id": 2_000_000_000}),
+            ("zero", {"project_id": 0}),
+            ("user_string", {"project_id": project["id"], "user_id": "abc"}),
+            ("user_null", {"project_id": project["id"], "user_id": None}),
+            ("extra_key", {"project_id": project["id"], "extra": 1}),
+            ("list", []),
+        ):
+            run(f"ula/fault_{label}", lambda params=params: rpc(method, params))
+        run("ula/no_params", lambda: rpc(method))
+
+        # note_thread_read: Note, Replies, and Attachments in thread order.
+        shot = create("Shot", {"project": project, "code": f"{prefix}_shot"})
+        task = create("Task", {"project": project, "content": f"{prefix}_task", "entity": shot})
+        note = create("Note", {
+            "project": project, "subject": f"{prefix} subject", "content": "thread body",
+            "note_links": [shot], "tasks": [task], "created_at": datetime(2026, 1, 2, 3, 4, 5),
+        })
+        tie = datetime(2026, 1, 3, 0, 0, 0)
+        early = create("Reply", {"entity": note, "content": "older than note", "created_at": datetime(2025, 1, 1)})
+        tied_first = create("Reply", {"entity": note, "content": "tied first", "created_at": tie})
+        tied_second = create("Reply", {"entity": note, "content": "tied second", "created_at": tie})
+        retired_reply = create("Reply", {"entity": note, "content": "retired", "created_at": datetime(2026, 1, 4)})
+        client.delete("Reply", retired_reply["id"])
+        old_link = create("Attachment", {
+            "this_file": {"url": "https://example.com/old.png", "name": "old link"},
+            "project": project, "created_at": datetime(2024, 6, 1),
+        })
+        tied_link = create("Attachment", {
+            "this_file": {"url": "https://example.com/tied.png", "name": "tied link"},
+            "project": project, "created_at": tie,
+        })
+        gone_link = create("Attachment", {
+            "this_file": {"url": "https://example.com/gone.png", "name": "gone link"},
+            "project": project, "created_at": datetime(2026, 1, 5),
+        })
+        client.update("Note", note["id"], {"attachments": [tied_link, gone_link, old_link]})
+        client.delete("Attachment", gone_link["id"])
+        with TemporaryDirectory() as directory:
+            upload_path = Path(directory) / "thread.txt"
+            upload_path.write_text("thread attachment\n", encoding="utf-8")
+            recorder.remember({"type": "Attachment", "id": client.upload("Note", note["id"], str(upload_path))})
+        thread = "note_thread_contents"
+        run("thread/client", lambda: client.note_thread_read(note["id"]))
+        run("thread/raw", lambda: rpc(thread, {"note_id": note["id"], "entity_fields": {}}))
+        run("thread/entity_fields", lambda: rpc(thread, {"note_id": note["id"], "entity_fields": {
+            "Note": ["subject", "note_links", "created_by.HumanUser.login", "bogus", "user", "content", "id", "type"],
+            "Reply": ["entity", "created_by", "user.HumanUser.login"],
+            "Attachment": ["this_file", "filename", "created_by", "attachment_links"],
+        }}))
+        run("thread/dotted", lambda: rpc(thread, {"note_id": note["id"], "entity_fields": {"Note": [
+            "note_links.Shot.code", "tasks.Task.content", "project.Project.name", "project.Project.bogus",
+            "nope.Shot.code", "created_by",
+        ]}}))
+        run("thread/unknown_types", lambda: rpc(thread, {"note_id": note["id"], "entity_fields": {
+            "Bogus": ["x"], "Shot": ["code"], "Attachment": ["created_at"],
+        }}))
+        run("thread/no_entity_fields", lambda: rpc(thread, {"note_id": note["id"]}))
+        run("thread/null_entity_fields", lambda: rpc(thread, {"note_id": note["id"], "entity_fields": None}))
+        run("thread/null_type_fields", lambda: rpc(thread, {"note_id": note["id"], "entity_fields": {"Note": None}}))
+        run("thread/extra_key", lambda: rpc(thread, {"note_id": note["id"], "entity_fields": {}, "x": 1}))
+        lonely = create("Note", {"project": project, "subject": "lonely", "content": "no replies"})
+        run("thread/lonely", lambda: rpc(thread, {"note_id": lonely["id"], "entity_fields": {}}))
+        draft = create("Note", {"project": project, "subject": "draft", "content": "d", "publish_status": "draft"})
+        run("thread/draft", lambda: rpc(thread, {"note_id": draft["id"], "entity_fields": {}}))
+        gone = create("Note", {"project": project, "subject": "gone", "content": "retired note"})
+        client.delete("Note", gone["id"])
+        run("thread/retired", lambda: rpc(thread, {"note_id": gone["id"], "entity_fields": {}}))
+        for label, params in (
+            ("unknown", {"note_id": 2_000_000_000, "entity_fields": {}}),
+            ("zero", {"note_id": 0, "entity_fields": {}}),
+            ("negative", {"note_id": -1, "entity_fields": {}}),
+            ("missing", {"entity_fields": {}}),
+            ("string", {"note_id": str(note["id"]), "entity_fields": {}}),
+            ("float", {"note_id": note["id"] + 0.0, "entity_fields": {}}),
+            ("null", {"note_id": None, "entity_fields": {}}),
+            ("fields_list", {"note_id": note["id"], "entity_fields": []}),
+            ("fields_string", {"note_id": note["id"], "entity_fields": {"Note": "subject"}}),
+            ("fields_number", {"note_id": note["id"], "entity_fields": {"Note": [1]}}),
+            ("list", []),
+        ):
+            run(f"thread/fault_{label}", lambda params=params: rpc(thread, params))
+        run("thread/no_params", lambda: rpc(thread))
+
+        # activity_stream_read: generated updates, links, superseded Note updates, and paging.
+        stream = "activity_stream"
+
+        def read(entity: dict[str, Any], **params: Any) -> Any:
+            """Read one entity's activity stream with raw parameters."""
+            return rpc(stream, {
+                "type": entity["type"], "id": entity["id"], "max_id": None, "min_id": None,
+                "limit": None, "entity_fields": {}, **params,
+            })
+
+        def ids(entity: dict[str, Any]) -> list[int]:
+            """Return the update IDs currently in an entity's stream, newest first."""
+            return [update["id"] for update in read(entity)["updates"]]
+
+        place = create("Project", {"name": f"{prefix} stream"})
+        sequence = create("Sequence", {"project": place, "code": f"{prefix}_seq"})
+        stream_shot = create("Shot", {"project": place, "code": f"{prefix}_sshot", "sg_sequence": sequence})
+        client.update("Shot", stream_shot["id"], {"description": "not tracked"})
+        client.update("Shot", stream_shot["id"], {"sg_status_list": "ip"})
+        client.update("Shot", stream_shot["id"], {"sg_status_list": "ip"})
+        client.update("Sequence", sequence["id"], {"sg_status_list": "fin"})
+        asset = create("Asset", {"project": place, "code": f"{prefix}_asset"})
+        client.update("Asset", asset["id"], {"sg_status_list": "ip", "description": "both"})
+        version = create("Version", {"project": place, "code": f"{prefix}_ver", "entity": stream_shot})
+        client.update("Version", version["id"], {"sg_status_list": "vwd"})
+        stream_task = create("Task", {"project": place, "content": f"{prefix}_stask", "entity": asset})
+        client.update("Task", stream_task["id"], {"sg_status_list": "ip"})
+        stream_note = create("Note", {
+            "project": place, "subject": "stream note", "content": "s", "note_links": [stream_shot],
+        })
+        run("stream/note_created", lambda: read(place, limit=2))
+        create("Reply", {"entity": stream_note, "content": "first stream reply"})
+        create("Reply", {"entity": stream_note, "content": "second stream reply"})
+        task_note = create("Note", {
+            "project": place, "subject": "task note", "content": "t", "tasks": [stream_task],
+        })
+        playlist = create("Playlist", {"project": place, "code": f"{prefix}_pl", "versions": [version]})
+        second_version = create("Version", {"project": place, "code": f"{prefix}_ver2", "entity": stream_shot})
+        client.update("Playlist", playlist["id"], {"versions": [version, second_version]})
+        client.update("Playlist", playlist["id"], {"versions": [second_version]})
+        client.update("Playlist", playlist["id"], {"description": "not tracked"})
+        client.update("Version", second_version["id"], {"playlists": []})
+        group = create("Group", {"code": f"{prefix}_group"})
+        tag = create("Tag", {"name": f"{prefix}_tag"})
+        create("Attachment", {"this_file": {"url": "https://example.com/s.png", "name": "s"}, "project": place})
+        create("TimeLog", {"project": place, "entity": stream_task, "duration": 60})
+        moved = create("Version", {"project": place, "code": f"{prefix}_moved", "entity": stream_shot})
+        client.update("Version", moved["id"], {"entity": asset})
+        retired_asset = create("Asset", {"project": place, "code": f"{prefix}_gone"})
+        client.delete("Asset", retired_asset["id"])
+        retired_note = create("Note", {"project": place, "subject": "gone note", "content": "g"})
+        client.delete("Note", retired_note["id"])
+        create("Note", {"project": place, "subject": "draft note", "content": "d", "publish_status": "draft"})
+
+        run("stream/project", lambda: read(place))
+        run("stream/client", lambda: client.activity_stream_read("Project", place["id"]))
+        run("stream/shot", lambda: read(stream_shot))
+        run("stream/sequence", lambda: read(sequence))
+        run("stream/asset", lambda: read(asset))
+        run("stream/version", lambda: read(version))
+        run("stream/task", lambda: read(stream_task))
+        run("stream/note", lambda: read(stream_note))
+        run("stream/task_note", lambda: read(task_note))
+        run("stream/playlist", lambda: read(playlist))
+        run("stream/group", lambda: read(group))
+        run("stream/tag", lambda: read(tag))
+        run("stream/caller", lambda: read({"type": "HumanUser", "id": caller["id"]}, limit=4))
+        client.revive("Asset", retired_asset["id"])
+        run("stream/revived", lambda: read(place, limit=1))
+        client.delete("Shot", stream_shot["id"])
+        run("stream/retired_entity", lambda: read(stream_shot))
+        client.revive("Shot", stream_shot["id"])
+        run("stream/revived_entity", lambda: read(stream_shot))
+        run("stream/entity_fields", lambda: read(place, limit=6, entity_fields={
+            "Shot": ["description", "project", "sg_sequence.Sequence.code", "bogus"],
+            "Note": ["subject"], "HumanUser": ["login"], "Asset": ["sg_status_list", "code"],
+            "Project": ["name"], "Playlist": ["code"],
+        }))
+        run("stream/entity_fields_list", lambda: read(place, limit=1, entity_fields=[]))
+        run("stream/entity_fields_null", lambda: read(place, limit=1, entity_fields=None))
+        everything = ids(place)
+        count = len(everything)
+        for limit in (1, 2, count, count + 1, 0):
+            run(f"stream/limit_{limit if limit < count else 'count' if limit == count else 'over'}",
+                lambda limit=limit: read(place, limit=limit))
+        run("stream/limit_string", lambda: read(place, limit="2"))
+        run("stream/limit_float", lambda: read(place, limit=1.5))
+        for label, index in (("newest", 0), ("second", 1), ("third", 2), ("oldest", count - 1)):
+            run(f"stream/max_{label}", lambda index=index: read(place, max_id=everything[index]))
+            run(f"stream/min_{label}", lambda index=index: read(place, min_id=everything[index]))
+        run("stream/max_minus_one", lambda: read(place, max_id=everything[1] - 1))
+        run("stream/max_past_end", lambda: read(place, max_id=everything[0] + 1000))
+        run("stream/min_past_end", lambda: read(place, min_id=everything[0] + 1000))
+        run("stream/min_limit", lambda: read(place, min_id=everything[-1], limit=2))
+        run("stream/max_limit", lambda: read(place, max_id=everything[0], limit=2))
+        run("stream/only_type_id", lambda: rpc(stream, {"type": "Project", "id": place["id"]}))
+        run("stream/string_id", lambda: read(place, id=str(place["id"]), limit=1))
+        run("stream/extra_key", lambda: read(place, limit=1, x=1))
+        for label, params in (
+            ("both_bounds", {"min_id": everything[-1], "max_id": everything[0]}),
+            ("no_id", {"id": None}),
+            ("float_id", {"id": float(place["id"])}),
+            ("bad_type", {"type": "Nope"}),
+            ("lower_type", {"type": "project"}),
+            ("null_type", {"type": None}),
+            ("unknown_record", {"id": 2_000_000_000}),
+            ("negative_limit", {"limit": -1}),
+            ("max_string", {"max_id": "x"}),
+            ("min_string", {"min_id": "x"}),
+            ("min_negative", {"min_id": -5}),
+            ("fields_string", {"entity_fields": {"Project": "name"}}),
+        ):
+            run(f"stream/fault_{label}", lambda params=params: read(place, **params))
+        run("stream/fault_missing_id", lambda: rpc(stream, {"type": "Project"}))
+        run("stream/fault_missing_type", lambda: rpc(stream, {"id": place["id"]}))
+        run("stream/fault_no_params", lambda: rpc(stream))
+        run("stream/fault_list", lambda: rpc(stream, []))
+        check_public_data(recorder.steps, private_values)
+        return recorder.steps
+    finally:
+        sudo.close()
+        for entity in (project, other_project, retired_project):
+            client.delete("Project", entity["id"])
+        for (entity_type, record_id), _ in list(recorder.tokens.items()):
+            if entity_type in {"HumanUser", "Group", "Tag"}:
+                try:
+                    client.delete(entity_type, record_id)
+                except Fault:
+                    pass
+        stream_projects = [key for key in recorder.tokens if key[0] == "Project"]
+        for entity_type, record_id in stream_projects:
+            try:
+                client.delete(entity_type, record_id)
+            except Fault:
+                pass
+
+
+def capture_navigation_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture nav_expand(), nav_search_string(), and nav_search_entity() responses.
+
+    Projects, Sequences, Shots, Assets, Versions, and Tasks are created here
+    under a unique prefix and retired afterwards. Root expansions keep only the
+    projects created here, because the site's other projects are not part of
+    the replayed data. One project groups Assets by type and lists Shots flat
+    through ``tracking_settings`` navchains.
+    """
+    prefix = f"fsgnav{uuid4().hex[:10]}"
+    recorder = RawRpcRecorder(client, prefix)
+    run, rpc, create = recorder.run, recorder.rpc, recorder.create
+    recorder.caller = client.find_one("HumanUser", [["login", "is", client.config.user_login]], ["name"])
+    projects: list[dict[str, Any]] = []
+
+    def project(name: str, **data: Any) -> dict[str, Any]:
+        """Create one disposable project and remember it for cleanup."""
+        record = create("Project", {"name": f"{prefix} {name}", **data})
+        projects.append(record)
+        return record
+
+    def ours(response: Any) -> Any:
+        """Keep only this capture's projects among a root node's children."""
+        if isinstance(response, dict) and isinstance(response.get("children"), list):
+            response["children"] = [
+                child for child in response["children"]
+                if not isinstance(child, dict)
+                or (child.get("ref") or {}).get("kind") != "entity"
+                or ("Project", child["ref"]["value"]["id"]) in recorder.tokens
+            ]
+        return response
+
+    try:
+        alpha = project("alpha")
+        project("Beta")
+        grouped = project("grouped")
+        # tracking_settings given on create is ignored, so the navchains are set by an update.
+        client.update("Project", grouped["id"], {"tracking_settings": {"navchains": {
+            "Asset": "Asset.sg_asset_type", "Shot": "__flat__",
+            "Cut": "Cut.entity", "CutItem": "CutItem.cut.entity",
+        }}})
+        empty = project("empty")
+        archived = project("archived", archived=True)
+        template = project("template", is_template=True)
+        retired = project("retired")
+        client.delete("Project", retired["id"])
+        b_seq = create("Sequence", {"project": alpha, "code": f"{prefix}_Bseq"})
+        a_seq = create("Sequence", {"project": alpha, "code": f"{prefix}_aseq"})
+        lonely_seq = create("Sequence", {"project": alpha, "code": f"{prefix}_lonely"})
+        z_shot = create("Shot", {"project": alpha, "code": f"{prefix}_zshot", "sg_sequence": b_seq})
+        a_shot = create("Shot", {"project": alpha, "code": f"{prefix}_Ashot", "sg_sequence": a_seq})
+        orphan = create("Shot", {"project": alpha, "code": f"{prefix}_orphan", "description": "loose"})
+        prop = create("Asset", {"project": alpha, "code": f"{prefix}_prop", "sg_asset_type": "Prop"})
+        char = create("Asset", {"project": alpha, "code": f"X{prefix}_char", "sg_asset_type": "Character"})
+        create("Asset", {"project": alpha, "code": f"{prefix}_Beta"})
+        gone_asset = create("Asset", {"project": alpha, "code": f"{prefix}_gone"})
+        client.delete("Asset", gone_asset["id"])
+        version = create("Version", {"project": alpha, "code": f"{prefix}_ver", "entity": z_shot})
+        create("Task", {"project": alpha, "content": f"{prefix}_task", "entity": z_shot})
+        create("Asset", {"project": grouped, "code": f"{prefix}_Zed", "sg_asset_type": "Character"})
+        create("Asset", {"project": grouped, "code": f"{prefix}_alpha", "sg_asset_type": "Prop"})
+        create("Asset", {"project": grouped, "code": f"{prefix}_untyped"})
+        create("Shot", {"project": grouped, "code": f"{prefix}_flat"})
+        create("Sequence", {"project": empty, "code": f"{prefix}_unused"})
+
+        def expand(label: str, path: Any, keep: bool = False, **params: Any) -> None:
+            """Record one nav_expand call with default seed and entity fields."""
+            body = {"path": path, "seed_entity_field": None, "entity_fields": None, **params}
+            run(f"expand/{label}", lambda: ours(rpc("nav_expand", body)) if keep else rpc("nav_expand", body))
+
+        def path(record: dict[str, Any], *parts: Any) -> str:
+            """Build a nav path below a project."""
+            return "/".join([f"/Project/{record['id']}", *(str(part) for part in parts)])
+
+        expand("root", "/", keep=True)
+        expand("root_empty_string", "", keep=True)
+        expand("project", path(alpha))
+        expand("assets", path(alpha, "Asset"))
+        expand("shots", path(alpha, "Shot"))
+        expand("sequence", path(alpha, "Shot", "sg_sequence", "Sequence", b_seq["id"]))
+        expand("empty_sequence", path(alpha, "Shot", "sg_sequence", "Sequence", lonely_seq["id"]))
+        expand("no_sequence", path(alpha, "Shot", "sg_sequence", "Sequence", "__none__"))
+        expand("grouped_shot", path(alpha, "Shot", "sg_sequence", "Sequence", b_seq["id"], "id", z_shot["id"]))
+        expand("asset_leaf", path(alpha, "Asset", "id", prop["id"]))
+        expand("missing_leaf", path(alpha, "Asset", "id", 2_000_000_000))
+        expand("retired_leaf", path(alpha, "Asset", "id", gone_asset["id"]))
+        expand("shot_id_fault", path(alpha, "Shot", "id", orphan["id"]))
+        expand("grouped_project", path(grouped))
+        expand("grouped_assets", path(grouped, "Asset"))
+        expand("grouped_prop", path(grouped, "Asset", "sg_asset_type", "Prop"))
+        expand("grouped_character", path(grouped, "Asset", "sg_asset_type", "Character"))
+        expand("grouped_vehicle", path(grouped, "Asset", "sg_asset_type", "Vehicle"))
+        expand("grouped_none", path(grouped, "Asset", "sg_asset_type", "__none__"))
+        expand("flat_shots", path(grouped, "Shot"))
+        expand("empty_project", path(empty))
+        expand("empty_assets", path(empty, "Asset"))
+        expand("empty_shots", path(empty, "Shot"))
+        expand("seed_task", path(alpha), seed_entity_field="Task.entity")
+        expand("seed_note", path(alpha), seed_entity_field="Note.note_links")
+        expand("seed_note_assets", path(alpha, "Asset"), seed_entity_field="Note.note_links")
+        expand("seed_extra_part", path(alpha), seed_entity_field="Version.entity.extra")
+        expand("seed_type_only", path(alpha), seed_entity_field="Version")
+        expand("seed_unknown_type", path(alpha), seed_entity_field="Nope.entity")
+        expand("seed_unknown_field", path(alpha), seed_entity_field="Version.nope")
+        expand("seed_hash", path(alpha), seed_entity_field={"type": "Version", "field": "entity"})
+        expand("entity_fields", path(alpha, "Asset"), entity_fields={
+            "Asset": ["sg_asset_type", "description", "bogus", "project.Project.name"],
+        })
+        expand("entity_fields_group", path(alpha, "Shot", "sg_sequence", "Sequence", "__none__"),
+               entity_fields={"Shot": ["description"], "Sequence": ["code"]})
+        expand("entity_fields_project", path(alpha), entity_fields={"Project": ["name"]})
+        expand("entity_fields_list", path(alpha, "Asset"), entity_fields=["x"])
+        expand("unknown_project", "/Project/2000000000")
+        expand("archived_project", path(archived))
+        expand("template_project", path(template))
+        expand("retired_project", path(retired))
+        expand("bad_root_type", "/Nope/1")
+        expand("no_project_id", "/Project")
+        expand("not_in_tree", path(alpha, "Version"))
+        expand("bad_field", path(alpha, "Asset", "x"))
+        expand("trailing_slash", path(alpha) + "/", keep=True)
+        expand("trailing_slash_category", path(alpha, "Asset") + "/", keep=True)
+        expand("null_path", None, keep=True)
+        run("expand/no_path", lambda: ours(rpc("nav_expand", {"seed_entity_field": None, "entity_fields": None})))
+        run("expand/no_params", lambda: ours(rpc("nav_expand")))
+
+        def search(label: str, root: str, criteria: Any, seed: Any = None) -> None:
+            """Record one raw nav_search call."""
+            body = {"root_path": root, "seed_entity_field": seed, "search_criteria": criteria}
+            run(f"search/{label}", lambda: rpc("nav_search", body))
+
+        search("root_prefix", "/", {"search_string": prefix})
+        search("upper", path(alpha), {"search_string": prefix.upper()})
+        search("seq", path(alpha), {"search_string": "seq"})
+        search("category", path(alpha), {"search_string": "shots"})
+        search("project_name", path(alpha), {"search_string": "alpha"})
+        search("empty_string", path(alpha), {"search_string": ""})
+        search("letter", path(alpha), {"search_string": "z"})
+        search("grouped", path(grouped), {"search_string": prefix})
+        search("deep_root", path(alpha, "Shot"), {"search_string": prefix})
+        search("entity_sequence", path(alpha), {"entity": a_seq})
+        search("entity_orphan", path(alpha), {"entity": orphan})
+        search("entity_grouped_shot", path(alpha), {"entity": a_shot})
+        search("entity_asset", path(alpha), {"entity": char})
+        search("entity_version", path(alpha), {"entity": version})
+        search("entity_project", path(alpha), {"entity": alpha})
+        search("entity_from_root", "/", {"entity": a_shot})
+        search("seed_task", path(alpha), {"search_string": prefix}, "Task.entity")
+        search("unknown_criteria", path(alpha), {"nothing": 1})
+        search("no_criteria", path(alpha), {})
+        search("both_criteria", path(alpha), {"search_string": prefix, "entity": a_shot})
+        run("client/expand", lambda: client.nav_expand(path(alpha, "Asset")))
+        run("client/search_string", lambda: client.nav_search_string(path(alpha), prefix))
+        run("client/search_entity", lambda: client.nav_search_entity(path(alpha), orphan))
+        check_public_data(recorder.steps, private_values)
+        return recorder.steps
+    finally:
+        for record in projects:
+            try:
+                client.delete("Project", record["id"])
+            except Fault:
+                pass
+
+
+def capture_export_page_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture export_page() CSV output and the web page that makes a Page exportable.
+
+    The site preference ``enable_export_csv_api`` is turned off and on through
+    ``/preferences/update_prefs`` and restored afterwards. A Page is created
+    here and given CSV specs with ``/page/set_page_exportable``, the call the
+    web app makes when a page is marked exportable. Records get explicit
+    creation times so the exported dates are reproducible, and record IDs in
+    the CSV text become placeholders.
+    """
+    prefix = f"fsgexp{uuid4().hex[:10]}"
+    recorder = RawRpcRecorder(client, prefix)
+    recorder.verbatim_keys = {"results"}
+    run, rpc, create = recorder.run, recorder.rpc, recorder.create
+    recorder.caller = client.find_one("HumanUser", [["login", "is", client.config.user_login]], ["name"])
+    cookie = f"_session_id={client.get_session_token()}"
+
+    def web(path: str, data: dict[str, Any] | None) -> dict[str, Any]:
+        """Send a web form with the session cookie; return status, media type, and body."""
+        body = None if data is None else urlencode(data).encode()
+        request = Request(f"{client.base_url}{path}", data=body, headers={"Cookie": cookie},
+                          method="GET" if data is None else "POST")
+        try:
+            with urlopen(request) as response:
+                status, kind, text = response.status, response.headers.get("content-type", ""), response.read()
+        except HTTPError as error:
+            status, kind, text = error.code, error.headers.get("content-type", ""), error.read()
+        return {"status": status, "content_type": kind.split(";")[0], "body": text.decode("utf-8")}
+
+    def preference() -> Any:
+        """Read the current ``enable_export_csv_api`` value from the preferences page."""
+        request = Request(f"{client.base_url}/preferences/get_prefs", headers={"Cookie": cookie})
+        with urlopen(request) as response:
+            return json.loads(response.read())["prefs"]["enable_export_csv_api"]["value"]
+
+    def set_preference(value: str) -> None:
+        """Change ``enable_export_csv_api`` through the site preferences page."""
+        web("/preferences/update_prefs", {"pref_type": "site", "enable_export_csv_api": value})
+
+    def csv_ids(value: Any) -> Any:
+        """Replace created record IDs that appear as whole CSV cells."""
+        if isinstance(value, dict) and isinstance(value.get("results"), str):
+            known = {record_id for _, record_id in recorder.tokens}
+            value["results"] = re.sub(
+                r'"(\d+)"',
+                lambda match: f'"{recorder.record_id(int(match.group(1)))}"'
+                if int(match.group(1)) in known else match.group(0),
+                value["results"],
+            )
+        return value
+
+    previous = preference()
+    project = create("Project", {"name": f"{prefix} export"})
+    try:
+        when = datetime(2026, 2, 3, 16, 5, 6)
+        page = create("Page", {"name": f"{prefix} page", "entity_type": "Shot", "project": project})
+        spare_page = create("Page", {"name": f"{prefix} spare", "entity_type": "Shot", "project": project})
+        tag = create("Tag", {"name": f"{prefix}_tag"})
+        sequence = create("Sequence", {"project": project, "code": f"{prefix}_seq", "created_at": when})
+        other_sequence = create("Sequence", {"project": project, "code": f"{prefix}_aseq", "created_at": when})
+        asset = create("Asset", {"project": project, "code": f"{prefix}_asset", "sg_asset_type": "Prop",
+                                 "created_at": when})
+        second_asset = create("Asset", {"project": project, "code": f"{prefix}_rock", "created_at": when})
+        shot = create("Shot", {
+            "project": project, "code": f"{prefix}_sh1", "sg_sequence": sequence, "created_at": when,
+            "description": 'say "hi", then\nleave \u00e9', "sg_cut_in": 7, "sg_cut_duration": 12,
+            "assets": [asset, second_asset], "tags": [tag], "sg_status_list": "ip",
+        })
+        second_shot = create("Shot", {
+            "project": project, "code": f"{prefix}_sh2", "sg_sequence": other_sequence,
+            "created_at": datetime(2026, 2, 3, 0, 0, 1),
+        })
+        create("Shot", {"project": project, "code": f"{prefix}_sh0", "created_at": datetime(2025, 12, 31, 12, 0, 0)})
+        task = create("Task", {
+            "project": project, "content": f"{prefix}_task", "entity": shot, "start_date": "2026-03-02",
+            "duration": 600 * 5, "est_in_mins": 600, "color": "255,0,0", "milestone": True,
+            "created_at": when,
+        })
+        create("Task", {"project": project, "content": f"{prefix}_task2", "entity": asset, "est_in_mins": 30,
+                        "created_at": when})
+        create("Task", {"project": project, "content": f"{prefix}_task3", "entity": asset,
+                        "start_date": "2026-03-02", "duration": 1200, "created_at": when})
+        version = create("Version", {
+            "project": project, "code": f"{prefix}_ver", "entity": shot, "frame_count": 24,
+            "sg_uploaded_movie": {"url": "https://example.com/movie.mov", "name": "movie link"},
+            "client_approved": True, "sg_path_to_frames": "/frames/####.exr", "created_at": when,
+        })
+        create("Playlist", {"project": project, "code": f"{prefix}_pl", "versions": [version], "created_at": when})
+
+        def spec(entity_type: str, columns: list[str], **extra: Any) -> dict[str, Any]:
+            """Build a CSV spec like the web app's list page query."""
+            return {
+                "request_type": "read", "type": entity_type, "read": ["entities"],
+                "filters": {"logical_operator": "and", "conditions": [
+                    {"path": "project", "relation": "is", "values": [project]},
+                ]},
+                "columns": columns, "sorts": [], "include_archived_projects": False, **extra,
+            }
+
+        def exportable(target: dict[str, Any], csv_spec: Any, layout: str = "body",
+                       display: str = "Default", flag: str = "true") -> dict[str, Any]:
+            """Post one ``/page/set_page_exportable`` form."""
+            form = {"id": target["id"], "page_display_name": f"{prefix} page", "layout_name": layout,
+                    "layout_display_name": display, "exportable": flag, "csrf_token": "ignored"}
+            if csv_spec is not None:
+                form["csv_spec"] = json.dumps(csv_spec)
+            return web("/page/set_page_exportable", form)
+
+        def export(params: Any) -> Any:
+            """Call export_page with raw parameters and hide record IDs in the CSV."""
+            return csv_ids(rpc("export_page", params))
+
+        def check(label: str, csv_spec: dict[str, Any], **params: Any) -> None:
+            """Make the page export one spec, then record the CSV result."""
+            exportable(page, csv_spec)
+            run(f"csv/{label}", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": None,
+                                                **params}))
+
+        set_preference("no")
+        for label, params in (
+            ("missing_format", {"page_id": page["id"], "layout_name": None}),
+            ("missing_page", {"format": "csv", "layout_name": None}),
+            ("string_page", {"format": "csv", "page_id": str(page["id"]), "layout_name": None}),
+            ("float_page", {"format": "csv", "page_id": page["id"] + 0.5, "layout_name": None}),
+            ("null_page", {"format": "csv", "page_id": None, "layout_name": None}),
+            ("disabled", {"format": "csv", "page_id": page["id"], "layout_name": None}),
+            ("disabled_bad_format", {"format": "xls", "page_id": page["id"], "layout_name": None}),
+        ):
+            run(f"fault/{label}", lambda params=params: export(params))
+        run("fault/disabled_no_params", lambda: export(None))
+        set_preference("yes")
+        run("fault/bad_format", lambda: export({"format": "xls", "page_id": page["id"], "layout_name": None}))
+        run("fault/upper_format", lambda: export({"format": "CSV", "page_id": page["id"], "layout_name": None}))
+        run("fault/unknown_page", lambda: export({"format": "csv", "page_id": 2_000_000_000, "layout_name": None}))
+        run("fault/not_exportable", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": None}))
+        run("fault/list_params", lambda: export([]))
+        shots = spec("Shot", ["code", "sg_sequence", "assets", "description", "sg_cut_in", "sg_cut_duration",
+                              "created_at", "created_by", "sg_status_list", "project", "image", "tags"])
+        run("web/first", lambda: exportable(page, shots))
+        run("web/again", lambda: exportable(page, shots))
+        run("web/unknown_page", lambda: exportable({"id": 2_000_000_000}, shots))
+        run("web/not_json", lambda: exportable(spare_page, "not json"))
+        run("web/get", lambda: web("/page/set_page_exportable", None))
+        run("csv/client", lambda: csv_ids({"results": client.export_page(page["id"], "csv")}))
+        run("fault/bad_format_exportable", lambda: export({"format": "xls", "page_id": page["id"], "layout_name": None}))
+        run("fault/upper_format_exportable", lambda: export({"format": "CSV", "page_id": page["id"],
+                                                             "layout_name": None}))
+        run("fault/bad_format_unknown_page", lambda: export({"format": "xls", "page_id": 2_000_000_000,
+                                                              "layout_name": None}))
+        run("fault/zero_page", lambda: export({"format": "csv", "page_id": 0, "layout_name": None}))
+        run("csv/shots", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": None}))
+        run("csv/extra_key", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": None, "x": 1}))
+        run("csv/missing_layout_key", lambda: export({"format": "csv", "page_id": page["id"]}))
+        run("csv/layout_default", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": "Default"}))
+        run("csv/layout_internal", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": "body"}))
+        run("csv/layout_unknown", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": "nope"}))
+        alt = spec("Shot", ["code", "id"], sorts=[{"column": "code", "direction": "desc"}])
+        run("web/alt_layout", lambda: exportable(page, alt, "alt", "Alt Layout"))
+        run("csv/alt_layout", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": "Alt Layout"}))
+        run("csv/alt_internal", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": "alt"}))
+        run("csv/body_after_alt", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": None}))
+        run("web/alt_off", lambda: exportable(page, alt, "alt", "Alt Layout", "false"))
+        run("csv/alt_off", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": "Alt Layout"}))
+        check("dotted", spec("Shot", ["code", "sg_sequence.Sequence.code", "bogus"],
+                             column_display_names={"code": "Name!"},
+                             sorts=[{"column": "code", "direction": "desc"}]))
+        check("dotted_multi_entity", spec("Shot", ["code", "assets.Asset.code"]))
+        check("dotted_bogus", spec("Shot", ["code", "sg_sequence.Sequence.bogus"]))
+        check("display_name_bogus", spec("Shot", ["code", "bogus"], column_display_names={"bogus": "Bogus"}))
+        check("display_name_unused", spec("Shot", ["code"], column_display_names={"sg_cut_in": "Cut"}))
+        check("sort_entity", spec("Shot", ["code"], sorts=[{"column": "sg_sequence", "direction": "asc"}]))
+        check("sort_field_name", spec("Shot", ["code"], sorts=[{"field_name": "code", "direction": "desc"}]))
+        check("sort_two", spec("Shot", ["code", "sg_cut_in"], sorts=[
+            {"column": "sg_cut_in", "direction": "desc"}, {"column": "code", "direction": "asc"},
+        ]))
+        check("filter", spec("Shot", ["code"], filters={"logical_operator": "and", "conditions": [
+            {"path": "project", "relation": "is", "values": [project]},
+            {"path": "code", "relation": "is", "values": [f"{prefix}_sh2"]},
+        ]}))
+        check("no_rows", spec("Shot", ["code"], filters={"logical_operator": "and", "conditions": [
+            {"path": "project", "relation": "is", "values": [project]},
+            {"path": "code", "relation": "is", "values": ["nothing"]},
+        ]}))
+        check("tasks", spec("Task", ["content", "entity", "start_date", "due_date", "duration", "est_in_mins",
+                                     "color", "milestone", "time_logs_sum", "sg_status_list", "entity.Shot.code"]))
+        check("versions", spec("Version", ["code", "frame_count", "sg_uploaded_movie", "entity", "playlists",
+                                           "sg_path_to_frames", "client_approved", "entity.Shot.sg_cut_in"]))
+        check("assets", spec("Asset", ["code", "sg_asset_type", "shots", "tasks"]))
+        check("sequences", spec("Sequence", ["code", "shots", "created_at"]))
+        check("project", {
+            "request_type": "read", "type": "Project", "read": ["entities"],
+            "filters": {"logical_operator": "and", "conditions": [
+                {"path": "id", "relation": "is", "values": [project["id"]]},
+            ]},
+            "columns": ["name", "archived", "is_template"], "sorts": [],
+        })
+        check("other_entity_type", spec("Asset", ["code"], type="Asset"))
+        client.delete("Shot", second_shot["id"])
+        check("retired_row", spec("Shot", ["code"]))
+        client.delete("Page", page["id"])
+        run("fault/retired_page", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": None}))
+        check_public_data(recorder.steps, private_values)
+        return recorder.steps
+    finally:
+        set_preference(previous)
+        client.delete("Project", project["id"])
+        for (entity_type, record_id) in list(recorder.tokens):
+            if entity_type in {"Tag", "Page"}:
+                try:
+                    client.delete(entity_type, record_id)
+                except Fault:
+                    pass
+
+
 STANDALONE_SECTIONS = {
+    "activity_queries": capture_activity_queries,
+    "navigation_queries": capture_navigation_queries,
+    "export_page_queries": capture_export_page_queries,
     "authentication_queries": capture_authentication_queries,
     "permission_queries": capture_permission_queries,
     "note_mutations": capture_note_mutations,

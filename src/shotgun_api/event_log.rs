@@ -188,7 +188,7 @@ fn now_unix_secs() -> i64 {
 }
 
 /// Format a UTC timestamp as Shotgun's `EventLogEntry.created_at` ISO-8601 string.
-fn now_iso_utc() -> String {
+pub(super) fn now_iso_utc() -> String {
     DateTime::from_timestamp(now_unix_secs(), 0)
         .unwrap_or_default()
         .format("%Y-%m-%dT%H:%M:%SZ")
