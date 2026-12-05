@@ -121,9 +121,18 @@ mod tests {
     #[test]
     fn rejects_other_files_like_the_source() {
         let named = "The file must be an image not a ";
-        assert_eq!(check_type(b"hello").unwrap_err(), format!("{named}text/plain"));
-        assert_eq!(check_type(b"{\\rtf1 hi}").unwrap_err(), format!("{named}text/plain"));
-        assert_eq!(check_type(b"%PDF-1.4\n").unwrap_err(), format!("{named}application/pdf"));
+        assert_eq!(
+            check_type(b"hello").unwrap_err(),
+            format!("{named}text/plain")
+        );
+        assert_eq!(
+            check_type(b"{\\rtf1 hi}").unwrap_err(),
+            format!("{named}text/plain")
+        );
+        assert_eq!(
+            check_type(b"%PDF-1.4\n").unwrap_err(),
+            format!("{named}application/pdf")
+        );
         assert_eq!(
             check_type(&[b"PK\x03\x04".as_slice(), &[0; 30]].concat()).unwrap_err(),
             format!("{named}application/zip")
@@ -131,7 +140,10 @@ mod tests {
         let mp4 = [b"\0\0\0\x18ftypmp42".as_slice(), &[0; 20]].concat();
         assert_eq!(check_type(&mp4).unwrap_err(), format!("{named}video/mp4"));
         let mov = [b"\0\0\0\x14ftypqt  ".as_slice(), &[0; 20]].concat();
-        assert_eq!(check_type(&mov).unwrap_err(), format!("{named}video/quicktime"));
+        assert_eq!(
+            check_type(&mov).unwrap_err(),
+            format!("{named}video/quicktime")
+        );
         for unnamed in [
             b"<html><body>x</body></html>".as_slice(),
             b"{\"a\": 1}",
@@ -141,7 +153,10 @@ mod tests {
             b"MM\0*\0\0\0\0\0\0\0\0",
             b"hello\0world",
         ] {
-            assert_eq!(check_type(unnamed).unwrap_err(), "The file must be an image");
+            assert_eq!(
+                check_type(unnamed).unwrap_err(),
+                "The file must be an image"
+            );
         }
     }
 }

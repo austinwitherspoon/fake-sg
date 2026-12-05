@@ -41,12 +41,16 @@ def schema_database(tmp_path_factory):
                 official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT,
                 PRIMARY KEY (entity_type, name)
             );
-            CREATE TABLE Project (id INTEGER PRIMARY KEY, name TEXT);
+            CREATE TABLE Project (id INTEGER PRIMARY KEY, name TEXT, image TEXT);
             INSERT INTO _fake_sg_entities (name, official_schema)
                 VALUES ('Project', '{"name":{"value":"Project"}}');
             INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column)
                 VALUES ('Project', 'id', 'number', 'id'),
-                       ('Project', 'name', 'text', 'name');
+                       ('Project', 'name', 'text', 'name'),
+                       ('Project', 'image', 'image', 'image');
+            INSERT INTO Project (id, name, image)
+                VALUES (1, 'Thumbnail test', '/thumbnail/api_image/42'),
+                       (2, 'No thumbnail', NULL);
         """)
         database.commit()
     finally:
@@ -71,7 +75,6 @@ def server_url(schema_database) -> str:
         ("POST", "/upload/api_get_upload_link_info"),
         ("POST", "/upload/api_get_upload_link_for_part"),
         ("POST", "/upload/api_complete_multipart_upload"),
-        ("GET", "/upload/get_thumbnail_url?entity_type=Asset&entity_id=1"),
     ],
 )
 def test_shotgun_routes_return_not_implemented(
@@ -91,6 +94,9 @@ def test_shotgun_routes_return_not_implemented(
         ("GET", "/api3/json", 405),
         ("GET", "/site/api3/json", 405),
         ("GET", "/upload/upload_file", 405),
+        ("GET", "/upload/get_thumbnail_url", 405),
+        ("PUT", "/upload/get_thumbnail_url", 405),
+        ("HEAD", "/upload/get_thumbnail_url", 405),
         ("POST", "/file_serve/attachment/123", 405),
         ("POST", "/site/not-api3/json", 404),
         ("GET", "/unknown", 404),
@@ -104,6 +110,53 @@ def test_shotgun_routes_reject_wrong_methods_and_unknown_paths(
     with pytest.raises(HTTPError) as error:
         urlopen(request, timeout=5)
     assert error.value.code == status
+    if path == "/upload/get_thumbnail_url":
+        if method == "HEAD":
+            assert error.value.read() == b""
+        else:
+            assert error.value.read() == f"Method '{method}' is not allowed.".encode()
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        (
+            "entity_type=Project&entity_id=1",
+            b"1\n/files/thumbnail/api_image/42\n",
+        ),
+        ("entity_type=Project&entity_id=2", b"0\n1\n\n\n"),
+        (
+            "entity_type=Project&entity_id=abc",
+            b"0\nentity with entity_id 0 and of entity_type Project not found\n\n",
+        ),
+        (
+            "entity_type=Nope&entity_id=1",
+            b"0\nentity_type Nope is not a valid class\n",
+        ),
+    ],
+)
+def test_legacy_thumbnail_url_accepts_query_and_form_params(
+    server_url: str, params: str, expected: bytes,
+) -> None:
+    """Return the legacy thumbnail ID or its observed empty/error response."""
+    credentials = "&user_login=test&user_password=test"
+    query_request = Request(
+        f"{server_url}/upload/get_thumbnail_url?{params}{credentials}",
+        method="POST",
+    )
+    with urlopen(query_request, timeout=5) as response:
+        assert response.status == 200
+        assert response.headers["Content-Type"] == "text/html; charset=utf-8"
+        assert response.read() == expected
+
+    form_request = Request(
+        f"{server_url}/upload/get_thumbnail_url",
+        data=(params + credentials).encode(),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    with urlopen(form_request, timeout=5) as response:
+        assert response.read() == expected
 
 
 def test_shotgun_client_receives_rpc_error(server_url: str) -> None:
@@ -233,6 +286,7 @@ def test_python_api_has_editor_metadata() -> None:
         "database": str,
         "port": int | None,
         "authentication": bool,
+        "file_storage": str | None,
         "return": int,
     }
     assert ast.unparse(function.args.defaults[0]) == "None"

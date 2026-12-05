@@ -26,6 +26,9 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Source> {
     if bytes.starts_with(b"\xff\xd8\xff") {
         return decode_jpeg(bytes);
     }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && !png_checksums_valid(bytes) {
+        return None;
+    }
     let format = ::image::guess_format(bytes).ok()?;
     let decoded = ::image::load_from_memory_with_format(bytes, format).ok()?;
     let pseudo_class = match format {
@@ -36,9 +39,9 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Source> {
             color_type == 3 || (color_type == 0 && depth <= 8)
         }
         ::image::ImageFormat::Gif => true,
-        ::image::ImageFormat::Bmp => {
-            bytes.get(28..30).is_some_and(|bits| u16::from_le_bytes([bits[0], bits[1]]) <= 8)
-        }
+        ::image::ImageFormat::Bmp => bytes
+            .get(28..30)
+            .is_some_and(|bits| u16::from_le_bytes([bits[0], bits[1]]) <= 8),
         ::image::ImageFormat::Tga => matches!(bytes.get(2), Some(1 | 3 | 9 | 11)),
         _ => matches!(
             decoded.color(),
@@ -50,6 +53,36 @@ pub(super) fn decode(bytes: &[u8]) -> Option<Source> {
         pseudo_class,
         sampling: Vec::new(),
     })
+}
+
+/// Reject PNG checksums the source's image decoder would treat as damaged.
+fn png_checksums_valid(bytes: &[u8]) -> bool {
+    let mut position = 8;
+    while position < bytes.len() {
+        let Some(length_bytes) = bytes.get(position..position + 4) else {
+            return false;
+        };
+        let length = u32::from_be_bytes(length_bytes.try_into().unwrap()) as usize;
+        let Some(end) = position
+            .checked_add(12)
+            .and_then(|start| start.checked_add(length))
+        else {
+            return false;
+        };
+        let Some(chunk) = bytes.get(position + 4..end) else {
+            return false;
+        };
+        let data_end = 4 + length;
+        let expected = u32::from_be_bytes(chunk[data_end..data_end + 4].try_into().unwrap());
+        if crc32fast::hash(&chunk[..data_end]) != expected {
+            return false;
+        }
+        position = end;
+        if &chunk[..4] == b"IEND" {
+            return position == bytes.len();
+        }
+    }
+    false
 }
 
 /// Convert a decoded image to 16-bit samples, scaling 8-bit samples by 257.
@@ -115,12 +148,7 @@ fn decode_jpeg(bytes: &[u8]) -> Option<Source> {
         let sampling: Vec<(u8, u8)> = decompress
             .components()
             .iter()
-            .map(|component| {
-                (
-                    component.h_samp_factor as u8,
-                    component.v_samp_factor as u8,
-                )
-            })
+            .map(|component| (component.h_samp_factor as u8, component.v_samp_factor as u8))
             .collect();
         let gray = decompress.color_space() == mozjpeg::ColorSpace::JCS_GRAYSCALE;
         let (width, height) = decompress.size();
@@ -129,7 +157,7 @@ fn decode_jpeg(bytes: &[u8]) -> Option<Source> {
         } else {
             decompress.rgb()?
         };
-        let samples = started.read_scanlines_flat()?;
+        let samples = started.read_scanlines::<u8>()?;
         started.finish()?;
         Ok((width, height, gray, sampling, samples))
     }));
@@ -160,7 +188,10 @@ fn exif_orientation(bytes: &[u8]) -> u16 {
         if marker == 0xda || marker == 0xd9 {
             break;
         }
-        let length = usize::from(u16::from_be_bytes([bytes[position + 2], bytes[position + 3]]));
+        let length = usize::from(u16::from_be_bytes([
+            bytes[position + 2],
+            bytes[position + 3],
+        ]));
         let Some(segment) = bytes.get(position + 4..position + 2 + length) else {
             break;
         };
@@ -216,7 +247,11 @@ fn orient(image: Image, orientation: u16) -> Image {
     }
     let (width, height, channels) = (image.width, image.height, image.channels);
     let swap = orientation >= 5;
-    let (out_width, out_height) = if swap { (height, width) } else { (width, height) };
+    let (out_width, out_height) = if swap {
+        (height, width)
+    } else {
+        (width, height)
+    };
     let mut color = vec![0; image.color.len()];
     for y in 0..out_height {
         for x in 0..out_width {

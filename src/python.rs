@@ -15,7 +15,10 @@ use pyo3::{
 };
 use tokio::sync::oneshot;
 
-use crate::{ServerOptions, app, credentials::AccountPasswords, schema::Schema, schema_clone};
+use crate::{
+    ServerOptions, app, credentials::AccountPasswords, file_storage::FileStorage, schema::Schema,
+    schema_clone,
+};
 
 /// Shared Python usage documentation for runtime help and generated typing stubs.
 const PYTHON_MODULE_DOC: &str = r#"Run shared fake-sg test servers from Python.
@@ -36,6 +39,7 @@ Usage:
     from fake_sg import start_server
 
     port = start_server("schema.sqlite")
+    directory_port = start_server("schema.sqlite", file_storage="uploads")
     url = f"http://127.0.0.1:{port}/"
     secure_port = start_server("schema.sqlite", authentication=True)
 
@@ -43,9 +47,15 @@ Usage:
     clone_schema(server, "schema.sqlite", login=login, password=password)
     clone_schema(server, "all.sqlite", login=login, password=password,
                  all_data=True, account_passwords={"*": "test-password"})
+    clone_schema(server, "files.sqlite", login=login, password=password,
+                 all_data=True, download_files=True)
+    clone_schema(server, "files.sqlite", login=login, password=password,
+                 all_data=True, file_storage="uploads")
 
 Pass port=3000 to use a specific port. Omitted ports and port 0 choose a free
 port. Servers listen on all network interfaces and run in background threads.
+Uploads use SQLite with a 64 MiB limit unless file_storage names a directory;
+directory storage reads and writes file bytes only there, with no size limit.
 Normal Python exit shuts them down automatically; forced exit bypasses cleanup.
 Startup errors raise Python exceptions.
 "#;
@@ -72,14 +82,17 @@ static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 /// name. Set authentication=True to require a password or key matching the
 /// salted hash stored for an active account. Session tokens from
 /// get_session_token() are checked and expire either way.
+/// Set file_storage to a directory to keep upload bytes there without a size
+/// limit; otherwise SQLite stores them with a 64 MiB limit.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
-#[pyo3(signature = (database, port=None, *, authentication=false))]
+#[pyo3(signature = (database, port=None, *, authentication=false, file_storage=None))]
 fn start_server(
     py: Python<'_>,
     database: String,
     port: Option<u16>,
     authentication: bool,
+    file_storage: Option<String>,
 ) -> PyResult<u16> {
     py.detach(|| -> PyResult<u16> {
         let schema = Arc::new(RwLock::new(
@@ -87,6 +100,11 @@ fn start_server(
                 .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
         ));
         let database = std::path::Path::new(&database).canonicalize()?;
+        let file_storage = match file_storage {
+            Some(path) => FileStorage::directory(std::path::Path::new(&path))
+                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
+            None => FileStorage::default(),
+        };
         let mut servers = SERVERS
             .lock()
             .map_err(|error| io::Error::other(error.to_string()))?;
@@ -106,7 +124,14 @@ fn start_server(
                 runtime.block_on(async {
                     axum::serve(
                         listener,
-                        app(schema, database, ServerOptions { authentication }),
+                        app(
+                            schema,
+                            database,
+                            ServerOptions {
+                                authentication,
+                                file_storage,
+                            },
+                        ),
                     )
                     .with_graceful_shutdown(async {
                         // Dropping the sender also requests shutdown.
@@ -140,14 +165,17 @@ fn start_server(
 /// a HumanUser login or ApiUser script name to a replacement password or key,
 /// or "*" to one for every copied account; named accounts take precedence.
 /// They are stored as salted hashes. Unmatched names print warnings.
+/// Set download_files=True to store downloaded files in SQLite (with a 64 MiB
+/// limit per file), or file_storage to download them into a new or empty
+/// directory without a size limit. These options are mutually exclusive.
 /// The file can contain sensitive site data; protect it accordingly. The server
 /// loads the schema; find/find_one and mutation support are partial.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
-#[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None, all_data=false, entity_types=None, account_passwords=None))]
+#[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None, all_data=false, entity_types=None, account_passwords=None, download_files=false, file_storage=None))]
 #[allow(
     clippy::too_many_arguments,
-    reason = "The Python API exposes credentials and data selection as separate keywords"
+    reason = "The Python API exposes credentials, data selection, and file storage as keywords"
 )]
 fn clone_schema(
     py: Python<'_>,
@@ -160,7 +188,14 @@ fn clone_schema(
     all_data: bool,
     entity_types: Option<Vec<String>>,
     account_passwords: Option<std::collections::BTreeMap<String, String>>,
+    download_files: bool,
+    file_storage: Option<String>,
 ) -> PyResult<()> {
+    if download_files && file_storage.is_some() {
+        return Err(PyValueError::new_err(
+            "download_files and file_storage cannot be combined",
+        ));
+    }
     let credentials = schema_clone::credentials(script_name, api_key, login, password)
         .map_err(PyValueError::new_err)?;
     let account_passwords = AccountPasswords::new(account_passwords.unwrap_or_default())
@@ -169,12 +204,14 @@ fn clone_schema(
         .map_err(PyValueError::new_err)?;
     let warnings = py
         .detach(|| {
-            schema_clone::clone_schema_with_data(
+            schema_clone::clone_schema_with_files(
                 &server,
                 std::path::Path::new(&output),
                 &credentials,
                 &selection,
                 &account_passwords,
+                download_files || file_storage.is_some(),
+                file_storage.as_deref().map(std::path::Path::new),
             )
         })
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;

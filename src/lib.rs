@@ -15,6 +15,7 @@ use crate::schema::Schema;
 pub type SharedSchema = Arc<RwLock<Schema>>;
 
 mod shotgun_api;
+mod thumbnail;
 
 pub mod credentials;
 pub mod file_storage;

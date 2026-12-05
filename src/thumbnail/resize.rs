@@ -47,21 +47,22 @@ fn sinc_fast(x: f64) -> f64 {
     let xx = x * x;
     const C: [f64; 10] = [
         0.173_611_107_357_320_22e-2,
-        -0.384_240_921_114_946_63e-3,
-        0.394_201_182_359_318_13e-4,
-        -0.250_963_301_609_117_22e-5,
+        -3.842_409_211_149_466e-4,
+        3.942_011_823_593_181e-5,
+        -2.509_633_016_091_172e-6,
         0.111_902_032_818_095_78e-6,
-        -0.372_895_101_408_779_55e-8,
-        0.957_694_196_677_572_57e-10,
-        -0.187_208_577_776_590_71e-11,
+        -3.728_951_014_087_796e-9,
+        9.576_941_966_775_726e-11,
+        -1.872_085_777_765_907e-12,
         0.253_524_321_426_864_75e-13,
-        -0.177_084_805_010_701_11e-15,
+        -1.770_848_050_107_011e-16,
     ];
     let p = C[0]
         + xx * (C[1]
             + xx * (C[2]
                 + xx * (C[3]
-                    + xx * (C[4] + xx * (C[5] + xx * (C[6] + xx * (C[7] + xx * (C[8] + xx * C[9]))))))));
+                    + xx * (C[4]
+                        + xx * (C[5] + xx * (C[6] + xx * (C[7] + xx * (C[8] + xx * C[9]))))))));
     (xx - 1.0) * (xx - 4.0) * (xx - 9.0) * (xx - 16.0) * p
 }
 
@@ -176,7 +177,11 @@ fn filter_pass(image: &Image, size: usize, factor: f64, filter: Filter, horizont
     } else {
         (image.width, size)
     };
-    let input = if horizontal { image.width } else { image.height };
+    let input = if horizontal {
+        image.width
+    } else {
+        image.height
+    };
     let channels = image.channels;
     let mut color = vec![0u16; width * height * channels];
     let mut alpha = image.alpha.as_ref().map(|_| vec![0u16; width * height]);
@@ -188,7 +193,10 @@ fn filter_pass(image: &Image, size: usize, factor: f64, filter: Filter, horizont
         }
     };
     let lines = if horizontal { height } else { width };
-    for (out, contribution) in contributions(input, size, factor, filter).iter().enumerate() {
+    for (out, contribution) in contributions(input, size, factor, filter)
+        .iter()
+        .enumerate()
+    {
         for line in 0..lines {
             let target = if horizontal {
                 line * width + out

@@ -14,7 +14,7 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -74,7 +74,7 @@ pub fn routes(file_storage: &crate::file_storage::FileStorage) -> Router {
             "/upload/api_complete_multipart_upload",
             post(complete_multipart_upload),
         )
-        .route("/upload/get_thumbnail_url", get(thumbnail_url))
+        .route("/upload/get_thumbnail_url", any(upload::get_thumbnail_url))
         .route(
             "/file_serve/attachment/{id}",
             get(upload::download_attachment),
@@ -1015,17 +1015,6 @@ async fn upload_part_link() -> (StatusCode, &'static str) {
 /// `create`, and `update` can also reach it for thumbnail uploads.
 async fn complete_multipart_upload() -> (StatusCode, &'static str) {
     // TODO: Finalize the uploaded parts using the supplied part identifiers.
-    not_implemented()
-}
-
-/// Look up a thumbnail URL for clients talking to older Shotgun servers.
-///
-/// `Shotgun._build_thumb_url` is called by `_parse_records` from `find` and
-/// `find_one`, `create`, `update`, `batch`, `update_project_last_accessed`,
-/// `note_thread_read`, `text_search`, and `activity_stream_read`. Other
-/// methods such as `authenticate_human_user` can reach it through `find_one`.
-async fn thumbnail_url() -> (StatusCode, &'static str) {
-    // TODO: Return the legacy thumbnail URL response for the requested entity.
     not_implemented()
 }
 

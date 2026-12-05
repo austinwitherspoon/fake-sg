@@ -344,16 +344,15 @@ These preferences had no API effect in the tests:
   were retired by a cascade before the clone. If it does, record that at clone
   time so `revive()` restores them like Shotgun.
 
-## Files, uploads, and thumbnails
+## Thumbnail exactness coverage
 
-- [ ] Remove or raise the 64 MiB per-request limit to match Shotgun.
-- [ ] Implement the legacy `/upload/get_thumbnail_url` route.
-- [ ] Add an optional clone mode that downloads Attachment files, thumbnails, and
-  filmstrips, so cloned files can be downloaded and shared and cloned `image`
-  URLs no longer point at the original site.
-- [ ] Match Shotgun's thumbnail resizing pixel for pixel, if that's possible.
-- [ ] Accept thumbnail uploads that can't be decoded, as Shotgun does (for
-  example, a PNG with a bad checksum), instead of returning an error.
+- [x] Add source and real-server output fixtures for grayscale, RGBA, palette,
+  16-bit grayscale, enlargement, 4:2:0 and progressive JPEG, grayscale JPEG,
+  EXIF orientation, and half-alpha inputs. Keep each source image synthetic.
+- [x] Add a thumbnail-fixture capture function to
+  `scripts/capture_shotgun_queries.py`.
+- [ ] Investigate the EXIF-oriented JPEG fixture's different luma DC Huffman
+  table. Its rendered JPEG decodes to the same pixels as the source output.
 
 ## Server info and authentication
 

@@ -12,9 +12,9 @@ use std::{
 
 use axum::{
     Extension,
-    body::Body,
+    body::{Body, Bytes},
     extract::{Form, Multipart, Path, Query},
-    http::{HeaderMap, StatusCode, Uri, header},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -174,6 +174,135 @@ async fn form_claim(
             Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
     }
+}
+
+/// Return an existing static thumbnail URL for clients using the legacy route.
+///
+/// The real route accepts POST only, checks form credentials before parameters,
+/// and reads either URL-encoded query parameters or a URL-encoded request body.
+pub(super) async fn get_thumbnail_url(
+    Extension(schema): Extension<SharedSchema>,
+    Extension(database): Extension<PathBuf>,
+    Extension(options): Extension<ServerOptions>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if method != Method::POST {
+        let response = format!("Method '{method}' is not allowed.");
+        let mut result = (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            response,
+        )
+            .into_response();
+        if method == Method::HEAD {
+            *result.body_mut() = Body::empty();
+        }
+        return result;
+    }
+
+    let mut fields = BTreeMap::new();
+    if let Some(query) = uri.query() {
+        fields.extend(
+            form_urlencoded::parse(query.as_bytes())
+                .map(|(key, value)| (key.into_owned(), value.into_owned())),
+        );
+    }
+    fields.extend(
+        form_urlencoded::parse(&body).map(|(key, value)| (key.into_owned(), value.into_owned())),
+    );
+    if let Err(response) = form_claim(&schema, &database, options.authentication, &fields).await {
+        return response;
+    }
+    let respond = |body: String| {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            body,
+        )
+            .into_response()
+    };
+    let (Some(entity_type), Some(entity_id)) = (
+        fields.get("entity_type").filter(|value| !value.is_empty()),
+        fields.get("entity_id").filter(|value| !value.is_empty()),
+    ) else {
+        return respond("0\nmissing required parameter [ 'entity_type', 'entity_id']\n".to_owned());
+    };
+    let response_entity_type = entity_type.clone();
+    let entity_type = entity_type.clone();
+    let entity_id = ruby_to_i64(entity_id);
+    let lookup = tokio::task::spawn_blocking(move || -> Result<Option<String>, ReadError> {
+        let schema = schema.read().unwrap_or_else(|error| error.into_inner());
+        let Some(entity) = schema.entities.get(&entity_type) else {
+            return Ok(None);
+        };
+        let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let table = crate::schema::quote(&entity_type);
+        let image_column = entity
+            .fields
+            .get("image")
+            .and_then(|field| field.storage.scalar_column());
+        let query = match image_column {
+            Some(column) => format!(
+                "SELECT {}, id FROM {table} WHERE id = ?1",
+                crate::schema::quote(column)
+            ),
+            None => format!("SELECT NULL, id FROM {table} WHERE id = ?1"),
+        };
+        let record: Option<(Option<String>, i64)> = connection
+            .query_row(&query, [entity_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((image, _)) = record else {
+            return Ok(Some(format!(
+                "0\nentity with entity_id {entity_id} and of entity_type {entity_type} not found\n\n"
+            )));
+        };
+        Ok(Some(match image.as_deref().and_then(legacy_thumbnail_id) {
+            Some(id) => format!("1\n/files/thumbnail/api_image/{id}\n"),
+            None => "0\n1\n\n\n".to_owned(),
+        }))
+    })
+    .await;
+    match lookup {
+        Ok(Ok(Some(message))) => respond(message),
+        Ok(Ok(None)) => respond(format!(
+            "0\nentity_type {response_entity_type} is not a valid class\n"
+        )),
+        Ok(Err(error)) => {
+            eprintln!("Legacy thumbnail URL lookup failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+        Err(error) => {
+            eprintln!("Legacy thumbnail URL lookup task failed: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Parse the leading signed integer the way Ruby's `String#to_i` does.
+fn ruby_to_i64(value: &str) -> i64 {
+    let value = value.trim_start();
+    let (sign, digits) = match value.as_bytes().first() {
+        Some(b'-') => (-1i64, &value[1..]),
+        Some(b'+') => (1i64, &value[1..]),
+        _ => (1i64, value),
+    };
+    let digits: String = digits.chars().take_while(char::is_ascii_digit).collect();
+    digits
+        .parse::<i64>()
+        .ok()
+        .and_then(|number| number.checked_mul(sign))
+        .unwrap_or(0)
+}
+
+/// Extract a numeric image thumbnail ID from the source or stored image URL.
+fn legacy_thumbnail_id(image: &str) -> Option<i64> {
+    let path = image.split('?').next()?.trim_end_matches('/');
+    let mut segments = path.rsplit('/');
+    let id = segments.next()?.parse().ok()?;
+    (segments.next()? == "api_image").then_some(id)
 }
 
 /// Return an internal URL that can be resolved against each server's current origin.
@@ -481,11 +610,12 @@ pub(super) async fn publish_thumbnail(
     .await;
     match result {
         Ok(Ok(Ok(id))) => format!("1:{id}").into_response(),
-        Ok(Ok(Err(message))) => {
-            format!("0
+        Ok(Ok(Err(message))) => format!(
+            "0
 Error(s) in creating thumbnail: {message}
-").into_response()
-        }
+"
+        )
+        .into_response(),
         Ok(Err(ReadError::Fault(message))) => format!("0:{message}").into_response(),
         Ok(Err(ReadError::Internal(error))) => {
             eprintln!("Shotgun thumbnail internal error: {error}");
@@ -779,7 +909,13 @@ pub(super) async fn thumbnail_filmstrip(
     Extension(options): Extension<ServerOptions>,
     Path((entity_type, id)): Path<(String, i64)>,
 ) -> Response {
-    thumbnail_response(database, options.file_storage, Some((schema, entity_type)), id).await
+    thumbnail_response(
+        database,
+        options.file_storage,
+        Some((schema, entity_type)),
+        id,
+    )
+    .await
 }
 
 /// Look up thumbnail bytes without exposing SQL errors as missing images.

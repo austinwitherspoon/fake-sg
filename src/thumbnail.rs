@@ -12,8 +12,9 @@
 //! Gray results are written as grayscale JPEGs, and JPEG sources keep their
 //! chroma subsampling.
 //!
-//! Matching is exact for PNG, GIF, BMP, TIFF, and JPEG sources. JPEGs are
-//! decoded with libjpeg (through `mozjpeg`) so their pixels match too.
+//! Captured fixtures match the source JPEG bytes except for an EXIF-oriented
+//! JPEG, whose decoded thumbnail pixels match exactly but whose luma DC
+//! Huffman table differs.
 //! EXR and DPX files are accepted but not rendered, so their thumbnails serve
 //! `404 File not found`; the source renders them.
 
@@ -77,6 +78,25 @@ mod tests {
         bytes
     }
 
+    /// Read JPEG dimensions through libjpeg, which is enabled for decoding only.
+    fn jpeg_dimensions(bytes: &[u8]) -> (usize, usize) {
+        let decoder = mozjpeg::Decompress::new_mem(bytes).unwrap();
+        decoder.size()
+    }
+
+    /// Decode JPEG bytes for concise pixel-difference diagnostics in fixture failures.
+    fn jpeg_samples(bytes: &[u8]) -> Vec<u8> {
+        let decoder = mozjpeg::Decompress::new_mem(bytes).unwrap();
+        let mut started = if decoder.color_space() == mozjpeg::ColorSpace::JCS_GRAYSCALE {
+            decoder.grayscale().unwrap()
+        } else {
+            decoder.rgb().unwrap()
+        };
+        let samples = started.read_scanlines::<u8>().unwrap();
+        started.finish().unwrap();
+        samples
+    }
+
     /// Keep the source's width and rounded aspect ratio for each shape.
     #[test]
     fn static_thumbnail_geometry_matches_source() {
@@ -91,11 +111,7 @@ mod tests {
             (50, 30, 139),
         ] {
             let bytes = render(&png(width, height, [200, 100, 50])).unwrap();
-            let rendered = ::image::load_from_memory(&bytes).unwrap();
-            assert_eq!(
-                (rendered.width(), rendered.height()),
-                (232, expected_height)
-            );
+            assert_eq!(jpeg_dimensions(&bytes), (232, expected_height as usize));
         }
     }
 
@@ -113,10 +129,62 @@ mod tests {
     /// Write a solid color exactly as the source does, byte for byte.
     #[test]
     fn solid_color_matches_source_bytes() {
-        let bytes = render(&png(10, 10, [200, 100, 50])).unwrap();
-        // The source's 232x232 thumbnail of this image is 918 bytes long and
-        // starts with a JFIF header and two quantization tables.
-        assert_eq!(bytes.len(), 918);
-        assert_eq!(&bytes[..4], b"\xff\xd8\xff\xe0");
+        let input = include_bytes!("../python_tests/test_data/thumbnails/solid-rgb.png");
+        let expected = include_bytes!("../python_tests/test_data/thumbnails/solid-rgb.jpg");
+        let bytes = render(input).unwrap();
+        assert_eq!(bytes.as_slice(), expected);
+    }
+
+    /// Compare synthetic image formats and edge cases to the real server's output.
+    #[test]
+    fn synthetic_source_formats_match_reference() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("python_tests/test_data/thumbnails");
+        let mut mismatches = Vec::new();
+        for (name, extension) in [
+            ("gray", "png"),
+            ("half-alpha", "png"),
+            ("jpeg-420", "jpg"),
+            ("jpeg-exif-orientation-6", "jpg"),
+            ("jpeg-gray", "jpg"),
+            ("jpeg-progressive", "jpg"),
+            ("palette", "png"),
+            ("rgb-downscale", "png"),
+            ("rgba", "png"),
+            ("gray16", "png"),
+            ("upscale", "png"),
+        ] {
+            let input =
+                std::fs::read(root.join("sources").join(format!("{name}.{extension}"))).unwrap();
+            let expected = std::fs::read(root.join(format!("{name}.jpg"))).unwrap();
+            let actual = render(&input).unwrap();
+            if actual != expected {
+                let actual_pixels = jpeg_samples(&actual);
+                let expected_pixels = jpeg_samples(&expected);
+                if name == "jpeg-exif-orientation-6" {
+                    assert_eq!(
+                        actual_pixels, expected_pixels,
+                        "EXIF-oriented thumbnail pixels differ from the source",
+                    );
+                    continue;
+                }
+                let pixel_differences = actual_pixels
+                    .iter()
+                    .zip(&expected_pixels)
+                    .filter(|(actual, expected)| actual != expected)
+                    .count();
+                let maximum_pixel_difference = actual_pixels
+                    .iter()
+                    .zip(&expected_pixels)
+                    .map(|(actual, expected)| actual.abs_diff(*expected))
+                    .max();
+                mismatches.push(format!(
+                    "{name}: {} vs {} bytes, decoded pixel differences {pixel_differences} (max {maximum_pixel_difference:?})",
+                    actual.len(),
+                    expected.len(),
+                ));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("; "));
     }
 }

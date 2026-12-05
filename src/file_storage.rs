@@ -49,6 +49,11 @@ impl Contents {
             Self::File(path) => Ok(fs::metadata(path)?.len()),
         }
     }
+
+    /// Return whether these contents contain no bytes.
+    pub fn is_empty(&self) -> io::Result<bool> {
+        self.len().map(|length| length == 0)
+    }
 }
 
 /// Stored bytes found for a request: in memory (SQLite) or a file to stream.
@@ -177,7 +182,7 @@ impl FileStorage {
     /// Record a thumbnail or filmstrip and store its bytes, returning its ID.
     ///
     /// `id` reuses a known thumbnail ID, such as a cloned one; otherwise SQLite
-    /// allocates one. `bytes` of `None` records a thumbnail that couldn't be
+    /// allocates one. `contents` of `None` records a thumbnail that couldn't be
     /// rendered: it keeps its ID but has nothing to serve.
     pub fn store_thumbnail(
         &self,
@@ -186,12 +191,14 @@ impl FileStorage {
         owner: (&str, i64),
         filmstrip: bool,
         content_type: &str,
-        bytes: Option<&[u8]>,
+        contents: Option<Contents>,
     ) -> schema::Result<i64> {
         ensure_tables(connection)?;
-        let stored: &[u8] = match (self, bytes) {
-            (Self::Sqlite, Some(bytes)) => bytes,
-            _ => &[],
+        let (stored, directory_contents) = match (self, contents) {
+            (Self::Sqlite, Some(Contents::Bytes(bytes))) => (bytes, None),
+            (Self::Sqlite, Some(Contents::File(path))) => (fs::read(path)?, None),
+            (Self::Directory(_), contents) => (Vec::new(), contents),
+            (_, None) => (Vec::new(), None),
         };
         connection.execute(
             "INSERT INTO _fake_sg_thumbnails (id, entity_type, entity_id, filmstrip, content_type, contents) \
@@ -199,8 +206,8 @@ impl FileStorage {
             (id, owner.0, owner.1, filmstrip, content_type, stored),
         )?;
         let id = connection.last_insert_rowid();
-        if let (Self::Directory(root), Some(bytes)) = (self, bytes) {
-            write_file(&Self::thumbnail_path(root, id), Contents::Bytes(bytes.to_vec()))?;
+        if let (Self::Directory(root), Some(contents)) = (self, directory_contents) {
+            write_file(&Self::thumbnail_path(root, id), contents)?;
         }
         Ok(id)
     }
@@ -209,7 +216,11 @@ impl FileStorage {
     ///
     /// Returns `None` when the ID is unknown, when the thumbnail couldn't be
     /// rendered, or when its bytes aren't where this storage keeps them.
-    pub fn thumbnail(&self, connection: &Connection, id: i64) -> schema::Result<Option<StoredFile>> {
+    pub fn thumbnail(
+        &self,
+        connection: &Connection,
+        id: i64,
+    ) -> schema::Result<Option<StoredFile>> {
         if !table_exists(connection, "_fake_sg_thumbnails")? {
             return Ok(None);
         }
@@ -224,7 +235,11 @@ impl FileStorage {
     }
 
     /// Read a stored thumbnail's bytes into memory, such as to copy a filmstrip.
-    pub fn thumbnail_bytes(&self, connection: &Connection, id: i64) -> schema::Result<Option<Vec<u8>>> {
+    pub fn thumbnail_bytes(
+        &self,
+        connection: &Connection,
+        id: i64,
+    ) -> schema::Result<Option<Vec<u8>>> {
         Ok(match self.thumbnail(connection, id)? {
             Some(StoredFile::Bytes(bytes)) => Some(bytes),
             Some(StoredFile::Path(path)) => Some(fs::read(path)?),
@@ -293,15 +308,30 @@ mod tests {
         let connection = Connection::open_in_memory().unwrap();
         let storage = FileStorage::Sqlite;
         storage
-            .store_attachment(&connection, 7, "text/plain", Contents::Bytes(b"hi".to_vec()))
+            .store_attachment(
+                &connection,
+                7,
+                "text/plain",
+                Contents::Bytes(b"hi".to_vec()),
+            )
             .unwrap();
         let (content_type, file) = storage.attachment(&connection, 7).unwrap().unwrap();
         assert_eq!(content_type, "text/plain");
         assert!(matches!(file, StoredFile::Bytes(bytes) if bytes == b"hi"));
         let id = storage
-            .store_thumbnail(&connection, None, ("Asset", 1), false, "image/jpeg", Some(b"jpg"))
+            .store_thumbnail(
+                &connection,
+                None,
+                ("Asset", 1),
+                false,
+                "image/jpeg",
+                Some(Contents::Bytes(b"jpg".to_vec())),
+            )
             .unwrap();
-        assert_eq!(storage.thumbnail_bytes(&connection, id).unwrap().unwrap(), b"jpg");
+        assert_eq!(
+            storage.thumbnail_bytes(&connection, id).unwrap().unwrap(),
+            b"jpg"
+        );
         let blank = storage
             .store_thumbnail(&connection, Some(40), ("Asset", 1), false, "", None)
             .unwrap();
@@ -316,14 +346,24 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let connection = Connection::open_in_memory().unwrap();
         FileStorage::Sqlite
-            .store_attachment(&connection, 1, "text/plain", Contents::Bytes(b"db".to_vec()))
+            .store_attachment(
+                &connection,
+                1,
+                "text/plain",
+                Contents::Bytes(b"db".to_vec()),
+            )
             .unwrap();
         let storage = FileStorage::directory(&directory.path().join("files")).unwrap();
         assert!(storage.attachment(&connection, 1).unwrap().is_none());
         let mut temporary = storage.temporary_file().unwrap().unwrap();
         io::Write::write_all(&mut temporary, b"streamed").unwrap();
         storage
-            .store_attachment(&connection, 2, "text/plain", Contents::File(temporary.into_temp_path()))
+            .store_attachment(
+                &connection,
+                2,
+                "text/plain",
+                Contents::File(temporary.into_temp_path()),
+            )
             .unwrap();
         let (_, file) = storage.attachment(&connection, 2).unwrap().unwrap();
         let StoredFile::Path(path) = file else {
@@ -331,13 +371,32 @@ mod tests {
         };
         assert_eq!(fs::read(path).unwrap(), b"streamed");
         let stored: Vec<u8> = connection
-            .query_row("SELECT contents FROM _fake_sg_uploads WHERE attachment_id = 2", [], |row| row.get(0))
+            .query_row(
+                "SELECT contents FROM _fake_sg_uploads WHERE attachment_id = 2",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert!(stored.is_empty());
         let id = storage
-            .store_thumbnail(&connection, None, ("Asset", 1), true, "image/png", Some(b"png"))
+            .store_thumbnail(
+                &connection,
+                None,
+                ("Asset", 1),
+                true,
+                "image/png",
+                Some(Contents::Bytes(b"png".to_vec())),
+            )
             .unwrap();
-        assert_eq!(storage.thumbnail_bytes(&connection, id).unwrap().unwrap(), b"png");
-        assert!(FileStorage::Sqlite.thumbnail(&connection, id).unwrap().is_none());
+        assert_eq!(
+            storage.thumbnail_bytes(&connection, id).unwrap().unwrap(),
+            b"png"
+        );
+        assert!(
+            FileStorage::Sqlite
+                .thumbnail(&connection, id)
+                .unwrap()
+                .is_none()
+        );
     }
 }

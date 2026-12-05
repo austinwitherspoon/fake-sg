@@ -2,10 +2,11 @@
 
 This file documents backend HTTP endpoints that the Shotgun / ShotGrid / Flow
 Production Tracking web app calls but `shotgun_api3` does not expose. fake-sg
-already uses one of them (`/page/reload_schema`, the "JavaScript schema") during
-site cloning. Each endpoint heading says whether fake-sg implements it: every
-permission and site preference endpoint below is implemented, and the related
-preference endpoints that were not exercised are not.
+already uses `/page/reload_schema` (the "JavaScript schema") during site
+cloning, and implements the legacy `/upload/get_thumbnail_url` route. Each
+endpoint heading says whether fake-sg implements it: every permission and site
+preference endpoint below is implemented, and the related preference endpoints
+that were not exercised are not.
 
 Everything here was observed by reading the shipped 
 JavaScript bundles and calling the endpoints directly. It
@@ -122,6 +123,23 @@ Human role rule types observed: `admin_ui_access`, `api_access`,
 `see_media_app_in_projects`, `see_project_bar_crew_app_brick`,
 `set_permissions`, `share_playlist`, `sso_site_admin`, `sudo`, `update_field`,
 `update_field_condition`. Script roles use a subset.
+
+## Legacy thumbnail URL
+
+`POST /upload/get_thumbnail_url` is used by `shotgun_api3` only with very old
+servers. fake-sg implements it for compatibility. Parameters may be in the query
+string or an `application/x-www-form-urlencoded` request body. Include
+`entity_type` and `entity_id`, plus either `user_login` and `user_password` or
+`script_name` and `api_key`.
+
+Credentials are checked before the entity parameters. A missing or rejected
+credential returns `0\nnot authorized\n`. Missing required parameters return
+`0\nmissing required parameter [ 'entity_type', 'entity_id']\n`; unknown entity
+types and missing records return the source's text faults. IDs use Ruby-style
+integer parsing. For a record with an image, the response is
+`1\n/files/thumbnail/api_image/<id>\n`; records without an image return
+`0\n1\n\n\n`. Every POST response uses `200 text/html; charset=utf-8`.
+Other methods return `405`, with an empty body for `HEAD`.
 
 ## Permissions pages
 

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::{identity::Claim, read::ReadError};
 use crate::{
-    file_storage::FileStorage,
+    file_storage::{Contents, FileStorage},
     preferences::SitePreferences,
     schema::{self, FieldType, Schema},
 };
@@ -1371,7 +1371,7 @@ pub(super) fn upload_thumbnail(
         (&thumbnail.entity_type, thumbnail.entity_id),
         thumbnail.filmstrip,
         &thumbnail.content_type,
-        thumbnail.bytes.as_deref(),
+        thumbnail.bytes.map(Contents::Bytes),
     )?;
     let old_url: Option<String> = transaction
         .query_row(
@@ -1552,7 +1552,7 @@ pub(super) fn share_thumbnail(
                 (entity_type, *id),
                 true,
                 content_type,
-                Some(bytes),
+                Some(Contents::Bytes(bytes.clone())),
             )?;
             transaction.execute(
                 "INSERT INTO _fake_sg_shared_filmstrip_origins (thumbnail_id, source_thumbnail_id) VALUES (?1, ?2)",

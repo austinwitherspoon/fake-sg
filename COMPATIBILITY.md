@@ -38,10 +38,10 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `upload` | Partial | Files are always sent directly to `fake-sg` and stored in SQLite, with a 64 MiB limit per request. Cloud (S3) and multipart uploads are not supported. |
-| `download_attachment`, `get_attachment_download_url` | Partial | Only files uploaded to `fake-sg` can be downloaded. Cloned Attachments have no file bytes. |
-| `upload_thumbnail`, `upload_filmstrip_thumbnail` | Partial | 64 MiB limit per request. Pixel values of resized thumbnails can differ slightly from Shotgun's. |
-| `share_thumbnail` | Partial | Can't share cloned filmstrips, which have no stored bytes. |
+| `upload` | Partial | Files go directly to `fake-sg`; S3 and cloud multipart upload are not supported. SQLite storage has a 64 MiB per-file limit; directory storage is unlimited. |
+| `download_attachment`, `get_attachment_download_url` | Partial | Files uploaded to `fake-sg` and files downloaded during cloning can be served. Clones without `download_files` keep no file bytes. |
+| `upload_thumbnail`, `upload_filmstrip_thumbnail` | Partial | SQLite storage has a 64 MiB per-file limit; directory storage is unlimited. Captured synthetic fixtures match source JPEG bytes except for an EXIF-oriented JPEG, whose decoded pixels match exactly. Undecodable accepted image formats get an ID but serve `404 File not found`. |
+| `share_thumbnail` | Partial | Cloned filmstrips can be shared when clone-time file downloads are enabled; otherwise no filmstrip bytes are available. |
 
 ### Connection and login
 
@@ -289,14 +289,17 @@ and Connection rules match Shotgun. The differences are:
 ## Files, URLs, and thumbnails
 
 - **Direct uploads only:** `info()` doesn't advertise S3 uploads, so
-  `shotgun_api3` sends files directly to `fake-sg`, which stores them in SQLite.
-  Each request is limited to 64 MiB. The cloud upload routes
+  `shotgun_api3` sends files directly to `fake-sg`. The default SQLite storage
+  has a 64 MiB per-file limit; `--file-storage DIR` and
+  `start_server(..., file_storage=DIR)` use directory storage without a
+  per-file limit. S3 and cloud multipart upload routes
   (`/upload/api_get_upload_link_info`, multipart parts and completion,
-  `/upload/api_link_file`) and the legacy `/upload/get_thumbnail_url` route
-  return `501`.
-- **Cloned files:** Cloning doesn't copy file bytes. Cloned Attachments can't be
-  downloaded (`404 File not found`), cloned filmstrips can't be shared, and
-  cloned `image` URLs may still point to the original site.
+  `/upload/api_link_file`) remain unimplemented.
+- **Cloned files:** Cloning doesn't copy file bytes by default. `--download-files`
+  or `download_files=True` downloads Attachment files, static images, and
+  filmstrips into SQLite; `--file-storage DIR` or `file_storage=DIR` stores
+  bytes in an empty directory instead. Failed downloads warn and keep their
+  source URLs. SQLite downloads larger than 64 MiB are skipped with a warning.
 - **Download identity:** Shotgun's `/file_serve/attachment/{id}` requires the
   `_session_id` cookie and checks that its caller can see the Attachment.
   `shotgun_api3` scopes that cookie to the host and port, and `urllib` never
@@ -307,9 +310,17 @@ and Connection rules match Shotgun. The differences are:
   Attachment.`, and missing or retired Attachments get the source's `404`
   messages. Upload routes authenticate their form credentials, and thumbnail
   URLs need no caller, standing in for the source's signed URLs.
-- **Thumbnail processing:** Static thumbnails are resized to 232px-wide JPEGs,
-  like Shotgun, but pixel values can differ slightly. Images that can't be
-  decoded return an error; Shotgun accepts them.
+- **Thumbnail processing:** Static thumbnails are resized to 232px-wide JPEGs
+  using the observed ImageMagick-compatible pipeline. Synthetic real-server
+  fixtures cover grayscale, alpha, palette, 16-bit grayscale, enlargement,
+  subsampled/progressive/grayscale JPEGs, and EXIF orientation. Their JPEG
+  bytes match except for the EXIF-oriented fixture, which decodes to the same
+  pixels but has a different luma DC Huffman table. Accepted but undecodable
+  inputs get a thumbnail ID and their URL serves `404 File not found`, as on
+  Shotgun.
+- **Legacy URL endpoint:** `POST /upload/get_thumbnail_url` is implemented for
+  older API clients. It accepts form or query parameters and checks credentials
+  before validating entity fields. Other methods return `405`.
 
 ---
 

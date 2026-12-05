@@ -99,7 +99,7 @@ def shotgun_site():
     requests = []
     state = {
         "mode": "success", "official": official, "javascript": javascript,
-        "records": {}, "page_size": 500,
+        "records": {}, "page_size": 500, "downloads": {},
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -177,7 +177,15 @@ def shotgun_site():
         def do_GET(self):
             """Supply relationship metadata while retaining unrelated site data separately."""
             requests.append((self.path, self.headers.get("Cookie")))
-            if "/permissions/data/" in self.path:
+            path = urlsplit(self.path).path
+            if path in state["downloads"]:
+                body, content_type = state["downloads"][path]
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif "/permissions/data/" in self.path:
                 kind = self.path.rsplit("/", 1)[-1]
                 data = state.get("permission_data", {}).get(kind)
                 self.respond(data or {}, 200 if data is not None else 403)
@@ -570,6 +578,7 @@ def test_clone_permissions_and_expose_them_for_a_second_clone(shotgun_site, tmp_
     import fake_sg
 
     source, requests, state = shotgun_site
+    state["official"]["Asset"] = {"description": api_field("text", "Description")}
     state["official"]["PermissionRuleSet"] = {"id": api_field("number")}
 
     def visible_rules(first_id, see_description):
@@ -1661,6 +1670,95 @@ def test_cli_clone_supports_data_modes(
     with sqlite3.connect(output) as db:
         assert db.execute("SELECT count(*) FROM _fake_sg_display_columns").fetchone()[0] > 0
         assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == expected_projects
+
+
+@pytest.mark.parametrize("storage_mode", ["sqlite", "directory"])
+def test_clone_downloads_attachments_images_and_filmstrips(
+    shotgun_site, tmp_path, storage_mode
+):
+    """Clone synthetic files, preserve their bytes, and rewrite the copied URLs."""
+    import fake_sg
+
+    server, requests, state = shotgun_site
+    state["official"]["Asset"] = {
+        "image": api_field("image"),
+        "filmstrip_image": api_field("image"),
+    }
+    state["official"]["Attachment"] = {"this_file": api_field("serializable")}
+    origin = f"{urlsplit(server).scheme}://{urlsplit(server).netloc}"
+    attachment_bytes = b"synthetic attachment"
+    image_bytes = b"synthetic thumbnail"
+    filmstrip_bytes = b"synthetic filmstrip"
+    state["records"][("Attachment", "active")] = [{
+        "type": "Attachment",
+        "id": 5,
+        "this_file": {
+            "link_type": "upload",
+            "name": "sample.txt",
+            "url": f"{origin}/file_serve/attachment/5",
+        },
+    }]
+    state["records"][("Asset", "active")] = [{
+        "type": "Asset",
+        "id": 2,
+        "image": f"{origin}/thumbnail/api_image/11?signature=synthetic",
+        "filmstrip_image": f"{origin}/thumbnail/filmstrip/Asset/2?thumbnail_id=12",
+    }]
+    state["downloads"] = {
+        "/site/file_serve/attachment/5": (attachment_bytes, "text/plain"),
+        "/thumbnail/api_image/11": (image_bytes, "image/jpeg"),
+        "/thumbnail/filmstrip/Asset/2": (filmstrip_bytes, "image/jpeg"),
+    }
+
+    output = tmp_path / "with-files.sqlite"
+    options = {"download_files": True}
+    directory = tmp_path / "uploads"
+    if storage_mode == "directory":
+        options = {"file_storage": str(directory)}
+    fake_sg.clone_schema(
+        server, str(output), login="tester", password="secret", all_data=True, **options,
+    )
+
+    with sqlite3.connect(output) as db:
+        file_value = json.loads(db.execute(
+            'SELECT this_file FROM "Attachment" WHERE id = 5'
+        ).fetchone()[0])
+        assert file_value["url"] == "/_fake_sg/upload/5"
+        assert db.execute('SELECT image FROM "Asset" WHERE id = 2').fetchone()[0] == (
+            "/_fake_sg/thumbnail/api_image/11"
+        )
+        assert db.execute('SELECT filmstrip_image FROM "Asset" WHERE id = 2').fetchone()[0] == (
+            "/_fake_sg/thumbnail/filmstrip/Asset/2"
+        )
+
+        if storage_mode == "sqlite":
+            assert db.execute(
+                "SELECT content_type, contents FROM _fake_sg_uploads WHERE attachment_id = 5"
+            ).fetchone() == ("text/plain", attachment_bytes)
+            assert db.execute(
+                "SELECT id, content_type, contents FROM _fake_sg_thumbnails ORDER BY id"
+            ).fetchall() == [
+                (11, "image/jpeg", image_bytes),
+                (12, "image/jpeg", filmstrip_bytes),
+            ]
+        else:
+            assert (directory / "attachments" / "5").read_bytes() == attachment_bytes
+            assert (directory / "thumbnails" / "11").read_bytes() == image_bytes
+            assert (directory / "thumbnails" / "12").read_bytes() == filmstrip_bytes
+            assert db.execute(
+                "SELECT contents FROM _fake_sg_uploads WHERE attachment_id = 5"
+            ).fetchone()[0] == b""
+
+    download_requests = [
+        (path, cookie) for path, cookie in requests
+        if isinstance(path, str) and any(
+            part in path for part in ("file_serve", "api_image", "filmstrip")
+        )
+    ]
+    assert len(download_requests) == 3
+    assert all(cookie == "_session_id=test-token" for path, cookie in download_requests
+               if "file_serve" in path or "filmstrip" in path)
+    assert next(cookie for path, cookie in download_requests if "api_image" in path) is None
 
 
 @pytest.mark.parametrize("mode", ["fault", "js-error", "bad-schema", "empty-schema"])
