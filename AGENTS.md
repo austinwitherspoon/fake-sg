@@ -119,7 +119,8 @@ planned features as already implemented.
   common entity types, used by `python_tests/test_standard_mutations.py` to replay
   the snapshot's `note_mutations`, `entity_mutations`, `task_dependency_mutations`,
   `dotted_queries`, `field_type_mutations`, `summarize_queries`, and `text_search_queries`;
-  `python_tests/test_authentication.py` replays `authentication_queries`. Recapture these standalone
+  `python_tests/test_authentication.py` replays `authentication_queries`, and
+  `python_tests/test_permission_queries.py` replays `permission_queries`. Recapture these standalone
   sections with `uv run --script scripts/capture_shotgun_queries.py --section <name>`.
 - `UNOFFICIAL_APIS.md`: observed web-app-only endpoints (permissions, site
   preferences) that `shotgun_api3` does not expose, each marked implemented or not.

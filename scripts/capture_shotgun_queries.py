@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import json
 import os
 import pickle
 import re
@@ -28,7 +29,8 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from textwrap import indent
 from time import perf_counter, sleep
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import shotgun_api3.shotgun as shotgun_module
@@ -4485,9 +4487,259 @@ def capture_authentication_queries(client: Shotgun, private_values: list[str | N
     return steps
 
 
+def capture_permission_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture how site permission rules change API results for human and script callers.
+
+    For each caller type this copies the ``admin`` (or ``api_admin``) role into
+    a synthetic role through the web permission pages, signs in a synthetic
+    caller on it, and records reads, writes, and faults while editing that
+    role's rules with ``/page/set_permissions``. Every role, caller, and record
+    is created here and removed afterwards. Rule IDs, record IDs, and synthetic
+    names become placeholders. The client must log in with a password as a
+    caller allowed to edit permissions, whose session cookie the web pages use.
+    """
+    steps: list[dict[str, Any]] = []
+    prefix = f"fsgperm{uuid4().hex[:12]}"
+    ids: dict[tuple[str, int], str] = {}
+    rules: dict[str, str] = {}
+    created: list[tuple[str, int]] = []
+    roles: list[int] = []
+    cookie = f"_session_id={client.get_session_token()}"
+    never = {"path": "id", "relation": "is", "values": [0]}
+    always = {"path": "id", "relation": "is_not", "values": [0]}
+    token = {"type": "HumanUser", "id": 0, "valid": "logged_in_user_token", "name": "logged_in_user_token"}
+
+    def rule_placeholder(match: re.Match[str]) -> str:
+        """Number rule IDs in the order faults first mention them."""
+        return f"PermissionRule <rule#{rules.setdefault(match.group(1), str(len(rules) + 1))}>"
+
+    def normalize(value: Any) -> Any:
+        """Replace synthetic names, record IDs, and rule IDs with portable placeholders."""
+        if isinstance(value, dict):
+            kind = value.get("type")
+            return {
+                key: (
+                    ids.get((kind, item), "<id>") if key == "id" and isinstance(item, int)
+                    else normalize(item)
+                )
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [normalize(item) for item in value]
+        if isinstance(value, str):
+            value = re.sub(r"PermissionRule (\d+)", rule_placeholder, value)
+            # Retirement-condition and project faults name the record by its ID.
+            value = re.sub(
+                r"Entity (\w+) (\d+)",
+                lambda match: f"Entity {match.group(1)} {ids.get((match.group(1), int(match.group(2))), '<id>')}",
+                value,
+            )
+            value = re.sub(
+                r"project \[(\d+)\]",
+                lambda match: f"project [{ids.get(('Project', int(match.group(1))), '<id>')}]",
+                value,
+            )
+            return value.replace(prefix, "<synthetic>")
+        return value
+
+    def run(label: str, call: Any) -> Any:
+        """Record one result or fault."""
+        try:
+            result = call()
+        except Fault as error:
+            steps.append({"label": label, "outcome": "error", "message": normalize(str(error))})
+            return None
+        steps.append({"label": label, "outcome": "result", "result": normalize(result)})
+        return result
+
+    def web(path: str, data: dict[str, Any]) -> Any:
+        """Post a form to a permission page with the client's session cookie."""
+        body = urlencode(data).encode()
+        request = Request(f"{client.base_url}{path}", data=body, headers={"Cookie": cookie}, method="POST")
+        with urlopen(request) as response:
+            text = response.read().decode()
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text  # Pages such as retire_permission_group reply with an empty body.
+
+    def remember(record: dict[str, Any], label: str) -> dict[str, Any]:
+        """Track a synthetic record for cleanup and give its ID a placeholder."""
+        created.append((record["type"], record["id"]))
+        ids[(record["type"], record["id"])] = f"<{label}>"
+        return record
+
+    try:
+        for kind, template in (("HumanUser", "admin"), ("ApiUser", "api_admin")):
+            short = "human" if kind == "HumanUser" else "script"
+            template_id = client.find_one(
+                "PermissionRuleSet", [["entity_type", "is", kind], ["code", "is", template]],
+            )["id"]
+
+            def copy(name: str, set_id: int) -> dict[str, Any]:
+                """Copy a role through the web page and remember it for cleanup."""
+                role = web("/permissions/new_group", {
+                    "set_id": set_id, "new_name": f"{prefix} {name}", "new_description": "", "entity_type": kind,
+                })["rule_set"]
+                roles.append(role["set_id"])
+                return role
+
+            role = copy(short, template_id)
+
+            def change(*changes: dict[str, Any], role: dict[str, Any] = role) -> None:
+                """Apply rule changes to the synthetic role, as the permissions page does."""
+                result = web("/page/set_permissions", {"permission_changes": json.dumps(
+                    [{"permission_rule_set_code": role["code"], **item} for item in changes],
+                )})
+                if not isinstance(result, list):
+                    raise ValueError(f"set_permissions failed: {result}")
+
+            link_role = {"type": "PermissionRuleSet", "id": role["set_id"]}
+            name = f"{prefix}{short[0]}"
+            if kind == "HumanUser":
+                caller = remember(client.create("HumanUser", {
+                    "login": name, "firstname": "Synthetic", "lastname": name, "email": f"{name}@example.com",
+                    "password_proxy": "synthetic-pw", "permission_rule_set": link_role,
+                }), short)
+                sg = Shotgun(client.base_url, login=name, password="synthetic-pw")
+            else:
+                caller = remember(client.create("ApiUser", {
+                    "firstname": name, "salted_password": "synthetic-key", "permission_rule_set": link_role,
+                }), short)
+                sg = Shotgun(client.base_url, script_name=name, api_key="synthetic-key")
+            me = {"type": kind, "id": caller["id"]}
+            assigned = remember(client.create("Project", {"name": f"{prefix} {short} assigned"}), "assigned")
+            other = remember(client.create("Project", {"name": f"{prefix} {short} other"}), "other")
+            client.update(kind, caller["id"], {"projects": [assigned]})
+            first = remember(client.create("Asset", {
+                "project": assigned, "code": f"{prefix} first", "description": "first",
+            }), "first")
+            second = remember(client.create("Asset", {
+                "project": other, "code": f"{prefix} second", "description": "second",
+            }), "second")
+            task = remember(client.create("Task", {
+                "project": assigned, "content": f"{prefix} task", "entity": first,
+            }), "task")
+            projects = ["project", "in", [assigned, other]]
+            asset_fields = ["code", "description", "project"]
+            task_fields = ["entity", "entity.Asset.code", "entity.Asset.description"]
+
+            def assets(filters: list[Any] | None = None, order: list[Any] | None = None) -> Any:
+                """Read the synthetic Assets as the caller."""
+                return sg.find("Asset", [projects, *(filters or [])], asset_fields,
+                               order=order or [{"field_name": "id", "direction": "asc"}])
+
+            def tasks(filters: list[Any] | None = None) -> Any:
+                """Read the synthetic Task as the caller."""
+                return sg.find("Task", [["id", "is", task["id"]], *(filters or [])], task_fields)
+
+            run(f"{short}/baseline/assets", assets)
+            run(f"{short}/baseline/tasks", tasks)
+
+            change({"rule_type": "see", "entity_type": "Asset", "allow": False})
+            run(f"{short}/see_entity/assets", assets)
+            run(f"{short}/see_entity/tasks", tasks)
+            run(f"{short}/see_entity/dotted_filter", lambda: tasks([["entity.Asset.code", "is", first["code"]]]))
+            run(f"{short}/see_entity/session", lambda: Shotgun(
+                client.base_url, session_token=sg.get_session_token(),
+            ).find("Asset", [projects], ["code"]))
+            change({"rule_type": "see", "entity_type": "Asset", "allow": True})
+
+            change({"rule_type": "see_field", "entity_type": "Asset", "field_name": "description", "allow": False})
+            run(f"{short}/see_field/assets", assets)
+            run(f"{short}/see_field/filter", lambda: assets([["description", "is", "nothing"]]))
+            run(f"{short}/see_field/sort", lambda: assets(order=[
+                {"field_name": "description", "direction": "desc"}, {"field_name": "code", "direction": "desc"},
+            ]))
+            run(f"{short}/see_field/tasks", tasks)
+            run(f"{short}/see_field/dotted_filter", lambda: tasks([["entity.Asset.description", "is", "nothing"]]))
+            change({"rule_type": "see_field", "entity_type": "Asset", "field_name": "description", "allow": True})
+
+            change({"rule_type": "see_entity_condition", "entity_type": "Asset",
+                    "conditions": {"path": "id", "relation": "is", "values": [first["id"]]}})
+            run(f"{short}/see_condition/matching", assets)
+            change({"rule_type": "see_entity_condition", "entity_type": "Asset", "conditions": never})
+            run(f"{short}/see_condition/nonmatching", assets)
+            run(f"{short}/see_condition/tasks", tasks)
+            change({"rule_type": "see_entity_condition", "entity_type": "Asset",
+                    "conditions": {"path": "created_by", "relation": "is", "values": [token]}})
+            own = run(f"{short}/token/create", lambda: sg.create("Asset", {
+                "project": assigned, "code": f"{prefix} own", "description": "own",
+            }, ["code"]))
+            if own:
+                remember(own, "own")
+            run(f"{short}/token/assets", assets)
+            change({"rule_type": "see_entity_condition", "entity_type": "Asset", "conditions": always})
+            run(f"{short}/see_condition/always", assets)
+
+            change({"rule_type": "create", "entity_type": "Asset", "allow": False})
+            run(f"{short}/create/denied", lambda: sg.create("Asset", {"project": assigned, "code": f"{prefix} no"}))
+            run(f"{short}/create/batch", lambda: sg.batch([
+                {"request_type": "create", "entity_type": "Task",
+                 "data": {"project": assigned, "content": f"{prefix} rolled back"}},
+                {"request_type": "create", "entity_type": "Asset", "data": {"project": assigned, "code": f"{prefix} no"}},
+            ]))
+            run(f"{short}/create/rolled_back", lambda: client.find(
+                "Task", [["content", "is", f"{prefix} rolled back"]], ["content"],
+            ))
+            change({"rule_type": "create", "entity_type": "Asset", "allow": True})
+
+            change({"rule_type": "update_field", "entity_type": "Asset", "field_name": "description", "allow": False},
+                   {"rule_type": "update_field", "entity_type": "Asset", "field_name": "sg_status_list",
+                    "field_value": "fin", "allow": False})
+            run(f"{short}/update_field/denied", lambda: sg.update("Asset", first["id"], {"description": "no"}))
+            run(f"{short}/update_field/allowed", lambda: sg.update("Asset", first["id"], {"code": f"{prefix} first"}))
+            run(f"{short}/update_field/value_denied", lambda: sg.update("Asset", first["id"], {"sg_status_list": "fin"}))
+            run(f"{short}/update_field/value_allowed", lambda: sg.update("Asset", first["id"], {"sg_status_list": "ip"}))
+            change({"rule_type": "update_field", "entity_type": "Asset", "field_name": "description", "allow": True},
+                   {"rule_type": "update_field", "entity_type": "Asset", "field_name": "sg_status_list",
+                    "field_value": "fin", "allow": True})
+            change({"rule_type": "update_field_condition", "entity_type": "Asset", "field_name": None, "conditions": never})
+            run(f"{short}/update_condition/denied", lambda: sg.update("Asset", first["id"], {"description": "no"}))
+            change({"rule_type": "update_field_condition", "entity_type": "Asset", "field_name": None, "conditions": always})
+            run(f"{short}/update_condition/allowed", lambda: sg.update("Asset", first["id"], {"description": "first"}))
+
+            change({"rule_type": "retire", "entity_type": "Asset", "allow": False})
+            run(f"{short}/retire/denied", lambda: sg.delete("Asset", second["id"]))
+            change({"rule_type": "retire", "entity_type": "Asset", "allow": True},
+                   {"rule_type": "retire_entity_condition", "entity_type": "Asset", "conditions": never})
+            run(f"{short}/retire_condition/denied", lambda: sg.delete("Asset", second["id"]))
+            change({"rule_type": "retire_entity_condition", "entity_type": "Asset", "conditions": always})
+            run(f"{short}/retire_condition/allowed", lambda: sg.delete("Asset", second["id"]))
+            change({"rule_type": "retire", "entity_type": "Asset", "allow": False})
+            run(f"{short}/revive/denied", lambda: sg.revive("Asset", second["id"]))
+            change({"rule_type": "retire", "entity_type": "Asset", "allow": True})
+            run(f"{short}/revive/allowed", lambda: sg.revive("Asset", second["id"]))
+
+            change({"rule_type": "see_assigned_projects_only", "allow": True})
+            run(f"{short}/assigned/assets", assets)
+            run(f"{short}/assigned/projects", lambda: sg.find("Project", [["id", "in", [assigned["id"], other["id"]]]], ["name"]))
+            run(f"{short}/assigned/create_unassigned", lambda: sg.create("Asset", {"project": other, "code": f"{prefix} no"}))
+            change({"rule_type": "see_assigned_projects_only", "allow": False})
+
+            child = copy(f"{short} child", role["set_id"])
+            client.update(kind, caller["id"], {"permission_rule_set": {"type": "PermissionRuleSet", "id": child["set_id"]}})
+            change({"rule_type": "see", "entity_type": "Asset", "allow": False})
+            run(f"{short}/inheritance/parent_change", assets)
+            change({"rule_type": "see", "entity_type": "Asset", "allow": False}, role=child)
+            run(f"{short}/inheritance/child_change", assets)
+            client.update(kind, caller["id"], {"permission_rule_set": link_role})
+    finally:
+        for entity_type, record_id in reversed(created):
+            try:
+                client.delete(entity_type, record_id)
+            except Fault:
+                pass  # Already retired by a capture step.
+        for set_id in roles:
+            web("/page/retire_permission_group", {"set_id": set_id, "retarget_set_id": -1})
+    check_public_data(steps, private_values)
+    return steps
+
+
 # Captures that create their own records, so they can be refreshed on their own.
 STANDALONE_SECTIONS = {
     "authentication_queries": capture_authentication_queries,
+    "permission_queries": capture_permission_queries,
     "note_mutations": capture_note_mutations,
     "entity_mutations": capture_entity_mutations,
     "task_dependency_mutations": capture_task_dependency_mutations,
