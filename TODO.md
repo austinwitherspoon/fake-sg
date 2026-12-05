@@ -250,9 +250,10 @@ The engine needs a trustworthy caller. This depends on
   its Task, Version, Note, and Reply; TaskTemplate deletion cascades to its
   Tasks. Each was verified when the caller was denied direct retirement of the
   affected child type.
-- [ ] Verify cascade permission behavior for other parent/child combinations.
-  `retire_entity` and matching `retire_entity_condition` checks are implemented
-  for direct calls and batches; `EventLogEntry` retains a hard-coded fallback.
+- [x] Cascade permissions for other parents: deleting a Shot, Sequence,
+  Episode, Version, Note, Playlist, Task, or Asset retires (and revive
+  restores) its Tasks, Versions, Notes, Replies, TaskDependencies, and
+  Connections even when the caller is denied retiring those child types.
 - [x] `batch`: a permission denial anywhere rolls back the whole batch.
 - [x] Uploads and thumbnails: confirmed that upload endpoints bypass the
   `update_field` rule for the target field.

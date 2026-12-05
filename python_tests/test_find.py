@@ -2733,6 +2733,60 @@ def test_asset_retirement_cascade_ignores_child_retirement_rules(permission_clie
 
 
 @pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
+def test_other_retirement_cascades_ignore_child_retirement_rules(permission_clients, kind):
+    """Cascade and restore Shot, Sequence, Version, Note, Playlist, Task, and Asset children despite denials.
+
+    The reference retired and revived every child below while the caller was
+    denied retiring the child types.
+    """
+    clients, path = permission_clients
+    sg = clients[kind]
+    project = {"type": "Project", "id": 9000015}
+    shot = sg.create("Shot", {"project": project, "code": "cascade rules shot"})
+    sequence = sg.create("Sequence", {"project": project, "code": "cascade rules sequence"})
+    version = sg.create("Version", {"project": project, "code": "cascade rules", "entity": shot})
+    playlist = sg.create("Playlist", {"project": project, "code": "cascade rules", "versions": [version]})
+    first = sg.create("Task", {"project": project, "content": "cascade first", "entity": shot})
+    second = sg.create("Task", {
+        "project": project, "content": "cascade second", "entity": shot, "upstream_tasks": [first],
+    })
+    note = sg.create("Note", {"project": project, "subject": "cascade rules", "note_links": [version]})
+    reply = sg.create("Reply", {"entity": note, "content": "cascade rules"})
+    asset = sg.create("Asset", {"project": project, "code": "cascade rules", "shots": [shot]})
+    sequence_task = sg.create("Task", {"project": project, "content": "sequence", "entity": sequence})
+    connection = sg.find_one("PlaylistVersionConnection", [["playlist", "is", playlist]])
+    dependency = sg.find_one("TaskDependency", [["task", "is", second]])
+    asset_shot = sg.find_one("AssetShotConnection", [["asset", "is", asset]])
+    assert connection and dependency and asset_shot
+    cases = [
+        ("Note", note, [("Reply", reply)]),
+        ("Version", version, [("Note", note), ("Reply", reply)]),
+        ("Playlist", playlist, [("PlaylistVersionConnection", connection)]),
+        ("Task", first, [("TaskDependency", dependency)]),
+        ("Asset", asset, [("AssetShotConnection", asset_shot)]),
+        ("Sequence", sequence, [("Task", sequence_task)]),
+        ("Shot", shot, [("Task", first), ("Task", second), ("Version", version)]),
+    ]
+    for parent_kind, parent, children in cases:
+        denied = sorted({child_kind for child_kind, _ in children})
+        set_read_rules(path, kind, "retire_entity", [
+            {"id": 14, "allow": True, "parameter_1": None},
+            *({"id": 60 + index, "allow": False, "parameter_1": child_kind}
+              for index, child_kind in enumerate(denied)),
+        ])
+        with pytest.raises(Fault, match=f"Entity of type {denied[0]} can not be deleted"):
+            sg.delete(denied[0], next(child["id"] for child_kind, child in children if child_kind == denied[0]))
+        assert sg.delete(parent_kind, parent["id"]), parent_kind
+        for child_kind, child in children:
+            assert sg.find_one(child_kind, [["id", "is", child["id"]]], retired_only=True), (
+                parent_kind, child_kind,
+            )
+        assert sg.revive(parent_kind, parent["id"]), parent_kind
+        for child_kind, child in children:
+            assert sg.find_one(child_kind, [["id", "is", child["id"]]]), (parent_kind, child_kind)
+
+
+@pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])
 def test_update_project_visibility(permission_clients, kind):
     """Match reference updates moving records into inaccessible projects."""
     clients, path = permission_clients

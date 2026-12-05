@@ -266,8 +266,10 @@ and Connection rules match Shotgun. The differences are:
   Tasks. These cascades proceed even when the caller is denied direct retirement
   of the affected child type. The tested non-retireable behavior matches for
   `EventLogEntry`, `PageHit`, and `PageSetting`; `EventLogEntry` retains a
-  hard-coded non-retireable rule. Other cascade permission combinations remain
-  unverified.
+  hard-coded non-retireable rule. Cascades from Shot, Sequence, Episode,
+  Version, Note, Playlist, Task, and Asset to Tasks, Versions, Notes, Replies,
+  TaskDependencies, and Connections likewise ignore child retirement denials,
+  and `revive()` restores them, as observed.
 - **Records retired before cloning:** `revive()` restores records that
   `fake-sg` retired as a side effect of another deletion. Shotgun's API doesn't
   expose why a record was already retired when you cloned the site, so those
