@@ -89,6 +89,32 @@ def test_paired_follow_queries_match_except_follower_uuids(rest_snapshot, snapsh
         assert actual["result"] == result, label
 
 
+def test_paired_summarize_queries_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare summary results and explicitly track REST's looser validation."""
+    rpc = {case["label"]: case for case in snapshot["summarize_queries"]}
+    rest = {case["label"]: case for case in rest_snapshot["summarize_queries"]}
+    assert rpc.keys() == rest.keys()
+    accepted_by_rest = {
+        "fault/dup_sum_field",
+        "fault/invalid_sum_type_status",
+        "fault/missing_pct_value",
+        "fault/missing_grp_dir",
+    }
+    differences = set()
+    for label, expected in rpc.items():
+        actual = rest[label]
+        if expected["outcome"] != actual["outcome"]:
+            assert expected["outcome"] == "error" and actual["outcome"] == "result", label
+            assert expected["message"] and set(actual["result"]) == {"summaries", "groups"}, label
+            differences.add(label)
+        elif expected["outcome"] == "result":
+            assert actual["result"] == expected["result"], label
+        else:
+            assert expected["outcome"] == "error", label
+            assert actual.get("fault_type") != "RestUntranslatable", label
+    assert differences == accepted_by_rest
+
+
 def test_rest_snapshot_records_optional_expired_token(rest_snapshot) -> None:
     """Validate the expiry fault and opt-in replay dependency when captured."""
     cases = {case["label"]: case for case in rest_snapshot["rest_auth"]}

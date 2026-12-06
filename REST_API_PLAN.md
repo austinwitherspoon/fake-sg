@@ -817,6 +817,10 @@ and the calendar and work day rule sections.
 1. `_summarize`: the body is `{filters, summary_fields, grouping, options}`;
    the enum checks produce the `Request Parameters invalid.` tree; results
    come back as `{"data":{summaries, groups}}`.
+   Paired captures show REST accepts duplicate summary fields, `count` on a
+   status list, a status-percentage summary without a value, and a grouping
+   without a direction, where JSON-RPC faults. The paired fixture test checks
+   these four exceptions and compares all other successful summary results.
 2. `_text_search`: the body is `{text, entity_types:{Type: filters}, sort?, page?}`.
    - The result items are
      `{"id","type","attributes":{"name","links":["",""],"status"},"links":{"self"}}`.
@@ -924,7 +928,7 @@ capture script is reimplemented on REST:
 | `shotgun_api3` call | REST translation | Not translatable |
 | --- | --- | --- |
 | `find` / `find_one` | `POST /entity/{plural}/_search` with an array filter (`filter_operator="any"` uses a hash with `or`), `fields`, `sort` from `order`, and `page` from `limit`/`page`. `limit=0` follows pages until a short page, because `next` is always present. `find_one` uses `page[size]=1`. `retired_only` → `options.return_only=retired`; `include_archived_projects` → `options` | `additional_filter_presets` |
-| `summarize` | `POST /entity/{plural}/_summarize` | none known |
+| `summarize` | `POST /entity/{plural}/_summarize` | REST accepts the four validation cases in phase 5 |
 | `text_search` | `POST /entity/_text_search` (`limit` → `page.size`) | `project_ids` |
 | `create` | `POST /entity/{plural}?options[fields]=…` | none |
 | `update` | `PUT /entity/{plural}/{id}` | `multi_entity_update_modes`, non-integer IDs, or a successful response that omits the record |
