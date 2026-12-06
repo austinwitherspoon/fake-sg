@@ -52,9 +52,13 @@ pub(super) fn retire(
             } else {
                 "revived"
             };
-            return Err(fault(format!(
-                "API {method}() CRUD ERROR #4: Entity of type EventLogEntry can not be {verb} by this user. Rule: Admin -- PermissionRule 271: DENY retire_entity FOR entity_type => EventLogEntry"
-            )));
+            return Err(crate::shotgun_api::fault::crud_failure(
+                method,
+                4,
+                format!(
+                    "Entity of type EventLogEntry can not be {verb} by this user. Rule: Admin -- PermissionRule 271: DENY retire_entity FOR entity_type => EventLogEntry"
+                ),
+            ));
         }
         if method == "revive" {
             return Ok(json!(false));
@@ -1460,6 +1464,46 @@ mod tests {
     use super::*;
     use crate::schema::{Field, FieldStorage, FieldType, Metadata};
     use crate::shotgun_api::fault::FaultKind;
+
+    /// Event log retirement denials have CRUD envelopes without event metadata.
+    #[test]
+    fn event_log_retirement_denial_is_structured() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE EventLogEntry (id INTEGER); INSERT INTO EventLogEntry VALUES (1);",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut schema = Schema::default();
+        schema.entities.insert(
+            "EventLogEntry".into(),
+            schema::Entity {
+                official_schema: Some(json!({})),
+                javascript_schema: Some(json!({"retireable": false})),
+                ..Default::default()
+            },
+        );
+        for (method, verb) in [("delete", "deleted"), ("revive", "revived")] {
+            let Err(ReadError::Structured(fault)) = retire(
+                &schema,
+                &transaction,
+                method,
+                &json!({"type": "EventLogEntry", "id": 1}),
+            ) else {
+                panic!("expected a structured event log retirement fault");
+            };
+            let title = format!(
+                "Entity of type EventLogEntry can not be {verb} by this user. Rule: Admin -- PermissionRule 271: DENY retire_entity FOR entity_type => EventLogEntry"
+            );
+            assert_eq!(fault.summary.as_deref(), Some(title.as_str()));
+            assert_eq!(
+                fault.message,
+                format!("API {method}() CRUD ERROR #4: {title}")
+            );
+            assert!(matches!(fault.kind, FaultKind::Crud));
+        }
+    }
 
     /// Loop detection preserves the reference revival message and CRUD metadata.
     #[test]
