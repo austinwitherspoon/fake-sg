@@ -274,8 +274,9 @@ def capture_rest_simple_filters(
 
 def capture_rest_auth(
     client: RestShotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+    *, slow: bool = False,
 ) -> list[dict[str, Any]]:
-    """Capture token grants and bearer validation without retaining credential or claim values."""
+    """Capture grants and bearer validation; optionally wait for a token to expire."""
     setup = rpc_setup_client(client, setup_client)
     login, password = client.config.user_login, client.config.user_password
     if not login or not password:
@@ -371,6 +372,20 @@ def capture_rest_auth(
             headers = {"Authorization": authorization} if authorization is not None else {}
             client.raw("GET", "/entity/assets/999999999", headers=headers, authenticated=False)
             cases.append({"label": label})
+        if slow:
+            expiring = grant("expired_token_grant", password_grant, expect_success=True)
+            lifetime = expiring["expires_in"]
+            if not isinstance(lifetime, int) or isinstance(lifetime, bool) or lifetime < 1:
+                raise ValueError("Reference token grant returned an invalid expires_in")
+            sleep(lifetime + 1)
+            response = client.raw(
+                "GET", "/entity/assets/999999999",
+                headers={"Authorization": f"Bearer {expiring['access_token']}"},
+                authenticated=False,
+            )
+            if response.status != 401:
+                raise RuntimeError(f"Expired bearer token returned HTTP {response.status}, not 401")
+            cases.append({"label": "bearer_expired"})
         check_public_data(cases, [*private_values, session_token, user_login, api_key, script_name])
         return cases
     finally:
@@ -8109,6 +8124,7 @@ def preserve_previous_standalone_sections(
 def run_rest_sections(
     client: RestShotgun, private_values: list[str | None], output: Path,
     sections: list[str], server_version: tuple[int, ...], setup_client: Shotgun | None = None,
+    *, slow: bool = False,
 ) -> None:
     """Capture selected independent REST sections without modifying the RPC fixture.
 
@@ -8143,6 +8159,8 @@ def run_rest_sections(
         arguments: dict[str, Any] = {"private_values": private_values}
         if "setup_client" in inspect.signature(function).parameters:
             arguments["setup_client"] = setup_client
+        if "slow" in inspect.signature(function).parameters:
+            arguments["slow"] = slow
         results[section] = function(client, **arguments)
         if section in CAPTURED_REQUEST_METADATA:
             metadata[section] = CAPTURED_REQUEST_METADATA[section]
@@ -8193,7 +8211,10 @@ def run_rest_capture(
             CAPTURED_REQUEST_METADATA.clear()
             CAPTURED_EXCHANGE_METADATA.clear()
             if args.section:
-                run_rest_sections(client, rest_private_values, args.output, args.section, server_version, setup)
+                run_rest_sections(
+                    client, rest_private_values, args.output, args.section, server_version, setup,
+                    slow=getattr(args, "slow", False),
+                )
                 return
             seed = seed_project(setup, args.project_name)
             check_public_data(seed, rest_private_values)
@@ -8212,6 +8233,8 @@ def run_rest_capture(
                     arguments["seed"] = results["seed"]
                 if "setup_client" in parameters:
                     arguments["setup_client"] = setup
+                if "slow" in parameters:
+                    arguments["slow"] = getattr(args, "slow", False)
                 results[section] = function(client, **arguments)
                 print(f"Captured {len(results[section])} {section} steps")
             if CAPTURED_REQUEST_METADATA:
@@ -8356,6 +8379,10 @@ def main() -> None:
         "--custom-entities", action="store_true",
         help="Temporarily enable unused custom entities to capture REST path forms",
     )
+    parser.add_argument(
+        "--slow", action="store_true",
+        help="Wait for a REST access token to expire during the authentication capture",
+    )
     args = parser.parse_args()
     if args.section and args.thumbnail_fixtures:
         parser.error("--section and --thumbnail-fixtures cannot be combined")
@@ -8365,6 +8392,8 @@ def main() -> None:
         parser.error("--thumbnail-fixtures requires the JSON-RPC API")
     if args.custom_entities and (args.api == "rpc" or args.thumbnail_fixtures):
         parser.error("--custom-entities requires REST capture without --thumbnail-fixtures")
+    if args.slow and (args.api == "rpc" or args.thumbnail_fixtures):
+        parser.error("--slow requires REST capture without --thumbnail-fixtures")
     if args.section and "rest_custom_entity_paths" in args.section and not args.custom_entities:
         parser.error("rest_custom_entity_paths requires --custom-entities")
     if args.api == "rest" and args.section:

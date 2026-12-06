@@ -1108,6 +1108,30 @@ def test_rest_auth_capture_keeps_only_claim_shapes_and_retires_once() -> None:
     setup.delete.assert_called_once_with("HumanUser", 2)
 
 
+def test_rest_auth_slow_capture_waits_and_checks_expired_token() -> None:
+    """Wait for the issued lifetime and retain the expired-token response."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    setup.create.return_value = {"type": "HumanUser", "id": 2}
+    setup.get_session_token.return_value = "session-secret"
+    jwt = "header.eyJpYXQiOjF9.signature"
+    grant = RestResponse(200, Message(), json.dumps({
+        "access_token": jwt, "refresh_token": jwt, "expires_in": 600,
+    }).encode())
+    unauthorized = RestResponse(401, Message(), b'{}')
+    with (
+        patch.object(client, "raw", side_effect=[*([grant] * 22), unauthorized]),
+        patch("scripts.capture_shotgun_queries.sleep") as wait,
+        patch.dict("os.environ", {"SHOTGUN_SCRIPT_NAME": "", "SHOTGUN_API_KEY": ""}),
+    ):
+        cases = capture_shotgun_queries.capture_rest_auth(client, ["pw"], setup_client=setup, slow=True)
+    wait.assert_called_once_with(601)
+    assert cases[-1]["label"] == "bearer_expired"
+    assert jwt not in repr(cases)
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [

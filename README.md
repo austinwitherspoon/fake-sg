@@ -394,7 +394,8 @@ REST capture integration is still in progress; individual supported sections
 can be captured separately with `--api rest --section <name>`, including the
 REST-only `rest_protocol`, `rest_auth`, `rest_records`, `rest_uploads`, and
 `rest_site` sections. The authentication capture requires login/password
-credentials and records claim shapes, not claim values.
+credentials and records claim shapes, not claim values. Add `--slow` to wait
+for an access token to expire and capture the expired-bearer response.
 The `rest_entity_path_forms` and `rest_entity_link_mismatches` sections check
 entity naming without saving the source schema or unrelated records.
 `--custom-entities` also temporarily enables unused custom entity types for
