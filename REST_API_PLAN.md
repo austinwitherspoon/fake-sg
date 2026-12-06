@@ -1028,6 +1028,8 @@ error-body differences. So:
   cleanup exchanges remain at the start of the following case.
   Relationship observations use ordered setup stages for intervening REST
   calls, SavedFilter RPC setup and cleanup, and final REST cleanup.
+  Mutation-default cases retain their create and delete exchanges, and the
+  main mutation capture retains its final Asset and Shot cleanup.
   Export capture records its seeded records, structured web forms, preference
   save/restore, interleaved retirements, and cleanup. Task setup uses REST to
   preserve the source's observed scheduling behavior.

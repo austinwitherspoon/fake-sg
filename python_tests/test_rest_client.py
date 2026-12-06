@@ -859,6 +859,38 @@ def test_observation_timeline_keeps_gaps_and_rpc_actions_in_order() -> None:
         timeline.record_case(["duplicate"], marker)
 
 
+def test_mutation_defaults_capture_keeps_rest_requests_and_cleanup() -> None:
+    """Record each default-value create and the final record's deletion."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    next_id = iter(range(1, 7))
+
+    def create(kind: str, data: dict, return_fields: list[str]) -> dict:
+        """Return synthetic defaults while recording the corresponding REST call."""
+        trace = capture_shotgun_queries._ACTIVE_REQUEST_TRACE.get()
+        assert trace is not None
+        trace.record_request("create", {"entity_type": kind, "data": data})
+        trace.record_rest_exchange({"request": {"path": "/create"}, "response": {}})
+        return {"type": kind, "id": next(next_id), **dict.fromkeys(return_fields)}
+
+    def delete(kind: str, entity_id: int) -> bool:
+        """Record a synthetic cleanup call."""
+        trace = capture_shotgun_queries._ACTIVE_REQUEST_TRACE.get()
+        assert trace is not None
+        trace.record_request("delete", {"entity_type": kind, "entity_id": entity_id})
+        trace.record_rest_exchange({"request": {"path": "/delete"}, "response": {}})
+        return True
+
+    with patch.object(client, "create", side_effect=create), patch.object(client, "delete", side_effect=delete):
+        cases = capture_shotgun_queries.capture_mutation_defaults(
+            client, {"entities": {"secondary_project": {"type": "Project", "id": 9}}}, [],
+        )
+    assert len(cases) == 6
+    assert all(case.get("rest_exchanges") for case in cases)
+    assert cases[-1]["teardown"][0]["rest_exchanges"][0]["request"]["path"] == "/delete"
+
+
 def test_capture_token_grant_and_binary_body() -> None:
     """Capture token grants and binary uploads without storing secrets or file bytes."""
     token_response = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

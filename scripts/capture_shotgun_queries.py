@@ -6170,7 +6170,7 @@ def capture_mutation_defaults(
         ("Version", {"project": project, "code": "mutation defaults"}, ["flagged"]),
         ("Note", {"project": project, "subject": "mutation defaults"}, ["client_note"]),
     )
-    observations = []
+    observations = CaptureCases() if isinstance(client, RestShotgun) else []
     for kind, data, fields in cases:
         entity = client.create(kind, data, return_fields=fields)
         try:
@@ -6180,6 +6180,8 @@ def capture_mutation_defaults(
             })
         finally:
             client.delete(kind, entity["id"])
+    if isinstance(observations, CaptureCases):
+        observations.finish_rest_teardown()
     check_public_data(observations, private_values)
     return observations
 
@@ -6189,7 +6191,7 @@ def capture_mutations(
 ) -> list[dict[str, Any]]:
     """Capture mutation results and faults on disposable records in the secondary project."""
     project = seed["entities"]["secondary_project"]
-    steps: list[dict[str, Any]] = CaptureCases()
+    steps = CaptureCases()
     asset: dict[str, Any] | None = None
     shot: dict[str, Any] | None = None
 
@@ -6338,6 +6340,7 @@ def capture_mutations(
         finally:
             if shot is not None:
                 client.delete("Shot", shot["id"])
+    steps.finish_rest_teardown()
     return steps
 
 
