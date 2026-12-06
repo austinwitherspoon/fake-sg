@@ -279,6 +279,104 @@ def work_schedule_cases(
     return cases
 
 
+def work_schedule_observation_checker(
+    observations: dict[str, Any], entities: dict[str, int],
+) -> Callable[[dict[str, Any], list[RestResponse]], None]:
+    """Recompute work-schedule observations from replayed REST response data."""
+    read_names = {case["label"] for case in observations["read_cases"]}
+    error_names = {case["label"] for case in observations["error_cases"]}
+    task_names = [spec["label"] for spec in observations["task_specs"]]
+    fields = ("start_date", "due_date", "duration", "milestone", "splits", "split_durations")
+    owner_tokens = {
+        action["kwargs"]["entity_type"]: action["result"]["id"]
+        for action in observations["read_cases"][0]["setup"]
+        if action["kwargs"]["entity_type"] in {"Project", "HumanUser"}
+    }
+
+    def normalized_error(response: RestResponse) -> str:
+        """Normalize scoped owner IDs in one REST error title."""
+        if 200 <= response.status < 300:
+            raise ValueError("Expected a work-schedule REST fault")
+        try:
+            document = response.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            document = None
+        errors = document.get("errors") if isinstance(document, dict) else None
+        message = (
+            errors[0]["title"] if isinstance(errors, list) and errors
+            and isinstance(errors[0], dict) and isinstance(errors[0].get("title"), str)
+            else f"HTTP {response.status}"
+        )
+        for kind, placeholder in (("Project", "<project_id>"), ("HumanUser", "<user_id>")):
+            owner_id = entities[owner_tokens[kind]]
+            message = message.replace(f'"id" => {owner_id}', f'"id" => {placeholder}')
+        return message
+
+    def check(case: dict[str, Any], responses: list[RestResponse]) -> None:
+        """Compare a named schedule observation and reject mismatched values."""
+        label = case["label"]
+        if not responses:
+            raise ValueError(f"Missing schedule observation response: {label}")
+        if label in read_names or label == "after_updates_read":
+            def schedule(response: RestResponse) -> dict[str, Any]:
+                """Convert REST workday data to the date-keyed client shape."""
+                return {
+                    day["date"]: {key: value for key, value in day.items() if key != "date"}
+                    for day in response.json()["data"]
+                }
+
+            if label == "after_updates_read":
+                actual = {"project": schedule(responses[0]), "user": schedule(responses[1])}
+                expected = observations[label]
+            else:
+                actual = schedule(responses[-1])
+                expected = case["result"]
+        elif label == "update_payloads":
+            actual = []
+            for response in responses:
+                if 200 <= response.status < 300:
+                    data = response.json()["data"]
+                    actual.append({
+                        "date": data["date"], "working": data["working"], "description": data["description"],
+                        "has_project": data["project"] is not None, "has_user": data["user"] is not None,
+                    })
+                else:
+                    actual.append({"outcome": "error", "type": "Fault", "message": normalized_error(response)})
+            expected = observations[label]
+        elif label in {"after_dur_off", "after_dur_on", "after_due_off"}:
+            if len(responses) != len(task_names) + 1:
+                raise ValueError("Work-schedule task snapshot has an unexpected length")
+            error = None
+            if not 200 <= responses[0].status < 300:
+                error = {"outcome": "error", "type": "Fault", "message": normalized_error(responses[0])}
+            if error != observations["recalculation_errors"][label]:
+                raise AssertionError(f"Work-schedule recalculation fault differs: {label}")
+            actual = {
+                name: {field: response.json()["data"][0]["attributes"][field] for field in fields}
+                for name, response in zip(task_names, responses[1:])
+            }
+            expected = observations[label]
+        elif label in error_names:
+            if "result" in case:
+                response_data = responses[-1].json()["data"]
+                trace = CaptureRequestTrace([], rest=True)
+                for token, entity_id in entities.items():
+                    match = ENTITY_PLACEHOLDER.fullmatch(token)
+                    if match:
+                        trace.dynamic_ids[(match.group(1), entity_id)] = token
+                actual = trace.normalize(response_data)
+                expected = case["result"]
+            else:
+                actual = normalized_error(responses[-1])
+                expected = case["error"]
+        else:
+            raise ValueError(f"Unknown work-schedule observation: {label}")
+        if actual != expected:
+            raise AssertionError(f"Work-schedule observation differs: {label}")
+
+    return check
+
+
 def spec_coverage(snapshot: dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
     """Return covered and missing spec path-method pairs from captured exchanges.
 

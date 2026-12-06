@@ -17,6 +17,7 @@ from rest_reference import (
     ordered_observation_cases, paired_query_results, relationship_observation_checker,
     prepare_rest_request, reject_unresolved_replay_input, replay_rest_cases, replay_rest_exchange, replay_seeded_rest_cases,
     resolve_entity_placeholders, resolve_replay_input, spec_coverage, work_schedule_cases,
+    work_schedule_observation_checker,
     validate_entity_dependencies,
 )
 from scripts.shotgun_rest_client import RestResponse, RestShotgun
@@ -155,6 +156,38 @@ def test_replay_rejects_untranslatable_schedule_owner_without_http() -> None:
         }},
     }
     replay_rest_cases(client, MagicMock(), [case])
+
+
+def test_work_schedule_observation_checker_validates_tasks_and_faults() -> None:
+    """Recompute schedule snapshots and preserve nonstandard HTTP fault messages."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    setup = [
+        {"kwargs": {"entity_type": "Project"}, "result": {"id": "<Project#1>"}},
+        {"kwargs": {"entity_type": "HumanUser"}, "result": {"id": "<HumanUser#2>"}},
+    ]
+    task = {"start_date": "2026-12-07", "due_date": "2026-12-09", "duration": 960,
+            "milestone": False, "splits": None, "split_durations": None}
+    observations = {
+        "read_cases": [{"label": "read", "setup": setup}],
+        "error_cases": [{"label": "bad date"}],
+        "task_specs": [{"label": "task"}],
+        "after_dur_off": {"task": task},
+        "recalculation_errors": {"after_dur_off": None},
+    }
+    check = work_schedule_observation_checker(observations, {"<Project#1>": 1, "<HumanUser#2>": 2})
+    success = RestResponse(200, headers, json.dumps({"data": {}}).encode())
+    task_response = RestResponse(200, headers, json.dumps({"data": [{"attributes": task}]}).encode())
+    check({"label": "after_dur_off"}, [success, task_response])
+    changed = {**task, "duration": 480}
+    with pytest.raises(AssertionError, match="after_dur_off"):
+        check({"label": "after_dur_off"}, [
+            success, RestResponse(200, headers, json.dumps({"data": [{"attributes": changed}]}).encode()),
+        ])
+    fallback = RestResponse(400, headers, b'{"status":400,"error":"Bad Request"}')
+    check({"label": "bad date", "error": "HTTP 400"}, [fallback])
+    with pytest.raises(AssertionError, match="bad date"):
+        check({"label": "bad date", "error": "wrong"}, [fallback])
 
 
 def test_relationship_observation_checker_compares_raw_timestamps_and_ids() -> None:
