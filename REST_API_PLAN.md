@@ -132,6 +132,10 @@ version has no webhook endpoints. They return the generic 404 (§2.6).
   missing parameters even with an unsupported content type, while a valid
   filter body receives 415. An api3 media type with a `charset` parameter is
   also rejected after validation.
+- For entity create, update, and batch writes, an absent Content-Type is
+  accepted; an explicitly supplied JSON type with a charset is rejected.
+  An empty body produces `No data in request body.` before the media-type
+  check, but after bearer authentication.
 - `GET /` works with or without a trailing slash. It returns `{"data": {...}}`
   with these keys: `shotgun_version`, `api_version` (`"1.1"`),
   `shotgun_version_number`, `shotgun_build_number`, `commit_hash_id`,

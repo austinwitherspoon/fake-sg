@@ -138,6 +138,11 @@ async fn dispatch(
     {
         return response;
     }
+    if is_entity_write(&method, uri.path())
+        && let Some(response) = validate_entity_write_body(&headers, &body, content_type(accept))
+    {
+        return response;
+    }
     if accept.is_none_or(|value| value.trim_start().starts_with("text/html")) {
         return (
             StatusCode::FOUND,
@@ -149,6 +154,68 @@ async fn dispatch(
             .into_response();
     }
     error::not_found(content_type(accept), method == Method::HEAD)
+}
+
+/// Identify create, batch, and update routes whose body uses ordinary JSON.
+fn is_entity_write(method: &Method, path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    let Some(path) = path
+        .strip_prefix("/api/v1.1/")
+        .or_else(|| path.strip_prefix("/api/v1/"))
+    else {
+        return false;
+    };
+    let parts: Vec<_> = path.split('/').collect();
+    match parts.as_slice() {
+        ["entity", entity] => {
+            *method == Method::POST && !entity.is_empty() && *entity != "_text_search"
+        }
+        ["entity", entity, id] => {
+            *method == Method::PUT
+                && !entity.is_empty()
+                && !id.is_empty()
+                && id.bytes().all(|byte| byte.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+/// Check write body presence and explicit media types after bearer authentication.
+fn validate_entity_write_body(
+    headers: &HeaderMap,
+    body: &[u8],
+    content_type: &'static str,
+) -> Option<Response> {
+    if body.is_empty() {
+        return Some(
+            error::RestError {
+                status: StatusCode::BAD_REQUEST,
+                code: 103,
+                title: "No data in request body.".into(),
+                source: json!({}),
+                detail: serde_json::Value::Null,
+                id: None,
+            }
+            .render(content_type, false),
+        );
+    }
+    if let Some(media_type) = headers.get(header::CONTENT_TYPE)
+        && media_type.as_bytes() != b"application/json"
+    {
+        let media_type = String::from_utf8_lossy(media_type.as_bytes());
+        return Some(
+            error::RestError {
+                status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                code: 103,
+                title: format!("Unsupported Content-Type '{media_type}'"),
+                source: json!({"content_type": "Content-Type must be one of: 'application/json'."}),
+                detail: serde_json::Value::Null,
+                id: None,
+            }
+            .render(content_type, false),
+        );
+    }
+    None
 }
 
 /// Match only reference routes that authenticate before validating their parameters.
@@ -428,6 +495,112 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Enforce ordinary write media types only after checking bearer credentials.
+    #[tokio::test]
+    async fn entity_writes_validate_body_and_media_type() {
+        assert!(validate_entity_write_body(&HeaderMap::new(), b"{}", "application/json").is_none());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        assert!(validate_entity_write_body(&headers, b"{}", "application/json").is_none());
+        assert!(!is_entity_write(
+            &Method::POST,
+            "/api/v1/entity/_text_search"
+        ));
+        assert!(!is_entity_write(&Method::POST, "/api/v1/entity/assets/42"));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        rusqlite::Connection::open(file.path()).unwrap();
+        let app = crate::app(
+            std::sync::Arc::new(std::sync::RwLock::new(Schema::default())),
+            Database::file(file.path().to_owned()),
+            ServerOptions::default(),
+        );
+        let token_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/access_token")
+                    .header(header::HOST, "example.test")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "grant_type=password&username=user&password=test",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(token_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let token: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let bearer = format!("Bearer {}", token["access_token"].as_str().unwrap());
+        for (method, path) in [
+            ("POST", "/api/v1/entity/assets"),
+            ("POST", "/api/v1.1/entity/_batch/"),
+            ("PUT", "/api/v1/entity/assets/42"),
+        ] {
+            for (media, body, authorized, status, title) in [
+                (
+                    "text/plain",
+                    "{}",
+                    false,
+                    StatusCode::UNAUTHORIZED,
+                    "Unauthorized",
+                ),
+                (
+                    "text/plain",
+                    "",
+                    true,
+                    StatusCode::BAD_REQUEST,
+                    "No data in request body.",
+                ),
+                (
+                    "text/plain",
+                    "{}",
+                    true,
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "Unsupported Content-Type 'text/plain'",
+                ),
+                (
+                    "application/json; charset=utf-8",
+                    "{}",
+                    true,
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "Unsupported Content-Type 'application/json; charset=utf-8'",
+                ),
+            ] {
+                let mut request = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, media);
+                if authorized {
+                    request = request.header(header::AUTHORIZATION, &bearer);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status, "{method} {path}");
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(result["errors"][0]["title"], title);
+                if status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+                    assert_eq!(
+                        result["errors"][0]["source"],
+                        json!({"content_type": "Content-Type must be one of: 'application/json'."})
+                    );
+                }
+            }
+        }
     }
 
     /// Check malformed application/json is rejected before routing, auth, and negotiation.
