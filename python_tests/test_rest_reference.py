@@ -111,6 +111,10 @@ def test_entity_placeholders_resolve_in_ids_and_paths() -> None:
     assert resolve_entity_placeholders(
         "<sum:<Asset#1>+<Project#seed:project>>", {"<Asset#1>": 42, "<Project#seed:project>": 7},
     ) == 49
+    assert resolve_entity_placeholders("<offset:<Asset#1>-1>", {"<Asset#1>": 42}) == 41
+    assert resolve_entity_placeholders("<offset:<Asset#1>+1000>", {"<Asset#1>": 42}) == 1042
+    with pytest.raises(ValueError, match="Missing entity binding"):
+        resolve_entity_placeholders("<offset:<Asset#1>-1>", {})
 
 
 def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:
@@ -124,6 +128,24 @@ def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:
     with pytest.raises(ValueError, match="Invalid response identity"):
         bind_entity_results(expected, {"data": [{"data": {"type": "Shot", "id": 42}}]}, entities)
     assert entities == {"<Asset#1>": 42}
+
+
+def test_activity_update_bindings_use_update_shape() -> None:
+    """Bind activity IDs even though activity updates have no entity type field."""
+    expected = {"updates": [{"id": "<ActivityUpdate#0>", "update_type": "change"}]}
+    entities = {}
+    bind_entity_results(expected, {"updates": [{"id": 71, "update_type": "change"}]}, entities)
+    assert entities == {"<ActivityUpdate#0>": 71}
+    with pytest.raises(ValueError, match="Invalid response identity"):
+        bind_entity_results(expected, {"updates": [{"id": 71, "update_type": "other"}]}, entities)
+    validate_entity_dependencies([{
+        "label": "snapshot",
+        "setup": [{"kwargs": {}, "result": expected}],
+        "rest_exchanges": [{
+            "request": {"query": [("max_id", "<ActivityUpdate#0>")]},
+            "response": {"status": 200, "body": {}},
+        }],
+    }])
 
 
 def test_static_entity_dependency_check() -> None:

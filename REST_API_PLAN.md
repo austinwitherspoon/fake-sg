@@ -1015,6 +1015,8 @@ error-body differences. So:
   Navigation capture records the seeded hierarchy, interleaved settings and
   retirements, scoped cleanup, and portable hierarchy paths and name prefix.
   Follow capture records the seed, retire/revive transitions, and cleanup.
+  Activity capture records its ordered seed mutations, synthetic upload bytes,
+  sudo identity, stream snapshot and offset paging bounds, and scoped cleanup.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions

@@ -166,6 +166,9 @@ def resolve_entity_placeholders(value: Any, entities: dict[str, int]) -> Any:
         if sum_match:
             parts = sum_match.group(1).split("+")
             return sum(resolve_entity_placeholders(part, entities) for part in parts)
+        offset_match = re.fullmatch(rf"<offset:({token_pattern})([+-]\d+)>", value)
+        if offset_match:
+            return resolve_entity_placeholders(offset_match.group(1), entities) + int(offset_match.group(2))
         def find_id(match: re.Match[str]) -> int:
             """Look up one synthetic entity and reject an unbound identity."""
             token = match.group()
@@ -199,10 +202,12 @@ def bind_entity_results(expected: Any, actual: Any, entities: dict[str, int]) ->
         if isinstance(reference, dict) and isinstance(result, dict):
             token = reference.get("id")
             match = ENTITY_PLACEHOLDER.fullmatch(token) if isinstance(token, str) else None
-            if match and reference.get("type") == match.group(1):
+            activity_update = match and match.group(1) == "ActivityUpdate" and "update_type" in reference
+            if match and (reference.get("type") == match.group(1) or activity_update):
                 result_id = result.get("id")
                 if (
-                    result.get("type") != reference["type"]
+                    (activity_update and result.get("update_type") != reference["update_type"])
+                    or (not activity_update and result.get("type") != reference["type"])
                     or isinstance(result_id, bool)
                     or not isinstance(result_id, int)
                 ):
@@ -239,7 +244,10 @@ def validate_entity_dependencies(
         if isinstance(value, dict):
             token = value.get("id")
             match = ENTITY_PLACEHOLDER.fullmatch(token) if isinstance(token, str) else None
-            if match and value.get("type") == match.group(1):
+            if match and (
+                value.get("type") == match.group(1)
+                or match.group(1) == "ActivityUpdate" and "update_type" in value
+            ):
                 entities.setdefault(token, len(entities) + 1)
             for item in value.values():
                 remember(item)

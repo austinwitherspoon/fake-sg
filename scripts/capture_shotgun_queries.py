@@ -7968,7 +7968,9 @@ class RawRpcRecorder:
         return result
 
 
-def capture_activity_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_activity_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture note_thread_read(), activity_stream_read(), and update_project_last_accessed().
 
     Every record is created in disposable projects here and retired afterwards.
@@ -7979,25 +7981,71 @@ def capture_activity_queries(client: Shotgun, private_values: list[str | None]) 
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_activity_queries(client, private_values)
+        return _capture_activity_queries(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_activity_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_activity_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run the activity capture steps with client entity trimming already disabled."""
     prefix = f"fsgact{uuid4().hex[:12]}"
     recorder = RawRpcRecorder(client, prefix)
-    run, rpc, create = recorder.run, recorder.rpc, recorder.create
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
+    retired_records: set[tuple[str, int]] = set()
+    rpc = recorder.rpc
+
+    def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create an activity seed record and queue it for replay."""
+        return recorder.create_setup(setup, setup_actions, entity_type, data)
+
+    def setup_write(method: str, entity: dict[str, Any], data: dict[str, Any] | None = None) -> None:
+        """Apply and queue a mutation between activity observations."""
+        kwargs = {"entity_type": entity["type"], "entity_id": entity["id"]}
+        if data is not None:
+            kwargs["data"] = data
+        result = getattr(setup, method)(**kwargs)
+        if method in {"delete", "revive"} and result is not True:
+            raise RuntimeError(f"Could not {method} synthetic {entity['type']} for activity capture")
+        if method == "delete":
+            retired_records.add((entity["type"], entity["id"]))
+        elif method == "revive":
+            retired_records.discard((entity["type"], entity["id"]))
+        if isinstance(client, RestShotgun):
+            setup_actions.append({"method": method, "kwargs": kwargs, "result": result})
+
+    def run(label: str, action: Callable[[], Any]) -> Any:
+        """Record one observation and the setup actions preceding it."""
+        result = recorder.run(label, action)
+        if setup_actions and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
+            setup_actions.clear()
+        if isinstance(client, RestShotgun) and trace and label in {
+            "ula/other_user_own_view", "ula/sudo_default", "ula/sudo_view",
+        }:
+            recorder.steps[-1]["auth"] = {"sudo_as_login": trace.normalize(f"{prefix}_user")}
+        return result
+
     login = client.config.user_login
-    caller = client.find_one("HumanUser", [["login", "is", login]], ["name"])
+    caller = setup.find_one("HumanUser", [["login", "is", login]], ["name"])
     recorder.caller = caller
     project = create("Project", {"name": f"{prefix} activity"})
     other_project = create("Project", {"name": f"{prefix} other"})
     retired_project = create("Project", {"name": f"{prefix} retired"})
+    role = admin_role(setup)
+    if isinstance(client, RestShotgun) and trace and role:
+        trace.remember_entity(role["permission_rule_set"], "PermissionRuleSet")
+        setup_actions.append({
+            "method": "find_one", "kwargs": {
+                "entity_type": "PermissionRuleSet", "filters": [["code", "is", "admin"]],
+            }, "result": role["permission_rule_set"],
+        })
     user = create("HumanUser", {
         "login": f"{prefix}_user", "firstname": "Activity", "lastname": "Probe",
-        **admin_role(client),
+        **role,
     })
     sudo_options: dict[str, Any] = {
         "login": login, "password": client.config.user_password,
@@ -8036,9 +8084,9 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
                 ["id"], order=[{"field_name": "id", "direction": "asc"}],
             )
         ])
-        client.delete("Project", retired_project["id"])
+        setup_write("delete", retired_project)
         run("ula/retired_project", lambda: rpc(method, {"project_id": retired_project["id"]}))
-        client.revive("Project", retired_project["id"])
+        setup_write("revive", retired_project)
         run("ula/revived_project", lambda: accessed(client, retired_project))
         run("ula/unknown_user", lambda: rpc(method, {"project_id": project["id"], "user_id": 2_000_000_000}))
         for label, params in (
@@ -8069,7 +8117,7 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         tied_first = create("Reply", {"entity": note, "content": "tied first", "created_at": tie})
         tied_second = create("Reply", {"entity": note, "content": "tied second", "created_at": tie})
         retired_reply = create("Reply", {"entity": note, "content": "retired", "created_at": datetime(2026, 1, 4)})
-        client.delete("Reply", retired_reply["id"])
+        setup_write("delete", retired_reply)
         old_link = create("Attachment", {
             "this_file": {"url": "https://example.com/old.png", "name": "old link"},
             "project": project, "created_at": datetime(2024, 6, 1),
@@ -8082,12 +8130,23 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
             "this_file": {"url": "https://example.com/gone.png", "name": "gone link"},
             "project": project, "created_at": datetime(2026, 1, 5),
         })
-        client.update("Note", note["id"], {"attachments": [tied_link, gone_link, old_link]})
-        client.delete("Attachment", gone_link["id"])
+        setup_write("update", note, {"attachments": [tied_link, gone_link, old_link]})
+        setup_write("delete", gone_link)
         with TemporaryDirectory() as directory:
             upload_path = Path(directory) / "thread.txt"
-            upload_path.write_text("thread attachment\n", encoding="utf-8")
-            recorder.remember({"type": "Attachment", "id": client.upload("Note", note["id"], str(upload_path))})
+            upload_path.write_bytes(b"thread attachment\n")
+            sequence = trace.sequence if trace else 0
+            attachment = {"type": "Attachment", "id": client.upload("Note", note["id"], str(upload_path))}
+            recorder.remember(attachment)
+            if isinstance(client, RestShotgun) and trace:
+                trace.remember_entity(attachment, "Attachment")
+                trace.retain_synthetic_upload(sequence, b"thread attachment\n")
+                setup_actions.append({
+                    "method": "rest_upload_bytes", "kwargs": {
+                        "entity_type": "Note", "entity_id": note["id"], "filename": upload_path.name,
+                        "content": b"thread attachment\n",
+                    }, "result": attachment, "rest_exchanges": trace.exchanges_since(sequence),
+                })
         thread = "note_thread_contents"
         run("thread/client", lambda: client.note_thread_read(note["id"]))
         run("thread/raw", lambda: rpc(thread, {"note_id": note["id"], "entity_fields": {}}))
@@ -8112,7 +8171,7 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         draft = create("Note", {"project": project, "subject": "draft", "content": "d", "publish_status": "draft"})
         run("thread/draft", lambda: rpc(thread, {"note_id": draft["id"], "entity_fields": {}}))
         gone = create("Note", {"project": project, "subject": "gone", "content": "retired note"})
-        client.delete("Note", gone["id"])
+        setup_write("delete", gone)
         run("thread/retired", lambda: rpc(thread, {"note_id": gone["id"], "entity_fields": {}}))
         for label, params in (
             ("unknown", {"note_id": 2_000_000_000, "entity_fields": {}}),
@@ -8140,23 +8199,19 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
                 "limit": None, "entity_fields": {}, **params,
             })
 
-        def ids(entity: dict[str, Any]) -> list[int]:
-            """Return the update IDs currently in an entity's stream, newest first."""
-            return [update["id"] for update in read(entity)["updates"]]
-
         place = create("Project", {"name": f"{prefix} stream"})
         sequence = create("Sequence", {"project": place, "code": f"{prefix}_seq"})
         stream_shot = create("Shot", {"project": place, "code": f"{prefix}_sshot", "sg_sequence": sequence})
-        client.update("Shot", stream_shot["id"], {"description": "not tracked"})
-        client.update("Shot", stream_shot["id"], {"sg_status_list": "ip"})
-        client.update("Shot", stream_shot["id"], {"sg_status_list": "ip"})
-        client.update("Sequence", sequence["id"], {"sg_status_list": "fin"})
+        setup_write("update", stream_shot, {"description": "not tracked"})
+        setup_write("update", stream_shot, {"sg_status_list": "ip"})
+        setup_write("update", stream_shot, {"sg_status_list": "ip"})
+        setup_write("update", sequence, {"sg_status_list": "fin"})
         asset = create("Asset", {"project": place, "code": f"{prefix}_asset"})
-        client.update("Asset", asset["id"], {"sg_status_list": "ip", "description": "both"})
+        setup_write("update", asset, {"sg_status_list": "ip", "description": "both"})
         version = create("Version", {"project": place, "code": f"{prefix}_ver", "entity": stream_shot})
-        client.update("Version", version["id"], {"sg_status_list": "vwd"})
+        setup_write("update", version, {"sg_status_list": "vwd"})
         stream_task = create("Task", {"project": place, "content": f"{prefix}_stask", "entity": asset})
-        client.update("Task", stream_task["id"], {"sg_status_list": "ip"})
+        setup_write("update", stream_task, {"sg_status_list": "ip"})
         stream_note = create("Note", {
             "project": place, "subject": "stream note", "content": "s", "note_links": [stream_shot],
         })
@@ -8168,20 +8223,20 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         })
         playlist = create("Playlist", {"project": place, "code": f"{prefix}_pl", "versions": [version]})
         second_version = create("Version", {"project": place, "code": f"{prefix}_ver2", "entity": stream_shot})
-        client.update("Playlist", playlist["id"], {"versions": [version, second_version]})
-        client.update("Playlist", playlist["id"], {"versions": [second_version]})
-        client.update("Playlist", playlist["id"], {"description": "not tracked"})
-        client.update("Version", second_version["id"], {"playlists": []})
+        setup_write("update", playlist, {"versions": [version, second_version]})
+        setup_write("update", playlist, {"versions": [second_version]})
+        setup_write("update", playlist, {"description": "not tracked"})
+        setup_write("update", second_version, {"playlists": []})
         group = create("Group", {"code": f"{prefix}_group"})
         tag = create("Tag", {"name": f"{prefix}_tag"})
         create("Attachment", {"this_file": {"url": "https://example.com/s.png", "name": "s"}, "project": place})
         create("TimeLog", {"project": place, "entity": stream_task, "duration": 60})
         moved = create("Version", {"project": place, "code": f"{prefix}_moved", "entity": stream_shot})
-        client.update("Version", moved["id"], {"entity": asset})
+        setup_write("update", moved, {"entity": asset})
         retired_asset = create("Asset", {"project": place, "code": f"{prefix}_gone"})
-        client.delete("Asset", retired_asset["id"])
+        setup_write("delete", retired_asset)
         retired_note = create("Note", {"project": place, "subject": "gone note", "content": "g"})
-        client.delete("Note", retired_note["id"])
+        setup_write("delete", retired_note)
         create("Note", {"project": place, "subject": "draft note", "content": "d", "publish_status": "draft"})
 
         run("stream/project", lambda: read(place))
@@ -8197,11 +8252,11 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         run("stream/group", lambda: read(group))
         run("stream/tag", lambda: read(tag))
         run("stream/caller", lambda: read({"type": "HumanUser", "id": caller["id"]}, limit=4))
-        client.revive("Asset", retired_asset["id"])
+        setup_write("revive", retired_asset)
         run("stream/revived", lambda: read(place, limit=1))
-        client.delete("Shot", stream_shot["id"])
+        setup_write("delete", stream_shot)
         run("stream/retired_entity", lambda: read(stream_shot))
-        client.revive("Shot", stream_shot["id"])
+        setup_write("revive", stream_shot)
         run("stream/revived_entity", lambda: read(stream_shot))
         run("stream/entity_fields", lambda: read(place, limit=6, entity_fields={
             "Shot": ["description", "project", "sg_sequence.Sequence.code", "bogus"],
@@ -8210,7 +8265,15 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         }))
         run("stream/entity_fields_list", lambda: read(place, limit=1, entity_fields=[]))
         run("stream/entity_fields_null", lambda: read(place, limit=1, entity_fields=None))
-        everything = ids(place)
+        sequence = trace.sequence if trace else 0
+        snapshot = read(place)
+        everything = [update["id"] for update in snapshot["updates"]]
+        if isinstance(client, RestShotgun) and trace:
+            setup_actions.append({
+                "method": "activity_stream_snapshot",
+                "kwargs": {"entity_type": place["type"], "entity_id": place["id"]},
+                "result": snapshot, "rest_exchanges": trace.exchanges_since(sequence),
+            })
         count = len(everything)
         for limit in (1, 2, count, count + 1, 0):
             run(f"stream/limit_{limit if limit < count else 'count' if limit == count else 'over'}",
@@ -8220,9 +8283,24 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         for label, index in (("newest", 0), ("second", 1), ("third", 2), ("oldest", count - 1)):
             run(f"stream/max_{label}", lambda index=index: read(place, max_id=everything[index]))
             run(f"stream/min_{label}", lambda index=index: read(place, min_id=everything[index]))
-        run("stream/max_minus_one", lambda: read(place, max_id=everything[1] - 1))
-        run("stream/max_past_end", lambda: read(place, max_id=everything[0] + 1000))
-        run("stream/min_past_end", lambda: read(place, min_id=everything[0] + 1000))
+        def offset_bound(label: str, field: str, base: int, offset: int) -> None:
+            """Record a paging bound as an offset from a captured update ID."""
+            run(label, lambda: read(place, **{field: base + offset}))
+            if isinstance(client, RestShotgun) and trace:
+                token = trace.dynamic_ids.get(("ActivityUpdate", base))
+                if token is None:
+                    raise RuntimeError("Activity paging base was not captured")
+                expression = f"<offset:{token}{offset:+d}>"
+                recorder.steps[-1]["request"]["kwargs"][field] = expression
+                for exchange in recorder.steps[-1].get("rest_exchanges", []):
+                    query = exchange["request"].get("query", [])
+                    exchange["request"]["query"] = [
+                        (key, expression if key == field else value) for key, value in query
+                    ]
+
+        offset_bound("stream/max_minus_one", "max_id", everything[1], -1)
+        offset_bound("stream/max_past_end", "max_id", everything[0], 1000)
+        offset_bound("stream/min_past_end", "min_id", everything[0], 1000)
         run("stream/min_limit", lambda: read(place, min_id=everything[-1], limit=2))
         run("stream/max_limit", lambda: read(place, max_id=everything[0], limit=2))
         run("stream/only_type_id", lambda: rpc(stream, {"type": "Project", "id": place["id"]}))
@@ -8251,20 +8329,16 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         return recorder.steps
     finally:
         sudo.close()
-        for entity in (project, other_project, retired_project):
-            client.delete("Project", entity["id"])
-        for (entity_type, record_id), _ in list(recorder.tokens.items()):
-            if entity_type in {"HumanUser", "Group", "Tag"}:
-                try:
-                    client.delete(entity_type, record_id)
-                except Fault:
-                    pass
-        stream_projects = [key for key in recorder.tokens if key[0] == "Project"]
-        for entity_type, record_id in stream_projects:
-            try:
-                client.delete(entity_type, record_id)
-            except Fault:
-                pass
+        records = [key for key in recorder.tokens if key[0] in {"HumanUser", "Group", "Tag", "Project"}]
+        for entity_type, record_id in records:
+            if (entity_type, record_id) in retired_records:
+                continue
+            deleted = setup.delete(entity_type, record_id)
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": entity_type, "entity_id": record_id},
+                    "result": deleted,
+                }]))
 
 
 def scope_navigation_children(response: Any, tokens: dict[tuple[str, int], str]) -> Any:
