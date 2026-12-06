@@ -1037,6 +1037,22 @@ def test_rest_trace_normalizes_known_link_ids_and_response_timestamps() -> None:
     }
 
 
+def test_rest_trace_normalizes_event_id_range_boundaries() -> None:
+    """Make event-log range filters portable without changing unknown numeric IDs."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.remember_entity({"type": "EventLogEntry", "id": 41}, "EventLogEntry")
+    request = {
+        "path": "/api/v1.1/entity/event_log_entries/_search",
+        "body": {"filters": [["id", "greater_than", 41], ["id", "less_than", 99],
+                             ["id", "is_not", 41]]},
+    }
+    assert trace.normalize(request)["body"]["filters"] == [
+        ["id", "greater_than", "<EventLogEntry#0>"],
+        ["id", "less_than", 99],
+        ["id", "is_not", "<EventLogEntry#0>"],
+    ]
+
+
 def test_rest_trace_normalizes_file_serving_attachment_ids() -> None:
     """Keep uploaded file links portable without replacing unknown IDs."""
     trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)

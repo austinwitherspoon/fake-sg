@@ -1510,7 +1510,10 @@ class CaptureRequestTrace:
         if isinstance(value, list):
             if len(value) >= 3 and value[0] == "id" and isinstance(entity_type, str):
                 operator, operands = value[1], value[2]
-                if operator == "is" and type(operands) is int:
+                if (
+                    (operator == "is" or self.rest and operator in {"is_not", "greater_than", "less_than"})
+                    and type(operands) is int
+                ):
                     operands = self.dynamic_ids.get((entity_type, operands), operands)
                 elif operator in {"in", "not_in"} and isinstance(operands, list):
                     operands = [
