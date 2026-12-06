@@ -183,6 +183,28 @@ def test_paired_task_scheduling_match_with_documented_exceptions(rest_snapshot, 
         assert rest_data == rpc_data, index
 
 
+def test_paired_web_url_attachments_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare URL writes while checking REST's extra Attachment identity."""
+    rpc, rest = snapshot["web_url_attachments"], rest_snapshot["web_url_attachments"]
+    assert len(rpc) == len(rest) == 6
+    ids = []
+    for index, (expected, actual) in enumerate(zip(rpc, rest)):
+        rpc_data = {key: copy.deepcopy(value) for key, value in expected.items() if key != "request"}
+        rest_data = {
+            key: copy.deepcopy(value) for key, value in actual.items()
+            if key not in {"request", "rest_exchanges", "setup", "teardown"}
+        }
+        if index < 5:
+            result = rest_data["result"]
+            assert result.pop("type") == "Attachment", index
+            identifier = result.pop("id")
+            assert isinstance(identifier, int) and identifier > 0, index
+            ids.append(identifier)
+        assert rest_data == rpc_data, index
+    assert ids[0] == ids[1] and ids[2] == ids[3]
+    assert len({ids[0], ids[2], ids[4]}) == 3
+
+
 def test_paired_task_creates_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare Task creation while preserving observed field-order effects."""
     rpc, rest = snapshot["task_create_mutations"], rest_snapshot["task_create_mutations"]

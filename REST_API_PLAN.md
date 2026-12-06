@@ -465,6 +465,9 @@ input, which pins down the mapping.
 - Booking date-validation REST titles omit RPC's CRUD prefix. When two
   reversed dates are updated together, REST echoes the final stored dates,
   while RPC echoes the submitted dates.
+- Web URL writes return the underlying Attachment type and ID in REST;
+  RPC returns only URL metadata. Repeated equivalent writes reuse the same
+  Attachment ID.
 - Revive: `POST /entity/{e}/{id}?revive=true` returns 200
   `{"data":{"type","id"},"links":{"self"},"meta":{"did_revive":true|false}}`
   (`false` when the record was already active). A missing `revive` gives
