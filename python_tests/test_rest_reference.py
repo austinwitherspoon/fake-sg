@@ -116,7 +116,30 @@ def test_paired_summarize_queries_match_with_documented_exceptions(rest_snapshot
         "fault/missing_pct_value",
         "fault/missing_grp_dir",
     }
+    fault_differences = {
+        "sum/empty/Task/due_date/earliest": (
+            "API summarize() Task.code doesn't exist:", "API summarize() Task.code doesn't exist.",
+        ),
+        "sum/empty/Task/milestone/checked": (
+            "API summarize() Task.code doesn't exist:", "API summarize() Task.code doesn't exist.",
+        ),
+        "sum/empty/Task/milestone/unchecked": (
+            "API summarize() Task.code doesn't exist:", "API summarize() Task.code doesn't exist.",
+        ),
+        "fault/unknown_entity": ("API summarize() invalid/missing string entity", "Request Parameters invalid."),
+        "fault/unknown_sum_field": (
+            "API summarize() Shot.no_such_field doesn't exist:", "Summary field Shot.no_such_field does not exist.",
+        ),
+        "fault/invalid_sum_type_num": ("API summarize() summary type 'bogus'", "Request Parameters invalid."),
+        "fault/entity_count": ("Uncaught exception! Summary type not supported:", "HTTP 500"),
+        "fault/unknown_grp_field": (
+            "API summarize() Shot.no_such_field doesn't exist:", "Grouping field Shot.no_such_field does not exist.",
+        ),
+        "fault/invalid_grp_type": ("API summarize() grouping option 'bogus'", "Request Parameters invalid."),
+        "fault/invalid_grp_dir": ("API summarize() invalid/missing string 'direction':", "Request Parameters invalid."),
+    }
     differences = set()
+    compared_faults = set()
     for label, expected in rpc.items():
         actual = rest[label]
         if expected["outcome"] != actual["outcome"]:
@@ -128,7 +151,12 @@ def test_paired_summarize_queries_match_with_documented_exceptions(rest_snapshot
         else:
             assert expected["outcome"] == "error", label
             assert actual.get("fault_type") != "RestUntranslatable", label
+            rpc_prefix, rest_message = fault_differences[label]
+            assert expected["message"].startswith(rpc_prefix), label
+            assert actual["message"] == rest_message, label
+            compared_faults.add(label)
     assert differences == accepted_by_rest
+    assert compared_faults == fault_differences.keys()
 
 
 @pytest.mark.parametrize(
