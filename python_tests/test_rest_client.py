@@ -871,6 +871,29 @@ def test_rest_calendar_capture_requires_rpc_setup() -> None:
     create.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("owner", "method"),
+    [
+        ({"type": "Shot", "id": 1}, "read"),
+        ({"type": "Project"}, "read"),
+        ({"type": "Shot", "id": 1}, "update"),
+        ({"type": "Project"}, "update"),
+    ],
+)
+def test_rest_schedule_rejects_unrepresentable_owner(owner: dict, method: str) -> None:
+    """Do not turn an invalid typed owner link into an unrelated REST request."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    with patch.object(client, "_rest_json") as send:
+        with pytest.raises(RestUntranslatable, match="Invalid Project schedule owner"):
+            if method == "read":
+                client.work_schedule_read("2026-12-08", "2026-12-08", project=owner)
+            else:
+                client.work_schedule_update("2026-12-08", False, project=owner)
+    send.assert_not_called()
+
+
 def test_rest_section_capture_is_isolated_and_atomic(tmp_path: Path) -> None:
     """Create and refresh a REST-only fixture without writing partial failures."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

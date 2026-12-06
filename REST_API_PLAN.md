@@ -467,6 +467,10 @@ input, which pins down the mapping.
 - **WorkDayRule:** direct REST create, update, delete, and revive also return
   `Action not allowed`. Calendar captures use RPC for rule setup and cleanup;
   rule-mutation cases record the REST faults and the actual resulting state.
+- **Work schedule:** an update with an empty description is rejected, and an
+  update with `"yes"` for `working` succeeds. Typed or incomplete owner links
+  cannot be represented faithfully by REST's ID-only parameters and are
+  reported as untranslatable instead of dropping the invalid type.
 
 ### 2.9 Other endpoints (Observed)
 

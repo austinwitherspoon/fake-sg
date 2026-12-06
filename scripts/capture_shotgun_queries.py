@@ -2448,6 +2448,17 @@ def capture_work_schedule_api(
             text = text.replace(f"\"id\" => {user['id']}", "\"id\" => <user_id>")
             return text
 
+        def schedule_update(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            """Record REST update faults while retaining the RPC capture's strict behavior."""
+            try:
+                return client.work_schedule_update(*args, **kwargs), None
+            except AuthenticationFault:
+                raise
+            except Fault as error:
+                if not isinstance(client, RestShotgun):
+                    raise
+                return None, {"outcome": "error", "type": type(error).__name__, "message": normalize_error(error)}
+
         def read_case(
             label: str, start: str, end: str, *, use_project: bool = False, use_user: bool = False,
         ) -> dict[str, Any]:
@@ -2510,22 +2521,22 @@ def capture_work_schedule_api(
 
         # Test work_schedule_update replacement & return payload.
         updates_sequence = trace.sequence if trace else 0
-        upd_1 = client.work_schedule_update(
+        upd_1 = schedule_update(
             "2026-12-08", False, description="  synthetic holiday  ", project=proj_ref,
         )
-        upd_2 = client.work_schedule_update(
+        upd_2 = schedule_update(
             "2026-12-08", True, description="", project=proj_ref,
         )
-        upd_user = client.work_schedule_update(
+        upd_user = schedule_update(
             "2026-12-12", True, description="synthetic sat", user=user_ref,
         )
         record_case_requests(["update_payloads"], updates_sequence)
         update_payloads = [
-            {
+            error if error is not None else {
                 "date": res["date"], "working": res["working"], "description": res["description"],
                 "has_project": res["project"] is not None, "has_user": res["user"] is not None,
             }
-            for res in (upd_1, upd_2, upd_user)
+            for res, error in (upd_1, upd_2, upd_user)
         ]
         after_updates_sequence = trace.sequence if trace else 0
         after_updates_read = {
@@ -2583,21 +2594,21 @@ def capture_work_schedule_api(
             return out
 
         after_dur_off_sequence = trace.sequence if trace else 0
-        client.work_schedule_update(
+        _, dur_off_error = schedule_update(
             "2026-12-09", False, description="synthetic dur off",
             project=proj_ref, recalculate_field="duration",
         )
         after_dur_off = snapshot_tasks()
         record_case_requests(["after_dur_off"], after_dur_off_sequence)
         after_dur_on_sequence = trace.sequence if trace else 0
-        client.work_schedule_update(
+        _, dur_on_error = schedule_update(
             "2026-12-09", True, description="synthetic dur on",
             project=proj_ref, recalculate_field="duration",
         )
         after_dur_on = snapshot_tasks()
         record_case_requests(["after_dur_on"], after_dur_on_sequence)
         after_due_off_sequence = trace.sequence if trace else 0
-        client.work_schedule_update(
+        _, due_off_error = schedule_update(
             "2026-12-09", False, description="synthetic due off",
             project=proj_ref, recalculate_field="due_date",
         )
@@ -2645,16 +2656,24 @@ def capture_work_schedule_api(
                 "project": None, "user": {"type": "HumanUser", "id": 99999999}, "recalculate_field": None,
             }),
         ):
-            if trace:
+            if trace and not isinstance(client, RestShotgun):
                 trace.record_request("_call_rpc", {"method": method, "params": call_params})
             try:
-                client._call_rpc(method, call_params)
+                if isinstance(client, RestShotgun):
+                    result = getattr(client, method)(**call_params)
+                else:
+                    result = client._call_rpc(method, call_params)
             except AuthenticationFault:
                 raise
             except Fault as error:
-                error_cases.append({"label": label, "method": method, "error": normalize_error(error)})
+                case = {"label": label, "method": method, "error": normalize_error(error)}
+                if isinstance(client, RestShotgun):
+                    case["type"] = type(error).__name__
+                error_cases.append(case)
             else:
-                raise RuntimeError(f"Expected fault for work schedule case {label}")
+                if not isinstance(client, RestShotgun):
+                    raise RuntimeError(f"Expected fault for work schedule case {label}")
+                error_cases.append({"label": label, "method": method, "result": result})
 
         payload = {
             "rule_specs": rule_specs,
@@ -2670,6 +2689,12 @@ def capture_work_schedule_api(
             "after_due_off": after_due_off,
             "error_cases": error_cases,
         }
+        if isinstance(client, RestShotgun):
+            payload["recalculation_errors"] = {
+                "after_dur_off": dur_off_error,
+                "after_dur_on": dur_on_error,
+                "after_due_off": due_off_error,
+            }
         check_public_data(payload, private_values)
         return payload
     finally:

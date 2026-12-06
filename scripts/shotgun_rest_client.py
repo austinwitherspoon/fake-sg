@@ -126,6 +126,13 @@ class RestUntranslatable(Fault):
     """Report a Shotgun operation that has no REST translation."""
 
 
+def _schedule_owner_id(owner: dict, expected_type: str) -> int:
+    """Reject malformed owner links that REST's ID-only API cannot represent."""
+    if "id" not in owner or ("type" in owner and owner["type"] != expected_type):
+        raise RestUntranslatable(f"Invalid {expected_type} schedule owner has no REST translation")
+    return owner["id"]
+
+
 @dataclass
 class RestResponse:
     """Keep the status, headers, and bytes of a raw REST exchange."""
@@ -965,9 +972,9 @@ class RestShotgun(Shotgun):
             raise ShotgunError("The start_date and end_date arguments must be strings in YYYY-MM-DD format")
         query = [("start_date", start_date), ("end_date", end_date)]
         if project:
-            query.append(("project_id", str(project["id"])))
+            query.append(("project_id", str(_schedule_owner_id(project, "Project"))))
         if user:
-            query.append(("user_id", str(user["id"])))
+            query.append(("user_id", str(_schedule_owner_id(user, "HumanUser"))))
         result = self._rest_json("GET", "/schedule/work_day_rules", query=query)["data"]
         return {day["date"]: {key: value for key, value in day.items() if key != "date"} for day in result}
 
@@ -983,9 +990,9 @@ class RestShotgun(Shotgun):
         if description is not None:
             payload["description"] = description
         if project:
-            payload["project_id"] = project["id"]
+            payload["project_id"] = _schedule_owner_id(project, "Project")
         if user:
-            payload["user_id"] = user["id"]
+            payload["user_id"] = _schedule_owner_id(user, "HumanUser")
         if recalculate_field is not None:
             payload["recalculate_field"] = recalculate_field
         return self._rest_json("PUT", "/schedule/work_day_rules", json_body=payload)["data"]
