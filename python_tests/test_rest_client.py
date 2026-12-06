@@ -1060,6 +1060,9 @@ def test_short_rest_text_search_excludes_unrelated_site_records() -> None:
     assert exchanges[1]["request"]["body"] == "<site-data>"
     assert all(exchange["response"]["body"] == "<site-data>" for exchange in exchanges)
     assert "unrelated site record" not in repr((result, exchanges))
+    with patch.object(client, "text_search", return_value={"terms": ["ab"], "matches": []}):
+        with pytest.raises(RuntimeError, match="did not return its synthetic records"):
+            capture_shotgun_queries.scoped_short_rest_text_search(client, {("Shot", 1)})
 
 
 def test_rest_trace_normalizes_caller_and_project_ids_in_urls() -> None:
