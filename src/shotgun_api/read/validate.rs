@@ -537,10 +537,10 @@ impl<'a> Validator<'a> {
             self.references(leaf, relation, values)?;
         }
         if matches!(relation, "contains" | "not_contains") && values[0].is_null() {
-            return Err(fault(format!(
-                "API read() '{relation}' 'relation' expects a non-null value:\n{}",
-                ruby_value(&Value::Array(values.to_vec()))
-            )));
+            return Err(filter_values_fault(
+                &format!("API read() '{relation}' 'relation' expects a non-null value:"),
+                values,
+            ));
         }
         let null =
             |value: &Value| value.is_null() || (kind == Kind::Date && value.as_str() == Some(""));
@@ -812,6 +812,11 @@ pub(super) fn unfilterable_fault(
 fn image_value_fault(relation: &str, values: &[Value]) -> super::ReadError {
     let prefix =
         format!("API read() '{relation}' 'relation' expects a nil value for 'image' data type:");
+    filter_values_fault(&prefix, values)
+}
+
+/// Render filter value arrays with the transports' respective Ruby formatting.
+fn filter_values_fault(prefix: &str, values: &[Value]) -> super::ReadError {
     let values = Value::Array(values.to_vec());
     super::ReadError::Structured(Box::new(Fault {
         code: 104,
@@ -852,16 +857,7 @@ fn unrecognized_key(object: &Map<String, Value>, node: &Value, allowed: &[&str])
 /// Describe a relation given the wrong number of values.
 fn arity(relation: &str, size: &str, values: &[Value]) -> super::ReadError {
     let prefix = format!("API read() '{relation}' 'relation' expects {size} array:");
-    let values = Value::Array(values.to_vec());
-    super::ReadError::Structured(Box::new(Fault {
-        code: 104,
-        omit_rpc_code: false,
-        message: format!("{prefix}\n{}", ruby_value(&values)),
-        summary: Some(format!("{prefix} {}", ruby::inspect(&values))),
-        field: None,
-        detail: None,
-        kind: FaultKind::Validation,
-    }))
+    filter_values_fault(&prefix, values)
 }
 
 /// Describe a value whose Ruby class is not among those a field accepts.
@@ -930,21 +926,13 @@ fn relative(leaf: &Leaf<'_>, relation: &str, values: &[Value]) -> ReadResult<()>
     let Some(unit) = unit.as_str() else {
         return Err(expected_scalar(leaf, "String", unit, values));
     };
-    let values = Value::Array(values.to_vec());
     if count.as_i64().is_none_or(|count| count < 0) {
         let prefix =
             format!("API read() '{relation}' 'relation' expects at a positive Integer time unit:");
-        return Err(super::ReadError::Structured(Box::new(Fault {
-            code: 104,
-            omit_rpc_code: false,
-            message: format!("{prefix}\n{}", ruby_value(&values)),
-            summary: Some(format!("{prefix} {}", ruby::inspect(&values))),
-            field: None,
-            detail: None,
-            kind: FaultKind::Validation,
-        })));
+        return Err(filter_values_fault(&prefix, values));
     }
     if !TIME_UNITS.contains(&unit) {
+        let values = Value::Array(values.to_vec());
         let prefix =
             format!("API read() '{relation}' 'relation' doesn't support the '{unit}' time unit:");
         let valid = ruby::inspect(&Value::Array(
@@ -1335,6 +1323,23 @@ mod tests {
         assert_eq!(
             fault.summary.as_deref(),
             Some("API read() 'is' 'relation' expects a 1-element array: []")
+        );
+        assert!(matches!(fault.kind, FaultKind::Validation));
+    }
+
+    /// Render a null text operand using the reference's REST value layout.
+    #[test]
+    fn null_text_operand_fault_retains_transport_messages() {
+        let prefix = "API read() 'contains' 'relation' expects a non-null value:";
+        let super::super::ReadError::Structured(fault) =
+            filter_values_fault(prefix, &[Value::Null])
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(fault.message, format!("{prefix}\n[nil]"));
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(format!("{prefix} [nil]").as_str())
         );
         assert!(matches!(fault.kind, FaultKind::Validation));
     }
