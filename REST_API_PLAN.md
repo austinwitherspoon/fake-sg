@@ -1059,6 +1059,7 @@ error-body differences. So:
   supported interventions run at their recorded exchange boundaries, embedded
   REST setup creates replay their exchanges with failure cleanup, and
   synthetic file and thumbnail uploads use temporary files and owned records.
+  Known typed record IDs in echoed Ruby fault hashes are normalized for replay.
   Signed-upload replay carries
   forward the live URL signature, expiration, and transfer information.
   Site replay verifies redacted info/spec metadata and retires scoped workday

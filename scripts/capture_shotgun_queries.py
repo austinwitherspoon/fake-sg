@@ -1559,6 +1559,20 @@ class CaptureRequestTrace:
                     r"(Entity of type \[([A-Za-z][A-Za-z0-9_]*)\] with id=)(\d+)(?=\D|$)",
                     normalize_missing_entity, value,
                 )
+
+                def normalize_ruby_reference(match: re.Match[str]) -> str:
+                    """Normalize a known typed entity ID inside an echoed Ruby hash."""
+                    reference = match.group()
+                    kind = re.search(r'"type"\s*=>\s*"([A-Za-z][A-Za-z0-9_]*)"', reference)
+                    entity_id = re.search(r'("id"\s*=>\s*)(\d+)(?=\s*[,}])', reference)
+                    if kind is None or entity_id is None:
+                        return reference
+                    replacement = self.dynamic_ids.get((kind.group(1), int(entity_id.group(2))))
+                    if replacement is None:
+                        return reference
+                    return reference[:entity_id.start(2)] + replacement + reference[entity_id.end(2):]
+
+                value = re.sub(r"\{[^{}]*\}", normalize_ruby_reference, value)
                 def normalize_query_id(match: re.Match[str]) -> str:
                     """Normalize known user or project IDs embedded in URL queries."""
                     kind = "HumanUser" if match.group(2) == "user_id" else "Project"

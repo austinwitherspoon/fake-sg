@@ -1056,6 +1056,20 @@ def test_rest_trace_normalizes_typed_missing_record_faults() -> None:
     )
 
 
+def test_rest_trace_normalizes_typed_ruby_fault_references() -> None:
+    """Replace only known IDs in echoed typed Ruby hashes, regardless of key order."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.remember_entity({"type": "Asset", "id": 41}, "Asset")
+    text = 'Value: {"values" => [{"type" => "Asset", "id" => 41}, {"id" => 41, "type" => "Shot"}]}'
+    assert trace.normalize(text) == (
+        'Value: {"values" => [{"type" => "Asset", "id" => <Asset#0>}, {"id" => 41, "type" => "Shot"}]}'
+    )
+    assert trace.normalize('{"id" => 41,\n "type" => "Asset"}') == (
+        '{"id" => <Asset#0>,\n "type" => "Asset"}'
+    )
+    assert trace.normalize('{"type" => "Asset", "id" => 99}') == '{"type" => "Asset", "id" => 99}'
+
+
 def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:
     """Keep generated stream IDs and typed metadata replayable across captures."""
     trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
