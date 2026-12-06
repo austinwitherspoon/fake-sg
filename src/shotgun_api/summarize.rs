@@ -481,6 +481,13 @@ fn summarize_in_transaction(
     )
     .map_err(|err| match err {
         ReadError::Fault(msg) => ReadError::Fault(msg.replacen("API read()", "API summarize()", 1)),
+        ReadError::Structured(mut fault) => {
+            fault.message = fault.message.replacen("API read()", "API summarize()", 1);
+            if let Some(summary) = &mut fault.summary {
+                *summary = summary.replacen("API read()", "API summarize()", 1);
+            }
+            ReadError::Structured(fault)
+        }
         other => other,
     })?;
 

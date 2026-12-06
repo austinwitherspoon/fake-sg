@@ -484,7 +484,11 @@ impl<'a> Validator<'a> {
         }
         let valid = kind.relations();
         if !valid.contains(&relation) {
-            return Err(invalid_relation_fault(leaf, condition, valid));
+            return Err(invalid_relation_fault(
+                (leaf.entity, leaf.name, leaf.data_type()),
+                condition,
+                valid,
+            ));
         }
         match relation {
             "between" | "in_last" | "not_in_last" | "in_next" | "not_in_next"
@@ -711,10 +715,10 @@ impl<'a> Validator<'a> {
 }
 
 /// A simple condition with its path rendered as the string Shotgun compares.
-struct Condition<'a> {
-    path: &'a str,
-    relation: &'a str,
-    values: &'a [Value],
+pub(super) struct Condition<'a> {
+    pub(super) path: &'a str,
+    pub(super) relation: &'a str,
+    pub(super) values: &'a [Value],
 }
 
 impl Condition<'_> {
@@ -749,16 +753,15 @@ fn missing_field_fault(entity_name: &str, condition: &Condition<'_>) -> super::R
 }
 
 /// Preserve the source's relation fault in both RPC and REST formats.
-fn invalid_relation_fault(
-    leaf: &Leaf<'_>,
+pub(super) fn invalid_relation_fault(
+    (entity, name, data_type): (&str, &str, &str),
     condition: &Condition<'_>,
     valid: &[&str],
 ) -> super::ReadError {
-    let field = format!("{}.{}", leaf.entity, leaf.name);
+    let field = format!("{entity}.{name}");
     let title = format!(
         "API read() {field}'s '{}' data type doesn't support '{}' 'relation'",
-        leaf.data_type(),
-        condition.relation
+        data_type, condition.relation
     );
     let valid_values = Value::Array(valid.iter().map(|value| Value::from(*value)).collect());
     super::ReadError::Structured(Box::new(Fault {
@@ -1282,9 +1285,11 @@ mod tests {
             relation: "not_between",
             values: &values,
         };
-        let super::super::ReadError::Structured(fault) =
-            invalid_relation_fault(&leaf, &condition, NUMERIC)
-        else {
+        let super::super::ReadError::Structured(fault) = invalid_relation_fault(
+            (leaf.entity, leaf.name, leaf.data_type()),
+            &condition,
+            NUMERIC,
+        ) else {
             panic!("expected a structured fault");
         };
         assert_eq!(

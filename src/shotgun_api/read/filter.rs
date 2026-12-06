@@ -1388,22 +1388,16 @@ fn unsupported_relation(
     relation: ParsedRelation<'_>,
     values: &[Value],
 ) -> ReadError {
-    let rendered = valid
-        .iter()
-        .map(|value| format!("{:?}", value.as_str()))
-        .collect::<Vec<_>>();
-    let compact = format!("[{}]", rendered.join(", "));
-    let relations = if compact.chars().count() <= 79 {
-        compact
-    } else {
-        format!("[{}]", rendered.join(",\n "))
-    };
-    let relation_str = relation.as_str();
-    let field = leaf_name(name);
-    fault(format!(
-        "API read() {entity}.{field}'s '{data_type}' data type doesn't support '{relation_str}' 'relation':\n{}\nValid relations:\n{relations}",
-        ruby_condition(name, relation_str, values)
-    ))
+    let valid = valid.iter().map(|value| value.as_str()).collect::<Vec<_>>();
+    validate::invalid_relation_fault(
+        (entity, leaf_name(name), data_type),
+        &validate::Condition {
+            path: name,
+            relation: relation.as_str(),
+            values,
+        },
+        &valid,
+    )
 }
 
 /// Report Shotgun's fault for a filter on a field type that it can't filter.
@@ -2647,4 +2641,51 @@ pub(super) fn latest_preset_filter(
     latest.push_expr(predicate.clone());
     latest.push_sql(")) ranked WHERE position = 1)");
     Ok(latest)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Check faults produced by filter builders.
+
+    use super::*;
+
+    /// Keep reference REST details for unsupported addressing relations.
+    #[test]
+    fn addressing_relation_fault_has_reference_source() {
+        let valid = [
+            Relation::Is,
+            Relation::IsNot,
+            Relation::NameContains,
+            Relation::NameNotContains,
+            Relation::NameIs,
+            Relation::TypeIs,
+            Relation::TypeIsNot,
+            Relation::In,
+            Relation::NotIn,
+        ];
+        let values = [serde_json::json!({"type": "Group", "id": -1})];
+        let ReadError::Structured(fault) = unsupported_relation(
+            "Note",
+            "addressings_to",
+            "multi_entity",
+            &valid,
+            ParsedRelation::Known(Relation::Contains),
+            &values,
+        ) else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API read() Note.addressings_to's 'multi_entity' data type doesn't support 'contains' 'relation'"
+            )
+        );
+        assert_eq!(fault.field.as_deref(), Some("Note.addressings_to"));
+        assert_eq!(
+            fault.detail.as_deref(),
+            Some(
+                " data type doesn't support 'contains' 'relation'. Value: {\"path\" => \"addressings_to\", \"relation\" => \"contains\", \"values\" => [{\"type\" => \"Group\", \"id\" => -1}]} Valid relations: [\"is\", \"is_not\", \"name_contains\", \"name_not_contains\", \"name_is\", \"type_is\", \"type_is_not\", \"in\", \"not_in\"]"
+            )
+        );
+    }
 }
