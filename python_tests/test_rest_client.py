@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from email.message import Message
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
 from unittest.mock import patch
@@ -60,3 +61,51 @@ def test_missing_credentials() -> None:
     """Reject missing credentials before attempting an HTTP request."""
     with pytest.raises(ValueError, match="credential"):
         RestShotgun("https://example.invalid")
+
+
+def test_raw_preserves_http_error_and_request_details() -> None:
+    """Capture a REST error without losing its response body or query order."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    error = HTTPError(
+        "https://example.invalid", 400, "failure", Message(), io.BytesIO(b'{"errors":[]}'),
+    )
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    with patch("scripts.shotgun_rest_client.build_opener") as build:
+        build.return_value.open.side_effect = error
+        response = client.raw(
+            "POST", "/entity/assets/_search", query=[("x", "a b"), ("x", "c")],
+            headers={"Accept": "application/json"}, json_body={"filters": []},
+        )
+    request = build.return_value.open.call_args.args[0]
+    assert request.full_url == "https://example.invalid/api/v1.1/entity/assets/_search?x=a+b&x=c"
+    assert request.get_header("Authorization") == "Bearer access"
+    assert request.get_header("Content-type") == "application/json"
+    assert json.loads(request.data) == {"filters": []}
+    assert response.status == 400
+    assert response.json() == {"errors": []}
+
+
+def test_raw_rejects_external_urls_and_conflicting_bodies() -> None:
+    """Prevent accidentally forwarding a bearer token outside the configured site."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    with pytest.raises(ValueError, match="relative"):
+        client.raw("GET", "https://another.invalid/")
+    with pytest.raises(ValueError, match="either"):
+        client.raw("POST", "/", body=b"x", json_body={})
+
+
+def test_raw_accepts_other_versions_and_custom_authorization() -> None:
+    """Allow protocol captures to exercise version and bearer-header faults."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    error = HTTPError("https://example.invalid", 404, "failure", Message(), io.BytesIO(b""))
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    with patch("scripts.shotgun_rest_client.build_opener") as build:
+        build.return_value.open.side_effect = error
+        client.raw("GET", "/api/v2/", headers={"authorization": "Basic invalid"})
+    request = build.return_value.open.call_args.args[0]
+    assert request.full_url == "https://example.invalid/api/v2/"
+    assert request.get_header("Authorization") == "Basic invalid"
