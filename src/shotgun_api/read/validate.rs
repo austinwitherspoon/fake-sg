@@ -524,10 +524,7 @@ impl<'a> Validator<'a> {
             if values[0].is_null() {
                 return Ok(());
             }
-            return Err(fault(format!(
-                "API read() '{relation}' 'relation' expects a nil value for 'image' data type:\n{}",
-                ruby_value(&Value::Array(values.to_vec()))
-            )));
+            return Err(image_value_fault(relation, values));
         }
         for value in values {
             self.value(kind, leaf, relation, value)?;
@@ -805,6 +802,22 @@ pub(super) fn unfilterable_fault(
             " data type cannot be used in a filter. Value: {}",
             condition.inspect()
         )),
+        kind: FaultKind::Validation,
+    }))
+}
+
+/// Keep image filter value faults in each transport's Ruby rendering.
+fn image_value_fault(relation: &str, values: &[Value]) -> super::ReadError {
+    let prefix =
+        format!("API read() '{relation}' 'relation' expects a nil value for 'image' data type:");
+    let values = Value::Array(values.to_vec());
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("{prefix}\n{}", ruby_value(&values)),
+        summary: Some(format!("{prefix} {}", ruby::inspect(&values))),
+        field: None,
+        detail: None,
         kind: FaultKind::Validation,
     }))
 }
@@ -1311,6 +1324,24 @@ mod tests {
             Some(
                 " data type cannot be used in a filter. Value: {\"path\" => \"user.HumanUser.password_proxy\", \"relation\" => \"is\", \"values\" => [nil]}"
             )
+        );
+    }
+
+    /// Keep a non-null image value in both reference fault titles.
+    #[test]
+    fn image_filter_value_fault_has_transport_renderings() {
+        let super::super::ReadError::Structured(fault) =
+            image_value_fault("is", &[Value::String("x".into())])
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() 'is' 'relation' expects a nil value for 'image' data type:\n[\"x\"]"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("API read() 'is' 'relation' expects a nil value for 'image' data type: [\"x\"]")
         );
     }
 
