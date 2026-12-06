@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 from scripts.capture_shotgun_queries import CaptureRequestTrace
+from scripts.shotgun_rest_client import RestResponse, _capture_body, _entity_path
 
 ENTITY_PLACEHOLDER = re.compile(r"<([A-Za-z][A-Za-z0-9_]*)#(?:seed:[A-Za-z0-9_]+|[0-9]+)>")
 REPLAY_ID_PLACEHOLDER = re.compile(r"(?:<caller_id>|" + ENTITY_PLACEHOLDER.pattern + r")")
@@ -319,6 +320,41 @@ def bind_entity_results(expected: Any, actual: Any, entities: dict[str, int]) ->
                 visit(item, output)
 
     visit(expected, actual)
+    entities.update(pending)
+
+
+def compare_rest_response(
+    exchange: dict[str, Any], response: RestResponse, entities: dict[str, int], *,
+    caller_values: list[str] | None = None,
+) -> None:
+    """Compare a response and atomically bind identities after a complete match."""
+    expected = exchange["response"]
+    if response.status != expected["status"]:
+        raise AssertionError(f"REST status differs: expected {expected['status']}, got {response.status}")
+    content_type = response.headers.get("Content-Type")
+    if content_type != expected.get("content-type"):
+        raise AssertionError("REST response content type differs")
+    expected_body = expected.get("body")
+    if expected_body == "<site-data>":
+        return
+    actual_body = _capture_body(response.body, content_type or "")
+    pending = dict(entities)
+    if 200 <= response.status < 300:
+        bind_entity_results(expected_body, actual_body, pending)
+    trace = CaptureRequestTrace([], rest=True, caller_values=caller_values)
+    for token, entity_id in pending.items():
+        match = ENTITY_PLACEHOLDER.fullmatch(token)
+        kind = match.group(1) if match else "HumanUser" if token == "<caller_id>" else None
+        if kind is not None:
+            trace.dynamic_ids[(kind, entity_id)] = token
+            trace.rest_entity_paths[_entity_path(kind)] = kind
+            trace.rest_entity_paths[kind] = kind
+    trace.record_rest_exchange({
+        "request": exchange["request"], "response": {"body": actual_body},
+    })
+    actual_body = trace.normalize(trace.rest_exchanges[-1][1]["response"]["body"])
+    if actual_body != expected_body:
+        raise AssertionError("REST response body differs")
     entities.update(pending)
 
 

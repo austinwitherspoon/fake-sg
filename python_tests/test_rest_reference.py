@@ -2,13 +2,15 @@
 
 import hashlib
 import json
+from email.message import Message
 
 import pytest
 
 from rest_reference import (
-    bind_auth_response, bind_entity_results, bound_auth_request, exchanges, paired_query_results,
+    bind_auth_response, bind_entity_results, bound_auth_request, compare_rest_response, exchanges, paired_query_results,
     prepare_rest_request, resolve_entity_placeholders, spec_coverage, validate_entity_dependencies,
 )
+from scripts.shotgun_rest_client import RestResponse
 
 
 def test_spec_coverage_prefers_literal_routes() -> None:
@@ -169,6 +171,30 @@ def test_prepare_rest_request_rejects_missing_or_incorrect_inputs() -> None:
         prepare_rest_request({**request, "path": "/upload/<uuid>"}, {}, body_bytes=content)
     with pytest.raises(ValueError, match="authorization presence"):
         prepare_rest_request({**request, "authorization_present": None}, {}, body_bytes=content)
+
+
+def test_compare_rest_response_binds_only_after_full_match() -> None:
+    """Normalize real IDs and links while keeping failed comparisons atomic."""
+    exchange = {
+        "request": {"method": "POST", "path": "/api/v1.1/entity/assets"},
+        "response": {"status": 201, "content-type": "application/json", "body": {"data": {
+            "type": "Asset", "id": "<Asset#1>", "attributes": {"created_at": "<datetime:iso>"},
+            "links": {"self": "<origin>/api/v1.1/entity/assets/<Asset#1>"},
+        }}},
+    }
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    body = {"data": {"type": "Asset", "id": 42, "attributes": {"created_at": "2026-03-01T10:00:00Z"},
+                     "links": {"self": "https://example.invalid/api/v1.1/entity/assets/42"}}}
+    entities: dict[str, int] = {}
+    bad = {**body, "extra": True}
+    with pytest.raises(AssertionError, match="body differs"):
+        compare_rest_response(exchange, RestResponse(201, headers, json.dumps(bad).encode()), entities)
+    assert entities == {}
+    compare_rest_response(exchange, RestResponse(201, headers, json.dumps(body).encode()), entities)
+    assert entities == {"<Asset#1>": 42}
+    with pytest.raises(AssertionError, match="status differs"):
+        compare_rest_response(exchange, RestResponse(400, headers, b"{}"), entities)
 
 
 def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:
