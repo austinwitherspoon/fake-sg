@@ -36,12 +36,12 @@ pub(crate) enum Claim {
 
 impl Claim {
     /// Return the user entity type this claim refers to: `HumanUser` or `ApiUser`.
-    pub(super) fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         self.parts().0
     }
 
     /// Return the entity type, name field, and name this claim refers to.
-    fn parts(&self) -> (&'static str, &'static str, &str) {
+    pub(crate) fn parts(&self) -> (&'static str, &'static str, &str) {
         match self {
             Self::Human(login) => ("HumanUser", "login", login),
             Self::Script(name) => ("ApiUser", "firstname", name),
@@ -51,7 +51,7 @@ impl Claim {
 
 /// Why a request could not be authenticated.
 #[derive(Debug)]
-pub(super) enum AuthError {
+pub(crate) enum AuthError {
     /// Shotgun error 103: the request has no usable credential.
     Missing(String),
     /// Shotgun error 102: the credential was rejected.
@@ -241,7 +241,7 @@ fn check_secret(
 
 /// An authenticated caller.
 #[derive(Clone, Debug)]
-pub(super) struct Caller {
+pub(crate) struct Caller {
     /// The identity used to attribute writes and apply permissions.
     pub claim: Claim,
     /// The matching record's ID, when known.
@@ -359,7 +359,7 @@ fn check_session(
 ///
 /// Web sessions are the same tokens `get_session_token` issues, so they expire
 /// and are rechecked exactly like JSON-RPC session tokens.
-pub(super) fn authenticate_session(
+pub(crate) fn authenticate_session(
     schema: &Schema,
     database: &Database,
     authentication: bool,
@@ -411,7 +411,7 @@ fn ruby_class(value: &Value) -> &'static str {
 /// must be a known, active human user. A `null` target is treated as an empty
 /// login. With authentication off, any nonempty login is accepted, like any
 /// claimed login.
-fn sudo(
+pub(crate) fn sudo(
     schema: &Schema,
     database: &Database,
     authentication: bool,
@@ -537,7 +537,7 @@ pub(super) fn authenticate_rpc(
 }
 
 /// Authenticate a multipart upload form, whose fields carry the same credentials.
-pub(super) fn authenticate_form(
+pub(crate) fn authenticate_form(
     schema: &Schema,
     database: &Database,
     authentication: bool,
@@ -556,6 +556,19 @@ pub(super) fn authenticate_form(
         credential,
         auth.get("sudo_as_login"),
     )
+}
+
+/// Resolve an authenticated caller's record ID for REST token claims.
+pub(crate) fn caller_id(
+    schema: &Schema,
+    database: &Database,
+    caller: &Caller,
+) -> Result<Option<i64>, AuthError> {
+    if caller.user_id.is_some() {
+        return Ok(caller.user_id);
+    }
+    let connection = open(database)?;
+    Ok(find_account(schema, &connection, &caller.claim)?.map(|account| account.id))
 }
 
 /// Create a new session for an authenticated caller and return `get_session_token`'s result.

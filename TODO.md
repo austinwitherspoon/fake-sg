@@ -169,8 +169,9 @@ reference sections replay green.
 ## Phase 2: Authentication (§2.3, §3.4)
 
 - [ ] Add `_fake_sg_secrets(name, value)`, created on demand, holding the JWT
-  key and upload signature key; confirm `in_memory` copies it.
-- [ ] HS256 JWT sign and verify (keep dependencies small; update
+  key and upload signature key; confirm `in_memory` copies it. The JWT key
+  exists; upload signing is not yet implemented.
+- [x] HS256 JWT sign and verify (keep dependencies small; update
   `Cargo.lock`).
 - [ ] Access and refresh token claims per §2.3, plus the private
   `fake_sg_name` claim; `iss`/`aud` from the request host; 600 s and
@@ -188,7 +189,7 @@ reference sections replay green.
   missing, malformed, non-Bearer, expired, or tampered tokens.
 - [ ] Route REST calls through the same per-caller permission checks as
   JSON-RPC.
-- [ ] Rust unit tests for the JWT round trip, expiry, and tampering.
+- [x] Rust unit tests for the JWT round trip, expiry, and tampering.
 
 ## Phase 3: Reads
 

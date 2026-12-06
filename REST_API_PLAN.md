@@ -157,6 +157,10 @@ Both tokens are **HS256 JWTs**. Their claims are:
 `auth_type` (`"login"` for the password grant), and `session_uuid` (`null`).
 Access tokens last 600 s and refresh tokens last 86,400 s.
 `scope=sudo_as_login:<login>` requests sudo.
+For sudo grants, `user` still identifies the original caller; the sudo login is
+recorded separately. Script and session grants use `auth_type` values
+`"api_key"` and `"session_token"` respectively. Refreshed tokens omit
+`session_uuid`.
 
 Token endpoint faults all use HTTP 400 unless noted:
 
@@ -179,8 +183,7 @@ malformed, or non-Bearer header returns **401**
 `{"status":401,"code":102,"title":"Unauthorized","source":null,...}`.
 The reference also accepts the lowercase `bearer` scheme. An expired token
 returns 401 with `detail: "Token Expired"`.
-**To verify:** the body for a retired user's token and the script and session
-grant claim values (`auth_type`, `session_uuid`).
+**To verify:** the body for a retired user's token.
 
 ### 2.4 Record envelope and value serialization (Observed)
 

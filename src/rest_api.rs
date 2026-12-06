@@ -1,7 +1,8 @@
 //! REST API routing and protocol handling shared by both server entry points.
 
 use axum::{
-    Router,
+    Extension, Router,
+    body::Bytes,
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::any,
@@ -9,6 +10,9 @@ use axum::{
 use serde_json::json;
 
 mod error;
+mod jwt;
+mod secrets;
+mod token;
 
 /// Register REST version prefixes, including the reference's unknown-version response.
 pub(crate) fn routes() -> Router {
@@ -25,7 +29,15 @@ pub(crate) fn routes() -> Router {
 }
 
 /// Handle the unauthenticated info route and unmatched REST paths.
-async fn dispatch(method: Method, uri: Uri, headers: HeaderMap) -> Response {
+async fn dispatch(
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Extension(schema): Extension<crate::SharedSchema>,
+    Extension(database): Extension<crate::database::Database>,
+    Extension(server_options): Extension<crate::ServerOptions>,
+    body: Bytes,
+) -> Response {
     if method == Method::OPTIONS {
         return options(&headers);
     }
@@ -39,6 +51,14 @@ async fn dispatch(method: Method, uri: Uri, headers: HeaderMap) -> Response {
             " ",
         )
             .into_response();
+    }
+    if method == Method::POST
+        && matches!(
+            uri.path().trim_end_matches('/'),
+            "/api/v1/auth/access_token" | "/api/v1.1/auth/access_token"
+        )
+    {
+        return token::grant(schema, database, server_options, &headers, &body).await;
     }
     let info = matches!(
         uri.path(),
