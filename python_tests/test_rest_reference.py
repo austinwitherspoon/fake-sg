@@ -426,6 +426,9 @@ def test_replay_checks_untranslatable_mutations_without_http() -> None:
                 "entity_type": "Asset", "entity_id": "<Asset#1>", "data": {"tags": []},
                 "multi_entity_update_modes": {"tags": "add"}}}}
     replay_rest_cases(client, MagicMock(), [case], entities={"<Asset#1>": 42})
+    nested_fault = {key: value for key, value in case.items() if key not in {"fault_type", "message"}}
+    nested_fault["error"] = {"type": case["fault_type"], "message": case["message"]}
+    replay_rest_cases(client, MagicMock(), [nested_fault], entities={"<Asset#1>": 42})
     with pytest.raises(AssertionError, match="translation fault differs"):
         replay_rest_cases(client, MagicMock(), [{**case, "message": "unexpected"}],
                           entities={"<Asset#1>": 42})
@@ -560,6 +563,33 @@ def test_replay_scopes_navigation_to_owned_projects() -> None:
     client.raw.return_value = RestResponse(200, headers, json.dumps({"data": {"children": children[:1]}}).encode())
     with pytest.raises(AssertionError, match="body differs"):
         replay_rest_cases(client, setup, [case])
+
+
+def test_replay_cleans_up_url_attachments_before_owner() -> None:
+    """Retire a URL attachment even when its update response does not match."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    setup.create.return_value = {"type": "Asset", "id": 9}
+    setup.find_one.return_value = {"id": 1}
+    setup.delete.return_value = True
+    client.raw.return_value = RestResponse(200, headers, json.dumps({"data": {
+        "type": "Asset", "id": 9, "attributes": {"file": {
+            "type": "Attachment", "id": 12, "link_type": "web", "url": "https://example.invalid/test",
+        }},
+    }}).encode())
+    case = {"label": "url", "setup": [{
+        "method": "create", "kwargs": {"entity_type": "Asset", "data": {}},
+        "result": {"type": "Asset", "id": "<Asset#1>"},
+    }], "rest_exchanges": [{
+        "request": {"method": "PUT", "path": "/api/v1.1/entity/assets/<Asset#1>", "query": [],
+                    "content-type": "application/json", "accept": None, "authorization_present": True,
+                    "body_encoding": "json", "body": {"file": {"url": "<origin>/test"}}},
+        "response": {"status": 200, "content-type": "application/json", "body": {"wrong": True}},
+    }]}
+    with pytest.raises(AssertionError, match="body differs"):
+        replay_rest_cases(client, setup, [case], substitutions={"<origin>": "https://example.invalid"})
+    assert [call.args for call in setup.delete.call_args_list] == [("Attachment", 12), ("Asset", 9)]
 
 
 @pytest.mark.parametrize("match", [True, False])

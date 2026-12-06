@@ -1078,6 +1078,8 @@ error-body differences. So:
   Known typed record IDs in echoed Ruby fault hashes are normalized for replay.
   Generated Booking, PublishedFileType, PageSetting, and TaskDependency names retain their
   record identities, as do typed IDs in CRUD faults.
+  Embedded web and local Attachment IDs in file fields are bound as records;
+  URL attachments created on replay-owned records are retired with them.
   Summary comparisons evaluate recorded sums of freshly bound record IDs.
   Request-only mutation, text-search, and raw-RPC translation faults, and
   locally rejected find filters, are checked with HTTP disabled rather than

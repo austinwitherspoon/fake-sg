@@ -1045,6 +1045,33 @@ def test_rest_trace_normalizes_file_serving_attachment_ids() -> None:
     assert trace.normalize("/file_serve/attachment/99") == "/file_serve/attachment/99"
 
 
+def test_rest_trace_learns_embedded_url_attachment_identity() -> None:
+    """Make typed web and local file field values portable without self links."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    body = {"data": {"attributes": {"file": {
+        "type": "Attachment", "id": 41, "link_type": "web", "url": "https://example.invalid/test",
+    }}}}
+    trace.record_rest_exchange({"request": {}, "response": {"body": body}})
+    normalized = trace.normalize(trace.rest_exchanges[-1][1]["response"]["body"])
+    assert normalized["data"]["attributes"]["file"]["id"] == "<Attachment#0>"
+
+
+def test_rest_cases_keep_normalized_untranslatable_mutation_request() -> None:
+    """Keep local mutation failures replayable without retaining the source ID."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.remember_entity({"type": "Asset", "id": 41}, "Asset")
+    marker = capture_shotgun_queries._ACTIVE_REQUEST_TRACE.set(trace)
+    try:
+        cases = CaptureCases()
+        kwargs = {"entity_type": "Asset", "entity_id": 41, "data": {"tags": []}}
+        trace.record_request("update", kwargs)
+        cases.append({"method": "update", "kwargs": kwargs, "outcome": "error",
+                      "error": {"type": "RestUntranslatable", "message": "not representable"}})
+    finally:
+        capture_shotgun_queries._ACTIVE_REQUEST_TRACE.reset(marker)
+    assert cases[0]["request"]["kwargs"]["entity_id"] == "<Asset#0>"
+
+
 def test_rest_trace_normalizes_typed_missing_record_faults() -> None:
     """Keep replayed missing-record faults portable without changing unknown IDs."""
     trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)

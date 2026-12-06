@@ -1286,6 +1286,11 @@ class CaptureRequestTrace:
             if isinstance(value, dict):
                 kind = value.get("type")
                 links = value.get("links")
+                if (
+                    kind == "Attachment" and value.get("link_type") in {"web", "local"}
+                    and type(value.get("id")) is int
+                ):
+                    self.remember_entity(value, kind)
                 if isinstance(kind, str) and isinstance(links, dict):
                     link = links.get("self")
                     if isinstance(link, str):
@@ -1730,6 +1735,12 @@ class CaptureCases(list[Any]):
                 exchanges = trace.exchanges_since(self._request_sequence)
                 if exchanges:
                     item["rest_exchanges"] = exchanges
+            if (
+                trace.rest and "request" not in item and not item.get("rest_exchanges")
+                and isinstance(item.get("error"), dict) and item["error"].get("type") == "RestUntranslatable"
+                and "method" in item and "kwargs" in item
+            ):
+                item["request"] = trace.normalize({"method": item["method"], "kwargs": item["kwargs"]})
         if trace:
             self._request_sequence = trace.sequence
         super().append(item)

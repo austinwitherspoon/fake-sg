@@ -891,8 +891,10 @@ def replay_rest_cases(
                             action_step(action)
                         continue
                     request = case.get("request")
+                    fault_type = case.get("fault_type", error_info.get("type") if isinstance(error_info, dict) else None)
+                    fault_message = case.get("message", error_info.get("message") if isinstance(error_info, dict) else None)
                     if (
-                        case.get("outcome") != "error" or case.get("fault_type") != "RestUntranslatable"
+                        case.get("outcome") != "error" or fault_type != "RestUntranslatable"
                         or not isinstance(request, dict)
                         or request.get("method") not in {"update", "delete", "text_search", "_call_rpc"}
                         or not isinstance(request.get("kwargs"), dict)
@@ -904,7 +906,7 @@ def replay_rest_cases(
                         try:
                             getattr(client, request["method"])(**kwargs)
                         except RestUntranslatable as error:
-                            if str(error) != case.get("message"):
+                            if str(error) != fault_message:
                                 raise AssertionError("REST translation fault differs") from error
                         else:
                             raise AssertionError("REST translation unexpectedly succeeded")
@@ -1014,6 +1016,25 @@ def replay_rest_cases(
                                     if not isinstance(kind, str) or not isinstance(result, dict):
                                         raise ValueError("REST batch create returned an invalid entity")
                                     register_record(kind, result.get("data"), operation.get("data"))
+                        elif exchange["request"]["method"] == "PUT":
+                            resolved_path = resolve_replay_input(path, entities, substitutions)
+                            owner = next(
+                                ((kind, entity_id) for kind, entity_id in owned
+                                 if resolved_path.endswith(f"/entity/{_entity_path(kind)}/{entity_id}")),
+                                None,
+                            )
+                            data = exchange["request"].get("body")
+                            result = response.json().get("data")
+                            attributes = result.get("attributes") if isinstance(result, dict) else None
+                            if owner and isinstance(data, dict) and isinstance(attributes, dict):
+                                for field, value in data.items():
+                                    created = attributes.get(field)
+                                    if (
+                                        isinstance(value, dict) and "url" in value and "id" not in value
+                                        and isinstance(created, dict) and created.get("type") == "Attachment"
+                                        and created.get("link_type") in {"web", "local"}
+                                    ):
+                                        register_record("Attachment", created, value)
                         if schema_binding is not None:
                             link = response.json().get("links", {}).get("self")
                             if not isinstance(link, str):
