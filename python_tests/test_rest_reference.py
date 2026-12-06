@@ -195,6 +195,48 @@ def test_paired_task_dependencies_match_with_documented_exceptions(rest_snapshot
         assert actual["result"] == result, label
 
 
+def test_paired_entity_mutations_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare entity mutations and check the observed REST-specific outcomes."""
+    rpc = {case["label"]: case for case in snapshot["entity_mutations"]}
+    rest = {case["label"]: case for case in rest_snapshot["entity_mutations"]}
+    assert rpc.keys() == rest.keys()
+    smart_cut = {
+        "smart_cut_2": {"cut_in": (997, 980)},
+        "smart_cut_5": {"tail_out": (1366, 1385)},
+        "smart_cut_7": {"cut_out": (477, 0)},
+        "smart_cut_8": {"smart_cut_duration": (0, 995)},
+        "smart_cut_11": {"smart_tail_out": (1, 804)},
+        "smart_cut_13": {"tail_in": (973, 2008), "smart_tail_out": (990, 2025)},
+        "smart_cut_19": {"tail_out": (None, 2183), "smart_tail_out": (1, 2183)},
+    }
+    disallowed = {"saved_filter", "saved_filter_delete", "saved_filter_revive"}
+    for label, expected in rpc.items():
+        actual = rest[label]
+        if label in disallowed | {"publish_draft_to_draft"}:
+            assert expected["outcome"] == "result" and actual["outcome"] == "error", label
+            if label in disallowed:
+                assert actual["message"] == "Action not allowed", label
+            else:
+                assert actual["fault_type"] == "RestUntranslatable"
+            continue
+        assert actual["outcome"] == expected["outcome"], label
+        if expected["outcome"] == "error":
+            assert actual.get("fault_type") != "RestUntranslatable", label
+            continue
+        assert expected["outcome"] == "result", label
+        result = copy.deepcopy(expected["result"])
+        if label in smart_cut:
+            for field, (rpc_value, rest_value) in smart_cut[label].items():
+                assert result[field] == rpc_value and actual["result"][field] == rest_value, (label, field)
+                result[field] = rest_value
+        elif label in {"attachment_display_echo", "attachment_empty_echo"}:
+            result["cached_display_name"] = result["cached_display_name"]["wrapped_string"]
+        elif label == "booking_display":
+            assert result["vacation"] is False and actual["result"]["vacation"] is None
+            result["vacation"] = None
+        assert actual["result"] == result, label
+
+
 def test_paired_field_types_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare field-type captures, including REST-only validation and ID shifts."""
     rpc = {case["label"]: case for case in snapshot["field_type_mutations"]}

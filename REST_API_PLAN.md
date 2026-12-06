@@ -451,6 +451,9 @@ input, which pins down the mapping.
 - REST Task links may include `template_task_id: null`. REST update response
   field order can differ from RPC, and the captured ordering changes dependent
   Task scheduling for simultaneous pin/date and duration/date updates.
+- The paired smart-cut sequence has seven updates whose computed fields differ
+  between transports. Booking creation returns an omitted `vacation` value
+  rather than RPC's false, and Attachment display names are unwrapped text.
 - Revive: `POST /entity/{e}/{id}?revive=true` returns 200
   `{"data":{"type","id"},"links":{"self"},"meta":{"did_revive":true|false}}`
   (`false` when the record was already active). A missing `revive` gives
