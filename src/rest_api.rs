@@ -260,6 +260,23 @@ async fn dispatch(
             return response;
         }
     }
+    let head = method == Method::HEAD;
+    let prefix = rest_path.map_or("/api/v1.1", |path| path.prefix);
+    let query = uri.query().unwrap_or_default().to_owned();
+    let read_request = |segment: &str| entity::ReadRequest {
+        prefix,
+        segment: segment.to_owned(),
+        content_type: content_type(accept),
+        head,
+    };
+    match route.split('/').collect::<Vec<_>>().as_slice() {
+        ["entity", segment]
+            if inflect::is_entity_segment(segment) && (method == Method::GET || head) =>
+        {
+            return entity::list(context, read_request(segment), query).await;
+        }
+        _ => {}
+    }
     if redirects_to_login(accept) {
         let response_type = if accept.is_some_and(|value| {
             value
@@ -291,10 +308,6 @@ async fn dispatch(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RestPath<'a> {
     /// The called version prefix, either `/api/v1` or `/api/v1.1`.
-    #[allow(
-        dead_code,
-        reason = "record and collection links will be built from the called prefix"
-    )]
     prefix: &'static str,
     /// The path below the prefix, without leading or trailing slashes.
     route: &'a str,
@@ -563,11 +576,14 @@ fn requires_authentication(method: &Method, route: &str) -> bool {
     let delete = *method == Method::DELETE;
     let id = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
     let name = |value: &str| !value.is_empty();
+    let entity_name = |value: &str| inflect::is_entity_segment(value);
     match parts.as_slice() {
-        ["entity", entity] if name(entity) => read || post,
-        ["entity", entity, "_search" | "_summarize"] if name(entity) => post,
-        ["entity", entity, record] if name(entity) && id(record) => read || post || put || delete,
-        ["entity", entity, record, field] if name(entity) && id(record) && name(field) => {
+        ["entity", entity] if entity_name(entity) => read || post,
+        ["entity", entity, "_search" | "_summarize"] if entity_name(entity) => post,
+        ["entity", entity, record] if entity_name(entity) && id(record) => {
+            read || post || put || delete
+        }
+        ["entity", entity, record, field] if entity_name(entity) && id(record) && name(field) => {
             read || (post
                 && (*field == "_upload" || (*entity == "human_users" && *field == "follow")))
                 || (put
@@ -575,21 +591,25 @@ fn requires_authentication(method: &Method, route: &str) -> bool {
                         || (*entity == "projects" && *field == "_update_last_accessed")))
         }
         ["entity", entity, record, "relationships", field]
-            if name(entity) && id(record) && name(field) =>
+            if entity_name(entity) && id(record) && name(field) =>
         {
             read
         }
-        ["entity", entity, record, "_upload", "multipart"] if name(entity) && id(record) => read,
-        ["entity", entity, record, "_upload", "multipart_abort"] if name(entity) && id(record) => {
+        ["entity", entity, record, "_upload", "multipart"] if entity_name(entity) && id(record) => {
+            read
+        }
+        ["entity", entity, record, "_upload", "multipart_abort"]
+            if entity_name(entity) && id(record) =>
+        {
             post
         }
         ["entity", entity, record, field, "_upload"]
-            if name(entity) && id(record) && name(field) =>
+            if entity_name(entity) && id(record) && name(field) =>
         {
             read || post || put
         }
         ["entity", entity, record, field, "_upload", "multipart"]
-            if name(entity) && id(record) && name(field) =>
+            if entity_name(entity) && id(record) && name(field) =>
         {
             read
         }
@@ -600,7 +620,7 @@ fn requires_authentication(method: &Method, route: &str) -> bool {
             field,
             "_upload",
             "multipart_abort",
-        ] if name(entity) && id(record) && name(field) => post,
+        ] if entity_name(entity) && id(record) && name(field) => post,
         ["schema"] => read,
         ["schema", entity] if name(entity) => read,
         ["schema", entity, "fields"] if name(entity) => read || post,

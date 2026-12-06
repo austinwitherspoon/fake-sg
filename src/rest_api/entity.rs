@@ -5,13 +5,188 @@
 //! parameters, so filters, sorting, paging, permissions, and faults behave
 //! the same through both APIs.
 
+use axum::{
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
 use serde_json::{Value, json};
 
 use super::{
-    error::RestError,
-    params::{DEFAULT_PAGE_SIZE, ReadParams, simple_filters},
+    envelope,
+    error::{self, RestError},
+    inflect,
+    params::{
+        DEFAULT_PAGE_SIZE, ParamError, ReadKind, ReadParams, parse_query, simple_filters,
+        validate_read,
+    },
 };
-use crate::schema::Schema;
+use crate::{
+    preferences::SitePreferences,
+    schema::Schema,
+    shotgun_api::{OpContext, fault::OpError},
+};
+
+/// What a REST entity read needs to know about the request beyond its parameters.
+#[derive(Clone)]
+pub(super) struct ReadRequest {
+    /// The called version prefix (`/api/v1.1`), repeated in every link.
+    pub prefix: &'static str,
+    /// The entity path segment exactly as the client sent it.
+    pub segment: String,
+    /// The negotiated response content type.
+    pub content_type: &'static str,
+    /// Whether the request is `HEAD`, whose responses have no body.
+    pub head: bool,
+}
+
+/// Why a REST read stopped before producing a response body.
+pub(super) enum ReadFailure {
+    /// A fault rendered in the REST error format.
+    Rest(Box<RestError>),
+    /// A fault response that is already rendered, such as the media-type 415.
+    Rendered(Response),
+    /// An unexpected failure, rendered as the reference's generic 500.
+    Server,
+}
+
+impl From<Box<RestError>> for ReadFailure {
+    /// Keep a REST fault for rendering.
+    fn from(error: Box<RestError>) -> Self {
+        Self::Rest(error)
+    }
+}
+
+impl From<RestError> for ReadFailure {
+    /// Keep a REST fault for rendering.
+    fn from(error: RestError) -> Self {
+        Self::Rest(Box::new(error))
+    }
+}
+
+impl From<ParamError> for ReadFailure {
+    /// Render parameter failures as the reference's `Request Parameters invalid.` fault.
+    fn from(error: ParamError) -> Self {
+        match error {
+            ParamError::Invalid(failures) => failures.into_error().into(),
+            ParamError::ServerError => Self::Server,
+        }
+    }
+}
+
+impl From<OpError> for ReadFailure {
+    /// Render engine faults as REST errors and log internal failures.
+    fn from(error: OpError) -> Self {
+        match error {
+            OpError::Fault(fault) => RestError::from(fault).into(),
+            OpError::Internal(error) => {
+                eprintln!("REST read internal error: {error}");
+                Self::Server
+            }
+        }
+    }
+}
+
+impl From<rusqlite::Error> for ReadFailure {
+    /// Log SQLite failures and answer with the generic 500.
+    fn from(error: rusqlite::Error) -> Self {
+        eprintln!("REST read database error: {error}");
+        Self::Server
+    }
+}
+
+/// Resolve the request's entity segment to a routable entity type name.
+///
+/// Unknown and disabled types get the reference's `Entity type '...' does
+/// not exist.` 404, echoing the segment as sent.
+fn entity_type(context: &OpContext, segment: &str) -> Result<String, ReadFailure> {
+    let conn = context.database.open_read_only()?;
+    let preferences = SitePreferences::load(&conn)?;
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    inflect::resolve_entity_type(&schema, &preferences, segment)
+        .map(str::to_owned)
+        .ok_or_else(|| error::unknown_entity_type(segment).into())
+}
+
+/// Run the engine read and wrap each returned record in the REST envelope.
+fn read_records(
+    context: &OpContext,
+    prefix: &str,
+    entity_type: &str,
+    read: &Value,
+) -> Result<Vec<Value>, ReadFailure> {
+    let mut result = crate::shotgun_api::op_rest_read(context, Some(read))?;
+    let entities = match result.get_mut("entities").map(Value::take) {
+        Some(Value::Array(entities)) => entities,
+        _ => return Err(ReadFailure::Server),
+    };
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    Ok(entities
+        .into_iter()
+        .map(|row| match row {
+            Value::Object(row) => envelope::record(&schema, prefix, entity_type, row),
+            other => other,
+        })
+        .collect())
+}
+
+/// Answer `GET /entity/{entity}` with one page of records.
+///
+/// The entity path is resolved before parameters are checked, as the
+/// reference does. Records carry only `type`, `id`, and links unless
+/// `fields` asks for more, and the collection links repeat the entity
+/// segment exactly as the client called it.
+fn list_body(
+    context: &OpContext,
+    request: &ReadRequest,
+    query: &str,
+) -> Result<Value, ReadFailure> {
+    let entity_type = entity_type(context, &request.segment)?;
+    let params = validate_read(&parse_query(query), ReadKind::List)?;
+    let filters = list_filters(&params)?;
+    let read = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        engine_read_params(&schema, &entity_type, &params, filters, DefaultFields::None)
+    };
+    let data = read_records(context, request.prefix, &entity_type, &read)?;
+    let path = format!("{}/entity/{}", request.prefix, request.segment);
+    Ok(json!({"data": data, "links": envelope::collection_links(&path, &params)}))
+}
+
+/// Run a blocking read body builder and render its result or failure.
+///
+/// `HEAD` requests get the same status and headers with an empty body.
+async fn respond<F>(request: ReadRequest, build: F) -> Response
+where
+    F: FnOnce(&ReadRequest) -> Result<Value, ReadFailure> + Send + 'static,
+{
+    let content_type = request.content_type;
+    let head = request.head;
+    let result = tokio::task::spawn_blocking(move || build(&request)).await;
+    let mut response = match result {
+        Ok(Ok(body)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, content_type)],
+            body.to_string(),
+        )
+            .into_response(),
+        Ok(Err(ReadFailure::Rest(error))) => return error.render(content_type, head),
+        Ok(Err(ReadFailure::Rendered(response))) => response,
+        Ok(Err(ReadFailure::Server)) => error::server_error(content_type),
+        Err(error) => {
+            eprintln!("REST read task failed: {error}");
+            error::server_error(content_type)
+        }
+    };
+    if head {
+        *response.body_mut() = axum::body::Body::empty();
+    }
+    response
+}
+
+/// Handle `GET` and `HEAD` on `/entity/{entity}`.
+pub(super) async fn list(context: OpContext, request: ReadRequest, query: String) -> Response {
+    respond(request, move |request| list_body(&context, request, &query)).await
+}
 
 /// Which fields a read returns when the client sends no `fields` parameter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

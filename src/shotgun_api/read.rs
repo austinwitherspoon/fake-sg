@@ -29,6 +29,7 @@ use project::{Projection, script_key_mask};
 pub(super) use project::{decode_scalar_value, lookup_display_name, multi_values};
 pub(super) use sort::text_sort_key;
 use sort::{compare_sort_values, json_to_sort_sql_value, shotgun_lower, sort_expression};
+pub(super) use validate::ReadStyle;
 
 /// Distinct error categories for Shotgun `read` execution.
 #[derive(Debug)]
@@ -1077,17 +1078,31 @@ pub(super) fn display_column<'a>(schema: &'a Schema, kind: &str) -> ReadResult<&
 }
 
 /// Read a page of records, returning paging information expected by shotgun_api3.
+///
+/// With [`ReadStyle::Rest`], string filter values for numeric and
+/// checkbox fields are converted first, as REST reads do.
 pub(super) fn read(
     schema: &Schema,
     database: &Database,
     params: Option<&Value>,
     claim: Option<&super::identity::Claim>,
+    style: ReadStyle,
 ) -> ReadResult<Value> {
+    let coerced = match (style, params) {
+        (ReadStyle::Rest, Some(params)) => {
+            let mut params = params.clone();
+            validate::coerce_filter_strings(schema, &mut params);
+            Some(params)
+        }
+        _ => None,
+    };
+    let params = coerced.as_ref().or(params);
     let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     super::user_state::initialize(&transaction)?;
-    let result = read_in_transaction(schema, &transaction, params, VisibilityMode::Read)?;
+    let result =
+        read_in_transaction_with(schema, &transaction, params, VisibilityMode::Read, style)?;
     transaction.commit()?;
     Ok(result)
 }
@@ -1216,9 +1231,20 @@ pub(super) fn read_in_transaction(
     params: Option<&Value>,
     visibility: VisibilityMode,
 ) -> ReadResult<Value> {
+    read_in_transaction_with(schema, transaction, params, visibility, ReadStyle::JsonRpc)
+}
+
+/// Read in an existing transaction, choosing how string filter values are checked.
+fn read_in_transaction_with(
+    schema: &Schema,
+    transaction: &Connection,
+    params: Option<&Value>,
+    visibility: VisibilityMode,
+    style: ReadStyle,
+) -> ReadResult<Value> {
     register_read_functions(transaction)?;
     let prefs = SitePreferences::load(transaction)?;
-    let (name, entity, deferred) = validate::request(schema, &prefs, params)?;
+    let (name, entity, deferred) = validate::request(schema, &prefs, params, style)?;
     let permissions = if visibility == VisibilityMode::Internal {
         None
     } else {
@@ -2384,7 +2410,16 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        assert!(read(&schema, &Database::file(path.clone()), Some(&params), None).is_err());
+        assert!(
+            read(
+                &schema,
+                &Database::file(path.clone()),
+                Some(&params),
+                None,
+                ReadStyle::JsonRpc
+            )
+            .is_err()
+        );
     }
 
     /// Treat any include_archived_projects value except `false` as true, like Shotgun.
@@ -2399,7 +2434,16 @@ mod tests {
             "include_archived_projects": "false",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        assert!(read(&schema, &Database::file(path.clone()), Some(&params), None).is_ok());
+        assert!(
+            read(
+                &schema,
+                &Database::file(path.clone()),
+                Some(&params),
+                None,
+                ReadStyle::JsonRpc
+            )
+            .is_ok()
+        );
     }
 
     /// Compute paging_info without overflowing when entities_per_page is i64::MAX.
@@ -2430,7 +2474,14 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": i64::MAX, "current_page": 1}
         });
-        let result = read(&schema, &Database::file(path.clone()), Some(&params), None).unwrap();
+        let result = read(
+            &schema,
+            &Database::file(path.clone()),
+            Some(&params),
+            None,
+            ReadStyle::JsonRpc,
+        )
+        .unwrap();
         assert_eq!(result["paging_info"]["page_count"], 1);
         assert_eq!(result["paging_info"]["has_next_page"], false);
     }
@@ -2454,6 +2505,7 @@ mod tests {
             &Database::file(path.clone()),
             Some(&tc_params),
             None,
+            ReadStyle::JsonRpc,
         )
         .unwrap();
         assert_eq!(tc_result["entities"].as_array().unwrap().len(), 2);
@@ -2473,6 +2525,7 @@ mod tests {
             &Database::file(path.clone()),
             Some(&bad_cb_params),
             None,
+            ReadStyle::JsonRpc,
         )
         .unwrap_err()
         .to_string();
@@ -2496,7 +2549,14 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        let result = read(&schema, &Database::file(path.clone()), Some(&params), None).unwrap();
+        let result = read(
+            &schema,
+            &Database::file(path.clone()),
+            Some(&params),
+            None,
+            ReadStyle::JsonRpc,
+        )
+        .unwrap();
         assert_eq!(result["entities"].as_array().unwrap().len(), 1);
     }
 
@@ -2520,7 +2580,14 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        let result = read(&schema, &Database::file(path.clone()), Some(&params), None).unwrap();
+        let result = read(
+            &schema,
+            &Database::file(path.clone()),
+            Some(&params),
+            None,
+            ReadStyle::JsonRpc,
+        )
+        .unwrap();
         let row = &result["entities"][0];
         assert_eq!(
             row["parent"],

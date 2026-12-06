@@ -535,9 +535,46 @@ pub(crate) fn op_read(
 ) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     operation_result(
-        read::read(&schema, &context.database, params, context.claim.as_ref()),
+        read::read(
+            &schema,
+            &context.database,
+            params,
+            context.claim.as_ref(),
+            read::ReadStyle::JsonRpc,
+        ),
         104,
     )
+}
+
+/// Read records for a REST request.
+///
+/// Unlike [`op_read`], string filter values for number, float, currency,
+/// duration, and checkbox fields are converted the way the reference REST
+/// API converts them. Stored upload and thumbnail references become
+/// absolute URLs for the caller's origin, following the site's
+/// `enable_ssl_urls` and `media_expiration` preferences, exactly as JSON-RPC
+/// reads return them. A URL that cannot be expanded is an internal error.
+pub(crate) fn op_rest_read(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, fault::OpError> {
+    let url_options = upload::UrlOptions::load(&context.database)?;
+    let mut value = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        operation_result(
+            read::read(
+                &schema,
+                &context.database,
+                params,
+                context.claim.as_ref(),
+                read::ReadStyle::Rest,
+            ),
+            104,
+        )?
+    };
+    upload::expand_urls(&mut value, context.origin.as_deref(), url_options)
+        .map_err(|message| fault::OpError::Internal(message.into()))?;
+    Ok(value)
 }
 
 /// Run a mutation through the shared engine with caller and session attribution.
