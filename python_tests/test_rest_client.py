@@ -220,3 +220,45 @@ def test_summarize_translates_grouped_filters() -> None:
     }
     assert payload["grouping"] == []
     assert payload["options"]["include_archived_projects"] is False
+
+
+def test_text_search_reconstructs_metadata_and_terms() -> None:
+    """Reconstruct RPC match metadata from REST matches and record reads."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    response = RestResponse(200, Message(), json.dumps({"data": [
+        {"type": "Asset", "id": 3, "attributes": {"name": "one", "links": ["", ""], "status": "ip"}},
+        {"type": "Project", "id": 2, "attributes": {"name": "project", "links": ["", ""]}},
+    ]}).encode())
+    def find(entity_type: str, *args: object) -> list[dict]:
+        """Return synthetic metadata for the matching entity type."""
+        if entity_type == "Asset":
+            return [{"type": "Asset", "id": 3, "project": {"id": 2}, "image": None}]
+        return [{"type": "Project", "id": 2, "image": None}]
+    with patch.object(client, "raw", return_value=response), patch.object(client, "find", side_effect=find):
+        result = client.text_search('Hi "&" x', {"Asset": [], "Project": []}, limit=2)
+    assert result["terms"] == ["hi", "&quot;&amp;&quot;", "x"]
+    assert [item["project_id"] for item in result["matches"]] == [2, 2]
+    assert result["matches"][1]["status"] is None
+    assert all("image" in item for item in result["matches"])
+    with pytest.raises(RestUntranslatable):
+        client.text_search("abc", {"Asset": []}, project_ids=[2])
+
+
+def test_text_search_zero_limit_and_missing_metadata() -> None:
+    """Validate zero-limit searches and fail explicitly if a match cannot be read."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    response = RestResponse(200, Message(), json.dumps({"data": [
+        {"type": "Asset", "id": 3, "attributes": {"name": "one", "links": ["", ""]}},
+    ]}).encode())
+    with patch.object(client, "raw", return_value=response) as raw, patch.object(
+        client, "find", return_value=[],
+    ) as find:
+        assert client.text_search("abc", {"Asset": []}, limit=0) == {"matches": [], "terms": ["abc"]}
+        assert raw.call_args.kwargs["json_body"]["page"] == {"size": 1}
+        find.assert_not_called()
+        with pytest.raises(Fault, match="could not be read"):
+            client.text_search("abc", {"Asset": []})

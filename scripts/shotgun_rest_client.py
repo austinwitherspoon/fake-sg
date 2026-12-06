@@ -320,6 +320,61 @@ class RestShotgun(Shotgun):
         )
         return self._transform_inbound(result["data"])
 
+    def text_search(
+        self,
+        text: str,
+        entity_types: dict[str, Any],
+        project_ids: list | None = None,
+        limit: int | None = None,
+    ) -> dict:
+        """Search display names and reconstruct Shotgun's match metadata."""
+        if project_ids is not None:
+            raise RestUntranslatable("project_ids has no REST text search translation")
+        if not isinstance(entity_types, dict):
+            raise ValueError("entity_types parameter must be a dictionary")
+        translated = {}
+        for entity_type, filters in entity_types.items():
+            if not isinstance(filters, (list, tuple)):
+                raise ValueError(f"value of entity_types['{entity_type}'] must be a list or tuple.")
+            translated[entity_type] = _search_filters(filters, None)
+        kind = "hash" if any(isinstance(value, dict) for value in translated.values()) else "array"
+        if kind == "hash":
+            translated = {
+                key: value if isinstance(value, dict) else
+                {"logical_operator": "and", "conditions": value}
+                for key, value in translated.items()
+            }
+        payload: dict[str, Any] = {"text": text, "entity_types": translated}
+        if limit is not None:
+            payload["page"] = {"size": 1 if limit == 0 else limit}
+        result = self._rest_json(
+            "POST", "/entity/_text_search",
+            headers={"Content-Type": f"application/vnd+shotgun.api3_{kind}+json"},
+            json_body=self._transform_outbound(payload),
+        )
+        records = result["data"] if limit != 0 else []
+        metadata: dict[tuple[str, int], dict] = {}
+        for entity_type in {item["type"] for item in records}:
+            ids = [item["id"] for item in records if item["type"] == entity_type]
+            for record in self.find(entity_type, [["id", "in", ids]], ["project", "image"]):
+                metadata[(entity_type, record["id"])] = record
+        matches = []
+        for item in records:
+            entity_type, entity_id = item["type"], item["id"]
+            record = metadata.get((entity_type, entity_id))
+            if record is None:
+                raise Fault(f"Text search record {entity_type} {entity_id} could not be read")
+            project = record.get("project")
+            match = {
+                "id": entity_id, "type": entity_type, "status": None, **item["attributes"],
+                "project_id": entity_id if entity_type == "Project" else project["id"] if project else None,
+            }
+            if "image" in record:
+                match["image"] = record["image"]
+            matches.append(match)
+        escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+        return self._transform_inbound({"matches": matches, "terms": escaped.lower().split()})
+
     def _call_rpc(self, *args: object, **kwargs: object) -> object:
         """Reject untranslated operations instead of silently issuing JSON-RPC."""
         raise RestUntranslatable("This operation has no REST translation")

@@ -21,7 +21,7 @@ reference sections replay green.
   from `order`, `page` from `limit`/`page`, `limit=0` following pages until a
   short page, `find_one` with `page[size]=1`, `retired_only` →
   `options.return_only=retired`, and `include_archived_projects`.
-- [ ] Translate `summarize` and `text_search` (`limit` → `page.size`).
+- [x] Translate `summarize` and `text_search` (`limit` → `page.size`).
 - [ ] Translate `create`, `update`, `delete`, `revive`, and `batch`
   (CamelCase `entity`).
 - [ ] Translate `schema_read`, `schema_entity_read`, `schema_field_read`
