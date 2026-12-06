@@ -38,7 +38,7 @@ reference sections replay green.
 - [x] Raise `RestUntranslatable(Fault)` for `additional_filter_presets`,
   `text_search` `project_ids`, `share_thumbnail`, `get_session_token`,
   `authenticate_human_user`, `_call_rpc`, and RPC-shaped `info`.
-- [ ] Translate results back to `shotgun_api3` shapes: merge `attributes`
+- [x] Translate results back to `shotgun_api3` shapes: merge `attributes`
   and `relationships[*].data` into flat dicts and parse datetimes like
   `convert_datetimes_to_utc=False`.
 - [ ] Raise `Fault(title)` for REST errors with the full error on
