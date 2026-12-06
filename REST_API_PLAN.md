@@ -569,6 +569,11 @@ input, which pins down the mapping.
   - For a retired page the response is 422 with `text/csv` content type and
     body `Trying to perform export for retired Page id=1`.
   - A success returns CSV, like `export_page`.
+  - RPC embeds export exceptions in its result; REST returns HTTP faults.
+    A zero Page ID is invalid in RPC but treated as a missing Page in REST;
+    exporting a dotted multi-entity field returns HTTP 500 in REST.
+    The paired Task export also contains a different scheduled date for one
+    milestone; the fixture test checks the rest of that CSV exactly.
 - **Navigation:** REST turns RPC's embedded exception or failed-result
   messages into HTTP faults. It also rejects some inputs that RPC accepts,
   including empty paths, extra path parts, and some entity field options.

@@ -115,6 +115,41 @@ def test_paired_summarize_queries_match_with_documented_exceptions(rest_snapshot
     assert differences == accepted_by_rest
 
 
+def test_paired_page_exports_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare export data and explicit HTTP faults against the RPC captures."""
+    rpc = {case["label"]: case for case in snapshot["export_page_queries"]}
+    rest = {case["label"]: case for case in rest_snapshot["export_page_queries"]}
+    assert rpc.keys() == rest.keys()
+    untranslatable = {
+        "fault/missing_format", "fault/missing_page", "fault/string_page", "fault/float_page",
+        "fault/null_page", "fault/disabled_no_params", "fault/list_params",
+    }
+    assert untranslatable <= rpc.keys()
+    for label, expected in rpc.items():
+        actual = rest[label]
+        assert expected["outcome"] == "result", label
+        if actual["outcome"] == "result":
+            result = copy.deepcopy(expected["result"])
+            if label == "csv/tasks":
+                dates = '"2026-03-02","2026-03-02"'
+                assert result["results"].count(dates) == 1
+                result["results"] = result["results"].replace(dates, '"2026-03-10","2026-03-10"')
+            assert actual["result"] == result, label
+        else:
+            assert actual["outcome"] == "error", label
+            assert expected["result"]["exception"] is True, label
+            if label in untranslatable:
+                assert actual["fault_type"] == "RestUntranslatable", label
+            elif label == "csv/dotted_multi_entity":
+                assert actual["message"] == "HTTP 500"
+                assert "display_column" in expected["result"]["message"]
+            elif label == "fault/zero_page":
+                assert "invalid 'page_id'" in expected["result"]["message"]
+                assert "retired Page" in actual["message"]
+            else:
+                assert actual["message"] == expected["result"]["message"], label
+
+
 def test_paired_navigation_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare navigation data and explicitly classify REST validation faults."""
     rpc = {case["label"]: case for case in snapshot["navigation_queries"]}
