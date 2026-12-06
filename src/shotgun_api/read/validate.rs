@@ -341,10 +341,14 @@ impl<'a> Validator<'a> {
         self.deferred.messages.push((
             self.current_path.clone(),
             match detail {
-                Some(detail) => fault(format!(
-                    "API read() CRUD ERROR #10: Please check your filters for possible invalid value, {detail}. -- Read failed for entity type [{}]",
-                    self.entity_name
-                )),
+                Some(detail) => super::super::fault::crud_failure(
+                    "read",
+                    10,
+                    format!(
+                        "Please check your filters for possible invalid value, {detail}. -- Read failed for entity type [{}]",
+                        self.entity_name
+                    ),
+                ),
                 None => crud_error(self.entity_name),
             },
         ));
@@ -1293,6 +1297,33 @@ mod tests {
             fault.summary.as_deref(),
             Some("Read failed for entity type [Task]")
         );
+        assert!(matches!(fault.kind, FaultKind::Crud));
+    }
+
+    /// Keep database value diagnostics in the CRUD envelope for both transports.
+    #[test]
+    fn deferred_value_fault_retains_transport_messages() {
+        let schema = Schema::default();
+        let entity = Entity::default();
+        let mut validator = Validator {
+            schema: &schema,
+            entity_name: "EventLogEntry",
+            entity: &entity,
+            deferred: Deferred::default(),
+            current_path: Some("session_uuid".into()),
+            tag_list_alias: false,
+        };
+        validator.defer(Some(
+            "invalid input syntax for type uuid: \"not-a-uuid\"".into(),
+        ));
+        let (_, super::super::ReadError::Structured(fault)) =
+            validator.deferred.messages.pop().unwrap()
+        else {
+            panic!("expected a structured fault");
+        };
+        let title = "Please check your filters for possible invalid value, invalid input syntax for type uuid: \"not-a-uuid\". -- Read failed for entity type [EventLogEntry]";
+        assert_eq!(fault.summary.as_deref(), Some(title));
+        assert_eq!(fault.message, format!("API read() CRUD ERROR #10: {title}"));
         assert!(matches!(fault.kind, FaultKind::Crud));
     }
 
