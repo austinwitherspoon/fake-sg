@@ -486,6 +486,243 @@ struct OpContext {
     options: ServerOptions,
 }
 
+/// Read requested site preferences, rejecting a missing or invalid preference list.
+fn op_preferences_read(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
+    let raw_prefs = params
+        .and_then(|p| p.get("prefs"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| read::fault("API preferences_read() 'prefs' must be an array."))?;
+    let requested: Vec<String> = raw_prefs
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let conn = context.database.open_read_only()?;
+    let prefs = SitePreferences::load(&conn)?;
+    Ok(Value::Object(prefs.preferences_read(&requested)))
+}
+
+/// Read records through the shared engine for the current caller.
+fn op_read(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    read::read(&schema, &context.database, params, context.claim.as_ref())
+}
+
+/// Run a mutation through the shared engine with caller and session attribution.
+fn op_write(
+    context: &OpContext,
+    method: &str,
+    params: Option<&Value>,
+    session_uuid: Option<&str>,
+) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    write::write(
+        &schema,
+        &context.database,
+        method,
+        params,
+        context.origin.as_deref(),
+        context.claim.as_ref(),
+        session_uuid,
+    )
+}
+
+/// Run a summary against the shared engine for the current caller.
+fn op_summarize(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    summarize::summarize(&schema, &context.database, params, context.claim.as_ref())
+}
+
+/// Search display names through the shared search engine for the current caller.
+fn op_text_search(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    text_search::text_search(&schema, &context.database, params, context.claim.as_ref())
+}
+
+/// Follow an entity through the shared social engine.
+fn op_follow(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    follow::follow(&schema, &context.database, params)
+}
+
+/// Remove a follow through the shared social engine.
+fn op_unfollow(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    follow::unfollow(&schema, &context.database, params)
+}
+
+/// Read an entity's followers through the shared social engine.
+fn op_followers(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    follow::followers(&schema, &context.database, params)
+}
+
+/// Read a user's followed entities through the shared social engine.
+fn op_following(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    follow::following(&schema, &context.database, params)
+}
+
+/// Read the full schema through the shared schema engine.
+fn op_schema_read(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    schema_ops::schema_read(&schema, &context.database, params)
+}
+
+/// Read entity metadata through the shared schema engine.
+fn op_schema_entity_read(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    schema_ops::schema_entity_read(&schema, &context.database, params)
+}
+
+/// Read field metadata through the shared schema engine.
+fn op_schema_field_read(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    schema_ops::schema_field_read(&schema, &context.database, params)
+}
+
+/// Create a schema field for the current caller and session.
+fn op_schema_field_create(
+    context: &OpContext,
+    params: Option<&Value>,
+    session_uuid: Option<&str>,
+) -> Result<Value, read::ReadError> {
+    let mut schema = context.schema.write().unwrap_or_else(|e| e.into_inner());
+    schema_ops::schema_field_create(
+        &mut schema,
+        &context.database,
+        params,
+        context.claim.as_ref(),
+        session_uuid,
+    )
+}
+
+/// Update a schema field for the current caller and session.
+fn op_schema_field_update(
+    context: &OpContext,
+    params: Option<&Value>,
+    session_uuid: Option<&str>,
+) -> Result<Value, read::ReadError> {
+    let mut schema = context.schema.write().unwrap_or_else(|e| e.into_inner());
+    schema_ops::schema_field_update(
+        &mut schema,
+        &context.database,
+        params,
+        context.claim.as_ref(),
+        session_uuid,
+    )
+}
+
+/// Retire a schema field for the current caller and session.
+fn op_schema_field_delete(
+    context: &OpContext,
+    params: Option<&Value>,
+    session_uuid: Option<&str>,
+) -> Result<Value, read::ReadError> {
+    let mut schema = context.schema.write().unwrap_or_else(|e| e.into_inner());
+    schema_ops::schema_field_delete(
+        &mut schema,
+        &context.database,
+        params,
+        context.claim.as_ref(),
+        session_uuid,
+    )
+}
+
+/// Read work schedules through the shared schedule engine.
+fn op_work_schedule_read(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    schedule::work_schedule_read(&schema, &context.database, params)
+}
+
+/// Update a work schedule for the current caller and session.
+fn op_work_schedule_update(
+    context: &OpContext,
+    params: Option<&Value>,
+    session_uuid: Option<&str>,
+) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    write::work_schedule_update(
+        &schema,
+        &context.database,
+        params,
+        context.claim.as_ref(),
+        session_uuid,
+    )
+}
+
+/// Read locally stored user subscriptions.
+fn op_user_subscriptions_read(context: &OpContext) -> Result<Value, read::ReadError> {
+    subscriptions::user_subscriptions_read(&context.database)
+}
+
+/// Create locally stored user subscriptions.
+fn op_user_subscriptions_create(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
+    subscriptions::user_subscriptions_create(&context.database, params)
+}
+
+/// Read a Note conversation using the shared activity engine.
+fn op_note_thread(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    note_thread::note_thread_contents(&schema, &context.database, params, context.claim.as_ref())
+}
+
+/// Read an activity stream for the current caller.
+fn op_activity_stream(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    activity::activity_stream(&schema, &context.database, params, context.claim.as_ref())
+}
+
+/// Expand project navigation for the current caller.
+fn op_nav_expand(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    nav::nav_expand(&schema, &context.database, params, context.claim.as_ref())
+}
+
+/// Search project navigation for the current caller.
+fn op_nav_search(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    nav::nav_search(&schema, &context.database, params, context.claim.as_ref())
+}
+
+/// Export a Page layout for the current caller.
+fn op_export_page(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    export_page::export_page(&schema, &context.database, params, context.claim.as_ref())
+}
+
+/// Update the current caller's last-accessed Project state.
+fn op_update_project_last_accessed(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    user_state::update_project_last_accessed(
+        &schema,
+        &context.database,
+        params,
+        context.claim.as_ref(),
+    )
+}
+
 /// Run an authenticated JSON-RPC method and build its response.
 ///
 /// The context's claim identifies the caller for writes and permissions;
@@ -504,38 +741,29 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
         database,
         claim,
         origin,
-        ..
+        options,
     } = context;
     let method = Some(rpc_method);
     match method {
         Some(RpcMethod::PreferencesRead) => {
             let params = read_params(&payload).cloned();
-            let Some(raw_prefs) = params
-                .as_ref()
-                .and_then(|p| p.get("prefs"))
-                .and_then(Value::as_array)
-            else {
-                return Json(json!({
-                    "exception": true,
-                    "error_code": 103,
-                    "message": "API preferences_read() 'prefs' must be an array."
-                }))
-                .into_response();
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin,
+                options,
             };
-            let requested: Vec<String> = raw_prefs
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            let result = tokio::task::spawn_blocking(move || -> Result<Value, rusqlite::Error> {
-                let conn = database.open_read_only()?;
-                let prefs = SitePreferences::load(&conn)?;
-                Ok(Value::Object(prefs.preferences_read(&requested)))
-            })
-            .await;
+            let result =
+                tokio::task::spawn_blocking(move || op_preferences_read(&context, params.as_ref()))
+                    .await;
             match result {
                 Ok(Ok(value)) => Json(value).into_response(),
-                Ok(Err(error)) => {
+                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
+                    "exception": true, "error_code": 103, "message": message
+                }))
+                .into_response(),
+                Ok(Err(read::ReadError::Internal(error))) => {
                     eprintln!("Shotgun preferences_read internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -547,11 +775,16 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
         }
         Some(RpcMethod::Read) => {
             let params = read_params(&payload).cloned();
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin: origin.clone(),
+                options,
+            };
             let result = tokio::task::spawn_blocking(move || {
-                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                let url_options = upload::UrlOptions::load(&database)?;
-                read::read(&schema, &database, params.as_ref(), claim.as_ref())
-                    .map(|value| (value, url_options))
+                let url_options = upload::UrlOptions::load(&context.database)?;
+                op_read(&context, params.as_ref()).map(|value| (value, url_options))
             })
             .await;
             match result {
@@ -591,19 +824,16 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                 Some(RpcMethod::Batch) => "batch",
                 _ => "revive",
             };
-            let write_origin = origin.clone();
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin: origin.clone(),
+                options,
+            };
             let result = tokio::task::spawn_blocking(move || {
-                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                let value = write::write(
-                    &schema,
-                    &database,
-                    method,
-                    params.as_ref(),
-                    write_origin.as_deref(),
-                    claim.as_ref(),
-                    session_uuid.as_deref(),
-                )?;
-                let url_options = upload::UrlOptions::load(&database)?;
+                let value = op_write(&context, method, params.as_ref(), session_uuid.as_deref())?;
+                let url_options = upload::UrlOptions::load(&context.database)?;
                 Ok::<_, read::ReadError>((value, url_options))
             })
             .await;
@@ -630,9 +860,15 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
         }
         Some(RpcMethod::WorkScheduleRead) => {
             let params = read_params(&payload).cloned();
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin,
+                options,
+            };
             let result = tokio::task::spawn_blocking(move || {
-                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                schedule::work_schedule_read(&schema, &database, params.as_ref())
+                op_work_schedule_read(&context, params.as_ref())
             })
             .await;
             match result {
@@ -654,15 +890,15 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
         Some(RpcMethod::WorkScheduleUpdate) => {
             let session_uuid = request_session_uuid(&payload);
             let params = read_params(&payload).cloned();
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin,
+                options,
+            };
             let result = tokio::task::spawn_blocking(move || {
-                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                write::work_schedule_update(
-                    &schema,
-                    &database,
-                    params.as_ref(),
-                    claim.as_ref(),
-                    session_uuid.as_deref(),
-                )
+                op_work_schedule_update(&context, params.as_ref(), session_uuid.as_deref())
             })
             .await;
             match result {
@@ -689,17 +925,17 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                 RpcMethod::SchemaEntityRead => "schema_entity_read",
                 _ => "schema_field_read",
             };
-            let result = tokio::task::spawn_blocking(move || {
-                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                match method_kind {
-                    RpcMethod::SchemaRead => {
-                        schema_ops::schema_read(&schema, &database, params.as_ref())
-                    }
-                    RpcMethod::SchemaEntityRead => {
-                        schema_ops::schema_entity_read(&schema, &database, params.as_ref())
-                    }
-                    _ => schema_ops::schema_field_read(&schema, &database, params.as_ref()),
-                }
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin,
+                options,
+            };
+            let result = tokio::task::spawn_blocking(move || match method_kind {
+                RpcMethod::SchemaRead => op_schema_read(&context, params.as_ref()),
+                RpcMethod::SchemaEntityRead => op_schema_entity_read(&context, params.as_ref()),
+                _ => op_schema_field_read(&context, params.as_ref()),
             })
             .await;
             match result {
@@ -731,31 +967,21 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                 RpcMethod::SchemaFieldUpdate => "schema_field_update",
                 _ => "schema_field_delete",
             };
-            let result = tokio::task::spawn_blocking(move || {
-                let mut schema = schema.write().unwrap_or_else(|e| e.into_inner());
-                match method_kind {
-                    RpcMethod::SchemaFieldCreate => schema_ops::schema_field_create(
-                        &mut schema,
-                        &database,
-                        params.as_ref(),
-                        claim.as_ref(),
-                        session_uuid.as_deref(),
-                    ),
-                    RpcMethod::SchemaFieldUpdate => schema_ops::schema_field_update(
-                        &mut schema,
-                        &database,
-                        params.as_ref(),
-                        claim.as_ref(),
-                        session_uuid.as_deref(),
-                    ),
-                    _ => schema_ops::schema_field_delete(
-                        &mut schema,
-                        &database,
-                        params.as_ref(),
-                        claim.as_ref(),
-                        session_uuid.as_deref(),
-                    ),
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin,
+                options,
+            };
+            let result = tokio::task::spawn_blocking(move || match method_kind {
+                RpcMethod::SchemaFieldCreate => {
+                    op_schema_field_create(&context, params.as_ref(), session_uuid.as_deref())
                 }
+                RpcMethod::SchemaFieldUpdate => {
+                    op_schema_field_update(&context, params.as_ref(), session_uuid.as_deref())
+                }
+                _ => op_schema_field_delete(&context, params.as_ref(), session_uuid.as_deref()),
             })
             .await;
             match result {
@@ -776,11 +1002,15 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
         }
         Some(RpcMethod::Summarize) => {
             let params = read_params(&payload).cloned();
-            let result = tokio::task::spawn_blocking(move || {
-                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                summarize::summarize(&schema, &database, params.as_ref(), claim.as_ref())
-            })
-            .await;
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin,
+                options,
+            };
+            let result =
+                tokio::task::spawn_blocking(move || op_summarize(&context, params.as_ref())).await;
             match result {
                 Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
                 Ok(Err(read::ReadError::Fault(message))) => Json(json!({
@@ -799,11 +1029,16 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
         }
         Some(RpcMethod::QueryDisplayNameCache) => {
             let params = read_params(&payload).cloned();
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin: origin.clone(),
+                options,
+            };
             let result = tokio::task::spawn_blocking(move || {
-                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                let url_options = upload::UrlOptions::load(&database)?;
-                text_search::text_search(&schema, &database, params.as_ref(), claim.as_ref())
-                    .map(|value| (value, url_options))
+                let url_options = upload::UrlOptions::load(&context.database)?;
+                op_text_search(&context, params.as_ref()).map(|value| (value, url_options))
             })
             .await;
             match result {
@@ -827,103 +1062,59 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                 }
             }
         }
-        Some(RpcMethod::Follow) => {
+        Some(
+            RpcMethod::Follow | RpcMethod::Unfollow | RpcMethod::Followers | RpcMethod::Following,
+        ) => {
             let params = read_params(&payload).cloned();
-            let result = tokio::task::spawn_blocking(move || {
-                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                follow::follow(&schema, &database, params.as_ref())
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin,
+                options,
+            };
+            let method_name = match rpc_method {
+                RpcMethod::Follow => "follow",
+                RpcMethod::Unfollow => "unfollow",
+                RpcMethod::Followers => "followers",
+                _ => "following",
+            };
+            let result = tokio::task::spawn_blocking(move || match rpc_method {
+                RpcMethod::Follow => op_follow(&context, params.as_ref()),
+                RpcMethod::Unfollow => op_unfollow(&context, params.as_ref()),
+                RpcMethod::Followers => op_followers(&context, params.as_ref()),
+                _ => op_following(&context, params.as_ref()),
             })
             .await;
             match result {
-                Ok(Ok(value)) => Json(value).into_response(),
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 103, "message": message
-                }))
-                .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
-                    eprintln!("Shotgun follow internal error: {error}");
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                Ok(Ok(value)) if matches!(rpc_method, RpcMethod::Follow | RpcMethod::Unfollow) => {
+                    Json(value).into_response()
                 }
-                Err(error) => {
-                    eprintln!("Shotgun follow task failed: {error}");
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                }
-            }
-        }
-        Some(RpcMethod::Unfollow) => {
-            let params = read_params(&payload).cloned();
-            let result = tokio::task::spawn_blocking(move || {
-                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                follow::unfollow(&schema, &database, params.as_ref())
-            })
-            .await;
-            match result {
-                Ok(Ok(value)) => Json(value).into_response(),
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 103, "message": message
-                }))
-                .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
-                    eprintln!("Shotgun unfollow internal error: {error}");
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                }
-                Err(error) => {
-                    eprintln!("Shotgun unfollow task failed: {error}");
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                }
-            }
-        }
-        Some(RpcMethod::Followers) => {
-            let params = read_params(&payload).cloned();
-            let result = tokio::task::spawn_blocking(move || {
-                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                follow::followers(&schema, &database, params.as_ref())
-            })
-            .await;
-            match result {
                 Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
                 Ok(Err(read::ReadError::Fault(message))) => Json(json!({
                     "exception": true, "error_code": 103, "message": message
                 }))
                 .into_response(),
                 Ok(Err(read::ReadError::Internal(error))) => {
-                    eprintln!("Shotgun followers internal error: {error}");
+                    eprintln!("Shotgun {method_name} internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
                 Err(error) => {
-                    eprintln!("Shotgun followers task failed: {error}");
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                }
-            }
-        }
-        Some(RpcMethod::Following) => {
-            let params = read_params(&payload).cloned();
-            let result = tokio::task::spawn_blocking(move || {
-                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-                follow::following(&schema, &database, params.as_ref())
-            })
-            .await;
-            match result {
-                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 103, "message": message
-                }))
-                .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
-                    eprintln!("Shotgun following internal error: {error}");
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                }
-                Err(error) => {
-                    eprintln!("Shotgun following task failed: {error}");
+                    eprintln!("Shotgun {method_name} task failed: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
             }
         }
         Some(RpcMethod::UserSubscriptionsRead) => {
-            let result = tokio::task::spawn_blocking(move || {
-                subscriptions::user_subscriptions_read(&database)
-            })
-            .await;
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin,
+                options,
+            };
+            let result =
+                tokio::task::spawn_blocking(move || op_user_subscriptions_read(&context)).await;
             match result {
                 Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
                 Ok(Err(read::ReadError::Fault(message))) => Json(json!({
@@ -942,8 +1133,15 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
         }
         Some(RpcMethod::UserSubscriptionsCreate) => {
             let params = read_params(&payload).cloned();
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin,
+                options,
+            };
             let result = tokio::task::spawn_blocking(move || {
-                subscriptions::user_subscriptions_create(&database, params.as_ref())
+                op_user_subscriptions_create(&context, params.as_ref())
             })
             .await;
             match result {
@@ -971,27 +1169,24 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
             | RpcMethod::UpdateProjectLastAccessed,
         ) => {
             let params = read_params(&payload).cloned();
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin: origin.clone(),
+                options,
+            };
             let result = tokio::task::spawn_blocking(move || {
-                let schema = schema.read().unwrap_or_else(|e| e.into_inner());
                 let params = params.as_ref();
-                let claim = claim.as_ref();
                 let body = match rpc_method {
-                    RpcMethod::NoteThreadContents => {
-                        note_thread::note_thread_contents(&schema, &database, params, claim)
-                    }
-                    RpcMethod::ActivityStream => {
-                        activity::activity_stream(&schema, &database, params, claim)
-                    }
-                    RpcMethod::NavExpand => nav::nav_expand(&schema, &database, params, claim),
-                    RpcMethod::NavSearch => nav::nav_search(&schema, &database, params, claim),
-                    RpcMethod::ExportPage => {
-                        export_page::export_page(&schema, &database, params, claim)
-                    }
-                    _ => {
-                        user_state::update_project_last_accessed(&schema, &database, params, claim)
-                    }
+                    RpcMethod::NoteThreadContents => op_note_thread(&context, params),
+                    RpcMethod::ActivityStream => op_activity_stream(&context, params),
+                    RpcMethod::NavExpand => op_nav_expand(&context, params),
+                    RpcMethod::NavSearch => op_nav_search(&context, params),
+                    RpcMethod::ExportPage => op_export_page(&context, params),
+                    _ => op_update_project_last_accessed(&context, params),
                 }?;
-                let url_options = upload::UrlOptions::load(&database)?;
+                let url_options = upload::UrlOptions::load(&context.database)?;
                 Ok::<_, read::ReadError>((body, url_options))
             })
             .await;
