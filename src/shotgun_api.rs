@@ -748,6 +748,12 @@ pub(crate) fn op_work_schedule_update(
 
 /// Read locally stored user subscriptions.
 pub(crate) fn op_user_subscriptions_read(context: &OpContext) -> Result<Value, fault::OpError> {
+    if !context.options.user_subscriptions {
+        return Err(fault::OpError::rpc_fault(
+            "API user_subscriptions_read(): Not Found",
+            Some(100),
+        ));
+    }
     operation_result(
         subscriptions::user_subscriptions_read(&context.database),
         103,
@@ -759,6 +765,12 @@ pub(crate) fn op_user_subscriptions_create(
     context: &OpContext,
     params: Option<&Value>,
 ) -> Result<Value, fault::OpError> {
+    if !context.options.user_subscriptions {
+        return Err(fault::OpError::rpc_fault(
+            "API user_subscriptions_create(): Not Found",
+            Some(100),
+        ));
+    }
     operation_result(
         subscriptions::user_subscriptions_create(&context.database, params),
         103,
@@ -1670,6 +1682,37 @@ mod tests {
                 .unwrap();
             assert_eq!(body.as_ref(), expected);
         }
+    }
+
+    /// Honor the subscription feature flag even when operations are called directly.
+    #[test]
+    fn subscription_operations_respect_server_option() {
+        use std::{path::PathBuf, sync::Arc, sync::RwLock};
+
+        let mut context = OpContext {
+            schema: Arc::new(RwLock::new(crate::schema::Schema::default())),
+            database: Database::file(PathBuf::from("unused.sqlite")),
+            claim: None,
+            origin: None,
+            options: ServerOptions::default(),
+        };
+        for error in [
+            op_user_subscriptions_read(&context).unwrap_err(),
+            op_user_subscriptions_create(&context, None).unwrap_err(),
+        ] {
+            let fault::OpError::Fault(fault) = error else {
+                panic!("expected a structured fault");
+            };
+            assert_eq!(fault.code, 100);
+            assert!(fault.message.ends_with("(): Not Found"));
+        }
+        context.options.user_subscriptions = true;
+        let error = op_user_subscriptions_create(&context, None).unwrap_err();
+        let fault::OpError::Fault(fault) = error else {
+            panic!("expected a validation fault");
+        };
+        assert_eq!(fault.code, 103);
+        assert!(fault.message.ends_with("'users' must be an array."));
     }
 
     /// Return HTTP 500 for internal database failures instead of a Shotgun API client fault.
