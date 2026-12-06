@@ -381,6 +381,13 @@ keys (`{"requests":{"0":{"request_type":[…]}}}`). Messages seen:
 `X is not valid`, `date format is not valid. Valid format is 'YYYY-MM-DD'`,
 and `data hash containing field/value pairs is required for the given request`.
 
+For `_search`, body keys replace URL query keys at the top level, including
+entire nested `page` and `options` objects. `fields` and `sort` accept
+nonempty arrays of strings or comma-separated strings without spaces or empty
+elements. `page[size]` accepts 5000 but rejects 5001, and JSON numeric
+fractions are coerced to integers; decimal strings are invalid. An invalid
+`options` container can produce a generic 500 rather than a parameter fault.
+
 **Engine faults** are translated from the JSON-RPC message:
 
 - Read with an unknown filter field: 400 code 103,
@@ -453,7 +460,10 @@ input, which pins down the mapping.
   `{"type","id"}` hashes. Every operator and dotted path the engine supports
   is available here.
 - **Options:** `options[return_only]=active|retired` and
-  `options[include_archived_projects]=true|false` (strict boolean text).
+  `options[include_archived_projects]` accepts boolean values and the
+  strings `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `t`, `f`,
+  `y`, and `n`. Some uppercase and capitalized variants are accepted, but
+  arbitrary case is not (`YeS` faults). Numeric JSON 1 and 0 are accepted.
 - **Relationships endpoint:** returns `{"data": <link value or array>, "links":{"self":…}}`
   with no `related`. A non-link field gives 400 code 103,
   `Field 'code' is not a relationship field`, with

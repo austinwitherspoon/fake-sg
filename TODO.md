@@ -217,8 +217,8 @@ reference sections replay green.
 - [ ] `fields` (`*` for all), `sort` with `-` and `sort must be filled`.
 - [ ] `page[size]` and `page[number]` limits (default 500; settle the 5000
   boundary).
-- [ ] `options[return_only]` and `options[include_archived_projects]` (strict
-  boolean text).
+- [ ] `options[return_only]` and `options[include_archived_projects]` (reference
+  boolean coercion).
 - [ ] Simple `filter[...]`: comma split to `in`, AND combination,
   `filter must be a hash`.
 
