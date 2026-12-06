@@ -3189,10 +3189,11 @@ fn apply_dependency_write(
     if let Some(task) = task
         && dependency::causes_loop(schema, transaction, task)?
     {
-        return Err(fault(if creating {
-            format!(
-                "API create() CRUD ERROR #6: Create failed for [TaskDependency]: {}",
-                dependency::LOOP
+        return Err(if creating {
+            super::fault::crud_failure(
+                "create",
+                6,
+                format!("Create failed for [TaskDependency]: {}", dependency::LOOP),
             )
         } else {
             let field = fields
@@ -3200,11 +3201,15 @@ fn apply_dependency_write(
                 .filter_map(|entry| entry.get("field_name").and_then(Value::as_str))
                 .find(|name| matches!(*name, "task" | "dependent_task"))
                 .unwrap_or("dependent_task");
-            format!(
-                "API update() CRUD ERROR #5: Update failed for [TaskDependency.{field}]: {}",
-                dependency::LOOP
+            super::fault::crud_failure(
+                "update",
+                5,
+                format!(
+                    "Update failed for [TaskDependency.{field}]: {}",
+                    dependency::LOOP
+                ),
             )
-        }));
+        });
     }
     let relevant = creating
         || fields.iter().any(|entry| {
@@ -3797,5 +3802,21 @@ mod tests {
             error.kind,
             super::super::fault::FaultKind::Validation
         ));
+    }
+
+    /// Keep a dependency type error's REST title when it is returned from a batch.
+    #[test]
+    fn batch_dependency_type_keeps_rest_title() {
+        let error = super::super::dependency::validate_type(true, &json!("bogus")).unwrap_err();
+        let ReadError::Structured(error) = batch_fault(0, error) else {
+            panic!("expected a structured fault");
+        };
+        assert!(error.message.starts_with("API batch() request with index 0 failed.  All requests rolled back.\nAPI create() CRUD ERROR #6: "));
+        assert_eq!(
+            error.summary.as_deref(),
+            Some(
+                "Create failed for [TaskDependency]: Validation failed: Dependency type Dependency type 'bogus' is invalid, accepted values are finish-to-start-next-day, start-to-start, finish-to-finish, start-to-finish-next-day."
+            )
+        );
     }
 }

@@ -94,6 +94,19 @@ pub(crate) fn invalid_color(method: &str, value: &Value, valid_format: bool) -> 
     }))
 }
 
+/// Keep a CRUD failure's full RPC message and its unprefixed REST title.
+pub(crate) fn crud_failure(method: &str, number: u32, detail: String) -> ReadError {
+    ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("API {method}() CRUD ERROR #{number}: {detail}"),
+        summary: Some(detail),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
+}
+
 /// A client-facing fault with its original RPC message and optional REST details.
 #[derive(Debug)]
 #[allow(

@@ -130,15 +130,19 @@ pub(super) fn validate_type(creating: bool, value: &Value) -> Result<(), ReadErr
         "Dependency type Dependency type '{shown}' is invalid, accepted values are {}.",
         TYPES.join(", ")
     );
-    Err(fault(if creating {
-        format!(
-            "API create() CRUD ERROR #6: Create failed for [TaskDependency]: Validation failed: {detail}"
+    Err(if creating {
+        super::fault::crud_failure(
+            "create",
+            6,
+            format!("Create failed for [TaskDependency]: Validation failed: {detail}"),
         )
     } else {
-        format!(
-            "API update() CRUD ERROR #5: Update failed for [TaskDependency.dependency_type]: {detail}"
+        super::fault::crud_failure(
+            "update",
+            5,
+            format!("Update failed for [TaskDependency.dependency_type]: {detail}"),
         )
-    }))
+    })
 }
 
 /// Store the default dependency type on a dependency created through a Task field.
