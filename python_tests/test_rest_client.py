@@ -1067,6 +1067,12 @@ def test_rest_trace_normalizes_typed_ruby_fault_references() -> None:
     assert trace.normalize('{"id" => 41,\n "type" => "Asset"}') == (
         '{"id" => <Asset#0>,\n "type" => "Asset"}'
     )
+    assert trace.normalize('{"type" => "Asset", "id" => "0041"}') == (
+        '{"type" => "Asset", "id" => "<string:<Asset#0>:2>"}'
+    )
+    assert trace.normalize('{"type" => "Asset", "id" => "99"}') == (
+        '{"type" => "Asset", "id" => "99"}'
+    )
     assert trace.normalize('{"type" => "Asset", "id" => 99}') == '{"type" => "Asset", "id" => 99}'
 
 

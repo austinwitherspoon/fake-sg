@@ -1564,12 +1564,14 @@ class CaptureRequestTrace:
                     """Normalize a known typed entity ID inside an echoed Ruby hash."""
                     reference = match.group()
                     kind = re.search(r'"type"\s*=>\s*"([A-Za-z][A-Za-z0-9_]*)"', reference)
-                    entity_id = re.search(r'("id"\s*=>\s*)(\d+)(?=\s*[,}])', reference)
+                    entity_id = re.search(r'"id"\s*=>\s*("?)(\d+)\1(?=\s*[,}])', reference)
                     if kind is None or entity_id is None:
                         return reference
                     replacement = self.dynamic_ids.get((kind.group(1), int(entity_id.group(2))))
                     if replacement is None:
                         return reference
+                    if entity_id.group(1):
+                        replacement = string_id_placeholder(replacement, entity_id.group(2))
                     return reference[:entity_id.start(2)] + replacement + reference[entity_id.end(2):]
 
                 value = re.sub(r"\{[^{}]*\}", normalize_ruby_reference, value)
