@@ -5891,10 +5891,14 @@ class RawRpcRecorder:
         return self.remember(self.client.create(entity_type, data))
 
     def rpc(self, method: str, params: Any = None, auth: dict[str, Any] | None = None) -> Any:
-        """Send an RPC call, or translate supported social calls through REST."""
+        """Send an RPC call, or translate supported social and navigation calls."""
         if isinstance(self.client, RestShotgun):
             if method in {"follow", "unfollow", "followers", "following"} and auth is None:
                 return getattr(self.client, method)(**params)
+            if method in {"nav_expand", "nav_search"} and auth is None:
+                path = "/hierarchy/_expand" if method == "nav_expand" else "/hierarchy/_search"
+                result = self.client._rest_json("POST", path, json_body=params)
+                return self.client._transform_inbound(result["data"])
             raise RuntimeError("Raw JSON-RPC captures cannot run through a REST client")
         auth_params = auth or self.client._auth_params()
         trace = _ACTIVE_REQUEST_TRACE.get()
