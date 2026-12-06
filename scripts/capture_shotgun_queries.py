@@ -552,10 +552,12 @@ def capture_rest_records(client: RestShotgun, private_values: list[str | None]) 
 
 def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
     """Capture upload initiation, signed transfer, completion, and rejection cases."""
-    project = client.create("Project", {"name": f"synthetic rest uploads {uuid4().hex}"})
+    project_data = {"name": f"synthetic rest uploads {uuid4().hex}"}
+    project = client.create("Project", project_data)
     asset = None
     try:
-        asset = client.create("Asset", {"project": project, "code": f"synthetic uploads {uuid4().hex}"})
+        asset_data = {"project": entity_link(project), "code": f"synthetic uploads {uuid4().hex}"}
+        asset = client.create("Asset", asset_data)
         cases = CaptureCases()
         for label, field, filename, content in (
             ("attachment", "sg_creative_brief", "synthetic.txt", b"synthetic REST upload"),
@@ -581,11 +583,12 @@ def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) 
                     changed = [(name, value if name.lower() == key else item) for name, item in query]
                     client.raw("PUT", upload_url.path + "?" + urlencode(changed), body=content,
                                headers={"Content-Type": "application/octet-stream"})
-                    cases.append({"label": case})
-                client.raw("PUT", signed_path, body=b"--synthetic--\r\n", headers={
+                    cases.append({"label": case, "body_bytes": content})
+                multipart_body = b"--synthetic--\r\n"
+                client.raw("PUT", signed_path, body=multipart_body, headers={
                     "Content-Type": "multipart/form-data; boundary=synthetic",
                 })
-                cases.append({"label": "multipart"})
+                cases.append({"label": "multipart", "body_bytes": multipart_body})
                 for missing_label, missing in (
                     ("empty", {}), ("upload_info_only", {"upload_info": {}}),
                     ("upload_data_only", {"upload_data": {}}),
@@ -598,11 +601,19 @@ def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) 
             if transferred.status != 200:
                 client._raise_rest_error(transferred)
             info.update(transferred.json()["data"])
-            cases.append({"label": f"{label}/transfer"})
+            cases.append({"label": f"{label}/transfer", "body_bytes": content})
             completed = client.raw("POST", endpoint, json_body={"upload_info": info, "upload_data": {}})
             if not 200 <= completed.status < 300:
                 client._raise_rest_error(completed)
             cases.append({"label": f"{label}/complete"})
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace is not None:
+            for entity in (project, asset):
+                trace.remember_entity(entity, entity["type"])
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(project, project_data),
+                rest_create_setup(asset, asset_data),
+            ])
         check_public_data(cases, private_values)
         return cases
     finally:

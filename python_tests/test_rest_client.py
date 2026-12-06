@@ -1124,6 +1124,37 @@ def test_rest_upload_capture_requires_signed_parameters() -> None:
     assert delete.call_count == 2
 
 
+def test_rest_upload_capture_keeps_replay_setup_and_payloads() -> None:
+    """Keep the synthetic setup and bytes needed to replay signed transfers."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+
+    def raw(method: str, path: str, **kwargs: object) -> RestResponse:
+        """Return synthetic upload URLs and completion results."""
+        body = {"data": {}}
+        if method == "GET":
+            body["links"] = {"upload": "https://example.invalid/upload?signature=s&expiration=2"}
+        return RestResponse(200, Message(), json.dumps(body).encode())
+
+    with (
+        patch.object(client, "create", side_effect=[
+            {"type": "Project", "id": 1}, {"type": "Asset", "id": 2},
+        ]),
+        patch.object(client, "raw", side_effect=raw),
+        patch.object(client, "find", return_value=[]),
+        patch.object(client, "delete"),
+    ):
+        cases = capture_shotgun_queries.capture_rest_uploads(client, [])
+    project, asset = (step["result"] for step in cases[0]["setup"])
+    assert cases[0]["setup"][1]["kwargs"]["data"]["project"] == project
+    assert asset["id"].startswith("<Asset#")
+    bodies = {case["label"]: case["body_bytes"] for case in cases if "body_bytes" in case}
+    assert bodies["attachment/transfer"] == bodies["bad_signature"] == bodies["expired"]
+    assert bodies["multipart"] == b"--synthetic--\r\n"
+    assert bodies["image/transfer"] == bodies["filmstrip/transfer"]
+
+
 def test_rest_site_capture_rejects_unexpected_preferences() -> None:
     """Avoid recording source preferences if an unknown-name filter is ignored."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
