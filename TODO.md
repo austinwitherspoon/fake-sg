@@ -29,7 +29,7 @@ reference sections replay green.
 - [x] Translate `upload`, `upload_thumbnail`, and
   `upload_filmstrip_thumbnail` through the three-step upload flow, and
   `download_attachment` through `alt=original`.
-- [ ] Translate `follow`, `unfollow`, `followers`, `following`,
+- [x] Translate `follow`, `unfollow`, `followers`, `following`,
   `activity_stream_read`, and `note_thread_read`.
 - [ ] Translate `nav_expand`, `nav_search_string`, `nav_search_entity`,
   `work_schedule_read`, `work_schedule_update`, `preferences_read`,

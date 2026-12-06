@@ -484,6 +484,9 @@ input, which pins down the mapping.
   - Unfollow takes `{"user_id":N}` and returns 204.
   - Followers returns `{"data":[{"id","type","attributes":{"name"},"links":{"self":"/api/v1.1/entity/HumanUser/<id>"}}]}`
     with no top-level links.
+    RPC `followers` also returns a `uuid` not exposed by REST or the public
+    HumanUser schema; the adapter preserves the available user name and status
+    but omits that inaccessible UUID.
   - Following accepts `entity` and `project_id` filters and returns
     `[{"id","type","links"}]`.
 - **Activity stream:** `{"data":{entity_type, entity_id, latest_update_id, earliest_update_id, updates:[…]}, "links":{"self"}}`.
@@ -1090,7 +1093,8 @@ The existing "every capture is listed" test is extended to the REST pickle.
    - **paired RPC/REST equality:** for each case in both pickles, the
      translated REST result equals the RPC result, except for a short,
      documented list of differences (including REST `schema_read` field
-     metadata, batch delete shape, and fault text families). This catches adapter bugs and documents the
+     metadata, follower UUIDs, batch delete shape, and fault text families).
+     This catches adapter bugs and documents the
      differences.
 2. **Replay (`python_tests/test_rest_api.py`):**
    - start fake-sg on the same database builders the JSON-RPC tests use

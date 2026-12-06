@@ -108,6 +108,13 @@ def _require_batch_keys(label: str, keys: list[str], request: dict) -> None:
         )
 
 
+def _entity_fields_query(entity_fields: dict | None) -> list[tuple[str, str]]:
+    """Encode the entity-specific field lists used by social endpoints."""
+    if entity_fields is not None and not isinstance(entity_fields, dict):
+        raise ValueError("entity_fields parameter must be a dictionary")
+    return [(f"entity_fields[{kind}]", ",".join(fields)) for kind, fields in (entity_fields or {}).items()]
+
+
 class RestShotgun(Shotgun):
     """Authenticate a Shotgun-compatible capture client using a REST token."""
 
@@ -726,6 +733,84 @@ class RestShotgun(Shotgun):
             Path(file_path).write_bytes(response.body)
             return file_path
         return response.body
+
+    def follow(self, user: dict, entity: dict) -> dict:
+        """Follow one entity for a HumanUser through the REST social endpoint."""
+        if user.get("type") != "HumanUser":
+            raise Fault("A HumanUser is required to follow an entity")
+        self._rest_checked(
+            "POST", f"/entity/human_users/{user['id']}/follow",
+            json_body={"entities": [{"entity": entity["type"], "record_id": entity["id"]}]},
+        )
+        return {"followed": True, "user": user, "entity": entity}
+
+    def unfollow(self, user: dict, entity: dict) -> dict:
+        """Stop following one entity for a HumanUser."""
+        if user.get("type") != "HumanUser":
+            raise Fault("A HumanUser is required to unfollow an entity")
+        self._rest_checked(
+            "PUT", f"/entity/{quote(_entity_path(entity['type']), safe='')}/{entity['id']}/unfollow",
+            json_body={"user_id": user["id"]},
+        )
+        return {"unfollowed": True, "user": user, "entity": entity}
+
+    def followers(self, entity: dict) -> list[dict]:
+        """Return followers with accessible user metadata; REST omits their UUIDs."""
+        result = self._rest_json(
+            "GET", f"/entity/{quote(_entity_path(entity['type']), safe='')}/{entity['id']}/followers",
+        )
+        items = result["data"]
+        if not items:
+            return []
+        users = self.find(
+            "HumanUser", [["id", "in", [item["id"] for item in items]]], ["sg_status_list"],
+        )
+        statuses = {user["id"]: user["sg_status_list"] for user in users}
+        followers = []
+        for item in items:
+            if item["id"] not in statuses:
+                raise Fault(f"Follower HumanUser {item['id']} could not be read")
+            followers.append({
+                "id": item["id"], "type": item["type"], "name": item["attributes"]["name"],
+                "valid": "valid", "status": statuses[item["id"]],
+            })
+        return followers
+
+    def following(
+        self, user: dict, project: dict | None = None, entity_type: str | None = None,
+    ) -> list[dict]:
+        """Return entities followed by a user, optionally filtered by type and project."""
+        if user.get("type") != "HumanUser":
+            raise Fault("A HumanUser is required to query following")
+        query = []
+        if project:
+            query.append(("project_id", str(project["id"])))
+        if entity_type:
+            query.append(("entity", entity_type))
+        result = self._rest_json("GET", f"/entity/human_users/{user['id']}/following", query=query)
+        return [{"type": item["type"], "id": item["id"]} for item in result["data"]]
+
+    def activity_stream_read(
+        self, entity_type: str, entity_id: int, entity_fields: dict | None = None,
+        min_id: int | None = None, max_id: int | None = None, limit: int | None = None,
+    ) -> dict:
+        """Read an entity's activity stream and decode its datetimes."""
+        query = _entity_fields_query(entity_fields)
+        for name, value in (("min_id", min_id), ("max_id", max_id), ("limit", limit)):
+            if value is not None:
+                query.append((name, str(value)))
+        result = self._rest_json(
+            "GET", f"/entity/{quote(_entity_path(entity_type), safe='')}/{entity_id}/activity_stream",
+            query=query,
+        )
+        return self._transform_inbound(result["data"])
+
+    def note_thread_read(self, note_id: int, entity_fields: dict | None = None) -> list[dict]:
+        """Read a Note conversation with optional fields for each entity type."""
+        result = self._rest_json(
+            "GET", f"/entity/notes/{note_id}/thread_contents", query=_entity_fields_query(entity_fields),
+        )
+        return self._transform_inbound(result["data"])
 
     def _call_rpc(self, *args: object, **kwargs: object) -> object:
         """Reject untranslated operations instead of silently issuing JSON-RPC."""

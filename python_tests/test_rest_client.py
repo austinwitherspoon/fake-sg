@@ -422,3 +422,37 @@ def test_filmstrip_upload_identifies_thumbnail_from_new_event(tmp_path: Path) ->
     assert find.call_args.args[1] == [
         ["entity", "is", {"type": "Asset", "id": 3}], ["id", "greater_than", 5],
     ]
+
+
+def test_social_and_thread_results() -> None:
+    """Translate follow endpoints and decode thread and activity datetimes."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    user = {"type": "HumanUser", "id": 4}
+    entity = {"type": "Asset", "id": 3}
+    with patch.object(client, "_rest_checked") as send:
+        assert client.follow(user, entity) == {"followed": True, "user": user, "entity": entity}
+        assert send.call_args.kwargs["json_body"] == {"entities": [{"entity": "Asset", "record_id": 3}]}
+        assert client.unfollow(user, entity) == {"unfollowed": True, "user": user, "entity": entity}
+        assert send.call_args.kwargs["json_body"] == {"user_id": 4}
+    with patch.object(client, "_rest_json", return_value={"data": [
+        {"id": 4, "type": "HumanUser", "attributes": {"name": "Synthetic"}},
+    ]}), patch.object(client, "find", return_value=[{"id": 4, "sg_status_list": "act"}]):
+        assert client.followers(entity) == [
+            {"id": 4, "type": "HumanUser", "name": "Synthetic", "valid": "valid", "status": "act"},
+        ]
+    with patch.object(client, "_rest_json", return_value={"data": [
+        {"id": 3, "type": "Asset", "links": {}},
+    ]}) as send:
+        assert client.following(user, {"type": "Project", "id": 7}, "Asset") == [entity]
+        assert send.call_args.kwargs["query"] == [("project_id", "7"), ("entity", "Asset")]
+    with patch.object(client, "_rest_json", return_value={"data": [
+        {"id": 8, "type": "Note", "created_at": "2026-01-02T03:04:05Z"},
+    ]}) as send:
+        assert client.note_thread_read(8, {"Note": ["subject"]})[0]["created_at"] == datetime(2026, 1, 2, 3, 4, 5)
+        assert send.call_args.kwargs["query"] == [("entity_fields[Note]", "subject")]
+    with patch.object(client, "_rest_json", return_value={"data": {"updates": [
+        {"created_at": "2026-01-02T03:04:05Z"},
+    ]}}):
+        assert client.activity_stream_read("Asset", 3)["updates"][0]["created_at"] == datetime(2026, 1, 2, 3, 4, 5)
