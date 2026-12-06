@@ -1162,7 +1162,10 @@ explicit cases:
   `is`/`in` case on a scalar field or dotted scalar path is reissued as
   `GET /entity/{plural}?filter[...]=<string>`, plus the faults for link
   fields and empty values. This shows what string coercion does for each
-  data type.
+  data type. Cases without a field-type label are included when the seed
+  identifies their field as scalar, as is the ID no-match case. Simple list
+  filters accept the strings `123` and `Alpha,123` even though their RPC
+  inputs contain non-string values; invalid number and date strings fault.
 - **`rest_auth`:**
   - every grant and fault in §2.3, recording **claim names and shapes, not
     values**;

@@ -271,21 +271,25 @@ def capture_rest_simple_filters(
 
     selected = []
     link_types = {"entity", "multi_entity", "tag_list", "addressing"}
+    field_types = {
+        (definition["entity_type"], definition["field"]): kind
+        for kind, definition in seed.get("fields", {}).items()
+    }
     for query in make_queries(seed):
-        if query["method"] != "find":
+        if query["method"] not in {"find", "find_one"}:
             continue
         conditions = query["kwargs"]["filters"]
         if len(conditions) != 2 or not isinstance(conditions[1], list):
             continue
         field, operator, *values = conditions[1]
-        if operator not in {"is", "in"} or field == "id":
+        if operator not in {"is", "in"}:
             continue
-        kind = query.get("field_type")
-        if kind is None and "." not in field:
+        entity_type = query["kwargs"]["entity_type"]
+        kind = query.get("field_type") or field_types.get((entity_type, field))
+        if kind is None and "." not in field and field != "id":
             continue
         if kind == "image":
             continue
-        entity_type = query["kwargs"]["entity_type"]
         if entity_type not in ids_by_type:
             raise RuntimeError(f"No synthetic IDs available for {entity_type} simple filters")
         selected.append((query, field, values, kind in link_types))

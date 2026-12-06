@@ -73,7 +73,7 @@ reference sections replay green.
   paging boundaries (0, 1, 4999, 5000, 5001, `abc`, past the end); link
   canonicalization (unknown parameters, spaces, commas, `*`); `sort=` empty;
   default ordering; auth-versus-validation ordering.
-- [ ] `rest_simple_filters`: reissue every scalar and dotted scalar `is`/`in`
+- [x] `rest_simple_filters`: reissue every scalar and dotted scalar `is`/`in`
   case from the filter matrix as `GET ?filter[...]=<string>`, plus link-field
   and empty-value faults.
 - [ ] `rest_auth`: every grant and fault in §2.3 (claim names and shapes,

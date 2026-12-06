@@ -107,6 +107,35 @@ def test_rest_protocol_capture_covers_routing_and_negotiation(rest_snapshot) -> 
     assert "unknown" not in link and "fields=code%2Cdescription" in link
 
 
+def test_rest_simple_filter_capture_includes_untyped_scalar_cases(rest_snapshot) -> None:
+    """Keep every eligible matrix case, including scalar and ID cases without a type label."""
+    cases = {case["query_id"]: case for case in rest_snapshot["rest_simple_filters"]}
+    fields = {
+        (definition["entity_type"], definition["field"]): kind
+        for kind, definition in rest_snapshot["seed"]["fields"].items()
+    }
+    expected = set()
+    for query in rest_snapshot["queries"]:
+        filters = query["kwargs"]["filters"]
+        if query["method"] not in {"find", "find_one"} or len(filters) != 2 or not isinstance(filters[1], list):
+            continue
+        field, operator, *_ = filters[1]
+        kind = query["field_type"] or fields.get((query["kwargs"]["entity_type"], field))
+        if operator in {"is", "in"} and kind != "image" and (kind is not None or "." in field or field == "id"):
+            expected.add(query["query_id"])
+    assert cases.keys() == expected
+    assert {
+        "options/no_match/find", "invalid/number_wrong_type/find", "invalid/date_invalid/find",
+        "invalid/list_wrong_type/find", "invalid/list_mixed_types/find",
+    } <= cases.keys()
+    for query_id, case in cases.items():
+        if query_id.endswith("/find"):
+            paired = cases[query_id.removesuffix("/find") + "/find_one"]
+            assert paired["rest_exchanges"] == case["rest_exchanges"], query_id
+    assert cases["invalid/number_wrong_type/find"]["rest_exchanges"][0]["response"]["status"] == 400
+    assert cases["invalid/date_invalid/find"]["rest_exchanges"][0]["response"]["status"] == 400
+
+
 def test_rest_snapshot_contains_only_synthetic_url_origins(rest_snapshot) -> None:
     """Reject reference-server origins while allowing the named synthetic URLs."""
     origins = set()

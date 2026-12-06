@@ -2441,6 +2441,37 @@ def test_simple_filter_capture_rejects_unscoped_records() -> None:
     assert raw.call_count == 1
 
 
+def test_simple_filter_capture_includes_untyped_scalar_matrix_cases() -> None:
+    """Include ID and known scalar filters even when matrix cases omit field_type."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    seed = {
+        "project": {"type": "Project", "id": 1},
+        "entities": {"asset": {"type": "Asset", "id": 2}},
+        "fields": {"number": {"entity_type": "Asset", "field": "sg_number"}},
+    }
+    queries = [{
+        "query_id": label, "method": "find", "field_type": None, "operator": None,
+        "kwargs": {"entity_type": "Asset", "filters": [
+            ["project", "is", seed["project"]], [field, "is", value],
+        ]},
+    } for label, field, value in [
+        ("invalid_number", "sg_number", "wrong"),
+        ("missing_id", "id", -1),
+        ("unknown_field", "sg_unknown", "wrong"),
+    ]]
+    queries.append({**queries[0], "query_id": "invalid_number_one", "method": "find_one"})
+    response = RestResponse(200, Message(), b'{"data":[]}')
+    with (
+        patch.object(capture_shotgun_queries, "make_queries", return_value=queries),
+        patch.object(client, "raw", return_value=response) as raw,
+    ):
+        cases = capture_shotgun_queries.capture_rest_simple_filters(client, seed, [])
+    assert [case["query_id"] for case in cases] == ["invalid_number", "missing_id", "invalid_number_one"]
+    assert raw.call_count == 4
+
+
 def test_seed_project_rejects_rest_client() -> None:
     """Keep setup independent of REST features and the operations under capture."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
