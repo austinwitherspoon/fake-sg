@@ -1476,14 +1476,7 @@ fn batch_fault(index: usize, error: ReadError) -> ReadError {
 /// Wrap an update failure from the create transaction in the source's create fault.
 fn create_update_fault(name: &str, error: ReadError) -> ReadError {
     let prefix = "API update() CRUD ERROR #5: ";
-    let wrap = |detail: &str| {
-        let title = format!("Invalid field value, update failed [5 - {detail}]");
-        if matches!(name, "Asset" | "Project" | "Task" | "WorkDayRule") {
-            super::fault::crud_failure_with_uuid("create", 6, title)
-        } else {
-            super::fault::crud_failure("create", 6, title)
-        }
-    };
+    let wrap = |detail: &str| super::fault::create_field_failure(name, detail);
     match error {
         ReadError::Fault(message) => match message.strip_prefix(prefix) {
             Some(detail) => wrap(detail),

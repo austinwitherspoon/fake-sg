@@ -152,9 +152,9 @@ reference sections replay green.
 - [x] `rest_api/error.rs`: `RestError` and rendering (`id` as 32-hex, `null`
   for unparseable bodies with no charset, `1` for upload signature errors),
   and conversion from `Fault` and auth errors.
-- [ ] Preserve the observed `meta.crud_error_uuid` on applicable CRUD failures.
-  Duplicate Project creation and revival and an empty HumanUser name create are
-  classified; other captured failures still need classification.
+- [x] Preserve the observed `meta.crud_error_uuid` on applicable CRUD failures.
+  Every captured CRUD failure fake-sg produces is classified; create-time
+  failures without a capture (such as text length limits) stay unclassified.
 - [x] Generic 404 code 103 for unknown paths, unknown methods, and
   non-numeric IDs; accept trailing slashes.
 - [x] HEAD as GET with empty body; OPTIONS as 200 with empty body and no

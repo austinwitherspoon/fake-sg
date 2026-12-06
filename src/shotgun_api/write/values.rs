@@ -525,11 +525,19 @@ pub(super) fn jsonb_value(
     }
     let normalized = jsonb_normalize(value).ok_or_else(|| {
         let detail = "PG::UntranslatableCharacter: ERROR:  unsupported Unicode escape sequence\n";
-        fault(if creating {
-            format!("API create() CRUD ERROR #6: Create failed for [{entity}]: {detail}")
+        if creating {
+            crate::shotgun_api::fault::crud_failure_with_uuid(
+                "create",
+                6,
+                format!("Create failed for [{entity}]: {detail}"),
+            )
         } else {
-            format!("API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: {detail}")
-        })
+            crate::shotgun_api::fault::crud_failure(
+                "update",
+                5,
+                format!("Update failed for [{entity}.{field}]: {detail}"),
+            )
+        }
     })?;
     Ok(SqlValue::Text(normalized.to_string()))
 }
@@ -873,11 +881,7 @@ pub(super) fn invalid_choice(
 ) -> ReadError {
     let message = format!("Update failed for [{name}.{field_name}]: {detail}");
     if creating {
-        crate::shotgun_api::fault::crud_failure(
-            "create",
-            6,
-            format!("Invalid field value, update failed [5 - {message}]"),
-        )
+        crate::shotgun_api::fault::create_field_failure(name, &message)
     } else {
         crate::shotgun_api::fault::crud_failure("update", 5, message)
     }
@@ -1250,18 +1254,19 @@ mod tests {
         ));
     }
 
-    /// Keep invalid list choices as CRUD faults in both create and update.
+    /// Keep invalid list choices as CRUD faults, with an event UUID only on Asset creates.
     #[test]
     fn invalid_choice_has_transport_specific_titles() {
         let detail = "Update failed for [Asset.status]: 'bad' is not a valid value.";
-        for (creating, method, code, rest_title) in [
+        for (creating, method, code, rest_title, has_uuid) in [
             (
                 true,
                 "create",
                 6,
                 format!("Invalid field value, update failed [5 - {detail}]"),
+                true,
             ),
-            (false, "update", 5, detail.to_owned()),
+            (false, "update", 5, detail.to_owned(), false),
         ] {
             let ReadError::Structured(fault) =
                 invalid_choice(creating, "Asset", "status", "'bad' is not a valid value.")
@@ -1273,9 +1278,44 @@ mod tests {
                 format!("API {method}() CRUD ERROR #{code}: {rest_title}")
             );
             assert_eq!(fault.summary.as_deref(), Some(rest_title.as_str()));
+            assert_eq!(
+                matches!(
+                    fault.kind,
+                    crate::shotgun_api::fault::FaultKind::CrudWithUuid
+                ),
+                has_uuid
+            );
+        }
+    }
+
+    /// Classify NUL characters in jsonb values like the source's create and update failures.
+    #[test]
+    fn jsonb_nul_faults_are_structured() {
+        use crate::shotgun_api::fault::FaultKind;
+        let detail = "PG::UntranslatableCharacter: ERROR:  unsupported Unicode escape sequence\n";
+        for (creating, title, message) in [
+            (
+                true,
+                format!("Create failed for [Note]: {detail}"),
+                "API create() CRUD ERROR #6: ",
+            ),
+            (
+                false,
+                format!("Update failed for [Note.meta]: {detail}"),
+                "API update() CRUD ERROR #5: ",
+            ),
+        ] {
+            let ReadError::Structured(fault) =
+                jsonb_value(creating, "Note", "meta", &json!({"a": "\0"})).unwrap_err()
+            else {
+                panic!("expected a structured fault");
+            };
+            assert_eq!(fault.message, format!("{message}{title}"));
+            assert_eq!(fault.summary.as_deref(), Some(title.as_str()));
+            assert_eq!(matches!(fault.kind, FaultKind::CrudWithUuid), creating);
             assert!(matches!(
                 fault.kind,
-                crate::shotgun_api::fault::FaultKind::Crud
+                FaultKind::Crud | FaultKind::CrudWithUuid
             ));
         }
     }

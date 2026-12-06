@@ -133,6 +133,20 @@ pub(crate) fn crud_failure_with_uuid(method: &str, number: u32, detail: String) 
     ReadError::Structured(fault)
 }
 
+/// Report a field update failure raised while creating a record.
+///
+/// The source wraps it in a create CRUD fault. Captured Asset, Project, Task,
+/// and WorkDayRule creates attach an event UUID to it, while Page and
+/// PageSetting creates do not, so only those observed types carry one.
+pub(crate) fn create_field_failure(entity: &str, detail: &str) -> ReadError {
+    let title = format!("Invalid field value, update failed [5 - {detail}]");
+    if matches!(entity, "Asset" | "Project" | "Task" | "WorkDayRule") {
+        crud_failure_with_uuid("create", 6, title)
+    } else {
+        crud_failure("create", 6, title)
+    }
+}
+
 /// A client-facing fault with its original RPC message and optional REST details.
 #[derive(Debug)]
 #[allow(
