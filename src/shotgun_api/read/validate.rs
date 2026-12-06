@@ -807,14 +807,25 @@ fn arity(relation: &str, size: &str, values: &[Value]) -> super::ReadError {
 
 /// Describe a value whose Ruby class is not among those a field accepts.
 fn expected_classes(leaf: &Leaf<'_>, classes: &[&str], value: &Value) -> super::ReadError {
-    fault(format!(
-        "API read() {}.{} expected {} data type(s) but got {}:\n{}",
-        leaf.entity,
-        leaf.name,
-        ruby::pretty_names(classes),
-        write::ruby_class(value),
-        ruby_value(value)
-    ))
+    let prefix = format!("API read() {}.{} expected", leaf.entity, leaf.name);
+    let class = write::ruby_class(value);
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!(
+            "{prefix} {} data type(s) but got {class}:\n{}",
+            ruby::pretty_names(classes),
+            ruby_value(value)
+        ),
+        summary: Some(format!(
+            "{prefix} [{}] data type(s) but got {class}: {}",
+            classes.join(", "),
+            ruby::inspect(value)
+        )),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
 }
 
 /// Describe a relative or calendar date operand that is not the expected class.
@@ -1308,6 +1319,33 @@ mod tests {
                 ruby::pretty_strings(NUMERIC.iter().copied())
             )
         );
+    }
+
+    /// Preserve the reference's compact REST title and original RPC value fault.
+    #[test]
+    fn invalid_value_type_fault_retains_both_transport_details() {
+        let leaf = Leaf {
+            entity: "Asset",
+            name: "sg_fake_sg_list",
+            data_type: None,
+        };
+        let super::super::ReadError::Structured(fault) =
+            expected_classes(&leaf, &["String", "NilClass"], &serde_json::json!(123))
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() Asset.sg_fake_sg_list expected [String, NilClass] data type(s) but got Integer:\n123"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API read() Asset.sg_fake_sg_list expected [String, NilClass] data type(s) but got Integer: 123"
+            )
+        );
+        assert!(fault.field.is_none());
+        assert!(fault.detail.is_none());
     }
 
     /// Convert offsets to UTC and roll hour 24 into the next day, rejecting bad fields.
