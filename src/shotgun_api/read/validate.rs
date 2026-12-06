@@ -851,13 +851,9 @@ fn color(text: &str, value: &Value) -> ReadResult<()> {
     if digits && parts.iter().all(|part| part.parse::<u8>().is_ok()) {
         return Ok(());
     }
-    Err(fault(format!(
-        "API read() invalid {} color value:
-{}
-Correct format is '127,127,127' with values from 0 to 255 inclusive.",
-        if digits { "range in" } else { "format for" },
-        ruby_value(value)
-    )))
+    Err(crate::shotgun_api::fault::invalid_color(
+        "read", value, digits,
+    ))
 }
 
 /// Validate the count and unit of an `in_last` / `in_next` style relation.

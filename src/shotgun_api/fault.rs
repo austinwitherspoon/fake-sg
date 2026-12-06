@@ -68,6 +68,32 @@ pub(crate) fn invalid_field_type(
     }))
 }
 
+/// Preserve the RPC and REST versions of a malformed or out-of-range color.
+pub(crate) fn invalid_color(method: &str, value: &Value, valid_format: bool) -> ReadError {
+    let category = if valid_format {
+        "range in"
+    } else {
+        "format for"
+    };
+    let prefix = format!("API {method}() invalid {category} color value:");
+    let explanation = "Correct format is '127,127,127' with values from 0 to 255 inclusive.";
+    ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!(
+            "{prefix}\n{}\n{explanation}",
+            super::read::ruby_value(value)
+        ),
+        summary: Some(format!(
+            "{prefix} {} {explanation}",
+            super::ruby::inspect(value)
+        )),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
+}
+
 /// A client-facing fault with its original RPC message and optional REST details.
 #[derive(Debug)]
 #[allow(
@@ -242,6 +268,36 @@ mod tests {
             )
         );
         assert!(fault.field.is_none());
+    }
+
+    /// Keep color fault punctuation and the two transport-specific layouts.
+    #[test]
+    fn invalid_color_preserves_transport_formats() {
+        for (value, valid_format, category, inspected) in [
+            (serde_json::json!("red"), false, "format for", "\"red\""),
+            (
+                serde_json::json!("256,0,0"),
+                true,
+                "range in",
+                "\"256,0,0\"",
+            ),
+        ] {
+            let ReadError::Structured(fault) = invalid_color("update", &value, valid_format) else {
+                panic!("expected a structured fault");
+            };
+            let prefix = format!("API update() invalid {category} color value:");
+            let explanation =
+                "Correct format is '127,127,127' with values from 0 to 255 inclusive.";
+            assert_eq!(
+                fault.message,
+                format!("{prefix}\n{inspected}\n{explanation}")
+            );
+            assert_eq!(
+                fault.summary.as_deref(),
+                Some(format!("{prefix} {inspected} {explanation}").as_str())
+            );
+            assert!(matches!(fault.kind, FaultKind::Validation));
+        }
     }
 
     /// Preserve the source message and operation-specific code when adapting a fault.

@@ -1070,11 +1070,9 @@ fn color_filter(
                 .iter()
                 .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
         if !is_format || parts.iter().any(|part| part.parse::<u8>().is_err()) {
-            return Err(fault(format!(
-                "API read() invalid {} color value:\n{}\nCorrect format is '127,127,127' with values from 0 to 255 inclusive.",
-                if is_format { "range in" } else { "format for" },
-                ruby_value(value)
-            )));
+            return Err(crate::shotgun_api::fault::invalid_color(
+                "read", value, is_format,
+            ));
         }
     }
     if matches!(known, Relation::Is | Relation::IsNot) && values.len() != 1 {

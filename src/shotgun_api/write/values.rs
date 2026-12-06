@@ -783,11 +783,9 @@ pub(super) fn color_value(
         }));
     }
     if !task {
-        let category = if is_format { "range in" } else { "format for" };
-        return Err(fault(format!(
-            "API {method}() invalid {category} color value:\n{}\nCorrect format is '127,127,127' with values from 0 to 255 inclusive.",
-            crate::shotgun_api::read::ruby_value(value)
-        )));
+        return Err(crate::shotgun_api::fault::invalid_color(
+            method, value, is_format,
+        ));
     }
     let problem = if parts.len() == 3 {
         if is_format {
