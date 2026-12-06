@@ -90,15 +90,19 @@ planned features as already implemented.
 
 - `src/lib.rs`: shared Axum routes.
 - `src/rest_api.rs` and `src/rest_api/`: initial REST version routing, info,
-  preflight, generic unknown-route responses, and token grants using persistent
-  JWT signing keys and single-use refresh-token digests. Malformed
+  preflight, generic unknown-route responses, bearer authentication producing
+  `identity::Claim` (with active/inactive/retired checks when authentication is
+  enabled), shared `OpContext` execution routing through the same per-caller
+  permission checks as JSON-RPC, and token grants using persistent JWT and
+  upload signing keys in `_fake_sg_secrets` plus single-use refresh-token
+  digests. Malformed
   `application/json` bodies are checked before routing and authentication.
   Many recognized REST routes check bearer tokens before parameter validation;
   entity create, update, and batch routes also check empty bodies, explicit
   Content-Type values, and the top-level JSON type, and query routes
   (`_search`, `_summarize`, `_text_search`) require the exact api3 media
   types after checking their bodies. Most
-  REST data endpoints and per-caller permissions are not implemented; see
+  REST data endpoints are not yet implemented; see
   `TODO.md` and `REST_API_PLAN.md`. `python_tests/test_rest_protocol.py`
   replays the captured `rest_protocol` cases that do not need record reads.
 - `src/shotgun_api.rs` and `src/shotgun_api/`: Shotgun HTTP endpoints. `activity.rs` records and reads activity streams,

@@ -134,7 +134,7 @@ async fn dispatch(
             .into_response();
     }
     let route = route.unwrap_or_default();
-    let _claim = if requires_authentication(&method, route) {
+    let claim = if requires_authentication(&method, route) {
         match bearer::authenticate(
             schema.clone(),
             database.clone(),
@@ -150,6 +150,13 @@ async fn dispatch(
         }
     } else {
         None
+    };
+    let _context = crate::shotgun_api::OpContext {
+        schema,
+        database,
+        claim,
+        origin: request_origin(&headers),
+        options: server_options,
     };
     if is_entity_write(&method, route)
         && let Some(response) = validate_entity_write_body(&headers, &body, content_type(accept))
@@ -218,6 +225,58 @@ impl<'a> RestPath<'a> {
                 route: rest.strip_prefix('/').unwrap_or(rest).trim_end_matches('/'),
             })
         })
+    }
+}
+
+/// Build the request origin URL from a valid `Host` header.
+fn request_origin(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
+        .map(|authority| format!("http://{authority}"))
+}
+
+/// Run a shared engine operation for a REST caller and render any fault as a REST error.
+#[allow(
+    dead_code,
+    reason = "REST data endpoints will call run_op in Phases 3-7"
+)]
+pub(super) async fn run_op<F>(
+    context: crate::shotgun_api::OpContext,
+    content_type: &'static str,
+    head: bool,
+    operation: F,
+) -> Result<serde_json::Value, Response>
+where
+    F: FnOnce(
+            &crate::shotgun_api::OpContext,
+        ) -> Result<serde_json::Value, crate::shotgun_api::fault::OpError>
+        + Send
+        + 'static,
+{
+    let result = tokio::task::spawn_blocking(move || operation(&context)).await;
+    match result {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(crate::shotgun_api::fault::OpError::Fault(fault))) => {
+            Err(error::RestError::from(fault).render(content_type, head))
+        }
+        Ok(Err(crate::shotgun_api::fault::OpError::Internal(error))) => {
+            eprintln!("REST operation internal error: {error}");
+            let mut response = error::server_error(content_type);
+            if head {
+                *response.body_mut() = axum::body::Body::empty();
+            }
+            Err(response)
+        }
+        Err(error) => {
+            eprintln!("REST operation task failed: {error}");
+            let mut response = error::server_error(content_type);
+            if head {
+                *response.body_mut() = axum::body::Body::empty();
+            }
+            Err(response)
+        }
     }
 }
 
@@ -1541,6 +1600,383 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+        }
+    }
+
+    /// Build a minimal field definition for permission integration tests.
+    fn test_field(data_type: &str, storage: crate::schema::FieldStorage) -> crate::schema::Field {
+        crate::schema::Field {
+            display_column_id: None,
+            data_type: crate::schema::FieldType::new(data_type, crate::schema::Metadata::default())
+                .unwrap(),
+            display_name: None,
+            description: None,
+            storage,
+        }
+    }
+
+    /// Route authenticated REST operations through the same per-caller permission checks as RPC.
+    #[tokio::test]
+    async fn rest_operations_enforce_caller_permissions() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut connection = rusqlite::Connection::open(file.path()).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE \"PermissionRuleSet\" (id INTEGER PRIMARY KEY, code TEXT, entity_type TEXT);
+                 CREATE TABLE \"HumanUser\" (id INTEGER PRIMARY KEY, login TEXT, sg_status_list TEXT, permission_rule_set_type TEXT, permission_rule_set_id INTEGER);
+                 CREATE TABLE \"ApiUser\" (id INTEGER PRIMARY KEY, firstname TEXT, permission_rule_set_type TEXT, permission_rule_set_id INTEGER);
+                 CREATE TABLE \"Project\" (id INTEGER PRIMARY KEY, name TEXT);
+                 CREATE TABLE \"Asset\" (id INTEGER PRIMARY KEY, code TEXT);
+                 INSERT INTO \"PermissionRuleSet\" VALUES (1, 'admin', 'HumanUser');
+                 INSERT INTO \"PermissionRuleSet\" VALUES (2, 'artist', 'HumanUser');
+                 INSERT INTO \"PermissionRuleSet\" VALUES (3, 'script', 'ApiUser');
+                 INSERT INTO \"HumanUser\" VALUES (1, 'admin', 'act', 'PermissionRuleSet', 1);
+                 INSERT INTO \"HumanUser\" VALUES (2, 'artist', 'act', 'PermissionRuleSet', 2);
+                 INSERT INTO \"ApiUser\" VALUES (10, 'bot', 'PermissionRuleSet', 3);
+                 INSERT INTO \"Project\" VALUES (100, 'Existing');
+                 INSERT INTO \"Asset\" VALUES (200, 'Hero');",
+            )
+            .unwrap();
+        let rule = |id: i64, allow: bool, p1: Option<&str>, p2: Option<&str>| {
+            json!({
+                "id": id, "allow": allow, "parameter_1": p1, "parameter_2": p2,
+                "parameter_3": null, "parameter_4": null, "retrieve_value": null,
+            })
+        };
+        let group = |rule_type: &str, params: &[&str], rules: Vec<serde_json::Value>| {
+            json!({
+                "rule_type": rule_type, "rule_type_name": rule_type,
+                "parameter_names": params, "rules": rules,
+            })
+        };
+        let admin_role = json!({
+            "set_id": 1, "code": "admin", "display_name": "Admin", "description": null,
+            "parent_set_id": null,
+            "rule_groups": [
+                group("see_entity", &["entity_type"], vec![rule(1, true, None, None)]),
+                group("see_field", &["entity_type", "field_name"], vec![rule(2, true, None, None)]),
+                group("create_entity", &["entity_type"], vec![rule(3, true, None, None)]),
+                group("sudo", &[], vec![rule(4, true, None, None)]),
+            ],
+        });
+        let artist_role = json!({
+            "set_id": 2, "code": "artist", "display_name": "Artist", "description": null,
+            "parent_set_id": null,
+            "rule_groups": [
+                group("see_entity", &["entity_type"], vec![
+                    rule(10, false, Some("Asset"), None),
+                    rule(11, true, None, None),
+                ]),
+                group("see_field", &["entity_type", "field_name"], vec![rule(12, true, None, None)]),
+                group("create_entity", &["entity_type"], vec![
+                    rule(13, false, Some("Project"), None),
+                    rule(14, true, None, None),
+                ]),
+            ],
+        });
+        let script_role = json!({
+            "set_id": 3, "code": "script", "display_name": "Script", "description": null,
+            "parent_set_id": null,
+            "rule_groups": [
+                group("see_entity", &["entity_type"], vec![
+                    rule(20, false, Some("Asset"), None),
+                    rule(21, true, None, None),
+                ]),
+                group("see_field", &["entity_type", "field_name"], vec![rule(22, true, None, None)]),
+                group("create_entity", &["entity_type"], vec![
+                    rule(23, false, Some("Project"), None),
+                ]),
+            ],
+        });
+        let human_catalog = json!({
+            "permission_rule_sets": {"admin": admin_role, "artist": artist_role},
+            "reset_to_default": [],
+        });
+        let api_catalog = json!({
+            "permission_rule_sets": {"script": script_role},
+            "reset_to_default": [],
+        });
+        let transaction = connection.transaction().unwrap();
+        crate::permissions::store(
+            &transaction,
+            &[("HumanUser", human_catalog), ("ApiUser", api_catalog)],
+        )
+        .unwrap();
+        transaction.commit().unwrap();
+        drop(connection);
+
+        let mut schema = Schema::default();
+        for (entity_name, fields) in [
+            (
+                "HumanUser",
+                vec![
+                    (
+                        "id",
+                        "number",
+                        crate::schema::FieldStorage::Scalar("id".into()),
+                    ),
+                    (
+                        "login",
+                        "text",
+                        crate::schema::FieldStorage::Scalar("login".into()),
+                    ),
+                    (
+                        "sg_status_list",
+                        "status_list",
+                        crate::schema::FieldStorage::Scalar("sg_status_list".into()),
+                    ),
+                    (
+                        "permission_rule_set",
+                        "entity",
+                        crate::schema::FieldStorage::EntityRef {
+                            type_column: "permission_rule_set_type".into(),
+                            id_column: "permission_rule_set_id".into(),
+                        },
+                    ),
+                ],
+            ),
+            (
+                "ApiUser",
+                vec![
+                    (
+                        "id",
+                        "number",
+                        crate::schema::FieldStorage::Scalar("id".into()),
+                    ),
+                    (
+                        "firstname",
+                        "text",
+                        crate::schema::FieldStorage::Scalar("firstname".into()),
+                    ),
+                    (
+                        "permission_rule_set",
+                        "entity",
+                        crate::schema::FieldStorage::EntityRef {
+                            type_column: "permission_rule_set_type".into(),
+                            id_column: "permission_rule_set_id".into(),
+                        },
+                    ),
+                ],
+            ),
+            (
+                "Project",
+                vec![
+                    (
+                        "id",
+                        "number",
+                        crate::schema::FieldStorage::Scalar("id".into()),
+                    ),
+                    (
+                        "name",
+                        "text",
+                        crate::schema::FieldStorage::Scalar("name".into()),
+                    ),
+                ],
+            ),
+            (
+                "Asset",
+                vec![
+                    (
+                        "id",
+                        "number",
+                        crate::schema::FieldStorage::Scalar("id".into()),
+                    ),
+                    (
+                        "code",
+                        "text",
+                        crate::schema::FieldStorage::Scalar("code".into()),
+                    ),
+                ],
+            ),
+            (
+                "PermissionRuleSet",
+                vec![(
+                    "id",
+                    "number",
+                    crate::schema::FieldStorage::Scalar("id".into()),
+                )],
+            ),
+        ] {
+            let mut entity = crate::schema::Entity {
+                official_schema: Some(json!({"name": {"value": entity_name}})),
+                ..Default::default()
+            };
+            for (name, data_type, storage) in fields {
+                entity
+                    .fields
+                    .insert(name.to_owned(), test_field(data_type, storage));
+            }
+            schema.entities.insert(entity_name.to_owned(), entity);
+        }
+        let schema = std::sync::Arc::new(std::sync::RwLock::new(schema));
+        let database = Database::file(file.path().to_owned());
+        let app = crate::app(schema.clone(), database.clone(), ServerOptions::default());
+
+        let issue_claim = |form: String| {
+            let app = app.clone();
+            let schema = schema.clone();
+            let database = database.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/api/v1/auth/access_token")
+                            .header(header::HOST, "example.test")
+                            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                            .body(Body::from(form))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_str(&format!(
+                        "Bearer {}",
+                        body["access_token"].as_str().unwrap()
+                    ))
+                    .unwrap(),
+                );
+                bearer::authenticate(
+                    schema,
+                    database,
+                    false,
+                    &headers,
+                    "application/json; charset=utf-8",
+                    false,
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let admin_claim = issue_claim("grant_type=password&username=admin&password=x".into()).await;
+        let artist_claim =
+            issue_claim("grant_type=password&username=artist&password=x".into()).await;
+        let sudo_claim = issue_claim(
+            "grant_type=password&username=admin&password=x&scope=sudo_as_login%3Aartist".into(),
+        )
+        .await;
+        let script_claim =
+            issue_claim("grant_type=client_credentials&client_id=bot&client_secret=k".into()).await;
+
+        let make_ctx = |claim| crate::shotgun_api::OpContext {
+            schema: schema.clone(),
+            database: database.clone(),
+            claim: Some(claim),
+            origin: Some("http://example.test".into()),
+            options: ServerOptions::default(),
+        };
+
+        // Admin can read Asset and create Project.
+        let read_assets = json!({
+            "type": "Asset",
+            "return_fields": ["id", "code"],
+            "filters": {"logical_operator": "and", "conditions": []},
+            "paging": {"entities_per_page": 50, "current_page": 1},
+        });
+        let admin_assets = run_op(
+            make_ctx(admin_claim.clone()),
+            "application/json; charset=utf-8",
+            false,
+            move |ctx| crate::shotgun_api::op_read(ctx, Some(&read_assets)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(admin_assets["entities"].as_array().unwrap().len(), 1);
+        let create_project = json!({
+            "type": "Project",
+            "fields": [{"field_name": "name", "value": "Admin Created"}]
+        });
+        let created = run_op(
+            make_ctx(admin_claim),
+            "application/json; charset=utf-8",
+            false,
+            move |ctx| crate::shotgun_api::op_write(ctx, "create", Some(&create_project), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created["name"], "Admin Created");
+
+        // Artist, sudo-as-artist, and restricted script are denied Asset reads and Project creates.
+        for claim in [artist_claim, sudo_claim, script_claim] {
+            let read_projects = json!({
+                "type": "Project",
+                "return_fields": ["id", "name"],
+                "filters": {"logical_operator": "and", "conditions": []},
+                "paging": {"entities_per_page": 50, "current_page": 1},
+            });
+            let projects = run_op(
+                make_ctx(claim.clone()),
+                "application/json; charset=utf-8",
+                false,
+                move |ctx| crate::shotgun_api::op_read(ctx, Some(&read_projects)),
+            )
+            .await
+            .unwrap();
+            assert!(!projects["entities"].as_array().unwrap().is_empty());
+
+            let read_assets = json!({
+                "type": "Asset",
+                "return_fields": ["id", "code"],
+                "filters": {"logical_operator": "and", "conditions": []},
+                "paging": {"entities_per_page": 50, "current_page": 1},
+            });
+            let denied_read = run_op(
+                make_ctx(claim.clone()),
+                "application/json; charset=utf-8",
+                false,
+                move |ctx| crate::shotgun_api::op_read(ctx, Some(&read_assets)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(denied_read.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(denied_read.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let err = &body["errors"][0];
+            assert_eq!(err["code"], 104);
+            assert_eq!(err["source"], serde_json::Value::Null);
+            assert!(
+                err["title"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Entity of type Asset can not be accessed by this user.")
+            );
+
+            let create_project = json!({
+                "type": "Project",
+                "fields": [{"field_name": "name", "value": "Denied"}]
+            });
+            let denied_create = run_op(
+                make_ctx(claim),
+                "application/json; charset=utf-8",
+                false,
+                move |ctx| crate::shotgun_api::op_write(ctx, "create", Some(&create_project), None),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(denied_create.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(denied_create.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let err = &body["errors"][0];
+            assert_eq!(err["code"], 104);
+            assert_eq!(err["source"], serde_json::Value::Null);
+            assert!(
+                err["title"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Entity of type Project cannot be created by this user.")
+            );
         }
     }
 }

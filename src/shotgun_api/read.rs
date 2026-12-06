@@ -1227,7 +1227,7 @@ pub(super) fn read_in_transaction(
     if let Some(permissions) = &permissions
         && let Some(rule) = permissions.entity_rule(name)?
     {
-        return Err(fault(permissions.entity_fault(name, rule)?));
+        return Err(permissions.entity_fault(name, rule)?);
     }
     for (path, error) in deferred.messages {
         if let (Some(permissions), Some(path)) = (&permissions, path)

@@ -457,7 +457,7 @@ fn summarize_in_transaction(
     if let Some(permissions) = &permissions
         && let Some(rule) = permissions.entity_rule(entity_name)?
     {
-        return Err(fault(permissions.summary_entity_fault(entity_name, rule)?));
+        return Err(permissions.summary_entity_fault(entity_name, rule)?);
     }
     let include_archived = params_obj
         .get("include_archived_projects")

@@ -191,7 +191,7 @@ reference sections replay green.
   but session and refresh tokens are always checked.
 - [x] Bearer middleware producing `identity::Claim`; 401 `Unauthorized` for
   missing, malformed, non-Bearer, expired, or tampered tokens.
-- [ ] Route REST calls through the same per-caller permission checks as
+- [x] Route REST calls through the same per-caller permission checks as
   JSON-RPC.
 - [x] Rust unit tests for the JWT round trip, expiry, and tampering.
 
