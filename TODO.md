@@ -13,7 +13,7 @@ reference sections replay green.
 
 ### `RestShotgun` client adapter (§5.2)
 
-- [ ] Add `scripts/shotgun_rest_client.py` with `class RestShotgun(Shotgun)`,
+- [x] Add `scripts/shotgun_rest_client.py` with `class RestShotgun(Shotgun)`,
   constructed with `connect=False` plus a token grant.
 - [ ] Add a `raw(method, path, …)` method for REST-only capture sections.
 - [ ] Translate `find` / `find_one` to `POST /entity/{plural}/_search`:
