@@ -4595,6 +4595,20 @@ class NoteMutationRecorder:
         self.remember(result)
         return result
 
+    def create_setup(
+        self, setup: Shotgun, actions: list[dict[str, Any]], entity_type: str, data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Create a setup entity through RPC for REST capture and record its replay action."""
+        if not isinstance(self.client, RestShotgun):
+            return entity_link(self.create(entity_type, data))
+        entity = setup.create(entity_type, data)
+        self.remember(entity)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(entity, entity_type)
+        actions.append(rest_create_setup(entity, data))
+        return entity_link(entity)
+
     def normalize(self, value: Any) -> Any:
         """Replace site-specific IDs, caller details, and times in one value."""
         if isinstance(value, dict):
@@ -5344,14 +5358,7 @@ def _capture_dotted_queries(
 
     def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create a setup record and return only its type and ID."""
-        if not isinstance(client, RestShotgun):
-            return entity_link(recorder.create(entity_type, data))
-        entity = setup.create(entity_type, data)
-        recorder.remember(entity)
-        if trace:
-            trace.remember_entity(entity, entity_type)
-        setup_actions.append(rest_create_setup(entity, data))
-        return entity_link(entity)
+        return recorder.create_setup(setup, setup_actions, entity_type, data)
 
     project = create("Project", {"name": f"fake-sg dotted capture {uuid4().hex}"})
     scope = [["project", "is", project]]
@@ -6231,24 +6238,31 @@ def print_query_results(query_results: dict[str, Any]) -> None:
         print(f"  Results: {result} | Time: {query['elapsed_seconds']:.6f} s")
 
 
-def capture_summarize_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_summarize_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture summarize() aggregations, groupings, nested groupings, dotted fields, and faults."""
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_summarize_queries(client, private_values)
+        return _capture_summarize_queries(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_summarize_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_summarize_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run summarize() capture steps with client entity trimming disabled."""
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
     recorder = NoteMutationRecorder(client)
     run = recorder.run
 
     def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create a setup record and return only its type and ID."""
-        return entity_link(recorder.create(entity_type, data))
+        return recorder.create_setup(setup, setup_actions, entity_type, data)
 
     prefix = f"fsgsum{uuid4().hex}"
     project = create("Project", {"name": f"{prefix}_proj"})
@@ -6285,7 +6299,12 @@ def _capture_summarize_queries(client: Shotgun, private_values: list[str | None]
             "project": project, "code": f"{prefix}_retired", "sg_status_list": "ip",
             "sg_cut_duration": 999,
         })
-        client.delete("Shot", shot_retired["id"])
+        retired = setup.delete("Shot", shot_retired["id"])
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "Shot", "entity_id": shot_retired["id"]},
+                "result": retired,
+            })
         create("Shot", {
             "project": archived_project, "code": f"{prefix}_arch_shot",
             "sg_status_list": "ip", "sg_cut_duration": 500,
@@ -6476,9 +6495,24 @@ def _capture_summarize_queries(client: Shotgun, private_values: list[str | None]
         run("fault/unknown_sum_field", lambda: client.summarize(
             "Shot", scope, [{"field": "no_such_field", "type": "record_count"}],
         ))
-        run("fault/dup_sum_field", lambda: client.summarize(
+        duplicate = run("fault/dup_sum_field", lambda: client.summarize(
             "Shot", scope, [{"field": "id", "type": "record_count"}, {"field": "id", "type": "sum"}],
         ))
+        if isinstance(client, RestShotgun) and duplicate is not None:
+            shots = (shot1, shot2, shot3, shot4)
+            if duplicate["summaries"]["id"] != sum(shot["id"] for shot in shots):
+                raise RuntimeError("Unexpected synthetic Shot ID sum")
+            tokens = [recorder.tokens[(shot["type"], shot["id"])] for shot in shots]
+            expression = "<sum:" + "+".join(tokens) + ">"
+            case = recorder.steps[-1]
+            case["result"]["summaries"]["id"] = expression
+            exchanges = [
+                exchange for exchange in case.get("rest_exchanges", [])
+                if exchange["request"]["path"].endswith("/_summarize")
+            ]
+            if len(exchanges) != 1:
+                raise RuntimeError("The duplicate summary exchange was not recorded exactly once")
+            exchanges[0]["response"]["body"]["data"]["summaries"]["id"] = expression
         run("fault/invalid_sum_type_num", lambda: client.summarize(
             "Shot", scope, [{"field": "sg_cut_duration", "type": "bogus"}],
         ))
@@ -6507,13 +6541,15 @@ def _capture_summarize_queries(client: Shotgun, private_values: list[str | None]
             "Shot", scope, [{"field": "id", "type": "record_count"}],
             grouping=[{"field": "code", "type": "exact"}],
         ))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[0]["setup"] = trace.normalize(setup_actions)
         check_public_data(recorder.steps, private_values)
         return recorder.steps
     finally:
         for item in created_extra:
-            client.delete(item["type"], item["id"])
-        client.delete("Project", archived_project["id"])
-        client.delete("Project", project["id"])
+            setup.delete(item["type"], item["id"])
+        setup.delete("Project", archived_project["id"])
+        setup.delete("Project", project["id"])
 
 
 def scoped_short_rest_text_search(

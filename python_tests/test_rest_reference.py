@@ -108,6 +108,9 @@ def test_entity_placeholders_resolve_in_ids_and_paths() -> None:
     }
     with pytest.raises(ValueError, match="Missing entity binding"):
         resolve_entity_placeholders(payload, {"<Asset#1>": 42})
+    assert resolve_entity_placeholders(
+        "<sum:<Asset#1>+<Project#seed:project>>", {"<Asset#1>": 42, "<Project#seed:project>": 7},
+    ) == 49
 
 
 def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:

@@ -1756,6 +1756,44 @@ def test_rest_dotted_capture_records_setup_graph() -> None:
     assert actions[1]["kwargs"]["data"]["project"] == actions[0]["result"]
 
 
+def test_rest_summary_capture_records_seed_and_retirement() -> None:
+    """Seed summary records through RPC and keep the retired Shot in sequence."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    identities = iter(range(1, 100))
+    setup.create.side_effect = lambda entity_type, data: {"type": entity_type, "id": next(identities)}
+    setup.delete.return_value = True
+
+    def summarize(entity_type: str, filters: list, summary_fields: list, **kwargs: object) -> dict:
+        """Simulate the duplicate-ID sum and its captured REST exchange."""
+        if len(summary_fields) == 2 and summary_fields[0]["field"] == summary_fields[1]["field"] == "id":
+            result = {"summaries": {"id": 34}, "groups": []}
+            trace = capture_shotgun_queries._ACTIVE_REQUEST_TRACE.get()
+            trace.record_request("summarize", {})
+            trace.record_rest_exchange({
+                "request": {"method": "POST", "path": "/api/v1.1/entity/shots/_summarize"},
+                "response": {"status": 200, "body": {"data": result}},
+            })
+            return result
+        return {"summaries": {}, "groups": []}
+
+    with patch.object(client, "summarize", side_effect=summarize):
+        cases = capture_shotgun_queries.capture_summarize_queries(client, [], setup_client=setup)
+    actions = cases[0]["setup"]
+    assert actions[0]["result"]["type"] == "Project"
+    assert actions[1]["kwargs"]["data"]["archived"] is True
+    retired = next(action for action in actions if action["method"] == "delete")
+    assert retired["kwargs"]["entity_type"] == "Shot"
+    assert any(action.get("result", {}).get("id") == retired["kwargs"]["entity_id"] for action in actions)
+    duplicate = next(case for case in cases if case["label"] == "fault/dup_sum_field")
+    assert duplicate["result"]["summaries"]["id"] == "<sum:<Shot#6>+<Shot#7>+<Shot#8>+<Shot#9>>"
+    assert duplicate["rest_exchanges"][0]["response"]["body"]["data"]["summaries"]["id"] == (
+        duplicate["result"]["summaries"]["id"]
+    )
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [

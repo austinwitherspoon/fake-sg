@@ -1001,7 +1001,9 @@ error-body differences. So:
   The uploaded-attachment and thumbnail sections keep their Project/Asset
   setup in `_rest_setup_metadata` and retain their known synthetic transfer bytes.
   The dotted-query section records its linked seed graph, retirement, and
-  thumbnail setup before the first query.
+  thumbnail setup before the first query. Summary capture similarly records
+  its seed graph; the REST-only duplicate-ID summary records the sum as an
+  expression over the synthetic Shot placeholders, not source-site IDs.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions

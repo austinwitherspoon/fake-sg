@@ -161,6 +161,11 @@ def resolve_entity_placeholders(value: Any, entities: dict[str, int]) -> Any:
     explicitly instead of sending a partially substituted request.
     """
     if isinstance(value, str):
+        token_pattern = r"<[A-Za-z][A-Za-z0-9_]*#(?:seed:[A-Za-z0-9_]+|[0-9]+)>"
+        sum_match = re.fullmatch(rf"<sum:({token_pattern}(?:\+{token_pattern})*)>", value)
+        if sum_match:
+            parts = sum_match.group(1).split("+")
+            return sum(resolve_entity_placeholders(part, entities) for part in parts)
         def find_id(match: re.Match[str]) -> int:
             """Look up one synthetic entity and reject an unbound identity."""
             token = match.group()
