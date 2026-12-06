@@ -4,6 +4,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -105,12 +106,72 @@ fn all_entity_fields(schema: &Schema, entity_type: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Parse `options[fields]` from a query string into absent, empty, or named fields.
+pub(super) fn parse_options_fields(query: Option<&str>) -> Option<Vec<String>> {
+    let query = query?;
+    let mut found = None;
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        if key == "options[fields]" {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                found = Some(Vec::new());
+            } else {
+                found = Some(
+                    trimmed
+                        .split(',')
+                        .map(|part| part.trim().to_owned())
+                        .filter(|part| !part.is_empty())
+                        .collect(),
+                );
+            }
+        }
+    }
+    found
+}
+
+/// Resolve requested fields against the schema, expanding `*` and preserving schema order.
+fn resolve_return_fields(
+    schema: &Schema,
+    entity_type: &str,
+    requested: Option<&[String]>,
+) -> Vec<String> {
+    match requested {
+        None => all_entity_fields(schema, entity_type),
+        Some([]) => vec!["id".into()],
+        Some(fields) if fields.iter().any(|field| field == "*") => {
+            all_entity_fields(schema, entity_type)
+        }
+        Some(fields) => fields.to_vec(),
+    }
+}
+
+/// Format an ISO-8601 datetime value as Ruby's `Time#to_s` UTC string.
+pub(super) fn format_ruby_datetime(value: &Value) -> Value {
+    let Some(text) = value.as_str() else {
+        return value.clone();
+    };
+    match DateTime::parse_from_rfc3339(text) {
+        Ok(dt) => Value::String(
+            dt.with_timezone(&Utc)
+                .format("%Y-%m-%d %H:%M:%S UTC")
+                .to_string(),
+        ),
+        Err(_) => value.clone(),
+    }
+}
+
 /// Split a flat engine record into a REST `{type, attributes, relationships, id, links}` object.
+///
+/// In `create_mode`, `date_time` values render in Ruby `Time#to_s` form and,
+/// when `explicit_fields` is `false`, null attributes and null single-entity
+/// relationships are omitted while multi-entity relationships are always emitted.
 pub(super) fn record_envelope(
     schema: &Schema,
     prefix: &str,
     entity_type: &str,
     record: &Map<String, Value>,
+    requested_fields: Option<&[String]>,
+    create_mode: bool,
 ) -> Value {
     let id = record.get("id").cloned().unwrap_or(Value::Null);
     let plural = plural_path(schema, entity_type);
@@ -118,37 +179,73 @@ pub(super) fn record_envelope(
     let entity = schema.entities.get(entity_type);
     let mut attributes = Map::new();
     let mut relationships = Map::new();
+    let explicit_fields = requested_fields.is_some();
+    let empty_requested = requested_fields.is_some_and(|fields| fields.is_empty());
+    let wildcard = requested_fields.is_some_and(|fields| fields.iter().any(|f| f == "*"));
+    let allowed = |name: &str| match requested_fields {
+        None => true,
+        Some(_) if empty_requested => false,
+        Some(_) if wildcard => true,
+        Some(fields) => fields.iter().any(|field| field == name),
+    };
 
-    if let Some(entity) = entity {
-        for (field_name, field) in &entity.fields {
-            if field_name == "id" || field_name == "type" {
+    if !empty_requested {
+        if let Some(entity) = entity {
+            for (field_name, field) in &entity.fields {
+                if field_name == "id" || field_name == "type" || !allowed(field_name) {
+                    continue;
+                }
+                let value = match record.get(field_name) {
+                    Some(value) => value.clone(),
+                    None if create_mode
+                        && !explicit_fields
+                        && matches!(field.data_type, FieldType::MultiEntity(_)) =>
+                    {
+                        Value::Array(Vec::new())
+                    }
+                    None => continue,
+                };
+                if create_mode && !explicit_fields {
+                    match field.data_type {
+                        FieldType::MultiEntity(_) => {}
+                        _ if value.is_null() => continue,
+                        _ => {}
+                    }
+                }
+                let value = if create_mode && matches!(field.data_type, FieldType::DateTime(_)) {
+                    format_ruby_datetime(&value)
+                } else if matches!(field.data_type, FieldType::MultiEntity(_)) && value.is_null() {
+                    Value::Array(Vec::new())
+                } else {
+                    value
+                };
+                insert_field(
+                    schema,
+                    prefix,
+                    &plural,
+                    &id,
+                    field_name,
+                    &field.data_type,
+                    value,
+                    &mut attributes,
+                    &mut relationships,
+                );
+            }
+        }
+        for (field_name, value) in record {
+            if field_name == "id"
+                || field_name == "type"
+                || !allowed(field_name)
+                || attributes.contains_key(field_name)
+                || relationships.contains_key(field_name)
+            {
                 continue;
             }
-            let Some(value) = record.get(field_name) else {
+            if create_mode && !explicit_fields && value.is_null() {
                 continue;
-            };
-            insert_field(
-                schema,
-                prefix,
-                &plural,
-                &id,
-                field_name,
-                &field.data_type,
-                value.clone(),
-                &mut attributes,
-                &mut relationships,
-            );
+            }
+            attributes.insert(field_name.clone(), value.clone());
         }
-    }
-    for (field_name, value) in record {
-        if field_name == "id"
-            || field_name == "type"
-            || attributes.contains_key(field_name)
-            || relationships.contains_key(field_name)
-        {
-            continue;
-        }
-        attributes.insert(field_name.clone(), value.clone());
     }
 
     let mut data = Map::new();
@@ -218,16 +315,18 @@ fn insert_field(
 pub(super) async fn create(
     prefix: &'static str,
     entity_path: &str,
+    query: Option<&str>,
     context: OpContext,
     body: &[u8],
     content_type: &'static str,
 ) -> Response {
+    let requested_fields = parse_options_fields(query);
     let (entity_type, return_fields) = {
         let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
         let Some(entity_type) = resolve_entity(&schema, entity_path).map(str::to_owned) else {
             return unknown_entity_error(entity_path, content_type);
         };
-        let fields = all_entity_fields(&schema, &entity_type);
+        let fields = resolve_return_fields(&schema, &entity_type, requested_fields.as_deref());
         (entity_type, fields)
     };
     let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(body) else {
@@ -251,7 +350,14 @@ pub(super) async fn create(
         return super::error::server_error(content_type);
     };
     let schema = schema.read().unwrap_or_else(|e| e.into_inner());
-    let data = record_envelope(&schema, prefix, &entity_type, record);
+    let data = record_envelope(
+        &schema,
+        prefix,
+        &entity_type,
+        record,
+        requested_fields.as_deref(),
+        true,
+    );
     let mut envelope = Map::new();
     envelope.insert("data".into(), data);
     (
@@ -305,6 +411,13 @@ mod tests {
                      project_id INTEGER,
                      created_at TEXT,
                      updated_at TEXT
+                 );
+                 CREATE TABLE \"Shot\" (
+                     id INTEGER PRIMARY KEY,
+                     code TEXT,
+                     cached_display_name TEXT,
+                     asset_type TEXT,
+                     asset_id INTEGER
                  );
                  INSERT INTO \"Project\" VALUES (1, 'Demo', 'Demo');",
             )
@@ -384,7 +497,69 @@ mod tests {
             "updated_at".into(),
             field("date_time", FieldStorage::Scalar("updated_at".into())),
         );
+        asset.fields.insert(
+            "shots".into(),
+            Field {
+                display_column_id: None,
+                data_type: FieldType::new(
+                    "multi_entity",
+                    Metadata {
+                        official: Some(json!({"properties": {"valid_types": {"value": ["Shot"]}}})),
+                        javascript: Some(json!({"inverse_association": "Shot.asset"})),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+                display_name: None,
+                description: None,
+                storage: FieldStorage::None,
+            },
+        );
         schema.entities.insert("Asset".into(), asset);
+
+        let mut shot = Entity {
+            official_schema: Some(json!({"name": {"value": "Shot"}})),
+            javascript_schema: Some(json!({
+                "name_underscored": "shot",
+                "name_pluralized_underscored": "shots"
+            })),
+            ..Default::default()
+        };
+        shot.fields.insert(
+            "id".into(),
+            field("number", FieldStorage::Scalar("id".into())),
+        );
+        shot.fields.insert(
+            "code".into(),
+            field("text", FieldStorage::Scalar("code".into())),
+        );
+        shot.fields.insert(
+            "cached_display_name".into(),
+            field("text", FieldStorage::Scalar("cached_display_name".into())),
+        );
+        shot.fields.insert(
+            "asset".into(),
+            Field {
+                display_column_id: None,
+                data_type: FieldType::new(
+                    "entity",
+                    Metadata {
+                        official: Some(
+                            json!({"properties": {"valid_types": {"value": ["Asset"]}}}),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+                display_name: None,
+                description: None,
+                storage: FieldStorage::EntityRef {
+                    type_column: "asset_type".into(),
+                    id_column: "asset_id".into(),
+                },
+            },
+        );
+        schema.entities.insert("Shot".into(), shot);
 
         let app = crate::app(
             std::sync::Arc::new(std::sync::RwLock::new(schema)),
@@ -497,5 +672,117 @@ mod tests {
             body["errors"][0]["detail"],
             "Entity type 'nonsense' does not exist."
         );
+    }
+
+    /// Format RFC 3339 UTC and offset datetimes as Ruby `Time#to_s` strings.
+    #[test]
+    fn ruby_datetime_renderer_formats_utc_and_offset_timestamps() {
+        assert_eq!(
+            super::format_ruby_datetime(&json!("2026-12-06T03:45:24Z")),
+            json!("2026-12-06 03:45:24 UTC")
+        );
+        assert_eq!(
+            super::format_ruby_datetime(&json!("2026-12-06T03:45:24-07:00")),
+            json!("2026-12-06 10:45:24 UTC")
+        );
+        assert_eq!(
+            super::format_ruby_datetime(&json!("2026-12-06T03:45:24+02:00")),
+            json!("2026-12-06 01:45:24 UTC")
+        );
+        assert_eq!(
+            super::format_ruby_datetime(&json!("2026-12-06 03:45:24 UTC")),
+            json!("2026-12-06 03:45:24 UTC")
+        );
+        assert_eq!(super::format_ruby_datetime(&Value::Null), Value::Null);
+    }
+
+    /// Omit null fields by default on create, keep multi-entity links, and honor `options[fields]`.
+    #[tokio::test]
+    async fn create_format_omits_nulls_keeps_multi_entity_and_honors_options_fields() {
+        let (app, bearer, _file) = test_app().await;
+        // Default create: omits null `description`, keeps `tags: []`, formats `created_at` in Ruby form.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/entity/assets")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(
+                        json!({"code": "CreateFormat", "project": {"type": "Project", "id": 1}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let attrs = body["data"]["attributes"].as_object().unwrap();
+        assert_eq!(attrs["code"], "CreateFormat");
+        assert!(!attrs.contains_key("description"));
+        assert!(attrs["created_at"].as_str().unwrap().ends_with(" UTC"));
+        let rels = body["data"]["relationships"].as_object().unwrap();
+        assert_eq!(rels["shots"]["data"], json!([]));
+        assert_eq!(rels["project"]["data"]["id"], 1);
+
+        // Empty `options[fields]=` yields empty attributes and relationships.
+        let empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/entity/assets?options[fields]=")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(
+                        json!({"code": "EmptyFields", "project": {"type": "Project", "id": 1}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(empty.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["data"]["attributes"], json!({}));
+        assert_eq!(body["data"]["relationships"], json!({}));
+
+        // Explicit `options[fields]=code,description` includes null `description` and excludes unrequested links.
+        let explicit = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/entity/assets?options[fields]=code,description")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(
+                        json!({"code": "ExplicitFields", "project": {"type": "Project", "id": 1}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(explicit.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(explicit.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["data"]["attributes"],
+            json!({"code": "ExplicitFields", "description": null})
+        );
+        assert_eq!(body["data"]["relationships"], json!({}));
     }
 }

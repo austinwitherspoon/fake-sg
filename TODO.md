@@ -265,7 +265,7 @@ reference sections replay green.
 
 - [x] `POST /entity/{entity}` create through `write::write`, returning 201
   with no top-level links.
-- [ ] Create-format renderer: non-null fields only without `options[fields]`
+- [x] Create-format renderer: non-null fields only without `options[fields]`
   (multi-entity always, as `[]`), Ruby `Time#to_s` datetimes, and empty
   `options[fields]=`; unit test the datetime renderer.
 - [ ] Translate write faults (invalid data, bad date_time, unknown create

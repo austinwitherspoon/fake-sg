@@ -176,6 +176,7 @@ async fn dispatch(
             return write::create(
                 rest_path.prefix,
                 entity,
+                uri.query(),
                 context,
                 &body,
                 content_type(accept),
