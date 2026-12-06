@@ -1011,6 +1011,7 @@ error-body differences. So:
   creation, SavedFilter fallback retirement, and scoped cleanup.
   Field-type capture records idempotent synthetic schema prerequisites, the
   Active Icon lookup, interleaved field setup, and site-record cleanup.
+  Page settings capture records its Project setup and Page/Project cleanup.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions

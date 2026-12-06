@@ -1872,6 +1872,36 @@ def test_field_type_capture_records_schema_setup() -> None:
     ]
 
 
+def test_page_settings_capture_records_project_setup_and_cleanup() -> None:
+    """Keep the Page scope and its cleanup available to a REST replay."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    setup.create.return_value = {"type": "Project", "id": 1}
+    setup.delete.return_value = True
+    ids = iter(range(10, 100))
+
+    def create(entity_type: str, data: dict, fields: list | None = None) -> dict:
+        """Return synthetic Page or PageSetting identities."""
+        return {"type": entity_type, "id": next(ids)}
+
+    with (
+        patch.object(client, "create", side_effect=create),
+        patch.object(client, "update", return_value={}),
+        patch.object(client, "find", return_value=[]),
+        patch.object(client, "find_one", return_value={}),
+        patch.object(client, "batch", return_value=[]),
+        patch.object(client, "text_search", return_value={"terms": [], "matches": []}),
+    ):
+        cases = capture_shotgun_queries.capture_page_settings_queries(client, [], setup_client=setup)
+    assert cases[0]["setup"][0]["result"]["id"].startswith("<Project#")
+    teardown = cases[-1]["teardown"]
+    assert teardown[-1]["kwargs"]["entity_id"] == cases[0]["setup"][0]["result"]["id"]
+    assert any(action["kwargs"]["entity_type"] == "Page" for action in teardown)
+    assert setup.delete.call_count == len(teardown)
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [

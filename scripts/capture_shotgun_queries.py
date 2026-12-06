@@ -6875,7 +6875,9 @@ PAGE_FIELDS = [
 ]
 
 
-def capture_page_settings_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_page_settings_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture Page creation, PageSetting.settings_json typing, and Page text_search links.
 
     Pages are created for ``PageHit``, which has no "Default Layouts" List page,
@@ -6888,17 +6890,22 @@ def capture_page_settings_queries(client: Shotgun, private_values: list[str | No
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_page_settings_queries(client, private_values)
+        return _capture_page_settings_queries(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_page_settings_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_page_settings_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run the Page and PageSetting capture steps with client entity trimming disabled."""
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
     recorder = NoteMutationRecorder(client)
     run = recorder.run
     prefix = f"fsgpg{uuid4().hex}"
-    project = entity_link(recorder.create("Project", {"name": f"{prefix}_Proj"}))
+    project = recorder.create_setup(setup, setup_actions, "Project", {"name": f"{prefix}_Proj"})
     pages: list[dict[str, Any]] = []
 
     def create_page(label: str, data: dict[str, Any], fields: list[str] | None = None) -> Any:
@@ -7011,12 +7018,22 @@ def _capture_page_settings_queries(client: Shotgun, private_values: list[str | N
         run("search/project", lambda: search(f"hits {prefix}_Proj"))
         run("search/both", lambda: search(f"{prefix} hits"))
     finally:
-        for page in pages:
-            try:
-                client.delete("Page", page["id"])
-            except Fault:
-                pass
-        client.delete("Project", project["id"])
+        try:
+            for page in pages:
+                deleted = setup.delete("Page", page["id"])
+                if isinstance(client, RestShotgun) and trace and recorder.steps:
+                    recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                        "method": "delete", "kwargs": {"entity_type": "Page", "entity_id": page["id"]},
+                        "result": deleted,
+                    }]))
+        finally:
+            deleted = setup.delete("Project", project["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[0]["setup"] = trace.normalize(setup_actions)
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": project["id"]},
+                    "result": deleted,
+                }]))
 
     def scrub(value: Any) -> Any:
         """Replace Project UUIDs, which the reference server keeps internally, with placeholders."""
