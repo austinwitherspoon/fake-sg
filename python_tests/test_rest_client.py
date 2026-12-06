@@ -1400,19 +1400,29 @@ def test_saved_filter_rest_capture_uses_rpc_setup_for_later_faults() -> None:
     setup.create.return_value = {"type": "SavedFilter", "id": 12}
     setup.delete.return_value = True
     recorder = capture_shotgun_queries.NoteMutationRecorder(client)
-    with (
-        patch.object(client, "create", side_effect=Fault("Action not allowed")),
-        patch.object(client, "update", side_effect=Fault("Action not allowed")),
-        patch.object(client, "delete", side_effect=Fault("Action not allowed")),
-        patch.object(client, "revive", side_effect=Fault("Action not allowed")),
-    ):
-        capture_shotgun_queries.capture_saved_filter_mutations(recorder, setup)
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    token = capture_shotgun_queries._ACTIVE_REQUEST_TRACE.set(trace)
+    try:
+        with (
+            patch.object(client, "create", side_effect=Fault("Action not allowed")),
+            patch.object(client, "update", side_effect=Fault("Action not allowed")),
+            patch.object(client, "delete", side_effect=Fault("Action not allowed")),
+            patch.object(client, "revive", side_effect=Fault("Action not allowed")),
+        ):
+            capture_shotgun_queries.capture_saved_filter_mutations(recorder, setup)
+    finally:
+        capture_shotgun_queries._ACTIVE_REQUEST_TRACE.reset(token)
     assert [step["label"] for step in recorder.steps] == [
         "saved_filter", "saved_filter_blank", "saved_filter_delete", "saved_filter_delete_again",
         "saved_filter_update_retired", "saved_filter_revive",
     ]
     assert all(step["outcome"] == "error" for step in recorder.steps)
     setup.delete.assert_called_once_with("SavedFilter", 12)
+    created = recorder.steps[1]["setup"][0]
+    retired = recorder.steps[3]["setup"][0]
+    assert created["method"] == "create"
+    assert retired["method"] == "delete"
+    assert retired["kwargs"]["entity_id"] == created["result"]["id"]
 
 
 def test_custom_entity_capture_restores_preference_on_failure() -> None:

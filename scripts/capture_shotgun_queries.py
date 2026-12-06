@@ -36,7 +36,7 @@ from pprint import pformat
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from textwrap import indent
 from time import perf_counter, sleep
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -4878,17 +4878,20 @@ def capture_saved_filter_mutations(recorder: NoteMutationRecorder, setup: Shotgu
     """Capture SavedFilter writes, using RPC only to establish and clean up their state."""
     client = recorder.client
     run = recorder.run
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
     saved_filter = run("saved_filter", lambda: recorder.create("SavedFilter", {"entity_type": "Shot"}, [
         "cached_display_name", "code",
     ]))
     if saved_filter is None and isinstance(client, RestShotgun):
-        saved_filter = setup.create("SavedFilter", {"entity_type": "Shot"})
-        recorder.remember(saved_filter)
+        saved_filter = recorder.create_setup(setup, setup_actions, "SavedFilter", {"entity_type": "Shot"})
     if not saved_filter:
         return
     retired = False
     try:
         run("saved_filter_blank", lambda: client.update("SavedFilter", saved_filter["id"], {"code": None}))
+        if setup_actions and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
         deleted = run("saved_filter_delete", lambda: client.delete("SavedFilter", saved_filter["id"]))
         retired = bool(deleted)
         if isinstance(client, RestShotgun) and not deleted:
@@ -4896,12 +4899,22 @@ def capture_saved_filter_mutations(recorder: NoteMutationRecorder, setup: Shotgu
                 raise RuntimeError("The synthetic SavedFilter could not be retired for REST capture")
             retired = True
         run("saved_filter_delete_again", lambda: client.delete("SavedFilter", saved_filter["id"]))
+        if isinstance(client, RestShotgun) and not deleted and trace:
+            recorder.steps[-1]["setup"] = trace.normalize([{
+                "method": "delete", "kwargs": {"entity_type": "SavedFilter", "entity_id": saved_filter["id"]},
+                "result": True,
+            }])
         run("saved_filter_update_retired", lambda: client.update("SavedFilter", saved_filter["id"], {"code": "x"}))
         if run("saved_filter_revive", lambda: client.revive("SavedFilter", saved_filter["id"])):
             retired = False
     finally:
         if not retired:
-            setup.delete("SavedFilter", saved_filter["id"])
+            deleted = setup.delete("SavedFilter", saved_filter["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1]["teardown"] = trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "SavedFilter", "entity_id": saved_filter["id"]},
+                    "result": deleted,
+                }])
 
 
 def capture_entity_mutations(
@@ -4926,14 +4939,39 @@ def _capture_entity_mutations(
 ) -> list[dict[str, Any]]:
     """Run the cross-entity capture steps with client entity trimming already disabled."""
     recorder = NoteMutationRecorder(client)
-    run = recorder.run
     site_records: list[dict[str, Any]] = []
     setup = rpc_setup_client(client, setup_client)
-    project = recorder.create("Project", {"name": f"fake-sg entity capture {uuid4().hex}"})
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
+
+    def create_setup(
+        entity_type: str, data: dict[str, Any], return_fields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create an independent setup record before the next observed case."""
+        return recorder.create_setup(setup, setup_actions, entity_type, data, return_fields, link_only=False)
+
+    def run(label: str, action: Callable[[], Any], **kwargs: Any) -> Any:
+        """Record a case and any setup actions that immediately precede it."""
+        result = recorder.run(label, action, **kwargs)
+        if setup_actions and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
+            setup_actions.clear()
+        return result
+
+    project = create_setup("Project", {"name": f"fake-sg entity capture {uuid4().hex}"})
     try:
-        shot = recorder.create("Shot", {"project": project, "code": "smart cut"}, ["created_by"] + SMART_CUT_FIELDS)
+        shot = None
+
+        def create_shot() -> dict[str, Any]:
+            """Record the Shot creation that provides the initial smart-cut values."""
+            nonlocal shot
+            shot = recorder.create("Shot", {"project": project, "code": "smart cut"}, ["created_by"] + SMART_CUT_FIELDS)
+            return {field: shot[field] for field in SMART_CUT_FIELDS}
+
+        run("shot_create_cut_fields", create_shot)
+        if shot is None:
+            raise RuntimeError("Could not create the synthetic smart-cut Shot")
         recorder.caller = shot["created_by"]
-        run("shot_create_cut_fields", lambda: {field: shot[field] for field in SMART_CUT_FIELDS})
         for index, data in enumerate(SMART_CUT_WRITES):
             run(f"smart_cut_{index}", lambda data=data: client.update("Shot", shot["id"], dict(data)))
             run(f"smart_cut_{index}_state", lambda: client.find_one("Shot", [["id", "is", shot["id"]]], SMART_CUT_FIELDS))
@@ -4943,17 +4981,17 @@ def _capture_entity_mutations(
         }, SMART_CUT_FIELDS))
         for start in ("draft", "pending_publication", "published"):
             for target in ("draft", "pending_publication", "published", None, "bogus"):
-                note = recorder.create("Note", {"project": project, "publish_status": start})
+                note = create_setup("Note", {"project": project, "publish_status": start})
                 run(f"publish_{start}_to_{target}", lambda: client.update("Note", note["id"], {"publish_status": target}))
                 run(f"publish_{start}_to_{target}_visible", lambda: client.find_one(
                     "Note", [["id", "is", note["id"]]], ["publish_status"],
                 ))
         run("publish_create_invalid", lambda: client.create("Note", {"project": project, "publish_status": "bogus"}))
         run("publish_create_none", lambda: client.create("Note", {"project": project, "publish_status": None}))
-        playlist = recorder.create("Playlist", {"project": project, "code": "locked playlist", "locked": True}, [
+        playlist = create_setup("Playlist", {"project": project, "code": "locked playlist", "locked": True}, [
             "current_user_favorite", "media_center_viewed_by_current_user", "locked",
         ])
-        version = recorder.create("Version", {"project": project, "code": "viewed version"}, ["viewed_by_current_user"])
+        version = create_setup("Version", {"project": project, "code": "viewed version"}, ["viewed_by_current_user"])
         run("playlist_created", lambda: client.find_one("Playlist", [["id", "is", playlist["id"]]], [
             "current_user_favorite", "media_center_viewed_by_current_user", "locked",
         ]))
@@ -4980,7 +5018,7 @@ def _capture_entity_mutations(
             client.find_one("Version", [["id", "is", version["id"]]], ["viewed_by_current_user"]),
         )[1])
         run("version_viewed_none", lambda: client.update("Version", version["id"], {"viewed_by_current_user": None}))
-        attachment = recorder.create("Attachment", {"project": project}, ["cached_display_name", "display_name"])
+        attachment = create_setup("Attachment", {"project": project}, ["cached_display_name", "display_name"])
         run("attachment_original_name", lambda: client.update("Attachment", attachment["id"], {"original_fname": "file.txt"}))
         run("attachment_display", lambda: client.find_one("Attachment", [["id", "is", attachment["id"]]], [
             "cached_display_name", "display_name",
@@ -5004,17 +5042,27 @@ def _capture_entity_mutations(
         ]))
         if file_type:
             site_records.append(file_type)
-        task = recorder.create("Task", {"project": project, "content": "upstream"})
+        task = create_setup("Task", {"project": project, "content": "upstream"})
         run("connection_missing_link", lambda: client.create("TaskDependency", {"task": task}))
         run("list_without_choices", lambda: client.update("Version", version["id"], {"sg_version_type": "probe"}))
         check_public_data(recorder.steps, private_values)
         return recorder.steps
     finally:
         try:
-            client.delete("Project", project["id"])
+            deleted = setup.delete("Project", project["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": project["id"]},
+                    "result": deleted,
+                }]))
         finally:
             for record in site_records:
-                client.delete(record["type"], record["id"])
+                deleted = setup.delete(record["type"], record["id"])
+                if isinstance(client, RestShotgun) and trace and recorder.steps:
+                    recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                        "method": "delete", "kwargs": {"entity_type": record["type"], "entity_id": record["id"]},
+                        "result": deleted,
+                    }]))
 
 
 DEPENDENCY_TASK_FIELDS = [

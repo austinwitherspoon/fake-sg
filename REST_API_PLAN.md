@@ -1007,6 +1007,8 @@ error-body differences. So:
   Text-search capture records its synthetic graph and short-query match too.
   Note mutation capture records its initial graph, the intermediate Reply,
   Project retirement, and scoped Project/Group teardown.
+  Cross-entity mutation capture records per-case setup, the initial Shot
+  creation, SavedFilter fallback retirement, and scoped cleanup.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions
