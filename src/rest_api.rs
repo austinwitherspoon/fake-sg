@@ -17,6 +17,11 @@ mod error;
 )]
 mod inflect;
 mod jwt;
+#[allow(
+    dead_code,
+    reason = "REST read routes parse their parameters in the read mapping"
+)]
+mod params;
 mod secrets;
 mod token;
 mod write;
