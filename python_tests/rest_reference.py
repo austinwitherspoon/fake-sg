@@ -1030,7 +1030,8 @@ def replay_rest_cases(
                                 for field, value in data.items():
                                     created = attributes.get(field)
                                     if (
-                                        isinstance(value, dict) and "url" in value and "id" not in value
+                                        isinstance(value, dict) and ("url" in value or "local_path" in value)
+                                        and "id" not in value
                                         and isinstance(created, dict) and created.get("type") == "Attachment"
                                         and created.get("link_type") in {"web", "local"}
                                     ):

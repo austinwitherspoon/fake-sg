@@ -571,7 +571,8 @@ def test_replay_scopes_navigation_to_owned_projects() -> None:
         replay_rest_cases(client, setup, [case])
 
 
-def test_replay_cleans_up_url_attachments_before_owner() -> None:
+@pytest.mark.parametrize(("field", "link_type"), [("url", "web"), ("local_path", "local")])
+def test_replay_cleans_up_url_attachments_before_owner(field: str, link_type: str) -> None:
     """Retire a URL attachment even when its update response does not match."""
     headers = Message()
     headers["Content-Type"] = "application/json"
@@ -581,7 +582,7 @@ def test_replay_cleans_up_url_attachments_before_owner() -> None:
     setup.delete.return_value = True
     client.raw.return_value = RestResponse(200, headers, json.dumps({"data": {
         "type": "Asset", "id": 9, "attributes": {"file": {
-            "type": "Attachment", "id": 12, "link_type": "web", "url": "https://example.invalid/test",
+            "type": "Attachment", "id": 12, "link_type": link_type, field: "https://example.invalid/test",
         }},
     }}).encode())
     case = {"label": "url", "setup": [{
@@ -590,7 +591,7 @@ def test_replay_cleans_up_url_attachments_before_owner() -> None:
     }], "rest_exchanges": [{
         "request": {"method": "PUT", "path": "/api/v1.1/entity/assets/<Asset#1>", "query": [],
                     "content-type": "application/json", "accept": None, "authorization_present": True,
-                    "body_encoding": "json", "body": {"file": {"url": "<origin>/test"}}},
+                    "body_encoding": "json", "body": {"file": {field: "<origin>/test"}}},
         "response": {"status": 200, "content-type": "application/json", "body": {"wrong": True}},
     }]}
     with pytest.raises(AssertionError, match="body differs"):
