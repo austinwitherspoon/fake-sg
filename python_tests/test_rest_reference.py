@@ -115,6 +115,40 @@ def test_paired_summarize_queries_match_with_documented_exceptions(rest_snapshot
     assert differences == accepted_by_rest
 
 
+def test_paired_page_settings_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare Page settings while checking REST's create and JSON value shapes."""
+    rpc = {case["label"]: case for case in snapshot["page_settings_queries"]}
+    rest = {case["label"]: case for case in rest_snapshot["page_settings_queries"]}
+    assert rpc.keys() == rest.keys()
+    page_creates = {
+        "page/create_global": {"shared", "admin", "system_owned"},
+        "page/create_project": {"admin", "system_owned"},
+        "page/create_named_global": {"shared", "admin", "system_owned"},
+        "page/create_null_name": {"shared", "admin", "system_owned"},
+    }
+    json_updates = {"settings/update_document", "settings/update_string", "settings/update_blank", "settings/batch"}
+    differences = set()
+    for label, expected in rpc.items():
+        actual = rest[label]
+        assert actual["outcome"] == expected["outcome"], label
+        if expected["outcome"] == "error":
+            assert actual.get("fault_type") != "RestUntranslatable", label
+            continue
+        assert expected["outcome"] == "result", label
+        result = copy.deepcopy(expected["result"])
+        if label in page_creates:
+            for field in page_creates[label]:
+                assert result[field] is False and actual["result"][field] is None, (label, field)
+                result[field] = None
+            differences.add(label)
+        if label in json_updates:
+            updated = result[0] if label == "settings/batch" else result
+            updated["settings_json"] = json.loads(updated["settings_json"])
+            differences.add(label)
+        assert actual["result"] == result, label
+    assert differences == page_creates.keys() | json_updates
+
+
 def test_rest_snapshot_records_optional_expired_token(rest_snapshot) -> None:
     """Validate the expiry fault and opt-in replay dependency when captured."""
     cases = {case["label"]: case for case in rest_snapshot["rest_auth"]}

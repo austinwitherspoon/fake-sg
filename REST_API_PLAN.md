@@ -441,6 +441,10 @@ input, which pins down the mapping.
 
 - Create returns 201; the body is described in §2.4. Update returns 200.
   Delete returns 204 with an empty body.
+- Page creation responses omit unset false `shared`, `admin`, and
+  `system_owned` values; the adapter presents them as `None` when requested.
+  RPC returns `false`. PageSetting updates return decoded `settings_json` in
+  REST, while RPC returns compact JSON text, including inside batch results.
 - Revive: `POST /entity/{e}/{id}?revive=true` returns 200
   `{"data":{"type","id"},"links":{"self"},"meta":{"did_revive":true|false}}`
   (`false` when the record was already active). A missing `revive` gives
