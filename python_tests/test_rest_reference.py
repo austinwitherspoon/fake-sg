@@ -56,6 +56,18 @@ def test_rest_and_rpc_captures_use_distinct_seeds_and_paired_case_ids(rest_snaps
         assert set(rest_ids) == set(rpc_ids), section
 
 
+def test_rest_snapshot_records_optional_expired_token(rest_snapshot) -> None:
+    """Keep the observed expiry fault and its opt-in replay dependency."""
+    cases = {case["label"]: case for case in rest_snapshot["rest_auth"]}
+    grant = cases["expired_token_grant"]
+    expired = cases["bearer_expired"]
+    assert grant["bindings"]["response"]["access_token"] == "<expired_access_token>"
+    assert expired["bindings"]["wait_for_expiry"] == grant["label"]
+    response = expired["rest_exchanges"][0]["response"]
+    assert response["status"] == 401
+    assert response["body"]["errors"][0]["detail"] == "Token Expired"
+
+
 def test_rest_snapshot_contains_only_synthetic_url_origins(rest_snapshot) -> None:
     """Reject reference-server origins while allowing the named synthetic URLs."""
     origins = set()

@@ -1172,7 +1172,8 @@ explicit cases:
     present;
   - Bearer header variants;
   - an optional `--slow` case that waits out a token to record the
-    expired-token body.
+    expired-token body. The tracked fixture includes this observation;
+    replaying it requires `allow_expiry_wait=True` and takes about ten minutes.
 - **`rest_records`:**
   - default fields for list versus single reads;
   - `fields=*`;
