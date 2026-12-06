@@ -3,6 +3,7 @@
 /.pytest_cache/
 __pycache__/
 /fake_sg.pyi
+/fake_sg.data/
 /.env
 /.env.*
 /.shotgun-seed*.json

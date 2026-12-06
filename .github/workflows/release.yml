@@ -1,0 +1,233 @@
+# Build and publish a tagged release.
+#
+# Pushing a tag such as `v1.0.0` runs the full CI suite, builds the standalone
+# `fake-sg` CLI and abi3 Python wheels for Linux (glibc and musl), macOS, and
+# Windows on x86_64 and arm64, publishes the wheels and sdist to PyPI, and
+# creates a GitHub release listing every wheel and binary. Each wheel carries
+# the native CLI in its scripts directory, so `pip install fake-sg` also puts
+# `fake-sg` on PATH. Nothing is published unless CI and every build pass.
+#
+# Run it manually (workflow_dispatch) to build and smoke-test everything
+# without publishing.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHON_VERSION: "3.12"
+  # Applies only to Apple targets; matches maturin's arm64 default for both.
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    name: Check version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: version
+        name: Compare the tag with Cargo.toml
+        shell: python
+        run: |
+          import os, tomllib
+          with open("Cargo.toml", "rb") as file:
+              version = tomllib.load(file)["package"]["version"]
+          ref = os.environ["GITHUB_REF"]
+          if ref.startswith("refs/tags/") and ref != f"refs/tags/v{version}":
+              raise SystemExit(f"Tag {ref} does not match Cargo.toml version {version}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"version={version}\n")
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: x86_64-unknown-linux-gnu, manylinux: "2_28" }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, manylinux: "2_28" }
+          - { runner: ubuntu-latest, target: x86_64-unknown-linux-musl, manylinux: musllinux_1_2 }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, manylinux: musllinux_1_2 }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+          - { runner: macos-latest, target: aarch64-apple-darwin }
+          - { runner: windows-latest, target: x86_64-pc-windows-msvc }
+          - { runner: windows-11-arm, target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      EXE: ${{ contains(matrix.target, 'windows') && 'fake-sg.exe' || 'fake-sg' }}
+      ARCHIVE: fake-sg-${{ needs.version.outputs.version }}-${{ matrix.target }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # The stub is platform independent; generate it on the host, where a
+      # shared Python library is available, so maturin packs it into the wheel.
+      - name: Generate Python typing stub
+        run: cargo run --locked --bin generate-stubs --features stub-gen
+        env:
+          PYO3_PYTHON: python
+
+      # Linux builds the CLI inside the manylinux/musllinux container (see
+      # before-script-linux) so the binary has the same portability as the wheel.
+      - name: Build the CLI
+        if: runner.os != 'Linux'
+        run: |
+          cargo build --release --locked --bin fake-sg --target "$TARGET"
+          mkdir -p fake_sg.data/scripts
+          cp "target/$TARGET/release/$EXE" fake_sg.data/scripts/
+
+      - name: Build the wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --locked --out dist
+          before-script-linux: |
+            cargo build --release --locked --bin fake-sg --target "${{ matrix.target }}"
+            mkdir -p fake_sg.data/scripts
+            cp "target/${{ matrix.target }}/release/fake-sg" fake_sg.data/scripts/
+
+      - name: Package the CLI
+        run: |
+          mkdir -p "staging/$ARCHIVE" binaries
+          cp "target/$TARGET/release/$EXE" README.md "staging/$ARCHIVE/"
+          if [[ "$TARGET" == *windows* ]]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path 'staging/$ARCHIVE' -DestinationPath 'binaries/$ARCHIVE.zip'"
+          else
+            tar -C staging -czf "binaries/$ARCHIVE.tar.gz" "$ARCHIVE"
+          fi
+
+      - name: Smoke-test the wheel
+        if: ${{ !contains(matrix.target, 'musl') }}
+        run: |
+          python -m venv smoke
+          if [[ "$RUNNER_OS" == Windows ]]; then bin=smoke/Scripts; else bin=smoke/bin; fi
+          "$bin/python" -m pip install --no-index --find-links dist fake-sg
+          "$bin/$EXE" --help
+          "$bin/python" -c "import fake_sg; assert callable(fake_sg.start_server)"
+
+      - name: Smoke-test the wheel (musl)
+        if: ${{ contains(matrix.target, 'musl') }}
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" python:${{ env.PYTHON_VERSION }}-alpine sh -euc '
+            pip install --no-index --find-links /dist fake-sg
+            fake-sg --help
+            python -c "import fake_sg; assert callable(fake_sg.start_server)"
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.target }}
+          path: binaries/*
+          if-no-files-found: error
+
+  sdist:
+    name: Build sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  pypi:
+    name: Publish to PyPI
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ci, version, build, sdist]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/fake-sg/${{ needs.version.outputs.version }}/
+    permissions:
+      id-token: write # PyPI trusted publishing
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: "{wheels-*,sdist}"
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    name: Create GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Write checksums and release notes
+        working-directory: assets
+        run: |
+          sha256sum * > SHA256SUMS
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          {
+            echo "Install from PyPI (includes the \`fake-sg\` command):"
+            echo
+            echo '```sh'
+            echo "pip install fake-sg==$VERSION"
+            echo '```'
+            echo
+            echo "### Standalone CLI binaries"
+            echo
+            for file in fake-sg-*.tar.gz fake-sg-*.zip; do echo "- [$file]($url/$file)"; done
+            echo
+            echo "### Python wheels"
+            echo
+            for file in *.whl *.tar.gz; do
+              [[ "$file" == fake-sg-* ]] && continue
+              echo "- [$file]($url/$file)"
+            done
+            echo
+            echo "Checksums: [SHA256SUMS]($url/SHA256SUMS)"
+          } > ../notes.md
+      - name: Create the release
+        run: |
+          prerelease=()
+          [[ "$TAG" == *-* ]] && prerelease=(--prerelease)
+          gh release create "$TAG" assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" \
+            --notes-file notes.md \
+            --generate-notes \
+            "${prerelease[@]}"

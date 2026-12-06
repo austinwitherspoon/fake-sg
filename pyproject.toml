@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "fake-sg"
-version = "0.1.0"
+dynamic = ["version"]
 requires-python = ">=3.10"
 description = "A better mockgun. Emulator for Shotgun / ShotGrid / Flow Production Tracking server."
 readme = "README.md"

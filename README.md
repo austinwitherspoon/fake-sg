@@ -33,7 +33,22 @@ Not every Shotgun feature is implemented yet—check
 
 ## Quick start
 
-### 1. Install prerequisites
+### 1. Install
+
+Released versions are on PyPI with prebuilt wheels for Linux (glibc and musl),
+macOS, and Windows on x86_64 and arm64:
+
+```sh
+pip install fake-sg
+```
+
+This installs both the `fake_sg` Python module and the `fake-sg` command line
+tool. The command is a native Rust executable and does not use Python, so you
+can also download it on its own from the
+[GitHub releases](https://github.com/austinwitherspoon/fake-sg/releases) page. The commands below use `cargo run --`;
+with an installed release, run `fake-sg` instead.
+
+To build from source, install:
 
 - [Rust](https://www.rust-lang.org/tools/install) (with `cargo`)
 - [uv](https://docs.astral.sh/uv/) (if you plan to use `fake-sg` from Python)
@@ -326,6 +341,27 @@ stubs are regenerated automatically during builds). To force a rebuild:
 ```sh
 uv sync --reinstall-package fake-sg
 ```
+
+Python builds also compile the `fake-sg` binary and stage it in the ignored
+`fake_sg.data/scripts` directory, which places it in the wheel's scripts.
+
+### Continuous integration and releases
+
+`.github/workflows/ci.yml` runs formatting, all three clippy configurations,
+`cargo test`, and pytest on Linux, macOS, and Windows for every pull request and
+every push to `main`.
+
+Pushing a tag such as `v1.0.0` runs `.github/workflows/release.yml`. The tag
+must match the `Cargo.toml` version (the Python version is read from it). The
+workflow reruns CI, builds abi3 wheels (Python 3.10+) and standalone CLI
+archives for every supported platform, smoke-tests each wheel's import and
+`fake-sg` command, publishes the wheels and sdist to PyPI, and then creates a
+GitHub release listing every wheel and binary with SHA-256 checksums. Tags with
+a suffix such as `v1.0.0-rc.1` become GitHub prereleases. Run the workflow
+manually to build everything without publishing.
+
+PyPI publishing uses trusted publishing: configure the `fake-sg` project on
+PyPI to trust this repository's `release.yml` workflow and `pypi` environment.
 
 ### Capturing reference queries from a real site
 

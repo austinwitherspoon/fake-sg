@@ -19,7 +19,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 python = ["dep:pyo3"]
-extension-module = ["python", "pyo3/extension-module"]
+extension-module = ["python", "pyo3/extension-module", "pyo3/abi3-py310"]
 stub-gen = ["python", "dep:pyo3-stub-gen"]
 
 [dependencies]
