@@ -173,6 +173,138 @@ impl Failures {
     }
 }
 
+/// Which read endpoint's parameter schema applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadKind {
+    /// `GET /entity/{entity}` and single-record reads: query-string parameters only.
+    List,
+    /// `POST /entity/{entity}/_search`: JSON body parameters over the query string.
+    Search,
+}
+
+/// One requested sort key: a field path and its direction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SortKey {
+    pub(super) field: String,
+    pub(super) descending: bool,
+}
+
+/// Validated read parameters, with `None` for parameters the client omitted.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct ReadParams {
+    /// Requested fields; `*` stands for every field.
+    pub(super) fields: Option<Vec<String>>,
+    /// Requested sort keys in priority order.
+    pub(super) sort: Option<Vec<SortKey>>,
+}
+
+/// Why read parameters were rejected.
+#[derive(Debug)]
+pub(super) enum ParamError {
+    /// Ordinary parameter failures, reported together as one 400 fault.
+    Invalid(Failures),
+}
+
+/// Validate read parameters in the reference's schema order.
+///
+/// List reads check `fields` and `sort`; searches accept JSON arrays for
+/// both as well as comma-separated strings. Every failure is collected
+/// before returning.
+pub(super) fn validate_read(
+    params: &Map<String, Value>,
+    kind: ReadKind,
+) -> Result<ReadParams, ParamError> {
+    let mut failures = Failures::default();
+    let mut result = ReadParams {
+        fields: name_list(params, "fields", kind, false, &mut failures),
+        ..ReadParams::default()
+    };
+    result.sort = name_list(params, "sort", kind, true, &mut failures).map(|names| {
+        names
+            .into_iter()
+            .map(|name| match name.strip_prefix('-') {
+                Some(field) => SortKey {
+                    field: field.to_owned(),
+                    descending: true,
+                },
+                None => SortKey {
+                    field: name,
+                    descending: false,
+                },
+            })
+            .collect()
+    });
+    if failures.is_empty() {
+        Ok(result)
+    } else {
+        Err(ParamError::Invalid(failures))
+    }
+}
+
+/// Validate a `fields` or `sort` parameter and split it into names.
+///
+/// Strings are comma-separated lists with no spaces or empty items. Searches
+/// also accept arrays of such names, one per item. Field names use ASCII word
+/// characters and dots; `fields` items may also contain `*`, and `sort` items
+/// may start with one `-`. Returns `None` when the parameter is absent or
+/// invalid (recording why).
+fn name_list(
+    params: &Map<String, Value>,
+    name: &str,
+    kind: ReadKind,
+    sort: bool,
+    failures: &mut Failures,
+) -> Option<Vec<String>> {
+    let value = params.get(name)?;
+    let valid_item = |item: &str| {
+        let item = if sort {
+            item.strip_prefix('-').unwrap_or(item)
+        } else {
+            item
+        };
+        !item.is_empty()
+            && item.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || byte == b'_'
+                    || byte == b'.'
+                    || (!sort && byte == b'*')
+            })
+    };
+    match (value, kind) {
+        (Value::String(text), _) if text.is_empty() => failures.add(&[name], "must be filled"),
+        (Value::String(text), _) => {
+            let items: Vec<&str> = text.split(',').collect();
+            if items.iter().all(|item| valid_item(item)) {
+                return Some(items.into_iter().map(str::to_owned).collect());
+            }
+            failures.add(&[name], "list is not valid");
+        }
+        (Value::Array(items), ReadKind::Search) if items.is_empty() => {
+            failures.add(&[name], "must be filled");
+        }
+        (Value::Array(items), ReadKind::Search) => {
+            let names: Option<Vec<String>> = items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .filter(|item| valid_item(item))
+                        .map(str::to_owned)
+                })
+                .collect();
+            if names.is_some() {
+                return names;
+            }
+            failures.add(&[name], "array is not valid");
+        }
+        (_, ReadKind::List) => failures.add(&[name], "must be a string"),
+        (_, ReadKind::Search) => failures.add_message(
+            &[name],
+            format!("{name} must be a string or {name} must be an array"),
+        ),
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     //! Check query parsing against Rack's documented nesting rules.
@@ -254,6 +386,123 @@ mod tests {
             })
             .to_string()
         );
+    }
+
+    /// Validate one parameter map and return its parsed values or failure tree.
+    fn check(params: Value, kind: ReadKind) -> Result<ReadParams, Value> {
+        let Value::Object(params) = params else {
+            panic!("parameters must be a hash");
+        };
+        validate_read(&params, kind).map_err(|error| match error {
+            ParamError::Invalid(failures) => failures.into_error().source,
+        })
+    }
+
+    /// Accept the reference's field and sort lists and reject what it rejected.
+    #[test]
+    fn fields_and_sort_follow_reference_rules() {
+        let parsed = check(
+            json!({"fields": "id,*,project.Project.name,a*b", "sort": "-code,id,a."}),
+            ReadKind::List,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.fields.unwrap(),
+            ["id", "*", "project.Project.name", "a*b"]
+        );
+        assert_eq!(
+            parsed.sort.unwrap(),
+            [
+                SortKey {
+                    field: "code".into(),
+                    descending: true
+                },
+                SortKey {
+                    field: "id".into(),
+                    descending: false
+                },
+                SortKey {
+                    field: "a.".into(),
+                    descending: false
+                },
+            ]
+        );
+        for (fields, sort, expected) in [
+            (
+                "",
+                "",
+                json!({"fields": ["fields must be filled"], "sort": ["sort must be filled"]}),
+            ),
+            (
+                "code,,id",
+                "code,",
+                json!({"fields": ["fields list is not valid"], "sort": ["sort list is not valid"]}),
+            ),
+            (
+                " code",
+                "--code",
+                json!({"fields": ["fields list is not valid"], "sort": ["sort list is not valid"]}),
+            ),
+            (
+                "-a",
+                "*",
+                json!({"fields": ["fields list is not valid"], "sort": ["sort list is not valid"]}),
+            ),
+            (
+                "é",
+                "-",
+                json!({"fields": ["fields list is not valid"], "sort": ["sort list is not valid"]}),
+            ),
+        ] {
+            assert_eq!(
+                check(json!({"fields": fields, "sort": sort}), ReadKind::List).unwrap_err(),
+                expected,
+                "{fields} {sort}"
+            );
+        }
+        assert_eq!(
+            check(json!({"fields": ["code"]}), ReadKind::List).unwrap_err(),
+            json!({"fields": ["fields must be a string"]})
+        );
+    }
+
+    /// Searches also take arrays of single names and name both accepted types on failure.
+    #[test]
+    fn search_lists_accept_arrays() {
+        let parsed = check(
+            json!({"fields": ["code", "id"], "sort": ["-code"]}),
+            ReadKind::Search,
+        )
+        .unwrap();
+        assert_eq!(parsed.fields.unwrap(), ["code", "id"]);
+        assert!(parsed.sort.unwrap()[0].descending);
+        for (body, expected) in [
+            (
+                json!({"fields": [], "sort": []}),
+                json!({"fields": ["fields must be filled"], "sort": ["sort must be filled"]}),
+            ),
+            (
+                json!({"fields": ["code", 5], "sort": ["code", " x"]}),
+                json!({"fields": ["fields array is not valid"], "sort": ["sort array is not valid"]}),
+            ),
+            (
+                json!({"fields": ["code,id"], "sort": ["-code,id"]}),
+                json!({"fields": ["fields array is not valid"], "sort": ["sort array is not valid"]}),
+            ),
+            (
+                json!({"fields": 5, "sort": 5}),
+                json!({
+                    "fields": ["fields must be a string or fields must be an array"],
+                    "sort": ["sort must be a string or sort must be an array"],
+                }),
+            ),
+        ] {
+            assert_eq!(
+                check(body.clone(), ReadKind::Search).unwrap_err(),
+                expected,
+                "{body}"
+            );
+        }
     }
 
     /// Split names exactly where Rack's key pattern does.
