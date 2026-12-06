@@ -1084,6 +1084,7 @@ class CaptureRequestTrace:
         self.section_setup: list[dict[str, Any]] = []
         self.rest_exchanges: list[tuple[int, dict[str, Any]]] = []
         self.upload_timestamps: set[str] = set()
+        self.synthetic_prefixes: set[str] = set()
 
     def profile(self, frame: Any, event: str, value: Any) -> None:
         """Capture arguments from public Shotgun methods and note created record IDs."""
@@ -1435,6 +1436,16 @@ class CaptureRequestTrace:
 
                 value = re.sub(r"(/entity/)([^/?#]+)/(\d+)(?=[/?#]|$)", normalize_link, value)
                 value = re.sub(r"(/)(projects)/(\d+)(?=[/?#]|$)", normalize_link, value)
+                if re.match(r"^/Project/\d+(?:/|$)", value):
+                    category = value.split("/")[3] if len(value.split("/")) > 3 else None
+
+                    def normalize_hierarchy_id(match: re.Match[str]) -> str:
+                        """Replace typed hierarchy IDs and category leaf IDs when known."""
+                        kind = category if match.group(1) == "id" else match.group(1)
+                        replacement = self.dynamic_ids.get((kind, int(match.group(2))), match.group(2))
+                        return "/" + match.group(1) + "/" + replacement
+
+                    value = re.sub(r"/([A-Za-z][A-Za-z0-9_]*)/(\d+)(?=/|$)", normalize_hierarchy_id, value)
                 entity_match = re.search(r"/entity/([^/?#]+)", value)
                 link_kind = self.rest_entity_paths.get(entity_match.group(1)) if entity_match else None
                 if link_kind:
@@ -1469,6 +1480,8 @@ class CaptureRequestTrace:
                     value = re.sub(
                         rf"(?<!\w){re.escape(caller_value)}(?!\w)", "<caller>", value,
                     )
+                for prefix in self.synthetic_prefixes:
+                    value = value.replace(prefix, "<prefix>")
                 value = re.sub(
                     r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
                     "<token>", value,
@@ -7730,6 +7743,9 @@ class RawRpcRecorder:
         """Start an empty record for one client and synthetic name prefix."""
         self.client = client
         self.prefix = prefix
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace and trace.rest:
+            trace.synthetic_prefixes.add(prefix)
         self.tokens: dict[tuple[str, int], str] = {}
         self.updates: dict[int, str] = {}
         self.caller: dict[str, Any] | None = None
@@ -7747,6 +7763,20 @@ class RawRpcRecorder:
     def create(self, entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create a setup record and remember its placeholder."""
         return self.remember(self.client.create(entity_type, data))
+
+    def create_setup(
+        self, setup: Shotgun, actions: list[dict[str, Any]], entity_type: str, data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Create and record an RPC setup entity for a REST capture."""
+        if not isinstance(self.client, RestShotgun):
+            return self.create(entity_type, data)
+        entity = setup.create(entity_type, data)
+        self.remember(entity)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(entity, entity_type)
+        actions.append(rest_create_setup(entity, data))
+        return entity_link(entity)
 
     def rpc(self, method: str, params: Any = None, auth: dict[str, Any] | None = None) -> Any:
         """Send an RPC call, or translate supported social and navigation calls."""
@@ -8249,7 +8279,9 @@ def scope_navigation_children(response: Any, tokens: dict[tuple[str, int], str])
     return response
 
 
-def capture_navigation_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_navigation_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture nav_expand(), nav_search_string(), and nav_search_entity() responses.
 
     Projects, Sequences, Shots, Assets, Versions, and Tasks are created here
@@ -8260,9 +8292,29 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
     """
     prefix = f"fsgnav{uuid4().hex[:10]}"
     recorder = RawRpcRecorder(client, prefix)
-    run, rpc, create = recorder.run, recorder.rpc, recorder.create
-    recorder.caller = client.find_one("HumanUser", [["login", "is", client.config.user_login]], ["name"])
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
+    run, rpc = recorder.run, recorder.rpc
+    recorder.caller = setup.find_one("HumanUser", [["login", "is", client.config.user_login]], ["name"])
     projects: list[dict[str, Any]] = []
+    retired = None
+    retired_deleted = False
+
+    def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create a navigation seed record through the RPC setup client."""
+        return recorder.create_setup(setup, setup_actions, entity_type, data)
+
+    def setup_write(method: str, entity: dict[str, Any], data: dict[str, Any] | None = None) -> None:
+        """Apply and record a navigation setup update or retirement."""
+        kwargs = {"entity_type": entity["type"], "entity_id": entity["id"]}
+        if data is not None:
+            kwargs["data"] = data
+        result = getattr(setup, method)(**kwargs)
+        if method == "delete" and result is not True:
+            raise RuntimeError(f"Could not retire synthetic {entity['type']} for navigation capture")
+        if isinstance(client, RestShotgun):
+            setup_actions.append({"method": method, "kwargs": kwargs, "result": result})
 
     def project(name: str, **data: Any) -> dict[str, Any]:
         """Create one disposable project and remember it for cleanup."""
@@ -8286,7 +8338,7 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
         project("Beta")
         grouped = project("grouped")
         # tracking_settings given on create is ignored, so the navchains are set by an update.
-        client.update("Project", grouped["id"], {"tracking_settings": {"navchains": {
+        setup_write("update", grouped, {"tracking_settings": {"navchains": {
             "Asset": "Asset.sg_asset_type", "Shot": "__flat__",
             "Cut": "Cut.entity", "CutItem": "CutItem.cut.entity",
         }}})
@@ -8294,7 +8346,8 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
         archived = project("archived", archived=True)
         template = project("template", is_template=True)
         retired = project("retired")
-        client.delete("Project", retired["id"])
+        setup_write("delete", retired)
+        retired_deleted = True
         b_seq = create("Sequence", {"project": alpha, "code": f"{prefix}_Bseq"})
         a_seq = create("Sequence", {"project": alpha, "code": f"{prefix}_aseq"})
         lonely_seq = create("Sequence", {"project": alpha, "code": f"{prefix}_lonely"})
@@ -8305,7 +8358,7 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
         char = create("Asset", {"project": alpha, "code": f"X{prefix}_char", "sg_asset_type": "Character"})
         create("Asset", {"project": alpha, "code": f"{prefix}_Beta"})
         gone_asset = create("Asset", {"project": alpha, "code": f"{prefix}_gone"})
-        client.delete("Asset", gone_asset["id"])
+        setup_write("delete", gone_asset)
         version = create("Version", {"project": alpha, "code": f"{prefix}_ver", "entity": z_shot})
         create("Task", {"project": alpha, "content": f"{prefix}_task", "entity": z_shot})
         create("Asset", {"project": grouped, "code": f"{prefix}_Zed", "sg_asset_type": "Character"})
@@ -8324,6 +8377,8 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
             return "/".join([f"/Project/{record['id']}", *(str(part) for part in parts)])
 
         expand("root", "/", keep=True)
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
         expand("root_empty_string", "", keep=True)
         expand("project", path(alpha))
         expand("assets", path(alpha, "Asset"))
@@ -8407,10 +8462,14 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
         return recorder.steps
     finally:
         for record in projects:
-            try:
-                client.delete("Project", record["id"])
-            except Fault:
-                pass
+            if retired_deleted and record == retired:
+                continue
+            deleted = setup.delete("Project", record["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": record["id"]},
+                    "result": deleted,
+                }]))
 
 
 def capture_export_page_queries(

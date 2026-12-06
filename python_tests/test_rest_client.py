@@ -983,6 +983,20 @@ def test_rest_trace_normalizes_reused_upload_timestamp() -> None:
     assert body["user_value"] == "2020-01-02T03:04:05Z"
 
 
+def test_rest_trace_normalizes_navigation_paths_and_prefixes() -> None:
+    """Keep nested hierarchy references and synthetic names portable."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.synthetic_prefixes.add("fsgnavabc")
+    trace.remember_entity({"type": "Project", "id": 10}, "Project")
+    trace.remember_entity({"type": "Sequence", "id": 11}, "Sequence")
+    trace.remember_entity({"type": "Shot", "id": 12}, "Shot")
+    assert trace.normalize("/Project/10/Shot/sg_sequence/Sequence/11/id/12") == (
+        "/Project/<Project#0>/Shot/sg_sequence/Sequence/<Sequence#1>/id/<Shot#2>"
+    )
+    assert trace.normalize("/Project/10/Asset/id/999") == "/Project/<Project#0>/Asset/id/999"
+    assert trace.normalize("fsgnavabc sample") == "<prefix> sample"
+
+
 @pytest.mark.parametrize("recorder_type", ["note", "raw"])
 def test_recorders_distinguish_untranslatable_calls(recorder_type: str) -> None:
     """Keep adapter-only failures distinct from faults returned by the server."""
@@ -1900,6 +1914,32 @@ def test_page_settings_capture_records_project_setup_and_cleanup() -> None:
     assert teardown[-1]["kwargs"]["entity_id"] == cases[0]["setup"][0]["result"]["id"]
     assert any(action["kwargs"]["entity_type"] == "Page" for action in teardown)
     assert setup.delete.call_count == len(teardown)
+
+
+def test_navigation_capture_records_seed_updates_and_retirements() -> None:
+    """Keep the hierarchy graph and its setup mutations available for replay."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    identities = iter(range(1, 100))
+    setup.create.side_effect = lambda entity_type, data: {"type": entity_type, "id": next(identities)}
+    setup.find_one.return_value = {"type": "HumanUser", "id": 100, "name": "Caller"}
+    setup.update.return_value = {}
+    setup.delete.return_value = True
+    with (
+        patch.object(capture_shotgun_queries.RawRpcRecorder, "rpc", return_value={}),
+        patch.object(client, "nav_expand", return_value={}),
+        patch.object(client, "nav_search_string", return_value={}),
+        patch.object(client, "nav_search_entity", return_value={}),
+    ):
+        cases = capture_shotgun_queries.capture_navigation_queries(client, [], setup_client=setup)
+    actions = cases[0]["setup"]
+    assert sum(action["method"] == "create" for action in actions) > 20
+    assert any(action["method"] == "update" for action in actions)
+    assert sum(action["method"] == "delete" for action in actions) == 2
+    assert len(cases[-1]["teardown"]) == 6
+    assert "<prefix>" in str(actions)
 
 
 @pytest.mark.parametrize(
