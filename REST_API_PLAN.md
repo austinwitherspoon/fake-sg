@@ -135,7 +135,9 @@ version has no webhook endpoints. They return the generic 404 (§2.6).
 - For entity create, update, and batch writes, an absent Content-Type is
   accepted; an explicitly supplied JSON type with a charset is rejected.
   An empty body produces `No data in request body.` before the media-type
-  check, but after bearer authentication.
+  check, but after bearer authentication. Without a Content-Type, whitespace
+  also counts as empty and malformed JSON is reported by the later body parser,
+  whose diagnostics include the input and differ from the early middleware.
 - `GET /` works with or without a trailing slash. It returns `{"data": {...}}`
   with these keys: `shotgun_version`, `api_version` (`"1.1"`),
   `shotgun_version_number`, `shotgun_build_number`, `commit_hash_id`,

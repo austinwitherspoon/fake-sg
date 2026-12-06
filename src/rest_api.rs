@@ -186,7 +186,9 @@ fn validate_entity_write_body(
     body: &[u8],
     content_type: &'static str,
 ) -> Option<Response> {
-    if body.is_empty() {
+    if body.is_empty()
+        || (headers.get(header::CONTENT_TYPE).is_none() && body.iter().all(u8::is_ascii_whitespace))
+    {
         return Some(
             error::RestError {
                 status: StatusCode::BAD_REQUEST,
@@ -215,7 +217,30 @@ fn validate_entity_write_body(
             .render(content_type, false),
         );
     }
-    if headers.get(header::CONTENT_TYPE).is_some() {
+    if headers.get(header::CONTENT_TYPE).is_none() {
+        let text = String::from_utf8_lossy(body);
+        match crate::shotgun_api::json_text::body_parse_error(&text) {
+            Some(crate::shotgun_api::json_text::RequestParseError::InvalidJson(detail)) => {
+                return Some(
+                    error::RestError {
+                        status: StatusCode::BAD_REQUEST,
+                        code: 103,
+                        title: "Invalid JSON body".into(),
+                        source: json!({"body": detail}),
+                        detail: serde_json::Value::Null,
+                        id: None,
+                    }
+                    .render(content_type, false),
+                );
+            }
+            Some(crate::shotgun_api::json_text::RequestParseError::InvalidFloat) => {
+                eprintln!("REST JSON body parsing failed: invalid float");
+                return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+            None => {}
+        }
+    }
+    {
         let text = String::from_utf8_lossy(body);
         let text = text.trim_start();
         let kind = match text.as_bytes().first() {
@@ -240,7 +265,7 @@ fn validate_entity_write_body(
                 return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
             }
         };
-        return Some(
+        Some(
             error::RestError {
                 status: StatusCode::BAD_REQUEST,
                 code: 103,
@@ -250,9 +275,8 @@ fn validate_entity_write_body(
                 id: None,
             }
             .render(content_type, false),
-        );
+        )
     }
-    None
 }
 
 /// Match only reference routes that authenticate before validating their parameters.
@@ -686,6 +710,51 @@ mod tests {
                     );
                 }
             }
+        }
+        for (body, title, source) in [
+            (" ", "No data in request body.", json!({})),
+            (
+                "[]",
+                "Invalid JSON body. Expected Hash but received Array.",
+                json!({}),
+            ),
+            (
+                "NaN",
+                "Invalid JSON body. Expected Hash but received Float.",
+                json!({}),
+            ),
+            (
+                "{",
+                "Invalid JSON body",
+                json!({"body": "unexpected character (after ) at line 1, column 1 in '{"}),
+            ),
+            (
+                "not json",
+                "Invalid JSON body",
+                json!({"body": "not a number or other value (after ) at line 1, column 1 in 'not json"}),
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/entity/assets")
+                        .header(header::ACCEPT, "application/json")
+                        .header(header::AUTHORIZATION, &bearer)
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(result["errors"][0]["title"], title);
+            assert_eq!(result["errors"][0]["source"], source);
+            assert!(result["errors"][0]["id"].is_string());
         }
     }
 

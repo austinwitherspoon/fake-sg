@@ -248,6 +248,19 @@ pub(crate) fn request_parse_error(text: &str) -> Option<RequestParseError> {
     })
 }
 
+/// Describe errors from the later body parser when no JSON media type was supplied.
+pub(crate) fn body_parse_error(text: &str) -> Option<RequestParseError> {
+    let error = scan(text, false)?;
+    scan(text, true)?;
+    Some(match error {
+        ParseError::Oj(error) => RequestParseError::InvalidJson(format!(
+            "{} (after {}) at line {}, column {} in '{text}",
+            error.message, error.path, error.line, error.column
+        )),
+        ParseError::InvalidFloat => RequestParseError::InvalidFloat,
+    })
+}
+
 /// A parse failure: an Oj parser error, or Ruby's float conversion error for
 /// an exponent without digits inside a container, which has no position.
 #[derive(Debug, PartialEq)]
