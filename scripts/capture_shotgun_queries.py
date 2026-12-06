@@ -4409,7 +4409,39 @@ SMART_CUT_FIELDS = [
 ] + ["smart_working_duration", "smart_cut_summary_display", "smart_duration_summary_display"]
 
 
-def capture_entity_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_saved_filter_mutations(recorder: NoteMutationRecorder, setup: Shotgun) -> None:
+    """Capture SavedFilter writes, using RPC only to establish and clean up their state."""
+    client = recorder.client
+    run = recorder.run
+    saved_filter = run("saved_filter", lambda: recorder.create("SavedFilter", {"entity_type": "Shot"}, [
+        "cached_display_name", "code",
+    ]))
+    if saved_filter is None and isinstance(client, RestShotgun):
+        saved_filter = setup.create("SavedFilter", {"entity_type": "Shot"})
+        recorder.remember(saved_filter)
+    if not saved_filter:
+        return
+    retired = False
+    try:
+        run("saved_filter_blank", lambda: client.update("SavedFilter", saved_filter["id"], {"code": None}))
+        deleted = run("saved_filter_delete", lambda: client.delete("SavedFilter", saved_filter["id"]))
+        retired = bool(deleted)
+        if isinstance(client, RestShotgun) and not deleted:
+            if not setup.delete("SavedFilter", saved_filter["id"]):
+                raise RuntimeError("The synthetic SavedFilter could not be retired for REST capture")
+            retired = True
+        run("saved_filter_delete_again", lambda: client.delete("SavedFilter", saved_filter["id"]))
+        run("saved_filter_update_retired", lambda: client.update("SavedFilter", saved_filter["id"], {"code": "x"}))
+        if run("saved_filter_revive", lambda: client.revive("SavedFilter", saved_filter["id"])):
+            retired = False
+    finally:
+        if not retired:
+            setup.delete("SavedFilter", saved_filter["id"])
+
+
+def capture_entity_mutations(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture create, update, and delete rules that apply beyond Notes.
 
     This covers Shot smart cut fields, publish status transitions, per-user
@@ -4419,16 +4451,19 @@ def capture_entity_mutations(client: Shotgun, private_values: list[str | None]) 
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_entity_mutations(client, private_values)
+        return _capture_entity_mutations(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_entity_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_entity_mutations(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run the cross-entity capture steps with client entity trimming already disabled."""
     recorder = NoteMutationRecorder(client)
     run = recorder.run
     site_records: list[dict[str, Any]] = []
+    setup = rpc_setup_client(client, setup_client)
     project = recorder.create("Project", {"name": f"fake-sg entity capture {uuid4().hex}"})
     try:
         shot = recorder.create("Shot", {"project": project, "code": "smart cut"}, ["created_by"] + SMART_CUT_FIELDS)
@@ -4498,16 +4533,7 @@ def _capture_entity_mutations(client: Shotgun, private_values: list[str | None])
         run("timelog_explicit_none", lambda: recorder.create(
             "TimeLog", {"project": project, "description": None}, ["cached_display_name", "description"],
         ))
-        saved_filter = run("saved_filter", lambda: recorder.create("SavedFilter", {"entity_type": "Shot"}, [
-            "cached_display_name", "code",
-        ]))
-        if saved_filter:
-            site_records.append(saved_filter)
-            run("saved_filter_blank", lambda: client.update("SavedFilter", saved_filter["id"], {"code": None}))
-            run("saved_filter_delete", lambda: client.delete("SavedFilter", saved_filter["id"]))
-            run("saved_filter_delete_again", lambda: client.delete("SavedFilter", saved_filter["id"]))
-            run("saved_filter_update_retired", lambda: client.update("SavedFilter", saved_filter["id"], {"code": "x"}))
-            run("saved_filter_revive", lambda: client.revive("SavedFilter", saved_filter["id"]))
+        capture_saved_filter_mutations(recorder, setup)
         file_type = run("published_file_type", lambda: recorder.create("PublishedFileType", {"short_name": "probe"}, [
             "cached_display_name", "code",
         ]))
