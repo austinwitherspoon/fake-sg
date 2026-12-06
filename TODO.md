@@ -31,7 +31,7 @@ reference sections replay green.
   `download_attachment` through `alt=original`.
 - [x] Translate `follow`, `unfollow`, `followers`, `following`,
   `activity_stream_read`, and `note_thread_read`.
-- [ ] Translate `nav_expand`, `nav_search_string`, `nav_search_entity`,
+- [x] Translate `nav_expand`, `nav_search_string`, `nav_search_entity`,
   `work_schedule_read`, `work_schedule_update`, `preferences_read`,
   `update_project_last_accessed`, `export_page`, `user_subscriptions_read`,
   and `user_subscriptions_create`.

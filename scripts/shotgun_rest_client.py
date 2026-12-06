@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -228,12 +229,16 @@ class RestShotgun(Shotgun):
         """Return a successful REST response or raise its Shotgun fault."""
         response = self.raw(method, path, **kwargs)
         if not 200 <= response.status < 300:
-            details = response.json()["errors"][0]
-            fault_type = AuthenticationFault if response.status == 401 else Fault
-            fault = fault_type(details["title"])
-            fault.rest_error = details
-            raise fault
+            self._raise_rest_error(response)
         return response
+
+    def _raise_rest_error(self, response: RestResponse) -> None:
+        """Raise the Shotgun fault represented by a failed REST response."""
+        details = response.json()["errors"][0]
+        fault_type = AuthenticationFault if response.status == 401 else Fault
+        fault = fault_type(details["title"])
+        fault.rest_error = details
+        raise fault
 
     def _rest_json(self, method: str, path: str, **kwargs: Any) -> Any:
         """Return decoded REST data or raise a Shotgun fault with its full error."""
@@ -811,6 +816,108 @@ class RestShotgun(Shotgun):
             "GET", f"/entity/notes/{note_id}/thread_contents", query=_entity_fields_query(entity_fields),
         )
         return self._transform_inbound(result["data"])
+
+    def nav_expand(self, path: str, seed_entity_field: Any = None, entity_fields: Any = None) -> Any:
+        """Expand a hierarchy path using the REST navigation endpoint."""
+        payload = {"path": path}
+        if seed_entity_field is not None:
+            payload["seed_entity_field"] = seed_entity_field
+        if entity_fields is not None:
+            payload["entity_fields"] = entity_fields
+        return self._transform_inbound(self._rest_json("POST", "/hierarchy/_expand", json_body=payload)["data"])
+
+    def _nav_search(self, root_path: str, criteria: dict, seed_entity_field: Any) -> Any:
+        """Search a hierarchy by a string or an entity reference."""
+        payload = {"root_path": root_path, "search_criteria": criteria}
+        if seed_entity_field is not None:
+            payload["seed_entity_field"] = seed_entity_field
+        return self._transform_inbound(self._rest_json("POST", "/hierarchy/_search", json_body=payload)["data"])
+
+    def nav_search_string(self, root_path: str, search_string: str, seed_entity_field: Any = None) -> Any:
+        """Search a hierarchy by its displayed text."""
+        return self._nav_search(root_path, {"search_string": search_string}, seed_entity_field)
+
+    def nav_search_entity(self, root_path: str, entity: dict, seed_entity_field: Any = None) -> Any:
+        """Search a hierarchy for an entity reference."""
+        return self._nav_search(root_path, {"entity": entity}, seed_entity_field)
+
+    def work_schedule_read(
+        self, start_date: str, end_date: str,
+        project: dict | None = None, user: dict | None = None,
+    ) -> dict:
+        """Return date-keyed working-day rules from the REST calendar endpoint."""
+        if not isinstance(start_date, str) or not isinstance(end_date, str):
+            raise ShotgunError("The start_date and end_date arguments must be strings in YYYY-MM-DD format")
+        query = [("start_date", start_date), ("end_date", end_date)]
+        if project:
+            query.append(("project_id", str(project["id"])))
+        if user:
+            query.append(("user_id", str(user["id"])))
+        result = self._rest_json("GET", "/schedule/work_day_rules", query=query)["data"]
+        return {day["date"]: {key: value for key, value in day.items() if key != "date"} for day in result}
+
+    def work_schedule_update(
+        self, date: str, working: bool, description: str | None = None,
+        project: dict | None = None, user: dict | None = None,
+        recalculate_field: str | None = None,
+    ) -> dict:
+        """Update one scoped working-day rule and return its REST data."""
+        if not isinstance(date, str):
+            raise ShotgunError("The date argument must be string in YYYY-MM-DD format")
+        payload: dict[str, Any] = {"date": date, "working": working}
+        if description is not None:
+            payload["description"] = description
+        if project:
+            payload["project_id"] = project["id"]
+        if user:
+            payload["user_id"] = user["id"]
+        if recalculate_field is not None:
+            payload["recalculate_field"] = recalculate_field
+        return self._rest_json("PUT", "/schedule/work_day_rules", json_body=payload)["data"]
+
+    def preferences_read(self, prefs: list | None = None) -> dict:
+        """Read all site preferences or the named subset."""
+        query = [("prefs", ",".join(prefs))] if prefs else None
+        return self._rest_json("GET", "/preferences", query=query)["data"]
+
+    def update_project_last_accessed(self, project: dict, user: dict | None = None) -> None:
+        """Update the project's last-accessed time for the requested or authenticated user."""
+        if not user:
+            login = self.config.user_login or self.config.sudo_as_login
+            if login:
+                user = self.find_one("HumanUser", [["login", "is", login]])
+            else:
+                encoded = self.access_token.split(".")[1]
+                claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+                if claims["user"]["type"] == "HumanUser":
+                    user = claims["user"]
+        body = {"user_id": user["id"]} if user else {}
+        self._rest_checked("PUT", f"/entity/projects/{project['id']}/_update_last_accessed", json_body=body)
+
+    def export_page(self, page_id: int, format: str, layout_name: str | None = None) -> str:
+        """Export a Page and surface text-format export faults."""
+        path = f"/exports/page/{page_id}"
+        if layout_name is not None:
+            path += f"/{quote(layout_name, safe='')}"
+        path += f".{quote(format, safe='')}"
+        response = self.raw("GET", path, headers={"Accept": "text/csv"})
+        if response.status == 422:
+            raise Fault(response.body.decode("utf-8"))
+        if not 200 <= response.status < 300:
+            self._raise_rest_error(response)
+        return response.body.decode("utf-8")
+
+    def user_subscriptions_read(self) -> list:
+        """Read subscription assignments from REST's user-ID mapping."""
+        result = self._rest_json("GET", "/subscription_seat/user_subscriptions")
+        return [{"humanUserId": int(user_id), "subscription": value} for user_id, value in result.items()]
+
+    def user_subscriptions_create(self, users: list[dict]) -> bool:
+        """Assign subscriptions and report whether every assignment succeeded."""
+        payload = {str(user["humanUserId"]): user["subscription"] for user in users}
+        response = self._rest_checked("POST", "/subscription_seat/user_subscriptions", json_body=payload)
+        result = response.json()
+        return response.status == 200 and all(value is None for value in result.values())
 
     def _call_rpc(self, *args: object, **kwargs: object) -> object:
         """Reject untranslated operations instead of silently issuing JSON-RPC."""

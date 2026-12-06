@@ -456,3 +456,55 @@ def test_social_and_thread_results() -> None:
         {"created_at": "2026-01-02T03:04:05Z"},
     ]}}):
         assert client.activity_stream_read("Asset", 3)["updates"][0]["created_at"] == datetime(2026, 1, 2, 3, 4, 5)
+
+
+def test_navigation_calendar_and_preferences() -> None:
+    """Translate navigation, date-keyed calendars, and preference queries."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    with patch.object(client, "_rest_json", return_value={"data": {"children": []}}) as send:
+        assert client.nav_expand("/Project/7", seed_entity_field="Task.entity") == {"children": []}
+        assert send.call_args.kwargs["json_body"] == {"path": "/Project/7", "seed_entity_field": "Task.entity"}
+    with patch.object(client, "_rest_json", return_value={"data": []}) as send:
+        assert client.nav_search_string("/", "synthetic") == []
+        assert send.call_args.kwargs["json_body"]["search_criteria"] == {"search_string": "synthetic"}
+    day = {"date": "2030-01-01", "working": True, "description": None, "reason": "STUDIO_WORK_WEEK"}
+    with patch.object(client, "_rest_json", return_value={"data": [day]}) as send:
+        assert client.work_schedule_read("2030-01-01", "2030-01-01", project={"id": 7}) == {
+            "2030-01-01": {"working": True, "description": None, "reason": "STUDIO_WORK_WEEK"},
+        }
+        assert ("project_id", "7") in send.call_args.kwargs["query"]
+    with patch.object(client, "_rest_json", return_value={"data": {"working": False}}) as send:
+        assert client.work_schedule_update("2030-01-01", False, project={"id": 7}) == {"working": False}
+        assert send.call_args.kwargs["json_body"]["project_id"] == 7
+    with patch.object(client, "_rest_json", return_value={"data": {"test": True}}) as send:
+        assert client.preferences_read(["test"]) == {"test": True}
+        assert send.call_args.kwargs["query"] == [("prefs", "test")]
+
+
+def test_subscription_and_export_response_shapes() -> None:
+    """Handle subscription maps, partial failure, and text export faults."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    with patch.object(client, "_rest_json", return_value={"7": "standard"}):
+        assert client.user_subscriptions_read() == [{"humanUserId": 7, "subscription": "standard"}]
+    with patch.object(client, "_rest_checked", return_value=RestResponse(207, Message(), b'{"7":"failure"}')):
+        assert not client.user_subscriptions_create([{"humanUserId": 7, "subscription": "standard"}])
+    with patch.object(client, "raw", return_value=RestResponse(422, Message(), b"Retired Page")):
+        with pytest.raises(Fault, match="Retired Page"):
+            client.export_page(7, "csv")
+
+
+def test_last_accessed_uses_authenticated_user() -> None:
+    """Resolve the authenticated login when no explicit user was supplied."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    with patch.object(client, "find_one", return_value={"type": "HumanUser", "id": 4}), patch.object(
+        client, "_rest_checked",
+    ) as send:
+        assert client.update_project_last_accessed({"type": "Project", "id": 7}) is None
+        assert send.call_args.args == ("PUT", "/entity/projects/7/_update_last_accessed")
+        assert send.call_args.kwargs["json_body"] == {"user_id": 4}
