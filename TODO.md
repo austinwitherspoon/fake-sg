@@ -35,7 +35,7 @@ reference sections replay green.
   `work_schedule_read`, `work_schedule_update`, `preferences_read`,
   `update_project_last_accessed`, `export_page`, `user_subscriptions_read`,
   and `user_subscriptions_create`.
-- [ ] Raise `RestUntranslatable(Fault)` for `additional_filter_presets`,
+- [x] Raise `RestUntranslatable(Fault)` for `additional_filter_presets`,
   `text_search` `project_ids`, `share_thumbnail`, `get_session_token`,
   `authenticate_human_user`, `_call_rpc`, and RPC-shaped `info`.
 - [ ] Translate results back to `shotgun_api3` shapes: merge `attributes`

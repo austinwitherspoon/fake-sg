@@ -288,7 +288,7 @@ class RestShotgun(Shotgun):
             raise ValueError("limit parameter must be a positive integer")
         if not isinstance(page, int) or page < 0:
             raise ValueError("page parameter must be a positive integer")
-        if additional_filter_presets:
+        if additional_filter_presets is not None:
             raise RestUntranslatable("additional_filter_presets has no REST translation")
         rest_filters = _search_filters(filters, filter_operator)
         kind = "hash" if isinstance(rest_filters, dict) else "array"
@@ -918,6 +918,28 @@ class RestShotgun(Shotgun):
         response = self._rest_checked("POST", "/subscription_seat/user_subscriptions", json_body=payload)
         result = response.json()
         return response.status == 200 and all(value is None for value in result.values())
+
+    def share_thumbnail(
+        self, entities: list[dict], thumbnail_path: str | None = None,
+        source_entity: dict | None = None, filmstrip_thumbnail: bool = False,
+        **kwargs: Any,
+    ) -> int:
+        """Reject thumbnail sharing, which has no equivalent REST operation."""
+        raise RestUntranslatable("share_thumbnail has no REST translation")
+
+    def get_session_token(self) -> str:
+        """Reject RPC session-token creation, even when a session token was supplied."""
+        raise RestUntranslatable("get_session_token has no REST translation")
+
+    def authenticate_human_user(
+        self, user_login: str, user_password: str, auth_token: str | None = None,
+    ) -> dict | None:
+        """Reject a credential check that cannot be represented by this REST client."""
+        raise RestUntranslatable("authenticate_human_user has no REST translation")
+
+    def info(self) -> dict:
+        """Reject RPC-shaped info, which is not the REST info response."""
+        raise RestUntranslatable("RPC-shaped info has no REST translation")
 
     def _call_rpc(self, *args: object, **kwargs: object) -> object:
         """Reject untranslated operations instead of silently issuing JSON-RPC."""

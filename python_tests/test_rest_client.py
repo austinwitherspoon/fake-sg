@@ -508,3 +508,23 @@ def test_last_accessed_uses_authenticated_user() -> None:
         assert client.update_project_last_accessed({"type": "Project", "id": 7}) is None
         assert send.call_args.args == ("PUT", "/entity/projects/7/_update_last_accessed")
         assert send.call_args.kwargs["json_body"] == {"user_id": 4}
+
+
+def test_untranslatable_methods_do_not_call_other_endpoints() -> None:
+    """Reject operations that cannot safely be represented as REST calls."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", session_token="existing")
+    with patch.object(client, "raw") as raw:
+        operations = [
+            lambda: client.get_session_token(),
+            lambda: client.authenticate_human_user("another", "password"),
+            lambda: client.share_thumbnail([]),
+            lambda: client.info(),
+            lambda: client.find("Asset", [], additional_filter_presets=[]),
+            lambda: client.text_search("abc", {"Asset": []}, project_ids=[]),
+        ]
+        for operation in operations:
+            with pytest.raises(RestUntranslatable):
+                operation()
+        raw.assert_not_called()
