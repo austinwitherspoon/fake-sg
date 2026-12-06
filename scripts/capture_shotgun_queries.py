@@ -81,10 +81,14 @@ def capture_rest_spec(client: RestShotgun) -> dict[str, Any]:
 class CaptureRequestTrace:
     """Keep the most recent top-level Shotgun call while one capture runs."""
 
-    def __init__(self, private_values: list[str | None], *, rest: bool = False) -> None:
+    def __init__(
+        self, private_values: list[str | None], *, rest: bool = False,
+        caller_values: list[str] | None = None,
+    ) -> None:
         """Start a trace and remember secrets that must not enter the fixture."""
         self.private_values = [value for value in private_values if value]
         self.rest = rest
+        self.caller_values = [value for value in (caller_values or []) if value]
         self.sequence = 0
         self.latest_request: dict[str, Any] | None = None
         self.requests: list[dict[str, Any]] = []
@@ -311,6 +315,10 @@ class CaptureRequestTrace:
             return "<datetime>"
         if isinstance(value, str):
             if self.rest:
+                for caller_value in self.caller_values:
+                    value = re.sub(
+                        rf"(?<!\w){re.escape(caller_value)}(?!\w)", "<caller>", value,
+                    )
                 value = re.sub(
                     r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
                     "<token>", value,
@@ -402,7 +410,10 @@ def trace_capture_requests(function: Any) -> Any:
             return function(client, *args, **kwargs)
         bound = inspect.signature(function).bind_partial(client, *args, **kwargs)
         private_values = bound.arguments.get("private_values", [])
-        trace = CaptureRequestTrace(private_values, rest=isinstance(client, RestShotgun))
+        trace = CaptureRequestTrace(
+            private_values, rest=isinstance(client, RestShotgun),
+            caller_values=getattr(client, "_capture_caller_values", None),
+        )
         for argument in bound.arguments.values():
             if isinstance(argument, dict) and isinstance(argument.get("entities"), dict):
                 trace.remember_seed_entities(argument)
@@ -6927,6 +6938,59 @@ def run_rest_sections(
     save_query_results(output, results)
 
 
+def run_rest_capture(
+    args: argparse.Namespace, server: str, settings: dict[str, Any],
+    private_values: list[str | None],
+) -> None:
+    """Run REST captures with a separate RPC client for seeding and server metadata."""
+    setup = Shotgun(server, **settings)
+    try:
+        server_version = setup.server_caps.version
+        if server_version is None:
+            raise RuntimeError("The server did not report its version")
+        client = RestShotgun(server, **settings)
+        try:
+            login = settings.get("login")
+            caller_values: list[str] = []
+            if login:
+                caller = setup.find_one("HumanUser", [["login", "is", login]], ["name"])
+                if caller is None:
+                    raise RuntimeError("The authenticated caller is not visible in the source schema")
+                caller_values = [login]
+                if caller.get("name"):
+                    caller_values.append(caller["name"])
+            client._capture_caller_values = caller_values
+            rest_private_values = [*private_values, *caller_values]
+            CAPTURED_REQUEST_METADATA.clear()
+            if args.section:
+                run_rest_sections(client, rest_private_values, args.output, args.section, server_version)
+                return
+            seed = seed_project(setup, args.project_name)
+            check_public_data(seed, rest_private_values)
+            results = capture_queries(client, seed, rest_private_values, server_version)
+            results["rest_api_version"] = "1.1"
+            results["rest_spec"] = capture_rest_spec(client)
+            for section in REST_SECTIONS:
+                if section == "queries":
+                    continue
+                function = globals()[f"capture_{section}"]
+                parameters = inspect.signature(function).parameters
+                arguments: dict[str, Any] = {"private_values": rest_private_values}
+                if "seed" in parameters:
+                    arguments["seed"] = results["seed"]
+                results[section] = function(client, **arguments)
+                print(f"Captured {len(results[section])} {section} steps")
+            if CAPTURED_REQUEST_METADATA:
+                results["_request_metadata"] = copy.deepcopy(CAPTURED_REQUEST_METADATA)
+            check_public_data(results, rest_private_values)
+            save_query_results(args.output, results)
+            print(f"Saved REST capture to {args.output.name}")
+        finally:
+            client.close()
+    finally:
+        setup.close()
+
+
 def run_rpc_capture(
     args: argparse.Namespace, server: str, settings: dict[str, Any],
     private_values: list[str | None],
@@ -7039,7 +7103,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     add_server_arguments(parser)
     parser.add_argument("--project-name")
-    parser.add_argument("--output", type=Path, default=DEFAULT_QUERY_FILE)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--api", choices=("rpc", "rest", "both"), default="both",
+        help="Choose the API to capture (default: both)",
+    )
     parser.add_argument(
         "--section", action="append", choices=sorted(STANDALONE_SECTIONS),
         help="Recapture only this standalone section of an existing fixture (repeatable)",
@@ -7052,9 +7120,28 @@ def main() -> None:
     write_query_matrix(query_file=DEFAULT_QUERY_FILE)
     if args.section and args.thumbnail_fixtures:
         parser.error("--section and --thumbnail-fixtures cannot be combined")
+    if args.api == "both" and args.output:
+        parser.error("--output requires --api rpc or --api rest")
+    if args.thumbnail_fixtures and args.api == "rest":
+        parser.error("--thumbnail-fixtures requires the JSON-RPC API")
+    if args.api == "rest" and args.section:
+        unsupported = set(args.section) - set(REST_SECTIONS)
+        if unsupported:
+            parser.error(f"Sections are JSON-RPC-only: {', '.join(sorted(unsupported))}")
     server, settings = shotgun_settings(args)
     private_values = private_connection_values(server, settings)
-    run_rpc_capture(args, server, settings, private_values)
+    if args.api in ("rpc", "both"):
+        rpc_args = copy.copy(args)
+        rpc_args.output = args.output or DEFAULT_QUERY_FILE
+        run_rpc_capture(rpc_args, server, settings, private_values)
+    if args.api in ("rest", "both") and not args.thumbnail_fixtures:
+        rest_args = copy.copy(args)
+        rest_args.output = args.output or DEFAULT_REST_QUERY_FILE
+        if args.section:
+            rest_args.section = [section for section in args.section if section in REST_SECTIONS]
+            if not rest_args.section:
+                return
+        run_rest_capture(rest_args, server, settings, private_values)
 
 
 if __name__ == "__main__":

@@ -69,6 +69,73 @@ def test_rest_sections_select_shared_standalone_captures() -> None:
     assert {"queries", "mutations", "work_schedule_api", "uploaded_attachment"} <= sections
 
 
+@pytest.mark.parametrize(
+    ("api", "sections", "expected_rpc", "expected_rest"),
+    [
+        ("both", [], True, True),
+        ("rpc", ["dotted_queries"], True, False),
+        ("rest", ["dotted_queries"], False, True),
+        ("both", ["permission_queries"], True, False),
+    ],
+)
+def test_capture_api_selection(
+    monkeypatch: pytest.MonkeyPatch, api: str, sections: list[str],
+    expected_rpc: bool, expected_rest: bool,
+) -> None:
+    """Dispatch each API separately and keep RPC-only sections out of REST runs."""
+    argv = ["capture_shotgun_queries", "--api", api]
+    for section in sections:
+        argv.extend(["--section", section])
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(capture_shotgun_queries, "write_query_matrix", MagicMock())
+    monkeypatch.setattr(capture_shotgun_queries, "shotgun_settings", lambda args: ("https://example.invalid", {}))
+    rpc, rest = MagicMock(), MagicMock()
+    monkeypatch.setattr(capture_shotgun_queries, "run_rpc_capture", rpc)
+    monkeypatch.setattr(capture_shotgun_queries, "run_rest_capture", rest)
+    capture_shotgun_queries.main()
+    assert rpc.called is expected_rpc
+    assert rest.called is expected_rest
+    if expected_rpc:
+        assert rpc.call_args.args[0].output == DEFAULT_QUERY_FILE
+    if expected_rest:
+        assert rest.call_args.args[0].output == capture_shotgun_queries.DEFAULT_REST_QUERY_FILE
+
+
+def test_rest_full_capture_uses_separate_seed_and_is_atomic(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Seed through RPC, execute REST sections, and only save a complete fixture."""
+    setup, client = MagicMock(), MagicMock()
+    setup.server_caps.version = (8, 2, 1)
+    monkeypatch.setattr(capture_shotgun_queries, "Shotgun", lambda *args, **kwargs: setup)
+    monkeypatch.setattr(capture_shotgun_queries, "RestShotgun", lambda *args, **kwargs: client)
+    seed = {"entities": {}}
+    seed_project = MagicMock(return_value=seed)
+    monkeypatch.setattr(capture_shotgun_queries, "seed_project", seed_project)
+    capture_queries = MagicMock(return_value={"queries": [], "seed": seed})
+    monkeypatch.setattr(capture_shotgun_queries, "capture_queries", capture_queries)
+    monkeypatch.setattr(capture_shotgun_queries, "capture_rest_spec", lambda client: {"sha256": "hash", "paths": {}})
+
+    def capture(client: Any, private_values: list, seed: dict | None = None) -> list:
+        """Return one deterministic result for a mocked REST section."""
+        return []
+
+    for section in capture_shotgun_queries.REST_SECTIONS:
+        if section != "queries":
+            monkeypatch.setattr(capture_shotgun_queries, f"capture_{section}", capture)
+    output = tmp_path / "rest.pkl"
+    args = SimpleNamespace(section=None, output=output, project_name=None)
+    capture_shotgun_queries.run_rest_capture(args, "https://example.invalid", {}, [])
+    seed_project.assert_called_once_with(setup, None)
+    capture_queries.assert_called_once_with(client, seed, [], (8, 2, 1))
+    with output.open("rb") as stream:
+        results = pickle.load(stream)
+    assert results["rest_api_version"] == "1.1"
+    assert set(capture_shotgun_queries.REST_SECTIONS) <= results.keys()
+    setup.close.assert_called_once()
+    client.close.assert_called_once()
+
+
 def test_mutation_reference_outcomes(query_results: dict[str, Any]) -> None:
     """Keep representative mutation results, relationship modes, and faults in the fixture."""
     steps = query_results["mutations"]
@@ -688,7 +755,7 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
         "field_type": None,
     }]
     monkeypatch.setattr(sys, "argv", [
-        "capture_shotgun_queries", "--output", str(path), "--project-name", "test project",
+        "capture_shotgun_queries", "--api", "rpc", "--output", str(path), "--project-name", "test project",
     ])
     matrix_writer = MagicMock()
     monkeypatch.setattr(capture_shotgun_queries, "write_query_matrix", matrix_writer)
@@ -757,7 +824,7 @@ def test_section_recaptures_only_named_sections(monkeypatch: pytest.MonkeyPatch,
     matrix_writer = MagicMock()
     monkeypatch.setitem(capture_shotgun_queries.STANDALONE_SECTIONS, "field_type_mutations", step)
     monkeypatch.setattr(sys, "argv", [
-        "capture_shotgun_queries", "--output", str(path), "--section", "field_type_mutations",
+        "capture_shotgun_queries", "--api", "rpc", "--output", str(path), "--section", "field_type_mutations",
     ])
     monkeypatch.setattr(capture_shotgun_queries, "write_query_matrix", matrix_writer)
     monkeypatch.setattr(
