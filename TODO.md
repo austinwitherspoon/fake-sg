@@ -173,17 +173,17 @@ reference sections replay green.
   exists; upload signing is not yet implemented.
 - [x] HS256 JWT sign and verify (keep dependencies small; update
   `Cargo.lock`).
-- [ ] Access and refresh token claims per §2.3, plus the private
+- [x] Access and refresh token claims per §2.3, plus the private
   `fake_sg_name` claim; `iss`/`aud` from the request host; 600 s and
   86,400 s lifetimes.
-- [ ] `password` grant through the human-user check.
-- [ ] `client_credentials` grant through the script check.
-- [ ] `session_token` grant through `authenticate_session`.
-- [ ] `refresh_token` grant with rotation of both tokens.
-- [ ] `scope=sudo_as_login:<login>` through `identity::sudo`.
+- [x] `password` grant through the human-user check.
+- [x] `client_credentials` grant through the script check.
+- [x] `session_token` grant through `authenticate_session`.
+- [x] `refresh_token` grant with rotation of both tokens.
+- [x] `scope=sudo_as_login:<login>` through `identity::sudo`.
 - [ ] Token endpoint faults from the §2.3 table, with `source: {}` (400) and
   `source: null` (401).
-- [ ] Respect `ServerOptions.authentication`: any password works when off,
+- [x] Respect `ServerOptions.authentication`: any password works when off,
   but session and refresh tokens are always checked.
 - [ ] Bearer middleware producing `identity::Claim`; 401 `Unauthorized` for
   missing, malformed, non-Bearer, expired, or tampered tokens.

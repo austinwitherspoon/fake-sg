@@ -379,7 +379,20 @@ mod tests {
         assert_eq!(claims["user"]["type"], "HumanUser");
         assert_eq!(claims["iss"], "http://example.test");
         assert_eq!(claims["aud"], "http://example.test");
+        assert_eq!(
+            claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
+            600
+        );
         assert_eq!(claims["jti"].as_str().unwrap().chars().nth(14), Some('1'));
+        let refresh_claims = jwt::verify(&key, refresh, 0).unwrap();
+        assert_eq!(
+            refresh_claims["aud"],
+            "http://example.test/api/v1/auth/access_token"
+        );
+        assert_eq!(
+            refresh_claims["exp"].as_i64().unwrap() - refresh_claims["iat"].as_i64().unwrap(),
+            86_400,
+        );
         let (_, _, script) = request(
             app.clone(),
             "grant_type=client_credentials&client_id=script&client_secret=key",
@@ -455,6 +468,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_ne!(rotated["access_token"], first["access_token"]);
         assert_ne!(rotated["refresh_token"], first["refresh_token"]);
+        let rotated_claims =
+            jwt::verify(&key, rotated["access_token"].as_str().unwrap(), 0).unwrap();
+        assert!(rotated_claims.get("session_uuid").is_none());
         let response = second_app
             .clone()
             .oneshot(
