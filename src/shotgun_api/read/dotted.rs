@@ -244,6 +244,49 @@ pub(in crate::shotgun_api) fn scalar_through(
     resolve(hops, alias, column, 0, has_retired_table)
 }
 
+/// Build a SQL expression giving why a returned dotted value could not follow its links.
+///
+/// The REST API reports these per row in `statuses`, as observed on the
+/// reference: `blocked_entity` when the first link points at a retired or
+/// hidden record, `no_bubble_source` when it is empty or of another type
+/// or a later link cannot be followed for any reason, and `NULL` when every
+/// link reaches a record. Callers must only pass single-entity hops.
+pub(in crate::shotgun_api) fn bubble_status(
+    hops: &[Hop<'_>],
+    alias: &str,
+    has_retired_table: bool,
+) -> ReadResult<SqlExpr> {
+    let Some(Hop::Single {
+        kind_column,
+        id_column,
+        target,
+        allowed,
+        ..
+    }) = hops.first()
+    else {
+        return Err(fault("Dotted statuses need a single-entity first link"));
+    };
+    let mut expr = SqlExpr::raw(format!(
+        "CASE WHEN NOT EXISTS (SELECT 1 FROM {} b WHERE ",
+        schema::quote(target)
+    ));
+    expr.push_expr(single_join(
+        alias,
+        "b",
+        kind_column,
+        id_column,
+        target,
+        *allowed,
+        false,
+    ));
+    expr.push_sql(") THEN 'no_bubble_source' WHEN (");
+    expr.push_expr(scalar_through(&hops[..1], alias, "id", has_retired_table)?);
+    expr.push_sql(") IS NULL THEN 'blocked_entity' WHEN (");
+    expr.push_expr(scalar_through(hops, alias, "id", has_retired_table)?);
+    expr.push_sql(") IS NULL THEN 'no_bubble_source' END");
+    Ok(expr)
+}
+
 /// Join condition from `alias`'s single-entity link to the target row `child`.
 fn single_join(
     alias: &str,

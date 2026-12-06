@@ -869,13 +869,15 @@ pub(super) fn arity(relation: &str, size: &str, values: &[Value]) -> super::Read
 /// Which API a read answers, where the JSON-RPC and REST reads differ.
 ///
 /// They differ in how string filter values for number, float, currency,
-/// duration, and checkbox fields are treated.
+/// duration, and checkbox fields are treated, and in whether the result
+/// reports dotted fields that could not follow their links (`statuses`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::shotgun_api) enum ReadStyle {
-    /// Reject strings with the JSON-RPC class fault, like `read()`.
+    /// Reject strings with the JSON-RPC class fault, like `read()`, and report no statuses.
     JsonRpc,
     /// Convert strings as REST reads do, reporting unconvertible ones with
-    /// `Invalid data for '<type>' data type` where the class fault would be.
+    /// `Invalid data for '<type>' data type` where the class fault would be,
+    /// and add the REST `statuses` of dotted fields to the result.
     Rest,
 }
 

@@ -1329,6 +1329,8 @@ fn read_in_transaction_with(
 
     let mut select_columns = vec![SqlExpr::raw("t.id")];
     let mut fields = Vec::with_capacity(request.return_fields.len());
+    // REST reads report dotted fields that could not follow their links.
+    let mut bubble_columns: Vec<(&str, usize)> = Vec::new();
     for &field_name in &request.return_fields {
         if field_name == "tag_list" && translate_tag_list {
             let tags_field = field(entity, "tags")?;
@@ -1345,6 +1347,10 @@ fn read_in_transaction_with(
             }
             if let Some(permissions) = &permissions {
                 dotted.hide_denied_entities(permissions, schema, &clock, has_retired_table)?;
+            }
+            if style == ReadStyle::Rest {
+                bubble_columns.push((field_name, select_columns.len()));
+                select_columns.push(dotted::bubble_status(&dotted.hops, "t", has_retired_table)?);
             }
             let (target, leaf) = (dotted.entity, dotted.leaf);
             match dotted.leaf_type()? {
@@ -1683,6 +1689,7 @@ fn read_in_transaction_with(
     }
 
     let mut entities = Vec::new();
+    let mut row_statuses: Vec<Vec<(&str, String)>> = Vec::new();
     let mut sort_keys: Vec<(i64, Vec<SqlValue>)> = Vec::new();
     let filter_links = |mut value: Value| -> ReadResult<Value> {
         if let Some(permissions) = &permissions {
@@ -1983,6 +1990,13 @@ fn read_in_transaction_with(
                 }
                 sort_keys.push((record_id, keys));
             }
+            let mut statuses = Vec::new();
+            for &(field_name, column_index) in &bubble_columns {
+                if let Some(status) = row.get::<_, Option<String>>(column_index)? {
+                    statuses.push((field_name, status));
+                }
+            }
+            row_statuses.push(statuses);
             entities.push(Value::Object(record));
         }
     }
@@ -2009,8 +2023,12 @@ fn read_in_transaction_with(
             .iter()
             .filter_map(|&idx| slots[idx].take())
             .collect();
+        row_statuses = indices[start..end]
+            .iter()
+            .map(|&idx| std::mem::take(&mut row_statuses[idx]))
+            .collect();
     }
-    Ok(json!({
+    let mut result = json!({
         "entities": entities,
         "paging_info": {
             "entity_count": count,
@@ -2018,7 +2036,28 @@ fn read_in_transaction_with(
             "page_count": if count <= 0 { 0 } else { (count - 1) / size + 1 },
             "has_next_page": offset.checked_add(size).is_some_and(|end| count > end)
         }
-    }))
+    });
+    if style == ReadStyle::Rest {
+        // Rows are listed by their index in the page, per field in request order.
+        let mut statuses = Map::new();
+        for &(field_name, _) in &bubble_columns {
+            let rows: Vec<Value> = row_statuses
+                .iter()
+                .enumerate()
+                .flat_map(|(index, statuses)| {
+                    statuses
+                        .iter()
+                        .filter(|(name, _)| *name == field_name)
+                        .map(move |(_, status)| json!([index, status]))
+                })
+                .collect();
+            if !rows.is_empty() {
+                statuses.insert(field_name.to_owned(), Value::Array(rows));
+            }
+        }
+        result["statuses"] = Value::Object(statuses);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

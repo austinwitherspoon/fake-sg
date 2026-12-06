@@ -550,7 +550,8 @@ pub(crate) fn op_read(
 ///
 /// Unlike [`op_read`], string filter values for number, float, currency,
 /// duration, and checkbox fields are converted the way the reference REST
-/// API converts them. Stored upload and thumbnail references become
+/// API converts them, and the result's `statuses` lists dotted fields that
+/// could not follow their links. Stored upload and thumbnail references become
 /// absolute URLs for the caller's origin, following the site's
 /// `enable_ssl_urls` and `media_expiration` preferences, exactly as JSON-RPC
 /// reads return them. A URL that cannot be expanded is an internal error.

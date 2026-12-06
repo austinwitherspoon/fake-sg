@@ -108,26 +108,51 @@ fn entity_type(context: &OpContext, segment: &str) -> Result<String, ReadFailure
         .ok_or_else(|| error::unknown_entity_type(segment).into())
 }
 
+/// Records read for a REST response, wrapped in the REST envelope.
+struct Records {
+    /// The page's records.
+    data: Vec<Value>,
+    /// Dotted fields that could not follow their links, keyed by field with
+    /// `[row index, reason]` pairs; empty when every link was followed.
+    statuses: serde_json::Map<String, Value>,
+}
+
+impl Records {
+    /// Build a response body from `data` and `links`, adding `statuses` when there are any.
+    fn body(self, data: Value, links: Value) -> Value {
+        let mut body = json!({"data": data, "links": links});
+        if !self.statuses.is_empty() {
+            body["statuses"] = Value::Object(self.statuses);
+        }
+        body
+    }
+}
+
 /// Run the engine read and wrap each returned record in the REST envelope.
 fn read_records(
     context: &OpContext,
     prefix: &str,
     entity_type: &str,
     read: &Value,
-) -> Result<Vec<Value>, ReadFailure> {
+) -> Result<Records, ReadFailure> {
     let mut result = crate::shotgun_api::op_rest_read(context, Some(read))?;
     let entities = match result.get_mut("entities").map(Value::take) {
         Some(Value::Array(entities)) => entities,
         _ => return Err(ReadFailure::Server),
     };
+    let statuses = match result.get_mut("statuses").map(Value::take) {
+        Some(Value::Object(statuses)) => statuses,
+        _ => serde_json::Map::new(),
+    };
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    Ok(entities
+    let data = entities
         .into_iter()
         .map(|row| match row {
             Value::Object(row) => envelope::record(&schema, prefix, entity_type, row),
             other => other,
         })
-        .collect())
+        .collect();
+    Ok(Records { data, statuses })
 }
 
 /// Answer `GET /entity/{entity}` with one page of records.
@@ -148,9 +173,10 @@ fn list_body(
         let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
         engine_read_params(&schema, &entity_type, &params, filters, DefaultFields::None)
     };
-    let data = read_records(context, request.prefix, &entity_type, &read)?;
+    let mut records = read_records(context, request.prefix, &entity_type, &read)?;
+    let data = Value::Array(std::mem::take(&mut records.data));
     let path = format!("{}/entity/{}", request.prefix, request.segment);
-    Ok(json!({"data": data, "links": envelope::collection_links(&path, &params, &params)}))
+    Ok(records.body(data, envelope::collection_links(&path, &params, &params)))
 }
 
 /// Answer `POST /entity/{entity}/_search` with one page of matching records.
@@ -182,7 +208,8 @@ fn search_body(
         let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
         engine_read_params(&schema, &entity_type, &params, filters, DefaultFields::None)
     };
-    let data = read_records(context, request.prefix, &entity_type, &read)?;
+    let mut records = read_records(context, request.prefix, &entity_type, &read)?;
+    let data = Value::Array(std::mem::take(&mut records.data));
     let sent = |key: &str| url_params.contains_key(key);
     let shown = ReadParams {
         fields_param: params.fields_param.clone().filter(|_| sent("fields")),
@@ -194,7 +221,7 @@ fn search_body(
         ..ReadParams::default()
     };
     let path = format!("{}/entity/{}/_search", request.prefix, request.segment);
-    Ok(json!({"data": data, "links": envelope::collection_links(&path, &shown, &params)}))
+    Ok(records.body(data, envelope::collection_links(&path, &shown, &params)))
 }
 
 /// Run a blocking read body builder and render its result or failure.
