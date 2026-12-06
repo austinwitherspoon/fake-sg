@@ -26,6 +26,9 @@ REPLAYED_CASES = [
     "options",
     # Accept negotiation that rejects the api3 media types alone.
     "accept_api3_hash", "unknown_accept_api3_hash",
+    # Empty, malformed, and non-hash JSON bodies, before and after authentication.
+    "invalid_empty", "invalid_garbage", "invalid_array", "create_bad_json_before_auth",
+    "search_bad_json", "search_auth_before_bad_json",
 ]
 
 

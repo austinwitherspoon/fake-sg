@@ -164,7 +164,7 @@ reference sections replay green.
 - [ ] 415 checks: api3 array/hash types for `_search`, `_summarize`, and
   `_text_search`; `application/json` elsewhere; form encoding for
   `/auth/access_token`.
-- [ ] JSON body parser with Ruby-style parse messages (unexpected token at
+- [x] JSON body parser with Ruby-style parse messages (unexpected token at
   column N, empty input) and `Expected Hash but received Array.`
 - [x] `GET /` info with the §2.2 keys, values describing fake-sg like
   JSON-RPC `info()`.
