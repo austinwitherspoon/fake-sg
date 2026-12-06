@@ -783,6 +783,25 @@ def test_rest_trace_normalizes_known_link_ids_and_response_timestamps() -> None:
     }
 
 
+def test_rest_trace_normalizes_caller_and_project_ids_in_urls() -> None:
+    """Hide the caller and synthetic project IDs in request bodies and signed links."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True, caller_id=17)
+    trace.remember_entity({"type": "Project", "id": 9}, "Project")
+    assert trace.normalize({
+        "path": "/entity/projects/9/_upload?user_id=17&project_id=9",
+        "query": [("user_id", "17"), ("project_id", "9")],
+        "body": {"user_id": 17, "project_id": 9},
+    }) == {
+        "path": "/entity/projects/<Project#0>/_upload?user_id=<caller_id>&project_id=<Project#0>",
+        "query": [("user_id", "<caller_id>"), ("project_id", "<Project#0>")],
+        "body": {"user_id": "<caller_id>", "project_id": "<Project#0>"},
+    }
+    trace.remember_entity({"type": "Page", "id": 11}, "Page")
+    assert trace.normalize("/exports/page/11.csv: Page id=11") == (
+        "/exports/page/<Page#1>.csv: Page id=<Page#1>"
+    )
+
+
 def test_rest_protocol_capture_rejects_unscoped_records() -> None:
     """Abort before recording protocol responses if the asset filter is not isolated."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
@@ -837,6 +856,25 @@ def test_rest_upload_capture_requires_signed_parameters() -> None:
         with pytest.raises(RuntimeError, match="missing signature"):
             capture_shotgun_queries.capture_rest_uploads(client, [])
     assert delete.call_count == 2
+
+
+def test_rest_site_capture_rejects_unexpected_preferences() -> None:
+    """Avoid recording source preferences if an unknown-name filter is ignored."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    response = RestResponse(200, Message(), b'{"data":{"unexpected":"value"}}')
+    with (
+        patch.object(client, "create", side_effect=[
+            {"type": "Project", "id": 1}, {"type": "HumanUser", "id": 2},
+            {"type": "Page", "id": 3},
+        ]),
+        patch.object(client, "raw", return_value=response),
+        patch.object(client, "delete") as delete,
+    ):
+        with pytest.raises(RuntimeError, match="returned site data"):
+            capture_shotgun_queries.capture_rest_site(client, [])
+    assert delete.call_count == 3
 
 
 def test_rest_auth_capture_keeps_only_claim_shapes_and_retires_once() -> None:

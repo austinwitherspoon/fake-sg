@@ -549,12 +549,67 @@ def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) 
         client.delete("Project", project["id"])
 
 
+def capture_rest_site(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture site endpoint faults and synthetic project access without retaining site preferences."""
+    project = client.create("Project", {"name": f"synthetic rest site {uuid4().hex}"})
+    user = page = None
+    page_retired = False
+    try:
+        user = client.create("HumanUser", {
+            "login": f"fake_sg_rest_site_{uuid4().hex}", "firstname": "Synthetic",
+            "lastname": "REST Site", "sg_status_list": "dis",
+        })
+        page = client.create("Page", {
+            "project": project, "name": f"synthetic rest page {uuid4().hex}", "entity_type": "Shot",
+        })
+        client.delete("Page", page["id"])
+        page_retired = True
+        cases = CaptureCases()
+        requests: list[tuple[str, str, str, dict[str, Any]]] = [
+            ("preferences_unknown", "GET", "/preferences", {"query": [("prefs", "fake_sg_unknown_preference")]}),
+            ("preferences_update", "PUT", "/preferences/update", {"json_body": {}}),
+            ("license", "GET", "/license_info", {}),
+            ("subscriptions_read", "GET", "/subscription_seat/user_subscriptions", {}),
+            ("subscriptions_create", "POST", "/subscription_seat/user_subscriptions", {"json_body": {}}),
+            ("transcode_missing", "POST", "/transcode/attachment_metadata/999999999", {"json_body": {}}),
+            ("retired_page_export", "GET", f"/exports/page/{page['id']}.csv", {}),
+            ("project_last_accessed", "PUT", f"/entity/projects/{project['id']}/_update_last_accessed", {
+                "json_body": {"user_id": user["id"]},
+            }),
+            ("project_last_accessed_missing_user", "PUT", f"/entity/projects/{project['id']}/_update_last_accessed", {
+                "json_body": {},
+            }),
+            ("schedule_missing_dates", "GET", "/schedule/work_day_rules", {}),
+            ("schedule_invalid_update", "PUT", "/schedule/work_day_rules", {"json_body": {}}),
+            ("hierarchy_expand_invalid", "POST", "/hierarchy/_expand", {"json_body": {}}),
+            ("hierarchy_search_invalid", "POST", "/hierarchy/_search", {"json_body": {}}),
+            ("follow_invalid", "POST", f"/entity/human_users/{user['id']}/follow", {"json_body": {}}),
+            ("unfollow_invalid", "PUT", f"/entity/projects/{project['id']}/unfollow", {"json_body": {}}),
+            ("following_invalid", "GET", f"/entity/human_users/{user['id']}/following", {
+                "query": [("project_id", "not-an-id")],
+            }),
+        ]
+        for label, method, path, kwargs in requests:
+            response = client.raw(method, path, **kwargs)
+            if label == "preferences_unknown" and response.status == 200 and response.json().get("data"):
+                raise RuntimeError("Unknown preferences query returned site data")
+            cases.append({"label": label})
+        check_public_data(cases, private_values)
+        return cases
+    finally:
+        if page is not None and not page_retired:
+            client.delete("Page", page["id"])
+        if user is not None:
+            client.delete("HumanUser", user["id"])
+        client.delete("Project", project["id"])
+
+
 class CaptureRequestTrace:
     """Keep the most recent top-level Shotgun call while one capture runs."""
 
     def __init__(
         self, private_values: list[str | None], *, rest: bool = False,
-        caller_values: list[str] | None = None,
+        caller_values: list[str] | None = None, caller_id: int | None = None,
     ) -> None:
         """Start a trace and remember secrets that must not enter the fixture."""
         self.private_values = [value for value in private_values if value]
@@ -568,6 +623,10 @@ class CaptureRequestTrace:
         self.root_request: dict[str, Any] | None = None
         self.dynamic_ids: dict[tuple[str, int], str] = {}
         self.rest_entity_paths: dict[str, str] = {"projects": "Project"}
+        if rest and caller_id is not None:
+            self.dynamic_ids[("HumanUser", caller_id)] = "<caller_id>"
+            self.rest_entity_paths["human_users"] = "HumanUser"
+            self.rest_entity_paths["HumanUser"] = "HumanUser"
         self.entity_count = 0
         self.case_requests: dict[str, list[dict[str, Any]]] = {}
         self.rest_exchanges: list[tuple[int, dict[str, Any]]] = []
@@ -799,6 +858,9 @@ class CaptureRequestTrace:
                     normalized[key] = self.dynamic_ids.get((kind, item), item)
                 elif key in {"entity_id", "record_id"} and isinstance(item, int) and isinstance(kind, str):
                     normalized[key] = self.dynamic_ids.get((kind, item), item)
+                elif self.rest and key in {"user_id", "project_id"} and isinstance(item, int):
+                    target = "HumanUser" if key == "user_id" else "Project"
+                    normalized[key] = self.dynamic_ids.get((target, item), item)
                 elif (
                     key in {"id", "entity_id", "record_id"}
                     and isinstance(item, str)
@@ -815,13 +877,16 @@ class CaptureRequestTrace:
                         else self.normalize(project_id, "Project")
                         for project_id in item
                     ]
-                elif self.rest and key == "query" and isinstance(item, list) and isinstance(kind, str):
+                elif self.rest and key == "query" and isinstance(item, list):
                     pairs = []
                     for pair in item:
-                        if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] == "filter[id]":
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] in {
+                            "filter[id]", "user_id", "project_id",
+                        }:
+                            target = {"user_id": "HumanUser", "project_id": "Project"}.get(pair[0], kind)
                             parts = str(pair[1]).split(",")
                             ids = [
-                                self.dynamic_ids.get((kind, int(part)), part) if part.isdecimal() else part
+                                self.dynamic_ids.get((target, int(part)), part) if part.isdecimal() else part
                                 for part in parts
                             ]
                             pairs.append(type(pair)((pair[0], ",".join(ids))))
@@ -860,6 +925,20 @@ class CaptureRequestTrace:
 
                 value = re.sub(r"(/entity/)([^/?#]+)/(\d+)(?=[/?#]|$)", normalize_link, value)
                 value = re.sub(r"(/)(projects)/(\d+)(?=[/?#]|$)", normalize_link, value)
+                def normalize_page_id(match: re.Match[str]) -> str:
+                    """Normalize a synthetic Page ID in an export link or fault."""
+                    replacement = self.dynamic_ids.get(("Page", int(match.group(2))), match.group(2))
+                    return match.group(1) + replacement
+
+                value = re.sub(r"(/exports/page/)(\d+)(?=[./?#]|$)", normalize_page_id, value)
+                value = re.sub(r"(Page id=)(\d+)(?=\D|$)", normalize_page_id, value)
+                def normalize_query_id(match: re.Match[str]) -> str:
+                    """Normalize known user or project IDs embedded in URL queries."""
+                    kind = "HumanUser" if match.group(2) == "user_id" else "Project"
+                    replacement = self.dynamic_ids.get((kind, int(match.group(3))), match.group(3))
+                    return match.group(1) + match.group(2) + "=" + replacement
+
+                value = re.sub(r"([?&])(user_id|project_id)=(\d+)(?=&|$)", normalize_query_id, value)
                 for caller_value in self.caller_values:
                     value = re.sub(
                         rf"(?<!\w){re.escape(caller_value)}(?!\w)", "<caller>", value,
@@ -958,6 +1037,7 @@ def trace_capture_requests(function: Any) -> Any:
         trace = CaptureRequestTrace(
             private_values, rest=isinstance(client, RestShotgun),
             caller_values=getattr(client, "_capture_caller_values", None),
+            caller_id=getattr(client, "_capture_caller_id", None),
         )
         for argument in bound.arguments.values():
             if isinstance(argument, dict) and isinstance(argument.get("entities"), dict):
@@ -7545,7 +7625,7 @@ STANDALONE_SECTIONS = {
 
 REST_ONLY_SECTIONS = {
     "rest_protocol": capture_rest_protocol, "rest_auth": capture_rest_auth,
-    "rest_records": capture_rest_records, "rest_uploads": capture_rest_uploads,
+    "rest_records": capture_rest_records, "rest_uploads": capture_rest_uploads, "rest_site": capture_rest_site,
 }
 
 REST_SECTIONS = (
@@ -7559,6 +7639,7 @@ REST_SECTIONS = (
     "uploaded_attachment", "thumbnail_mutations", "web_url_attachments", "local_url_attachments",
     "activity_queries", "navigation_queries", "export_page_queries", "follow_queries",
     "work_schedule_api", "rest_protocol", "rest_simple_filters", "rest_auth", "rest_records", "rest_uploads",
+    "rest_site",
 )
 
 
@@ -7684,6 +7765,8 @@ def run_rest_capture(
                 if caller.get("name"):
                     caller_values.append(caller["name"])
             client._capture_caller_values = caller_values
+            if login:
+                client._capture_caller_id = caller["id"]
             rest_private_values = [*private_values, *caller_values]
             CAPTURED_REQUEST_METADATA.clear()
             if args.section:
