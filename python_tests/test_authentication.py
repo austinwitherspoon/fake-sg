@@ -242,6 +242,11 @@ def test_rest_token_grants_use_shared_credentials_and_sessions(database):
     status, refreshed = grant(second, grant_type="refresh_token", refresh_token=password["refresh_token"])
     assert status == 200 and refreshed["refresh_token"] != password["refresh_token"]
     assert claims(refreshed["access_token"])["user"] == caller_claims["user"]
+    status, rejected = grant(first, grant_type="refresh_token", refresh_token=password["refresh_token"])
+    assert status == 401 and rejected["errors"][0]["title"] == "Unauthorized"
+    assert rejected["errors"][0]["detail"] == "Token invalid"
+    status, _ = grant(first, grant_type="refresh_token", refresh_token=refreshed["refresh_token"])
+    assert status == 200
 
 
 def grant_role(database: Path, sudo: bool) -> None:

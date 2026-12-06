@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import hashlib
+import itertools
 import json
 import pickle
 from collections.abc import Callable
@@ -1467,7 +1468,7 @@ def test_rest_protocol_content_type_probes_use_valid_payloads() -> None:
         patch.object(client, "create", side_effect=[
             {"type": "Project", "id": 1}, {"type": "Asset", "id": 2}, {"type": "Asset", "id": 3},
         ]),
-        patch.object(client, "raw", side_effect=[scoped, *([failure] * 45)]) as raw,
+        patch.object(client, "raw", side_effect=itertools.chain([scoped], itertools.repeat(failure))) as raw,
         patch.object(client, "delete"),
     ):
         cases = capture_shotgun_queries.capture_rest_protocol(client, [])
@@ -1928,7 +1929,7 @@ def test_rest_auth_slow_capture_waits_and_checks_expired_token() -> None:
     }).encode())
     unauthorized = RestResponse(401, Message(), b'{}')
     with (
-        patch.object(client, "raw", side_effect=[*([grant] * 22), unauthorized]),
+        patch.object(client, "raw", side_effect=[*([grant] * 24), unauthorized]),
         patch("scripts.capture_shotgun_queries.sleep") as wait,
         patch.dict("os.environ", {"SHOTGUN_SCRIPT_NAME": "", "SHOTGUN_API_KEY": ""}),
     ):

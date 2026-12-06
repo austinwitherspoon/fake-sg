@@ -949,6 +949,7 @@ def test_rest_auth_capture_covers_grants_and_faults(rest_snapshot) -> None:
     faults = {
         "sudo_retired", "sudo_unknown", "missing_grant", "unknown_grant", "missing_username",
         "missing_password", "bad_password", "bad_script", "bad_session", "bad_refresh",
+        "refresh_reuse", "invalid_scope",
         "bearer_missing", "bearer_invalid", "bearer_basic", "bearer_lowercase", "bearer_extra", "bearer_valid",
     }
     assert successes | faults <= cases.keys()
@@ -958,6 +959,14 @@ def test_rest_auth_capture_covers_grants_and_faults(rest_snapshot) -> None:
         assert case["access_claims"]["shape"]["user"] == {"id": "int", "type": "str"}
         assert case["refresh_claims"]["claims"].startswith("<claims:")
     assert cases["refresh"]["refresh_changed"] and cases["refresh"]["access_changed"]
+    reuse = cases["refresh_reuse"]["rest_exchanges"][0]["response"]
+    assert reuse["status"] == 401
+    assert reuse["body"]["errors"][0]["detail"] == "Token invalid"
+    scope = cases["invalid_scope"]["rest_exchanges"][0]["response"]
+    assert scope["status"] == 400
+    assert scope["body"]["errors"][0]["code"] == 103
+    assert scope["body"]["errors"][0]["title"] == "Invalid or unsupported scope"
+    assert scope["body"]["errors"][0]["source"] == {}
     for label in faults - {"bearer_lowercase", "bearer_valid"}:
         response = cases[label]["rest_exchanges"][0]["response"]
         assert response["status"] in {400, 401}

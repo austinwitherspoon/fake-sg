@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -37,6 +37,19 @@ fn fault(status: StatusCode, code: i32, title: &str) -> Response {
     .render("application/json; charset=utf-8", false)
 }
 
+/// Render a refresh-token rejection with the reference's token detail.
+fn invalid_refresh(detail: &'static str) -> Response {
+    RestError {
+        status: StatusCode::UNAUTHORIZED,
+        code: 102,
+        title: "Unauthorized".into(),
+        source: Value::Null,
+        detail: json!(detail),
+        id: None,
+    }
+    .render("application/json; charset=utf-8", false)
+}
+
 /// Log an internal failure without exposing database or system details to clients.
 fn internal(error: impl std::fmt::Display) -> Response {
     eprintln!("REST token request failed: {error}");
@@ -64,6 +77,43 @@ fn token_id() -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         random[6],
         random[7],
     ))
+}
+
+/// Store a refresh token and atomically consume its predecessor, if supplied.
+fn rotate_refresh(
+    database: &Database,
+    previous: Option<&str>,
+    refresh: &str,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let mut connection = database.open_read_write()?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _fake_sg_rest_refresh_tokens (
+            token_digest TEXT PRIMARY KEY, expires_at INTEGER NOT NULL
+        )",
+    )?;
+    if let Some(previous) = previous {
+        let consumed = transaction.execute(
+            "DELETE FROM _fake_sg_rest_refresh_tokens WHERE token_digest = ?1 AND expires_at > ?2",
+            (credentials::token_digest(previous), now),
+        )?;
+        if consumed != 1 {
+            return Ok(false);
+        }
+    }
+    transaction.execute(
+        "DELETE FROM _fake_sg_rest_refresh_tokens WHERE expires_at <= ?1",
+        [now],
+    )?;
+    transaction.execute(
+        "INSERT INTO _fake_sg_rest_refresh_tokens (token_digest, expires_at) VALUES (?1, ?2)",
+        (credentials::token_digest(refresh), now + 86_400),
+    )?;
+    transaction.commit()?;
+    Ok(true)
 }
 
 /// Handle token grants without blocking an asynchronous server worker.
@@ -129,6 +179,21 @@ fn issue(
         Some(grant) if !grant.is_empty() => grant.as_str(),
         _ => return fault(StatusCode::BAD_REQUEST, 103, "Missing grant_type"),
     };
+    if !matches!(
+        grant,
+        "password" | "client_credentials" | "session_token" | "refresh_token"
+    ) {
+        return fault(StatusCode::BAD_REQUEST, 103, "Unsupported grant_type");
+    }
+    let requested_sudo = match fields.get("scope").map(|scope| scope.trim()) {
+        None | Some("") => None,
+        Some(scope) => match scope.strip_prefix("sudo_as_login:") {
+            Some(login) if !login.is_empty() && !login.chars().any(char::is_whitespace) => {
+                Some(login.to_owned())
+            }
+            _ => return fault(StatusCode::BAD_REQUEST, 103, "Invalid or unsupported scope"),
+        },
+    };
     let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(time) => match i64::try_from(time.as_secs()) {
             Ok(seconds) => seconds,
@@ -148,14 +213,17 @@ fn issue(
             .unwrap_or("");
         let claims = match jwt::verify(&key, token, now) {
             Ok(claims) => claims,
-            Err(_) => return fault(StatusCode::UNAUTHORIZED, 102, "Unauthorized"),
+            Err(jwt::TokenError::Expired) => return invalid_refresh("Token Expired"),
+            Err(jwt::TokenError::Invalid) => {
+                return fault(StatusCode::UNAUTHORIZED, 102, "Unauthorized");
+            }
         };
         let Some(issuer) = claims.get("iss").and_then(Value::as_str) else {
-            return fault(StatusCode::UNAUTHORIZED, 102, "Unauthorized");
+            return invalid_refresh("Token invalid");
         };
         let expected_aud = format!("{issuer}/api/v1/auth/access_token");
         if claims.get("aud").and_then(Value::as_str) != Some(expected_aud.as_str()) {
-            return fault(StatusCode::UNAUTHORIZED, 102, "Unauthorized");
+            return invalid_refresh("Token invalid");
         }
         let Some(name) = claims.get("fake_sg_name").and_then(Value::as_str) else {
             return fault(StatusCode::UNAUTHORIZED, 102, "Unauthorized");
@@ -217,10 +285,7 @@ fn issue(
             };
             credentials.insert(output.to_owned(), value.clone());
         }
-        let sudo_login = fields
-            .get("scope")
-            .and_then(|scope| scope.strip_prefix("sudo_as_login:"))
-            .map(str::to_owned);
+        let sudo_login = requested_sudo;
         let schema = match schema.read() {
             Ok(schema) => schema,
             Err(error) => return internal(error),
@@ -304,6 +369,16 @@ fn issue(
         Ok(token) => token,
         Err(error) => return internal(error),
     };
+    let previous = if grant == "refresh_token" {
+        fields.get("refresh_token").map(String::as_str)
+    } else {
+        None
+    };
+    match rotate_refresh(&database, previous, &refresh, now) {
+        Ok(true) => {}
+        Ok(false) => return invalid_refresh("Token invalid"),
+        Err(error) => return internal(error),
+    }
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
      json!({"token_type": "Bearer", "access_token": access, "expires_in": 600, "refresh_token": refresh}).to_string()).into_response()
 }
@@ -479,7 +554,8 @@ mod tests {
                     .header(header::HOST, "other.example.test")
                     .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                     .body(Body::from(format!(
-                        "grant_type=refresh_token&refresh_token={refresh}"
+                        "grant_type=refresh_token&refresh_token={}",
+                        rotated["refresh_token"].as_str().unwrap()
                     )))
                     .unwrap(),
             )
@@ -488,6 +564,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         for token in [
             access.to_owned(),
+            refresh.to_owned(),
             format!("{refresh}x"),
             "invalid".to_owned(),
         ] {
@@ -517,6 +594,71 @@ mod tests {
             error["errors"][0]["title"],
             "Can't authenticate user 'test'."
         );
+    }
+
+    /// Consume each refresh token once, even when two servers refresh concurrently.
+    #[tokio::test]
+    async fn concurrent_refresh_is_single_use() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        rusqlite::Connection::open(file.path()).unwrap();
+        let database = Database::file(file.path().to_owned());
+        let app = crate::app(
+            std::sync::Arc::new(std::sync::RwLock::new(crate::schema::Schema::default())),
+            database.clone(),
+            ServerOptions::default(),
+        );
+        let (_, _, initial) = request(
+            app.clone(),
+            "grant_type=password&username=test&password=anything",
+        )
+        .await;
+        let token = initial["refresh_token"].as_str().unwrap();
+        let form = format!("grant_type=refresh_token&refresh_token={token}");
+        let (first, second) =
+            tokio::join!(request(app.clone(), &form), request(app.clone(), &form));
+        let mut statuses = [first.0.as_u16(), second.0.as_u16()];
+        statuses.sort();
+        assert_eq!(statuses, [200, 401]);
+        let connection = database.open_read_only().unwrap();
+        let stored: Vec<String> = connection
+            .prepare("SELECT token_digest FROM _fake_sg_rest_refresh_tokens")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_ne!(stored[0], token);
+        assert_ne!(stored[0], credentials::token_digest(token));
+    }
+
+    /// Validate unsupported scopes before checking credentials while accepting whitespace.
+    #[tokio::test]
+    async fn scope_validation_precedes_credentials() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        rusqlite::Connection::open(file.path()).unwrap();
+        let database = Database::file(file.path().to_owned());
+        let app = crate::app(
+            std::sync::Arc::new(std::sync::RwLock::new(crate::schema::Schema::default())),
+            database,
+            ServerOptions::default(),
+        );
+        for form in [
+            "grant_type=password&scope=unknown",
+            "grant_type=password&scope=sudo_as_login%3A",
+            "grant_type=refresh_token&scope=unknown&refresh_token=invalid",
+        ] {
+            let (status, _, body) = request(app.clone(), form).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body["errors"][0]["code"], 103);
+            assert_eq!(body["errors"][0]["title"], "Invalid or unsupported scope");
+        }
+        let (status, _, _) = request(
+            app,
+            "grant_type=password&username=test&password=x&scope=+sudo_as_login%3Atarget+",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
     }
 
     /// Reject JSON at the form-only endpoint with the captured fault shape.

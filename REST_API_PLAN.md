@@ -153,6 +153,10 @@ version has no webhook endpoints. They return the generic 404 (§2.6).
 The success body is
 `{"token_type":"Bearer","access_token":"<JWT>","expires_in":600,"refresh_token":"<JWT>"}`.
 Refreshing returns a new access token and a new refresh token.
+The old refresh token becomes invalid immediately, including when another
+server shares the database; the old access token remains usable until expiry.
+Unrecognized scopes fail before credential checks. A valid sudo scope on a
+refresh grant is ignored rather than changing the caller.
 
 Both tokens are **HS256 JWTs**. Their claims are:
 `jti` (a v1 UUID string), `iss` and `aud` (the site host; the refresh token's

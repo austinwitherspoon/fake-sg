@@ -91,9 +91,9 @@ planned features as already implemented.
 - `src/lib.rs`: shared Axum routes.
 - `src/rest_api.rs` and `src/rest_api/`: initial REST version routing, info,
   preflight, generic unknown-route responses, and token grants using persistent
-  JWT signing keys. Entity GET routes check bearer tokens, but REST data
-  endpoints and authorization for the remaining routes are not implemented;
-  see `TODO.md` and `REST_API_PLAN.md`.
+  JWT signing keys and single-use refresh-token digests. Entity GET routes
+  check bearer tokens, but REST data endpoints and authorization for the
+  remaining routes are not implemented; see `TODO.md` and `REST_API_PLAN.md`.
 - `src/shotgun_api.rs` and `src/shotgun_api/`: Shotgun HTTP endpoints. `activity.rs` records and reads activity streams,
   `note_thread.rs` reads Note conversations, `nav.rs` implements project
   navigation, and `export_page.rs` exports configured Page layouts.

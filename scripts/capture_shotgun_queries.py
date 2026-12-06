@@ -419,6 +419,9 @@ def capture_rest_auth(
             response_bindings={"refresh_token": "<rotated_refresh_token>"})
         cases[-1]["refresh_changed"] = refreshed["refresh_token"] != client.refresh_token
         cases[-1]["access_changed"] = refreshed["access_token"] != client.access_token
+        grant("refresh_reuse", {
+            "grant_type": "refresh_token", "refresh_token": client.refresh_token,
+        }, form_bindings={"refresh_token": "<client_refresh_token>"})
         grant("refresh_rotation", {
             "grant_type": "refresh_token", "refresh_token": refreshed["refresh_token"],
         }, expect_success=True, form_bindings={"refresh_token": "<rotated_refresh_token>"})
@@ -439,6 +442,7 @@ def capture_rest_auth(
         for label, values in (
             ("missing_grant", {}),
             ("unknown_grant", {"grant_type": "fake_sg_unknown"}),
+            ("invalid_scope", {"grant_type": "password", "scope": "fake_sg_unknown"}),
             ("missing_username", {"grant_type": "password", "password": "synthetic"}),
             ("missing_password", {"grant_type": "password", "username": "fake_sg_missing"}),
             ("bad_password", {"grant_type": "password", "username": "fake_sg_missing", "password": "synthetic"}),
