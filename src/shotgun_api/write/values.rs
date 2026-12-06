@@ -335,30 +335,26 @@ pub(super) fn validate_integer_storage_range(
 /// values get PostgreSQL's out-of-range error on create or a generic
 /// statement error on update.
 fn integer_range_fault(creating: bool, entity: &str, field: &str, exceeds_i64: bool) -> ReadError {
-    if exceeds_i64 {
-        let detail = "            Provided value outside of the range of a signed 64bit integer.\n";
-        return if creating {
-            crate::shotgun_api::fault::crud_failure(
-                "create",
-                6,
-                format!("Create failed for [{entity}]: {detail}"),
-            )
-        } else {
-            crate::shotgun_api::fault::crud_failure(
-                "update",
-                5,
-                format!(
-                    "Update failed for [{entity}.{field}]: {detail}\n            PostgreSQL will treat the column type in question as a numeric.\n            This may result in a slow sequential scan due to a comparison\n            being performed between an integer or bigint value and a numeric value.\n\n            To allow for this potentially unwanted behavior, set\n            ActiveRecord::Base.raise_int_wider_than_64bit to false.\n"
-                ),
-            )
-        };
-    }
+    let detail = "            Provided value outside of the range of a signed 64bit integer.\n";
     if creating {
-        crate::shotgun_api::fault::crud_failure(
-            "create",
-            6,
+        let title = if exceeds_i64 {
+            format!("Create failed for [{entity}]: {detail}")
+        } else {
             format!(
                 "Create failed for [{entity}]: PG::NumericValueOutOfRange: ERROR:  integer out of range\n"
+            )
+        };
+        if entity == "Asset" {
+            crate::shotgun_api::fault::crud_failure_with_uuid("create", 6, title)
+        } else {
+            crate::shotgun_api::fault::crud_failure("create", 6, title)
+        }
+    } else if exceeds_i64 {
+        crate::shotgun_api::fault::crud_failure(
+            "update",
+            5,
+            format!(
+                "Update failed for [{entity}.{field}]: {detail}\n            PostgreSQL will treat the column type in question as a numeric.\n            This may result in a slow sequential scan due to a comparison\n            being performed between an integer or bigint value and a numeric value.\n\n            To allow for this potentially unwanted behavior, set\n            ActiveRecord::Base.raise_int_wider_than_64bit to false.\n"
             ),
         )
     } else {
@@ -1304,6 +1300,17 @@ mod tests {
             fault.kind,
             crate::shotgun_api::fault::FaultKind::Crud
         ));
+        for exceeds_i64 in [false, true] {
+            let ReadError::Structured(create) =
+                integer_range_fault(true, "Asset", "sg_fake_sg_number", exceeds_i64)
+            else {
+                panic!("expected a structured create fault");
+            };
+            assert!(matches!(
+                create.kind,
+                crate::shotgun_api::fault::FaultKind::CrudWithUuid
+            ));
+        }
     }
 
     /// Keep password validation messages in the reference CRUD envelope.
