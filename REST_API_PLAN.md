@@ -1017,6 +1017,8 @@ error-body differences. So:
   Follow capture records the seed, retire/revive transitions, and cleanup.
   Activity capture records its ordered seed mutations, synthetic upload bytes,
   sudo identity, stream snapshot and offset paging bounds, and scoped cleanup.
+  Fixed dates supplied to synthetic creates retain their RPC wire values.
+  Caller IDs are normalized by entity type even when numeric IDs collide.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions

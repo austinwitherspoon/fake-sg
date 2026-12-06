@@ -29,7 +29,7 @@ import re
 import sys
 from collections import OrderedDict
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from importlib.metadata import version
 from pathlib import Path
 from pprint import pformat
@@ -81,9 +81,23 @@ def capture_rest_spec(client: RestShotgun) -> dict[str, Any]:
 
 
 def rest_create_setup(entity: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
-    """Describe a synthetic create and its result for a later REST replay."""
+    """Describe a synthetic create, preserving fixed dates in RPC wire format."""
+    def wire_value(value: Any) -> Any:
+        """Serialize fixed date inputs like the capture's non-converting RPC client."""
+        if isinstance(value, datetime):
+            return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, dict):
+            return {key: wire_value(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [wire_value(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(wire_value(item) for item in value)
+        return value
+
     return {
-        "method": "create", "kwargs": {"entity_type": entity["type"], "data": data},
+        "method": "create", "kwargs": {"entity_type": entity["type"], "data": wire_value(data)},
         "result": entity_link(entity),
     }
 
@@ -7925,7 +7939,10 @@ class RawRpcRecorder:
                     items.append((item_key, self.boundary(item)))
                 elif item_key == "entity_id" and isinstance(item, int):
                     kind_name = value.get("entity_type")
-                    items.append((item_key, self.tokens.get((kind_name, item), self.record_id(item))))
+                    if self.caller and (kind_name, item) == (self.caller["type"], self.caller["id"]):
+                        items.append((item_key, "<caller>"))
+                    else:
+                        items.append((item_key, self.tokens.get((kind_name, item), self.record_id(item))))
                 elif item_key == "original_event_log_entry_id":
                     items.append((item_key, "<event>"))
                 elif item_key in {"project_id", "page_id", "note_id"} and isinstance(item, int):

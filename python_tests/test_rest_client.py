@@ -7,7 +7,7 @@ import hashlib
 import json
 import pickle
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
 from urllib.error import HTTPError
@@ -997,6 +997,17 @@ def test_rest_trace_normalizes_navigation_paths_and_prefixes() -> None:
     assert trace.normalize("fsgnavabc sample") == "<prefix> sample"
 
 
+def test_raw_recorder_disambiguates_typed_caller_id() -> None:
+    """Keep the caller identifiable when another entity type shares its numeric ID."""
+    client = MagicMock(spec=Shotgun)
+    client.config = MagicMock(user_login=None)
+    recorder = capture_shotgun_queries.RawRpcRecorder(client, "synthetic")
+    recorder.caller = {"type": "HumanUser", "id": 5}
+    recorder.remember({"type": "Project", "id": 5})
+    assert recorder.normalize({"entity_type": "HumanUser", "entity_id": 5})["entity_id"] == "<caller>"
+    assert recorder.normalize({"entity_type": "Project", "entity_id": 5})["entity_id"] == "<Project#0>"
+
+
 @pytest.mark.parametrize("recorder_type", ["note", "raw"])
 def test_recorders_distinguish_untranslatable_calls(recorder_type: str) -> None:
     """Keep adapter-only failures distinct from faults returned by the server."""
@@ -1863,6 +1874,18 @@ def test_rest_setup_preserves_requested_fields() -> None:
         "kwargs": {"entity_type": "Note", "data": {"content": "body"}, "return_fields": ["created_by"]},
         "result": {"type": "Note", "id": 4},
     }]
+
+
+def test_rest_setup_preserves_fixed_date_inputs() -> None:
+    """Keep supplied seed dates instead of turning them into volatile timestamps."""
+    action = capture_shotgun_queries.rest_create_setup(
+        {"type": "Note", "id": 4},
+        {"created_at": datetime(2026, 1, 2, 3, 4, 5), "nested": [date(2026, 1, 3)]},
+    )
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    assert trace.normalize(action)["kwargs"]["data"] == {
+        "created_at": "2026-01-02T03:04:05Z", "nested": ["2026-01-03"],
+    }
 
 
 def test_field_type_capture_records_schema_setup() -> None:
