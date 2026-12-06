@@ -126,8 +126,18 @@ planned features as already implemented.
 - `fake_sg.pyi`: generated editor-facing types and docstrings for the public Python API.
   Ignored by version control. Maturin packages it as `fake_sg/__init__.pyi`
   and adds `py.typed`.
-- `_build_backend.py`: generates stubs before Maturin wheel and editable builds.
-  Included in source distributions so their installs use the same build process.
+- `_build_backend.py`: generates stubs and builds the standalone `fake-sg`
+  binary before Maturin wheel and editable builds, staging the binary in ignored
+  `fake_sg.data/scripts` so pip installs the CLI. Included in source
+  distributions so their installs use the same build process. The CLI stays
+  pure Rust and never depends on Python.
+- `.github/workflows/ci.yml`: lint, `cargo test`, and pytest on Linux, macOS,
+  and Windows for pull requests and `main`. `release.yml` runs on `v*` tags:
+  reruns CI, stamps the tag's version into `Cargo.toml` and `Cargo.lock` with
+  `.github/scripts/set_version.py` (both stay `0.0.0` in source control; never
+  bump them, and the Python version is dynamic from `Cargo.toml`), builds abi3 wheels and CLI archives for Linux glibc/musl, macOS,
+  and Windows on x86_64 and arm64, publishes to PyPI through trusted publishing,
+  then creates the GitHub release.
 - `python_tests/`: pytest integration tests.
 - `scripts/`: combined synthetic Shotgun seeding and reference-query capture, plus
   `export_test_schema.py`, which exports standard (non-custom) field metadata

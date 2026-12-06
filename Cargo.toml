@@ -1,6 +1,6 @@
 [package]
 name = "fake-sg"
-version = "0.1.0"
+version = "0.0.0"
 edition = "2024"
 default-run = "fake-sg"
 
@@ -19,7 +19,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 python = ["dep:pyo3"]
-extension-module = ["python", "pyo3/extension-module"]
+extension-module = ["python", "pyo3/extension-module", "pyo3/abi3-py310"]
 stub-gen = ["python", "dep:pyo3-stub-gen"]
 
 [dependencies]
