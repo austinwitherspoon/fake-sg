@@ -72,7 +72,7 @@ enum BearerError {
 fn verify(database: &Database, token: &str) -> Result<Claim, BearerError> {
     let invalid =
         || BearerError::Invalid((token.matches('.').count() == 2).then_some("Token invalid"));
-    let key = secrets::existing(database, "jwt")
+    let key = secrets::existing(database, secrets::JWT_KEY)
         .map_err(BearerError::Internal)?
         .ok_or_else(invalid)?;
     let now = SystemTime::now()
@@ -152,7 +152,11 @@ mod tests {
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["errors"][0]["detail"], Value::Null);
         }
-        assert!(secrets::existing(&database, "jwt").unwrap().is_none());
+        assert!(
+            secrets::existing(&database, secrets::JWT_KEY)
+                .unwrap()
+                .is_none()
+        );
         let response = app
             .clone()
             .oneshot(
@@ -180,7 +184,7 @@ mod tests {
         let refresh = tokens["refresh_token"].as_str().unwrap();
         let response = request(app.clone(), Some(&format!("Bearer {refresh}")), "GET").await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let key = secrets::secret(&database, "jwt").unwrap();
+        let key = secrets::secret(&database, secrets::JWT_KEY).unwrap();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

@@ -200,7 +200,7 @@ fn issue(
         },
         Err(error) => return internal(error),
     };
-    let key = match secrets::secret(&database, "jwt") {
+    let key = match secrets::secret(&database, secrets::JWT_KEY) {
         Ok(key) => key,
         Err(error) => return internal(error),
     };
@@ -444,7 +444,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(content_type, "application/json; charset=utf-8");
         assert_eq!(first["expires_in"], 600);
-        let key = secrets::secret(&database, "jwt").unwrap();
+        let key = secrets::secret(&database, secrets::JWT_KEY).unwrap();
         let access = first["access_token"].as_str().unwrap();
         let refresh = first["refresh_token"].as_str().unwrap();
         let claims = jwt::verify(&key, access, 0).unwrap();
