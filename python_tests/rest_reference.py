@@ -2059,6 +2059,12 @@ def validate_entity_dependencies(
     def remember(value: Any) -> None:
         """Learn typed placeholders from a setup result or response body."""
         if isinstance(value, dict):
+            if value.get("type") == "attribute_change" and value.get("field_data_type") == "image":
+                for key in ("old_value", "new_value"):
+                    thumbnail = value.get(key)
+                    match = ENTITY_PLACEHOLDER.fullmatch(thumbnail) if isinstance(thumbnail, str) else None
+                    if match and match.group(1) == "Thumbnail":
+                        entities.setdefault(thumbnail, len(entities) + 1)
             token = value.get("id")
             match = ENTITY_PLACEHOLDER.fullmatch(token) if isinstance(token, str) else None
             if match and (

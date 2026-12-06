@@ -1979,6 +1979,22 @@ def test_static_entity_dependencies_include_interventions() -> None:
         validate_entity_dependencies([case])
 
 
+def test_static_entity_dependencies_track_thumbnail_events() -> None:
+    """Require thumbnail IDs in requests to follow their image event."""
+    event = {"label": "event", "rest_exchanges": [{
+        "request": {"path": "/entity/event_log_entries"},
+        "response": {"status": 200, "body": {"type": "attribute_change",
+                     "field_data_type": "image", "new_value": "<Thumbnail#1>"}},
+    }]}
+    image = {"label": "image", "rest_exchanges": [{
+        "request": {"path": "/thumbnail/api_image/<Thumbnail#1>"},
+        "response": {"status": 200, "body": None},
+    }]}
+    validate_entity_dependencies([event, image])
+    with pytest.raises(ValueError, match="Missing entity binding"):
+        validate_entity_dependencies([image])
+
+
 def test_static_entity_dependencies_check_setup_exchanges() -> None:
     """Validate embedded setup requests before binding their resulting identities."""
     action = {
