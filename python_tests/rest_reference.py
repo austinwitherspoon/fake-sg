@@ -441,10 +441,14 @@ def replay_rest_cases(
     expiry_deadlines: dict[str, float] = {}
 
     with ExitStack() as cleanup:
-        def retire_owned(target: Any, kind: str, entity_id: int) -> None:
-            """Retire an owned record unless its recorded teardown already did so."""
+        def retire_owned(kind: str, entity_id: int) -> None:
+            """Retire an owned record only if it remains active after the replay."""
             if type(entity_id) is int and (kind, entity_id) in owned:
-                target.delete(kind, entity_id)
+                record = setup_client.find_one(
+                    kind, [["id", "is", entity_id]], ["id"], include_archived_projects=True,
+                )
+                if record is not None:
+                    setup_client.delete(kind, entity_id)
 
         def retire_uploaded_attachments(kind: str, entity_id: int) -> None:
             """Retire attachments created on a replay-owned record after a failure."""
@@ -615,7 +619,7 @@ def replay_rest_cases(
                 if type(entity_id) is not int:
                     raise ValueError("Replay upload returned an invalid Attachment ID")
                 owned.add(("Attachment", entity_id))
-                cleanup.callback(retire_owned, client, "Attachment", entity_id)
+                cleanup.callback(retire_owned, "Attachment", entity_id)
                 bind_entity_results(action["result"], {"type": "Attachment", "id": entity_id}, entities)
                 return
             if method not in {"create", "rest_create"}:
@@ -644,7 +648,7 @@ def replay_rest_cases(
                         raise ValueError("REST setup create returned an invalid entity")
                     entity_id = result["id"]
                     owned.add((kind, entity_id))
-                    cleanup.callback(retire_owned, client, kind, entity_id)
+                    cleanup.callback(retire_owned, kind, entity_id)
                     bind_entity_results(action["result"], result, entities)
 
                 for exchange in recorded:
@@ -661,7 +665,7 @@ def replay_rest_cases(
             if not isinstance(result, dict) or not isinstance(result.get("type"), str) or type(result.get("id")) is not int:
                 raise ValueError("Replay setup create returned an invalid entity")
             owned.add((result["type"], result["id"]))
-            cleanup.callback(retire_owned, target, result["type"], result["id"])
+            cleanup.callback(retire_owned, result["type"], result["id"])
             bind_entity_results(action["result"], result, entities)
             login_binding = action.get("bindings", {}).get("login")
             if login_binding:
@@ -766,32 +770,23 @@ def replay_rest_cases(
                         """Track synthetic records and fields before comparing responses."""
                         if not 200 <= response.status < 300:
                             return
-                        expected_body = exchange["response"].get("body")
-                        expected_data = expected_body.get("data") if isinstance(expected_body, dict) else None
                         def register_record(kind: str, created: Any) -> None:
                             """Retire a successful create even if its response does not match."""
                             if not isinstance(created, dict) or created.get("type") != kind or type(created.get("id")) is not int:
                                 raise ValueError("REST case create returned an invalid entity")
                             entity_id = created["id"]
                             owned.add((kind, entity_id))
-                            cleanup.callback(retire_owned, client, kind, entity_id)
+                            cleanup.callback(retire_owned, kind, entity_id)
 
-                        if (
-                            exchange["request"]["method"] == "POST"
-                            and isinstance(expected_data, dict)
-                            and isinstance(expected_data.get("type"), str)
-                            and isinstance(expected_data.get("id"), str)
-                            and ENTITY_PLACEHOLDER.fullmatch(expected_data["id"])
-                            and exchange["request"]["path"].rstrip("/").endswith(
-                                f"/entity/{_entity_path(expected_data['type'])}"
-                            )
-                        ):
-                            register_record(expected_data["type"], response.json().get("data"))
-                        elif (
-                            exchange["request"]["method"] == "POST"
-                            and exchange["request"]["path"].rstrip("/").endswith("/entity/_batch")
-                            and isinstance(expected_data, list)
-                        ):
+                        path = exchange["request"]["path"].rstrip("/")
+                        match = re.fullmatch(r"/api/v\d+(?:\.\d+)?/entity/([^/]+)", path)
+                        if exchange["request"]["method"] == "POST" and match and not match.group(1).startswith("_"):
+                            created = response.json().get("data")
+                            kind = created.get("type") if isinstance(created, dict) else None
+                            if not isinstance(kind, str) or _entity_path(kind) != match.group(1):
+                                raise ValueError("REST case create returned an invalid entity type")
+                            register_record(kind, created)
+                        elif exchange["request"]["method"] == "POST" and path.endswith("/entity/_batch"):
                             body = exchange["request"].get("body")
                             requests = body.get("requests") if isinstance(body, dict) else None
                             results = response.json().get("data")

@@ -1054,7 +1054,8 @@ error-body differences. So:
   only after the whole response matches. Individual exchanges can be replayed
   and compared, including token bindings. Ordered case replay supports create
   setup, session creation, retirement, and recorded REST teardown, with
-  cleanup on failure. Authentication replay checks claim shapes and rotation
+  cleanup through the RPC setup client on failure or exit, including records
+  already retired by a replayed REST case. Authentication replay checks claim shapes and rotation
   and can explicitly opt in to waiting for a freshly granted token to expire;
   supported interventions run at their recorded exchange boundaries, embedded
   REST setup creates replay their exchanges with failure cleanup, and
@@ -1062,7 +1063,8 @@ error-body differences. So:
   Successful single-record and batch REST creates are also registered for
   cleanup before their responses are compared.
   Known typed record IDs in echoed Ruby fault hashes are normalized for replay.
-  Generated Booking and PublishedFileType names retain their record identity.
+  Generated Booking, PublishedFileType, and TaskDependency names retain their
+  record identities, as do typed IDs in CRUD faults.
   Summary comparisons evaluate recorded sums of freshly bound record IDs.
   Request-only update/delete translation faults are checked locally with HTTP
   disabled, rather than being mistaken for successful empty exchanges.

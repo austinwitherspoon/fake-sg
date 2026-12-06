@@ -336,7 +336,7 @@ def test_replay_embedded_rest_create_cleans_up_on_response_mismatch(match: bool)
     }]}]
     headers = Message()
     headers["Content-Type"] = "application/json"
-    client = MagicMock()
+    client, setup = MagicMock(), MagicMock()
     content = "synthetic" if match else "unexpected"
     client.raw.side_effect = [
         RestResponse(200, headers, b"{}"),
@@ -344,12 +344,12 @@ def test_replay_embedded_rest_create_cleans_up_on_response_mismatch(match: bool)
         RestResponse(200, headers, b"{}"),
     ]
     if match:
-        replay_rest_cases(client, MagicMock(), cases)
+        replay_rest_cases(client, setup, cases)
         assert client.raw.call_args.kwargs["path"] == "/api/v1.1/entity/tasks/9"
     else:
         with pytest.raises(AssertionError, match="REST response body differs"):
-            replay_rest_cases(client, MagicMock(), cases)
-    client.delete.assert_called_once_with("Task", 9)
+            replay_rest_cases(client, setup, cases)
+    setup.delete.assert_called_once_with("Task", 9)
 
 
 @pytest.mark.parametrize("match", [True, False])
@@ -364,16 +364,32 @@ def test_replay_case_create_is_retired_even_if_comparison_fails(match: bool) -> 
     }}]}]
     headers = Message()
     headers["Content-Type"] = "application/json"
-    client = MagicMock()
+    client, setup = MagicMock(), MagicMock()
     client.raw.return_value = RestResponse(201, headers, json.dumps({"data": {
         "type": "Asset", "id": 9, "attributes": {"code": "synthetic" if match else "unexpected"},
     }}).encode())
     if match:
-        replay_rest_cases(client, MagicMock(), cases)
+        replay_rest_cases(client, setup, cases)
     else:
         with pytest.raises(AssertionError, match="REST response body differs"):
-            replay_rest_cases(client, MagicMock(), cases)
-    client.delete.assert_called_once_with("Asset", 9)
+            replay_rest_cases(client, setup, cases)
+    setup.delete.assert_called_once_with("Asset", 9)
+
+
+def test_replay_cleans_up_unexpected_successful_create() -> None:
+    """Clean up a record even when the captured request was expected to fail."""
+    request = {"method": "POST", "path": "/api/v1.1/entity/assets", "query": [],
+               "content-type": "application/json", "accept": None, "authorization_present": True,
+               "body_encoding": "json", "body": {"code": "synthetic"}}
+    cases = [{"label": "create", "rest_exchanges": [{"request": request, "response": {
+        "status": 400, "content-type": "application/json", "body": {}}}]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    client.raw.return_value = RestResponse(201, headers, b'{"data":{"type":"Asset","id":9}}')
+    with pytest.raises(AssertionError, match="REST status differs"):
+        replay_rest_cases(client, setup, cases)
+    setup.delete.assert_called_once_with("Asset", 9)
 
 
 def test_replay_batch_cleans_up_only_new_records_even_on_mismatch() -> None:
@@ -396,11 +412,33 @@ def test_replay_batch_cleans_up_only_new_records_even_on_mismatch() -> None:
         {"data": {"type": "Asset", "id": 9}},
         {"data": {"type": "Note", "id": 12, "attributes": {"subject": "unexpected"}}},
     ]}
-    client = MagicMock()
+    client, setup = MagicMock(), MagicMock()
     client.raw.return_value = RestResponse(200, headers, json.dumps(actual).encode())
     with pytest.raises(AssertionError, match="REST response body differs"):
-        replay_rest_cases(client, MagicMock(), cases, entities={"<Asset#1>": 9})
-    client.delete.assert_called_once_with("Note", 12)
+        replay_rest_cases(client, setup, cases, entities={"<Asset#1>": 9})
+    setup.delete.assert_called_once_with("Note", 12)
+
+
+def test_replay_cleanup_skips_records_already_removed_by_cascades() -> None:
+    """Avoid a second deletion when the source has removed a synthetic record."""
+    request = {"method": "GET", "path": "/test", "query": [], "content-type": None, "accept": None,
+               "authorization_present": True, "body_encoding": "none", "body": None}
+    cases = [{"label": "case", "setup": [{
+        "method": "create", "kwargs": {"entity_type": "TaskDependency", "data": {}},
+        "result": {"type": "TaskDependency", "id": "<TaskDependency#1>"},
+    }], "rest_exchanges": [{"request": request,
+                           "response": {"status": 200, "content-type": "application/json", "body": {}}}]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    client.raw.return_value = RestResponse(200, headers, b"{}")
+    setup.create.return_value = {"type": "TaskDependency", "id": 9}
+    setup.find_one.return_value = None
+    replay_rest_cases(client, setup, cases)
+    setup.find_one.assert_called_once_with(
+        "TaskDependency", [["id", "is", 9]], ["id"], include_archived_projects=True,
+    )
+    setup.delete.assert_not_called()
 
 
 @pytest.mark.parametrize("match", [True, False])
@@ -540,7 +578,7 @@ def test_replay_upload_uses_synthetic_bytes_and_removes_temporary_file() -> None
     client.upload.side_effect = upload
     replay_rest_cases(client, setup, cases)
     assert not paths[0].exists()
-    client.delete.assert_called_once_with("Attachment", 12)
+    assert [call.args for call in setup.delete.call_args_list] == [("Attachment", 12), ("Asset", 9)]
 
 
 def test_replay_thumbnail_upload_retires_owned_record_on_failure() -> None:
