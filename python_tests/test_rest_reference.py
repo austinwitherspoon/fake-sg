@@ -80,6 +80,23 @@ def test_seeded_replay_rejects_unowned_links_and_cleans_partial_seed() -> None:
     setup.delete.assert_called_once_with("Project", 10)
 
 
+def test_replay_checks_client_validation_without_sending_http() -> None:
+    """Reproduce locally rejected find filters rather than treating them as empty results."""
+    client = RestShotgun.__new__(RestShotgun)
+    case = {
+        "query_id": "invalid/filter",
+        "method": "find",
+        "kwargs": {"entity_type": "Asset", "filters": [42]},
+        "client_validation_error": True,
+        "outcome": "error",
+        "error": {"type": "ShotgunError", "message": "Invalid filters, expected a list, tuple or dict, got 42"},
+    }
+    replay_rest_cases(client, MagicMock(), [case])
+    case["error"]["message"] = "wrong"
+    with pytest.raises(AssertionError, match="Client validation fault differs"):
+        replay_rest_cases(client, MagicMock(), [case])
+
+
 def test_spec_coverage_prefers_literal_routes() -> None:
     """Do not count a named route as its overlapping parameterized route."""
     snapshot = {

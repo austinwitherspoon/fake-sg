@@ -1077,8 +1077,9 @@ error-body differences. So:
   Generated Booking, PublishedFileType, PageSetting, and TaskDependency names retain their
   record identities, as do typed IDs in CRUD faults.
   Summary comparisons evaluate recorded sums of freshly bound record IDs.
-  Request-only mutation, text-search, and raw-RPC translation faults are checked locally with HTTP
-  disabled, rather than being mistaken for successful empty exchanges.
+  Request-only mutation, text-search, and raw-RPC translation faults, and
+  locally rejected find filters, are checked with HTTP disabled rather than
+  being mistaken for successful empty exchanges.
   Known caller links retain their redacted typed shape; replay must bind the
   caller ID and provide the display name for `<caller>` in request inputs.
   Signed-upload replay carries

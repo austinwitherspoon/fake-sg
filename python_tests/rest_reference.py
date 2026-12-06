@@ -20,7 +20,7 @@ from uuid import uuid4
 
 from scripts.capture_shotgun_queries import CaptureRequestTrace, scope_navigation_children
 from scripts.shotgun_rest_client import RestResponse, RestShotgun, RestUntranslatable, _NoRedirect, _capture_body, _entity_path
-from shotgun_api3 import Shotgun
+from shotgun_api3 import Shotgun, ShotgunError
 
 ENTITY_PLACEHOLDER = re.compile(r"<([A-Za-z][A-Za-z0-9_]*)#(?:seed:[A-Za-z0-9_]+|[0-9]+)>")
 REPLAY_ID_PLACEHOLDER = re.compile(r"(?:<caller_id>|" + ENTITY_PLACEHOLDER.pattern + r")")
@@ -546,8 +546,12 @@ def replay_seeded_rest_cases(
                 return tuple(rename(item) for item in value)
             return value
 
+        replay_cases = rename(cases)
+        for case in replay_cases:
+            if case.get("client_validation_error") and not case.get("rest_exchanges"):
+                case["kwargs"] = remap(case["kwargs"])
         replay_rest_cases(
-            client, setup_client, rename(cases), entities=bindings, auth_values=auth_values,
+            client, setup_client, replay_cases, entities=bindings, auth_values=auth_values,
             substitutions=substitutions, caller_values=caller_values,
         )
 
@@ -858,6 +862,28 @@ def replay_rest_cases(
                     action_step(action)
                 case_exchanges = case.get("rest_exchanges", [])
                 if not case_exchanges:
+                    error_info = case.get("error")
+                    if (
+                        case.get("client_validation_error") is True
+                        and case.get("outcome") == "error"
+                        and case.get("method") in {"find", "find_one"}
+                        and isinstance(case.get("kwargs"), dict)
+                        and isinstance(error_info, dict) and error_info.get("type") == "ShotgunError"
+                        and isinstance(error_info.get("message"), str)
+                    ):
+                        kwargs = resolve_replay_input(case["kwargs"], entities, substitutions)
+                        reject_unresolved_replay_input(kwargs)
+                        with patch.object(client, "raw", side_effect=AssertionError("Unexpected REST request")):
+                            try:
+                                getattr(client, case["method"])(**kwargs)
+                            except ShotgunError as error:
+                                if type(error) is not ShotgunError or str(error) != error_info["message"]:
+                                    raise AssertionError("Client validation fault differs") from error
+                            else:
+                                raise AssertionError("Client validation unexpectedly succeeded")
+                        for action in case.get("teardown", []):
+                            action_step(action)
+                        continue
                     request = case.get("request")
                     if (
                         case.get("outcome") != "error" or case.get("fault_type") != "RestUntranslatable"
@@ -1109,7 +1135,7 @@ def replay_rest_cases(
                 for action in case.get("teardown", []):
                     action_step(action)
             except (AssertionError, ValueError) as error:
-                raise type(error)(f"{case.get('label', '<unlabelled>')}: {error}") from error
+                raise type(error)(f"{case.get('label', case.get('query_id', '<unlabelled>'))}: {error}") from error
 
 
 def jwt_claim_shapes(token: str) -> dict[str, Any]:
