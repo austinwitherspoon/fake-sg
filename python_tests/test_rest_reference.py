@@ -5,6 +5,7 @@ import copy
 import hashlib
 import io
 import json
+import re
 from email.message import Message
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -35,6 +36,77 @@ def test_rest_snapshot_spec_privacy_and_paired_filters(rest_snapshot, snapshot) 
     check_rest_public_data(rest_snapshot, [])
     assert paired_query_results(rest_snapshot) == paired_query_results(snapshot)
     assert not rest_snapshot["rest_entity_link_mismatches"]["mismatches"]
+
+
+def test_rest_snapshot_contains_only_synthetic_url_origins(rest_snapshot) -> None:
+    """Reject reference-server origins while allowing the named synthetic URLs."""
+    origins = set()
+
+    def collect(value):
+        """Find absolute URL origins in nested fixture values and keys."""
+        if isinstance(value, str):
+            origins.update(re.findall(r"https?://[^/\s\"'<>]+", value))
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                collect(key)
+                collect(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                collect(item)
+
+    collect(rest_snapshot)
+    assert origins <= {"https://example.invalid", "https://example.com"}
+
+
+def test_rest_snapshot_untranslatable_cases_are_explicit(rest_snapshot) -> None:
+    """Reject new untranslatable cases unless their transport limitation is reviewed."""
+    expected = {
+        "mutations": {"shots_set_46", "shots_add_47", "shots_remove_48", "shots_set_49"},
+        "entity_mutations": {"publish_draft_to_draft"},
+        "note_mutations": {"update_links_remove", "mode_on_text", "mode_invalid", "string_record_id", "delete_string_id"},
+        "task_dependency_mutations": {"loop_add_mode"},
+        "text_search_queries": {"ts/proj1_only", "ts/proj2_only", "ts/proj_arch_explicit", "ts/fault_missing_text"},
+        "activity_queries": {
+            "ula/fault_missing", "ula/fault_string", "ula/fault_float", "ula/fault_null", "ula/fault_bool",
+            "ula/fault_user_string", "ula/fault_user_null", "ula/fault_extra_key", "ula/fault_list", "ula/no_params",
+            "thread/null_type_fields", "thread/extra_key", "thread/fault_missing", "thread/fault_string",
+            "thread/fault_float", "thread/fault_null", "thread/fault_fields_list", "thread/fault_fields_string",
+            "thread/fault_fields_number", "thread/fault_list", "thread/no_params",
+            "stream/entity_fields_list", "stream/string_id", "stream/extra_key", "stream/fault_no_id",
+            "stream/fault_float_id", "stream/fault_null_type", "stream/fault_fields_string",
+            "stream/fault_missing_id", "stream/fault_missing_type", "stream/fault_no_params", "stream/fault_list",
+        },
+        "export_page_queries": {
+            "fault/missing_format", "fault/missing_page", "fault/string_page", "fault/float_page",
+            "fault/null_page", "fault/disabled_no_params", "fault/list_params",
+        },
+        "work_schedule_api": {"read_wrong_project_type", "read_missing_project_id"},
+    }
+
+    def labels(value):
+        """Find untranslatable cases without double-counting nested fault objects."""
+        if isinstance(value, dict):
+            error = value.get("error")
+            if (
+                value.get("fault_type") == "RestUntranslatable"
+                or value.get("type") == "RestUntranslatable"
+                or isinstance(error, dict) and error.get("type") == "RestUntranslatable"
+            ):
+                yield value.get("label", value.get("query_id"))
+                return
+            for item in value.values():
+                yield from labels(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                yield from labels(item)
+
+    actual = {}
+    for section in REST_SECTIONS:
+        found = list(labels(rest_snapshot.get(section)))
+        if found:
+            assert len(found) == len(set(found)), section
+            actual[section] = set(found)
+    assert actual == expected
 
 
 def test_rest_snapshot_entity_dependencies(rest_snapshot) -> None:
