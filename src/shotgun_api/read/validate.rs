@@ -613,9 +613,7 @@ impl<'a> Validator<'a> {
                         Ok(())
                     }
                     Some(_) => Ok(()),
-                    None => Err(fault(format!(
-                        "Invalid date format: {text}. Correct format is: 2011-01-21"
-                    ))),
+                    None => Err(super::super::fault::invalid_date(text)),
                 },
                 _ => expected(&["String", "NilClass"]),
             },

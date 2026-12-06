@@ -1781,9 +1781,7 @@ fn date_filter(
                     .ok_or_else(|| fault("Datetime filter requires UTC ISO datetimes"))?,
             ),
             Value::String(value) if !is_datetime => {
-                return Err(fault(format!(
-                    "Invalid date format: {value}. Correct format is: 2011-01-21"
-                )));
+                return Err(super::super::fault::invalid_date(value));
             }
             _ => {
                 return Err(fault(if is_datetime {

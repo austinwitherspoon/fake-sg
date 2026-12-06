@@ -94,6 +94,22 @@ pub(crate) fn invalid_color(method: &str, value: &Value, valid_format: bool) -> 
     }))
 }
 
+/// Report a date filter value that is not a `YYYY-MM-DD` calendar date.
+///
+/// The text is the same on both transports; REST reports it as invalid data (code 103).
+pub(crate) fn invalid_date(text: &str) -> ReadError {
+    let message = format!("Invalid date format: {text}. Correct format is: 2011-01-21");
+    ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: message.clone(),
+        summary: Some(message),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
+}
+
 /// Preserve the transports' different explanations of valid datetime formats.
 pub(crate) fn invalid_datetime(text: &str) -> ReadError {
     let prefix =
