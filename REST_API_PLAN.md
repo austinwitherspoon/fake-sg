@@ -1004,6 +1004,7 @@ error-body differences. So:
   thumbnail setup before the first query. Summary capture similarly records
   its seed graph; the REST-only duplicate-ID summary records the sum as an
   expression over the synthetic Shot placeholders, not source-site IDs.
+  Text-search capture records its synthetic graph and short-query match too.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions

@@ -1794,6 +1794,33 @@ def test_rest_summary_capture_records_seed_and_retirement() -> None:
     )
 
 
+def test_rest_text_search_capture_records_synthetic_scope() -> None:
+    """Make each text-search seed and the special short match available for replay."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    identities = iter(range(1, 100))
+    setup.create.side_effect = lambda entity_type, data: {"type": entity_type, "id": next(identities)}
+    setup.delete.return_value = True
+
+    def search(text: str, *args: object, **kwargs: object) -> dict:
+        """Return the known short-text match and empty synthetic results otherwise."""
+        matches = [{"type": "Shot", "id": 18, "name": "ab"}] if text == "ab" else []
+        return {"terms": [text], "matches": matches}
+
+    with (
+        patch.object(client, "text_search", side_effect=search),
+        patch.object(client, "_call_rpc", side_effect=RestUntranslatable("not representable")),
+    ):
+        cases = capture_shotgun_queries.capture_text_search_queries(client, [], setup_client=setup)
+    actions = cases[0]["setup"]
+    assert [action["result"]["type"] for action in actions[:3]] == ["Project", "Project", "Project"]
+    assert actions[-1]["kwargs"]["data"]["code"] == "ab"
+    assert actions[-1]["result"]["id"].startswith("<Shot#")
+    assert any(action["method"] == "delete" for action in actions)
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [

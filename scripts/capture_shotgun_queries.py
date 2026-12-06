@@ -6581,24 +6581,31 @@ def scoped_short_rest_text_search(
     return {**result, "matches": matches}
 
 
-def capture_text_search_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_text_search_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture text_search() matching, links, filtering, project scoping, limits, and faults."""
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_text_search_queries(client, private_values)
+        return _capture_text_search_queries(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_text_search_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_text_search_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run text_search() capture steps with client entity trimming disabled."""
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
     recorder = NoteMutationRecorder(client)
     run = recorder.run
 
     def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create a setup record and return only its type and ID."""
-        return entity_link(recorder.create(entity_type, data))
+        return recorder.create_setup(setup, setup_actions, entity_type, data)
 
     prefix = f"fsgtxt{uuid4().hex}"
     proj1 = create("Project", {"name": f"{prefix}_ProjAlpha"})
@@ -6614,7 +6621,12 @@ def _capture_text_search_queries(client: Shotgun, private_values: list[str | Non
         create("Shot", {"project": proj2, "code": f"{prefix}_ShotFox", "sg_status_list": "fin"})
         create("Shot", {"project": proj_arch, "code": f"{prefix}_ShotArch", "sg_status_list": "ip"})
         sh_ret = create("Shot", {"project": proj1, "code": f"{prefix}_ShotRetired", "sg_status_list": "ip"})
-        client.delete("Shot", sh_ret["id"])
+        retired = setup.delete("Shot", sh_ret["id"])
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "Shot", "entity_id": sh_ret["id"]},
+                "result": retired,
+            })
 
         asset1 = create("Asset", {
             "project": proj1, "code": f"{prefix}_AssetBunny",
@@ -6707,14 +6719,16 @@ def _capture_text_search_queries(client: Shotgun, private_values: list[str | Non
             return client._call_rpc("query_display_name_cache", params)
 
         run("ts/fault_missing_text", missing_text)
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[0]["setup"] = trace.normalize(setup_actions)
         check_public_data(recorder.steps, private_values)
         return recorder.steps
     finally:
         for item in created_extra:
-            client.delete(item["type"], item["id"])
-        client.delete("Project", proj_arch["id"])
-        client.delete("Project", proj2["id"])
-        client.delete("Project", proj1["id"])
+            setup.delete(item["type"], item["id"])
+        setup.delete("Project", proj_arch["id"])
+        setup.delete("Project", proj2["id"])
+        setup.delete("Project", proj1["id"])
 
 
 PAGE_FIELDS = [
