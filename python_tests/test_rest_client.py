@@ -260,6 +260,24 @@ def test_find_translates_rpc_filter_values() -> None:
     ]
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_find_translates_expanded_filter_operands(nested: bool) -> None:
+    """Group expanded RPC operands into the single REST condition value."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    conditions = [["id", "in", 1, 2], ["created_at", "in_last", 48, "HOUR"], ["id", "between", 1, 10]]
+    filters = [{"filter_operator": "any", "filters": conditions}] if nested else conditions
+    with patch.object(client, "raw", return_value=RestResponse(200, Message(), b'{"data":[]}')) as raw:
+        assert client.find("Asset", filters) == []
+    translated = raw.call_args.kwargs["json_body"]["filters"]
+    if nested:
+        translated = translated["conditions"][0]["conditions"]
+    assert translated == [
+        ["id", "in", [1, 2]], ["created_at", "in_last", [48, "HOUR"]], ["id", "between", [1, 10]],
+    ]
+
+
 def test_search_entity_paths_match_standard_schema() -> None:
     """Use the recorded canonical plural for every available standard type."""
     path = Path(__file__).parent / "test_data" / "standard_schema.json"

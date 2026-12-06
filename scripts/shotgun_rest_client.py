@@ -179,6 +179,12 @@ def _rest_filters(filters: Any) -> Any:
             if len(values) == 1 and filters["relation"] not in ("in", "not_in", "between", "not_between"):
                 values = values[0]
             return [filters["path"], filters["relation"], values]
+    if isinstance(filters, (list, tuple)):
+        if len(filters) >= 2 and isinstance(filters[0], str) and isinstance(filters[1], str):
+            if len(filters) > 3:
+                return [filters[0], filters[1], list(filters[2:])]
+            return filters
+        return [_rest_filters(item) for item in filters]
     return filters
 
 
@@ -192,7 +198,7 @@ def _search_filters(filters: list | tuple | dict, filter_operator: str | None) -
         raise ShotgunError(f"Invalid filter_operator {filter_operator}")
     if any(isinstance(item, dict) for item in filters) or filter_operator in ("any", "or"):
         return _rest_filters({"filter_operator": filter_operator or "all", "filters": filters})
-    return filters
+    return _rest_filters(filters)
 
 
 def _require_batch_keys(label: str, keys: list[str], request: dict) -> None:
