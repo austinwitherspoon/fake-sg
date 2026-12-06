@@ -258,7 +258,30 @@ def validate_entity_dependencies(
                     raise ValueError("Invalid replay setup action")
                 resolve_entity_placeholders(action["kwargs"], entities)
                 remember(action.get("result"))
-            for exchange in case.get("rest_exchanges", []):
+            case_exchanges = case.get("rest_exchanges", [])
+            interventions = case.get("interventions", [])
+            previous_index = -1
+            for entry in interventions:
+                if not isinstance(entry, dict) or not isinstance(entry.get("action"), dict):
+                    raise ValueError("Invalid replay intervention")
+                if not isinstance(entry["action"].get("kwargs"), dict):
+                    raise ValueError("Invalid replay intervention action")
+                index = entry.get("before_exchange")
+                if (
+                    not isinstance(index, int) or isinstance(index, bool)
+                    or index < 0 or index < previous_index or index > len(case_exchanges)
+                ):
+                    raise ValueError("Invalid replay intervention index")
+                previous_index = index
+            for index in range(len(case_exchanges) + 1):
+                for entry in interventions:
+                    if entry["before_exchange"] == index:
+                        action = entry["action"]
+                        resolve_entity_placeholders(action["kwargs"], entities)
+                        remember(action.get("result"))
+                if index == len(case_exchanges):
+                    break
+                exchange = case_exchanges[index]
                 request = exchange["request"]
                 for key in ("path", "query", "body"):
                     resolve_entity_placeholders(request.get(key), entities)

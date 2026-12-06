@@ -996,6 +996,8 @@ error-body differences. So:
   The project- and user-calendar sections record their RPC-created Project
   and assignees before the schedule and Task exchanges. Recurring calendar
   and precedence cases also record each rule and their ordered Task/rule cleanup.
+  Workday-rule cases record RPC fallback interventions at their exact exchange
+  boundaries, because the reference REST rule writes fail.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions

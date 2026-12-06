@@ -153,3 +153,22 @@ def test_static_entity_dependency_check() -> None:
         validate_entity_dependencies([{
             "label": "teardown", "teardown": [{"kwargs": {"entity_id": "<Task#2>"}}],
         }])
+
+
+def test_static_entity_dependencies_include_interventions() -> None:
+    """Resolve a record created by RPC between two recorded REST exchanges."""
+    case = {
+        "label": "intervention",
+        "interventions": [{
+            "before_exchange": 1,
+            "action": {"kwargs": {}, "result": {"type": "WorkDayRule", "id": "<WorkDayRule#1>"}},
+        }],
+        "rest_exchanges": [
+            {"request": {"path": "/entity/work_day_rules"}, "response": {"status": 400}},
+            {"request": {"path": "/entity/work_day_rules/<WorkDayRule#1>"}, "response": {"status": 400}},
+        ],
+    }
+    validate_entity_dependencies([case])
+    case["interventions"][0]["before_exchange"] = 2
+    with pytest.raises(ValueError, match="Missing entity binding"):
+        validate_entity_dependencies([case])

@@ -3656,12 +3656,16 @@ def capture_workday_rule_mutations(
 ) -> list[dict[str, Any]]:
     """Capture how rule creation, retirement, and revival reschedule existing tasks."""
     rules_client = rpc_setup_client(client, setup_client)
-    project = client.create("Project", {"name": f"synthetic rule changes {uuid4().hex}"})
+    project_data = {"name": f"synthetic rule changes {uuid4().hex}"}
+    project = rules_client.create("Project", project_data)
     user = None
     tasks = []
     cases = CaptureCases()
     fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
     try:
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(project, "Project")
         user = client.create("HumanUser", {
             "login": f"fake_sg_rule_{uuid4().hex}", "firstname": "Rule",
             "lastname": "Calendar", "sg_status_list": "dis",
@@ -3698,6 +3702,8 @@ def capture_workday_rule_mutations(
                 "day_of_week": 3, "working": False, "precedence": 1,
             }
             if isinstance(client, RestShotgun):
+                interventions = []
+
                 def observe(operation: Any) -> tuple[dict[str, Any], Any]:
                     """Record an actual REST rule operation or its explicit fault."""
                     try:
@@ -3711,17 +3717,40 @@ def capture_workday_rule_mutations(
                 created, rule = observe(lambda: client.create("WorkDayRule", data))
                 created["state"] = capture()
                 if rule is None:
+                    before_exchange = len(trace.exchanges_since(cases._request_sequence)) if trace else 0
                     rule = rules_client.create("WorkDayRule", data)
+                    if trace:
+                        trace.remember_entity(rule, "WorkDayRule")
+                        interventions.append({
+                            "before_exchange": before_exchange, "action": rest_create_setup(rule, data),
+                        })
                 try:
                     deleted, _ = observe(lambda: client.delete("WorkDayRule", rule["id"]))
                     deleted["state"] = capture()
                     if deleted["outcome"] == "error":
-                        rules_client.delete("WorkDayRule", rule["id"])
+                        before_exchange = len(trace.exchanges_since(cases._request_sequence)) if trace else 0
+                        deletion = rules_client.delete("WorkDayRule", rule["id"])
+                        interventions.append({
+                            "before_exchange": before_exchange,
+                            "action": {
+                                "method": "delete",
+                                "kwargs": {"entity_type": "WorkDayRule", "entity_id": rule["id"]},
+                                "result": deletion,
+                            },
+                        })
                     revived, _ = observe(lambda: client.revive("WorkDayRule", rule["id"]))
                     revived["state"] = capture()
                     case = {"owner": owner, "created": created, "deleted": deleted, "revived": revived}
                     check_public_data(case, private_values)
                     cases.append(case)
+                    if trace:
+                        if len(cases) == 1:
+                            case["setup"] = trace.normalize([rest_create_setup(project, project_data)])
+                        case["interventions"] = trace.normalize(interventions)
+                        case["teardown"] = trace.normalize([{
+                            "method": "delete",
+                            "kwargs": {"entity_type": "WorkDayRule", "entity_id": rule["id"]},
+                        }])
                 finally:
                     rules_client.delete("WorkDayRule", rule["id"])
                 continue
@@ -3744,7 +3773,7 @@ def capture_workday_rule_mutations(
             client.delete("Task", task["id"])
         if user is not None:
             client.delete("HumanUser", user["id"])
-        client.delete("Project", project["id"])
+        rules_client.delete("Project", project["id"])
     return cases
 
 

@@ -1694,6 +1694,48 @@ def test_rest_calendar_precedence_records_rule_order() -> None:
     assert setup.delete.call_count == 26
 
 
+def test_rest_workday_capture_records_rpc_interventions() -> None:
+    """Keep fallback rule creation and deletion between the REST fault probes."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    setup.create.side_effect = [
+        {"type": "Project", "id": 1},
+        {"type": "WorkDayRule", "id": 20}, {"type": "WorkDayRule", "id": 21},
+    ]
+    setup.delete.return_value = True
+    fields = {name: None for name in ("start_date", "due_date", "duration", "milestone", "splits", "split_durations")}
+    next_task = iter(range(3, 8))
+
+    def create(entity_type: str, *args: object, **kwargs: object) -> dict:
+        """Create synthetic setup entities but reject REST workday writes."""
+        if entity_type == "WorkDayRule":
+            raise Fault("not supported")
+        return {"type": entity_type, "id": 2 if entity_type == "HumanUser" else next(next_task)}
+
+    def delete(entity_type: str, entity_id: int) -> bool:
+        """Reject REST rule deletion while allowing ordinary cleanup."""
+        if entity_type == "WorkDayRule":
+            raise Fault("not supported")
+        return True
+
+    with (
+        patch.object(client, "create", side_effect=create),
+        patch.object(client, "update"),
+        patch.object(client, "delete", side_effect=delete),
+        patch.object(client, "revive", side_effect=Fault("not supported")),
+        patch.object(client, "find_one", return_value=fields),
+    ):
+        cases = capture_shotgun_queries.capture_workday_rule_mutations(client, [], setup_client=setup)
+    assert cases[0]["setup"][0]["result"]["type"] == "Project"
+    for case in cases:
+        assert [step["action"]["method"] for step in case["interventions"]] == ["create", "delete"]
+        rule = case["interventions"][0]["action"]["result"]
+        assert case["interventions"][1]["action"]["kwargs"]["entity_id"] == rule["id"]
+        assert case["teardown"][0]["kwargs"]["entity_id"] == rule["id"]
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [
