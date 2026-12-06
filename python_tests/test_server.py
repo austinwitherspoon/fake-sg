@@ -186,6 +186,24 @@ def test_rest_info_and_unknown_route(server_url: str) -> None:
         assert fault["title"] == "Not Found" and fault["code"] == 103
 
 
+def test_rest_malformed_json_precedes_authentication(server_url: str) -> None:
+    """Reject malformed JSON with the middleware's reference fault before auth."""
+    request = Request(
+        f"{server_url}/api/v1.1/entity/assets",
+        data=b"{",
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+    )
+    with pytest.raises(HTTPError) as error:
+        urlopen(request, timeout=5)
+    assert error.value.code == 400
+    assert error.value.headers["Content-Type"] == "application/json"
+    assert json.load(error.value) == {"errors": [{
+        "id": None, "status": 400, "code": 103, "title": "Invalid JSON body",
+        "source": {"body": "Hash/Object not terminated (after ) at line 1, column 1 "},
+        "detail": None, "meta": None,
+    }]}
+
+
 def test_server_starts(schema_database):
     """Check startup and exit cleanup so Python sessions do not leave servers running."""
     result = subprocess.run(

@@ -39,6 +39,32 @@ async fn dispatch(
     Extension(server_options): Extension<crate::ServerOptions>,
     body: Bytes,
 ) -> Response {
+    let is_json = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    if is_json && !body.is_empty() {
+        let text = String::from_utf8_lossy(&body);
+        match crate::shotgun_api::json_text::request_parse_error(&text) {
+            Some(crate::shotgun_api::json_text::RequestParseError::InvalidJson(detail)) => {
+                return error::RestError {
+                    status: StatusCode::BAD_REQUEST,
+                    code: 103,
+                    title: "Invalid JSON body".into(),
+                    source: json!({"body": detail}),
+                    detail: serde_json::Value::Null,
+                    id: Some(serde_json::Value::Null),
+                }
+                .render("application/json", method == Method::HEAD);
+            }
+            Some(crate::shotgun_api::json_text::RequestParseError::InvalidFloat) => {
+                eprintln!("REST JSON body parsing failed: invalid float");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            None => {}
+        }
+    }
     if method == Method::OPTIONS {
         return options(&headers);
     }
@@ -324,5 +350,95 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Check malformed application/json is rejected before routing, auth, and negotiation.
+    #[tokio::test]
+    async fn malformed_json_is_rejected_before_routing() {
+        for (path, method, body, expected) in [
+            (
+                "/api/v1/entity/assets",
+                "POST",
+                "{",
+                "Hash/Object not terminated (after ) at line 1, column 1 ",
+            ),
+            (
+                "/api/v1/unknown",
+                "POST",
+                "{\"a\":}",
+                "expected hash value, not a hash close (after a) at line 1, column 6 ",
+            ),
+            (
+                "/api/v1/entity/assets",
+                "OPTIONS",
+                "[1,",
+                "Array not terminated (after [1]) at line 1, column 3 ",
+            ),
+            (
+                "/api/v1/unknown",
+                "GET",
+                "not json",
+                "Empty input (after ) at line 1, column 2 ",
+            ),
+            (
+                "/api/v1/unknown",
+                "POST",
+                "\n",
+                "Empty input (after ) at line 2, column 1 ",
+            ),
+            (
+                "/api/v1/unknown",
+                "POST",
+                "{\"a\":x}",
+                "unexpected character 'x' [0x78] (after a) at line 1, column 6 ",
+            ),
+            (
+                "/api/v1/unknown",
+                "POST",
+                "{\"a\":not}",
+                "invalid token (after a) at line 1, column 7 ",
+            ),
+        ] {
+            let response = app()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+                        .header(header::ACCEPT, "application/vnd+shotgun.api3_hash+json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(result["errors"][0]["id"], serde_json::Value::Null);
+            assert_eq!(result["errors"][0]["source"]["body"], expected);
+        }
+    }
+
+    /// Leave empty and valid JSON bodies to route-specific authentication and handling.
+    #[tokio::test]
+    async fn valid_and_empty_json_skip_middleware_fault() {
+        for body in ["", "{}", "[1]", "{\"nested\":[true,null,\"x\"]}"] {
+            let response = app()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/unknown")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::ACCEPT, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{body}");
+        }
     }
 }
