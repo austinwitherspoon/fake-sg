@@ -34,6 +34,8 @@ REPLAYED_CASES = [
     "search_text_content_type", "summarize_text_content_type", "text_search_text_content_type",
     "search_api3_charset", "create_wrong_content_type", "update_wrong_content_type",
     "batch_wrong_content_type", "token_wrong_content_type", "auth_before_content_type",
+    # Authentication faults rendered through RestError before parameter validation.
+    "auth_before_validation",
 ]
 
 

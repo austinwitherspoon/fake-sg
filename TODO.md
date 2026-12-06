@@ -149,7 +149,7 @@ reference sections replay green.
   `prefixed_route`'s prefix list.
 - [x] Route under `/api/v1` and `/api/v1.1`, keeping the called prefix
   (`RestPath`) for the links built in phase 3; `/api/v2` returns 404.
-- [ ] `rest_api/error.rs`: `RestError` and rendering (`id` as 32-hex, `null`
+- [x] `rest_api/error.rs`: `RestError` and rendering (`id` as 32-hex, `null`
   for unparseable bodies with no charset, `1` for upload signature errors),
   and conversion from `Fault` and auth errors.
 - [ ] Preserve the observed `meta.crud_error_uuid` on applicable CRUD failures.
