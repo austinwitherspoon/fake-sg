@@ -375,7 +375,7 @@ Set your Shotgun credentials in your environment (or an ignored `.env` file),
 then run:
 
 ```sh
-uv run --script scripts/capture_shotgun_queries.py
+uv run --script scripts/capture_shotgun_queries.py --api rpc
 uv sync
 uv run pytest python_tests
 ```
@@ -386,8 +386,12 @@ To recapture standalone sections such as `activity_queries`,
 of the existing fixture, pass `--section` once for each:
 
 ```sh
-uv run --script scripts/capture_shotgun_queries.py --section task_dependency_mutations
+uv run --script scripts/capture_shotgun_queries.py --api rpc --section task_dependency_mutations
 ```
+
+The capture script also accepts `--api rest` or `--api both` (the default).
+REST capture integration is still in progress; individual supported sections
+can be captured separately with `--api rest --section <name>`.
 
 - **Use a disposable test site only:** The script creates new test projects and
   adds custom fields to your site's schema.
