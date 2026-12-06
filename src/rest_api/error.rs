@@ -1,34 +1,160 @@
-//! Render generic REST faults without changing JSON-RPC error envelopes.
+//! Render REST fault envelopes without changing JSON-RPC errors.
 
 use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde_json::json;
+use serde_json::{Value, json};
+
+use crate::shotgun_api::fault::{Fault, FaultKind};
+
+/// One REST error and the response details required by the source protocol.
+pub(super) struct RestError {
+    pub status: StatusCode,
+    pub code: i64,
+    pub title: String,
+    pub source: Value,
+    pub detail: Value,
+    /// An explicit ID, including JSON null, or None to generate a random ID.
+    pub id: Option<Value>,
+}
+
+impl RestError {
+    /// Render a JSON error, reporting random-number failures as internal errors.
+    pub fn render(self, content_type: &'static str, head: bool) -> Response {
+        let id = match self.id {
+            Some(id) => id,
+            None => match crate::credentials::random_token() {
+                Ok(id) => json!(id),
+                Err(error) => {
+                    eprintln!("REST error ID generation failed: {error}");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            },
+        };
+        let body = json!({
+            "errors": [{
+                "id": id, "status": self.status.as_u16(), "code": self.code,
+                "title": self.title, "source": self.source, "detail": self.detail, "meta": null,
+            }]
+        });
+        let mut response = (
+            self.status,
+            [(header::CONTENT_TYPE, content_type)],
+            body.to_string(),
+        )
+            .into_response();
+        if head {
+            *response.body_mut() = axum::body::Body::empty();
+        }
+        response
+    }
+}
+
+impl From<Fault> for RestError {
+    /// Translate structured operation faults while preserving their REST details.
+    fn from(fault: Fault) -> Self {
+        let status = match fault.kind {
+            FaultKind::NotFound => StatusCode::NOT_FOUND,
+            FaultKind::Auth => StatusCode::UNAUTHORIZED,
+            FaultKind::Validation | FaultKind::Unclassified => StatusCode::BAD_REQUEST,
+        };
+        let (source, detail) = match fault.field {
+            Some(field) => (json!({field: fault.detail}), Value::Null),
+            None if matches!(fault.kind, FaultKind::NotFound) => (Value::Null, json!(fault.detail)),
+            None if matches!(fault.kind, FaultKind::Auth) => (Value::Null, json!(fault.detail)),
+            None => (json!({}), json!(fault.detail)),
+        };
+        let code = match fault.kind {
+            FaultKind::Validation | FaultKind::NotFound => 103,
+            FaultKind::Auth => 102,
+            FaultKind::Unclassified => fault.code,
+        };
+        Self {
+            status,
+            code,
+            title: fault.summary.unwrap_or(fault.message),
+            source,
+            detail,
+            id: None,
+        }
+    }
+}
 
 /// Return the reference's generic unknown-route fault with a fresh error ID.
 pub(super) fn not_found(content_type: &'static str, head: bool) -> Response {
-    let id = match crate::credentials::random_token() {
-        Ok(id) => id,
-        Err(error) => {
-            eprintln!("REST error ID generation failed: {error}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-    let body = json!({
-        "errors": [{
-            "id": id, "status": 404, "code": 103, "title": "Not Found",
-            "source": null, "detail": null, "meta": null,
-        }]
-    });
-    let mut response = (
-        StatusCode::NOT_FOUND,
-        [(header::CONTENT_TYPE, content_type)],
-        body.to_string(),
-    )
-        .into_response();
-    if head {
-        *response.body_mut() = axum::body::Body::empty();
+    RestError {
+        status: StatusCode::NOT_FOUND,
+        code: 103,
+        title: "Not Found".into(),
+        source: Value::Null,
+        detail: Value::Null,
+        id: None,
     }
-    response
+    .render(content_type, head)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Check structured fault conversion and unusual REST error IDs.
+
+    use super::*;
+
+    /// Preserve a validation field's detail in the REST source object.
+    #[test]
+    fn structured_faults_keep_transport_details() {
+        let error = RestError::from(Fault {
+            code: 104,
+            omit_rpc_code: false,
+            message: "RPC message".into(),
+            summary: Some("REST title".into()),
+            field: Some("Asset.code".into()),
+            detail: Some("invalid".into()),
+            kind: FaultKind::Validation,
+        });
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.code, 103);
+        assert_eq!(error.title, "REST title");
+        assert_eq!(error.source, json!({"Asset.code": "invalid"}));
+        assert_eq!(error.detail, Value::Null);
+    }
+
+    /// Keep a missing record's detail at the top level and use REST's code.
+    #[test]
+    fn missing_record_fault_keeps_detail() {
+        let error = RestError::from(Fault {
+            code: 104,
+            omit_rpc_code: false,
+            message: "RPC missing".into(),
+            summary: Some("Not Found".into()),
+            field: None,
+            detail: Some("Note: 12 not found".into()),
+            kind: FaultKind::NotFound,
+        });
+        assert_eq!(error.status, StatusCode::NOT_FOUND);
+        assert_eq!(error.code, 103);
+        assert_eq!(error.source, Value::Null);
+        assert_eq!(error.detail, "Note: 12 not found");
+    }
+
+    /// Preserve null and fixed upload signature IDs rather than generating one.
+    #[tokio::test]
+    async fn explicit_ids_are_rendered() {
+        for id in [Value::Null, json!(1)] {
+            let response = RestError {
+                status: StatusCode::BAD_REQUEST,
+                code: 103,
+                title: "error".into(),
+                source: Value::Null,
+                detail: Value::Null,
+                id: Some(id.clone()),
+            }
+            .render("application/json", false);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["errors"][0]["id"], id);
+        }
+    }
 }

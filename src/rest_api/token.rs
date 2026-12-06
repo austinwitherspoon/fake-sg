@@ -17,30 +17,24 @@ use crate::{
     shotgun_api::identity::{self, AuthError},
 };
 
-use super::{jwt, secrets};
+use super::{error::RestError, jwt, secrets};
 
 /// Render a token endpoint error with the reference's REST error envelope.
 fn fault(status: StatusCode, code: i32, title: &str) -> Response {
-    let id = match credentials::random_token() {
-        Ok(id) => id,
-        Err(error) => {
-            eprintln!("REST error ID generation failed: {error}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
     let source = if status == StatusCode::UNAUTHORIZED {
         Value::Null
     } else {
         json!({})
     };
-    (
+    RestError {
         status,
-        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
-        json!({"errors": [{"id": id, "status": status.as_u16(), "code": code,
-         "title": title, "source": source, "detail": null, "meta": null}]})
-        .to_string(),
-    )
-        .into_response()
+        code: i64::from(code),
+        title: title.into(),
+        source,
+        detail: Value::Null,
+        id: None,
+    }
+    .render("application/json; charset=utf-8", false)
 }
 
 /// Log an internal failure without exposing database or system details to clients.
