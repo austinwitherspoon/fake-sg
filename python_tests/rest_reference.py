@@ -419,8 +419,18 @@ def replay_rest_exchange(
     """Send and compare one recorded exchange, saving successful token bindings."""
     if bindings and bindings.get("response") and auth_values is None:
         raise ValueError("Authentication response bindings require a mutable value dictionary")
+    request = copy.deepcopy(exchange["request"])
+    if request.get("path", "").endswith("/entity/human_users/_search"):
+        body = request.get("body")
+        filters = body.get("filters") if isinstance(body, dict) else None
+        if isinstance(filters, list):
+            for condition in filters:
+                if condition == ["login", "is", "<caller>"]:
+                    if not caller_values or not caller_values[0]:
+                        raise ValueError("Caller login is required for a redacted login lookup")
+                    condition[2] = caller_values[0]
     prepared = prepare_rest_request(
-        exchange["request"], entities, bindings=bindings, auth_values=auth_values,
+        request, entities, bindings=bindings, auth_values=auth_values,
         request_headers=request_headers, body_bytes=body_bytes, substitutions=substitutions,
         query_overrides=query_overrides,
     )

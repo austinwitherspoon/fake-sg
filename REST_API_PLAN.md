@@ -1088,6 +1088,8 @@ error-body differences. So:
   being mistaken for successful empty exchanges.
   Known caller links retain their redacted typed shape; replay must bind the
   caller ID and provide the display name for `<caller>` in request inputs.
+  A redacted HumanUser login lookup instead uses the supplied caller login;
+  last-accessed timestamps are normalized as server-generated values.
   Signed-upload replay carries
   forward the live URL signature, expiration, and transfer information.
   Site replay verifies redacted info/spec metadata and retires scoped workday

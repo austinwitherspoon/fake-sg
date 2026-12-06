@@ -97,6 +97,25 @@ def test_replay_checks_client_validation_without_sending_http() -> None:
         replay_rest_cases(client, MagicMock(), [case])
 
 
+def test_replay_uses_login_for_redacted_caller_lookup() -> None:
+    """Distinguish a caller's login filter from display-name substitutions."""
+    exchange = {
+        "request": {"method": "POST", "path": "/api/v1.1/entity/human_users/_search", "query": [],
+                    "content-type": "application/json", "accept": None, "authorization_present": True,
+                    "body_encoding": "json", "body": {"filters": [["login", "is", "<caller>"]]}},
+        "response": {"status": 200, "content-type": "application/json", "body": {"data": []}},
+    }
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client = MagicMock()
+    client.raw.return_value = RestResponse(200, headers, b'{"data":[]}')
+    replay_rest_exchange(client, exchange, {}, caller_values=["login", "Display Name"],
+                         substitutions={"<caller>": "Display Name"})
+    assert json.loads(client.raw.call_args.kwargs["body"])["filters"] == [["login", "is", "login"]]
+    with pytest.raises(ValueError, match="Caller login is required"):
+        replay_rest_exchange(client, exchange, {})
+
+
 @pytest.mark.parametrize("setup", [{"splits": []}, [{"splits": []}, {"duration": 480}]])
 def test_replay_accepts_recorded_split_setup_observations(setup: object) -> None:
     """Replay the recorded exchanges rather than interpreting split input data as actions."""

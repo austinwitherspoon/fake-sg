@@ -1005,6 +1005,7 @@ def test_rest_trace_normalizes_known_link_ids_and_response_timestamps() -> None:
             "type": "Asset", "id": 41, "links": {"self": "https://example.invalid/api/v1.1/entity/asset_items/41"},
             "created_at": "2026-01-02T03:04:05Z", "updated_at": "2026-01-02 03:04:05 +0000",
             "timestamp": "2026-01-02T03:04:05.123+00:00",
+            "last_accessed_by_current_user": "2026-01-02T03:04:05Z",
             "nested": {"created_at": "2026-01-02 03:04:05 UTC"},
             "links_other": ["/entity/asset_items/41", "/entity/assets/99", "/projects/9/tasks"],
         }},
@@ -1023,6 +1024,7 @@ def test_rest_trace_normalizes_known_link_ids_and_response_timestamps() -> None:
     assert body["created_at"] == "<datetime:iso>"
     assert body["updated_at"] == "<datetime:ruby>"
     assert body["timestamp"] == "<datetime:iso>"
+    assert body["last_accessed_by_current_user"] == "<datetime:iso>"
     assert body["nested"]["created_at"] == "<datetime:ruby>"
     assert trace.normalize({"entity": "Asset", "record_id": 41}) == {
         "entity": "Asset", "record_id": "<Asset#0>",

@@ -1310,7 +1310,7 @@ class CaptureRequestTrace:
             if isinstance(value, dict):
                 result = {}
                 for key, item in value.items():
-                    if key in {"created_at", "updated_at", "timestamp"} and isinstance(item, str):
+                    if key in {"created_at", "updated_at", "timestamp", "last_accessed_by_current_user"} and isinstance(item, str):
                         if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", item):
                             result[key] = "<datetime:iso>"
                             continue
