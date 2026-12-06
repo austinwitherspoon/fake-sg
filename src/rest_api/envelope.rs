@@ -72,7 +72,9 @@ fn relationship(
 /// Wrap one engine record in the REST record envelope.
 ///
 /// `type` and `id` move to the top level; the remaining fields are split
-/// into `attributes` and `relationships`. `prefix` is the version prefix
+/// into `attributes` and `relationships`, and `links.self` points at the
+/// record through its canonical plural (`/entity/assets/7`), whatever entity
+/// path the client used. `prefix` is the version prefix
 /// the client called (`/api/v1.1`), which every link repeats.
 pub(super) fn record(
     schema: &Schema,
@@ -103,6 +105,7 @@ pub(super) fn record(
         "attributes": attributes,
         "relationships": relationships,
         "id": id,
+        "links": {"self": record_path},
     })
 }
 
@@ -184,7 +187,39 @@ mod tests {
         );
         assert_eq!(
             record.as_object().unwrap().keys().collect::<Vec<_>>(),
-            ["type", "attributes", "relationships", "id"]
+            ["type", "attributes", "relationships", "id", "links"]
+        );
+    }
+
+    /// Link records through the clone's plural, including irregular and custom ones.
+    #[test]
+    fn record_self_links_use_the_clone_plural() {
+        let mut schema = schema();
+        for (kind, plural) in [
+            ("EventLogEntry", "event_log_entries"),
+            ("CustomNonProjectEntity01", "custom_non_project_entity01s"),
+        ] {
+            schema.entities.insert(
+                kind.into(),
+                Entity {
+                    javascript_schema: Some(json!({"name_pluralized_underscored": plural})),
+                    ..Entity::default()
+                },
+            );
+            let Value::Object(row) = json!({"type": kind, "id": 3}) else {
+                unreachable!();
+            };
+            assert_eq!(
+                record(&schema, "/api/v1.1", kind, row)["links"],
+                json!({"self": format!("/api/v1.1/entity/{plural}/3")})
+            );
+        }
+        let Value::Object(row) = json!({"type": "Unlisted", "id": 3}) else {
+            unreachable!();
+        };
+        assert_eq!(
+            record(&schema, "/api/v1", "Unlisted", row)["links"]["self"],
+            "/api/v1/entity/Unlisted/3"
         );
     }
 
