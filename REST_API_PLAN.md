@@ -471,6 +471,9 @@ input, which pins down the mapping.
 - **Draft Notes:** updating a draft Note can succeed with `data: {}`. The
   adapter raises `RestUntranslatable` after the successful write rather than
   inventing the returned field values; subsequent reads still observe the write.
+- Note create responses use a different key order. Note and Reply updates
+  return `cached_display_name` as plain text in REST, but as a wrapped string
+  in RPC.
 - **Non-integer mutation IDs:** a numeric string in a REST path is coerced to
   an integer even though RPC rejects it. The adapter rejects non-integer IDs
   before update, delete, or revive to avoid changing the wrong record.

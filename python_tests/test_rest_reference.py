@@ -115,6 +115,32 @@ def test_paired_summarize_queries_match_with_documented_exceptions(rest_snapshot
     assert differences == accepted_by_rest
 
 
+def test_paired_note_mutations_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare Note mutations while checking known ordering and value differences."""
+    rpc = {case["label"]: case for case in snapshot["note_mutations"]}
+    rest = {case["label"]: case for case in rest_snapshot["note_mutations"]}
+    assert rpc.keys() == rest.keys()
+    display_names = {"update_display_name", "update_reply_display"}
+    for label, expected in rpc.items():
+        actual = rest[label]
+        if label == "update_links_remove":
+            assert expected["outcome"] == "result"
+            assert actual["outcome"] == "error" and actual["fault_type"] == "RestUntranslatable"
+            continue
+        assert actual["outcome"] == expected["outcome"], label
+        if expected["outcome"] == "error":
+            continue
+        assert expected["outcome"] == "result", label
+        result = copy.deepcopy(expected["result"])
+        if label == "create_key_order":
+            assert result == ["id", "sg_status_list", "subject", "content", "project", "type"]
+            assert actual["result"] == ["type", "id", "sg_status_list", "content", "project", "subject"]
+            continue
+        if label in display_names:
+            result["cached_display_name"] = result["cached_display_name"]["wrapped_string"]
+        assert actual["result"] == result, label
+
+
 def test_paired_page_settings_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare Page settings while checking REST's create and JSON value shapes."""
     rpc = {case["label"]: case for case in snapshot["page_settings_queries"]}
