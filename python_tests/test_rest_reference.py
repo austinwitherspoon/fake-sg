@@ -458,6 +458,39 @@ def test_seeded_replay_retires_linked_attachments() -> None:
     assert [call.args for call in setup.delete.call_args_list] == [("Attachment", 20), ("Asset", 10)]
 
 
+def test_seeded_replay_checker_uses_live_entity_bindings() -> None:
+    """Give derived checks the same bindings that replay updates for later cases."""
+    seed = {
+        "project_code": "FAKE_SG_FILTERS_abcdef123456",
+        "entities": {"asset": {"type": "Asset", "id": 1}},
+        "operations": [
+            {"method": "create", "entity_type": "Asset", "id": 1, "key": "asset", "data": {}},
+        ],
+    }
+    setup = MagicMock()
+    setup.create.return_value = {"type": "Asset", "id": 10}
+    setup.find.return_value = []
+    setup.find_one.return_value = {"id": 10}
+    setup.delete.return_value = True
+    seen = []
+
+    def factory(bindings):
+        """Check both seeded and subsequently bound records."""
+        def check(case, responses):
+            """Record the bindings visible when a replay case completes."""
+            seen.append(dict(bindings))
+        return check
+
+    def replay(client, setup_client, cases, *, entities, on_case, **kwargs):
+        """Simulate a record created by a replayed REST exchange."""
+        entities["<Shot#1>"] = 20
+        on_case(cases[0], [])
+
+    with patch("rest_reference.replay_rest_cases", side_effect=replay):
+        replay_seeded_rest_cases(MagicMock(), setup, seed, [{"label": "case"}], checker_factory=factory)
+    assert seen == [{"<Asset#seed:asset>": 10, "<Shot#1>": 20}]
+
+
 def test_replay_checks_client_validation_without_sending_http() -> None:
     """Reproduce locally rejected find filters rather than treating them as empty results."""
     client = RestShotgun.__new__(RestShotgun)

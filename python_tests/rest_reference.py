@@ -845,8 +845,13 @@ def replay_seeded_rest_cases(
     client: RestShotgun, setup_client: Shotgun, seed: dict[str, Any], cases: list[dict[str, Any]], *,
     entities: dict[str, int] | None = None, auth_values: dict[str, str] | None = None,
     substitutions: dict[str, str] | None = None, caller_values: list[str] | None = None,
+    checker_factory: Callable[[dict[str, int]], Callable[[dict[str, Any], list[RestResponse]], None]] | None = None,
 ) -> None:
-    """Recreate a captured synthetic seed, replay its cases, and retire its records."""
+    """Recreate a synthetic seed, check its cases, and retire its records.
+
+    An optional checker factory receives the live placeholder bindings after
+    seeding so derived observations can resolve IDs created during replay.
+    """
     project_code = seed.get("project_code")
     match = re.fullmatch(r"FAKE_SG_FILTERS_([0-9a-f]{12})", project_code or "")
     if not match:
@@ -952,6 +957,7 @@ def replay_seeded_rest_cases(
         replay_rest_cases(
             client, setup_client, replay_cases, entities=bindings, auth_values=auth_values,
             substitutions=substitutions, caller_values=caller_values,
+            on_case=checker_factory(bindings) if checker_factory else None,
         )
 
 
