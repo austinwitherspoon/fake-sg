@@ -1761,3 +1761,20 @@ def test_rest_section_capture_is_isolated_and_atomic(tmp_path: Path) -> None:
         with pytest.raises(ValueError, match="private connection"):
             capture_shotgun_queries.run_rest_sections(client, ["private"], output, ["dotted_queries"], (8, 2, 1))
     assert output.read_bytes() == original
+
+
+def test_independent_rest_section_can_be_recaptured(tmp_path: Path) -> None:
+    """Refresh a seed-independent REST section without recapturing the full fixture."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    output = tmp_path / "rest.pkl"
+    sections = capture_shotgun_queries.REST_INDEPENDENT_SECTIONS
+    with (
+        patch.object(capture_shotgun_queries, "capture_rest_spec", return_value={"sha256": "hash", "paths": {}}),
+        patch.dict(sections, {"uploaded_attachment": lambda client, private_values: {"name": "synthetic"}}),
+    ):
+        capture_shotgun_queries.run_rest_sections(client, [], output, ["uploaded_attachment"], (8, 2, 1))
+    with output.open("rb") as stream:
+        results = pickle.load(stream)
+    assert results["uploaded_attachment"] == {"name": "synthetic"}

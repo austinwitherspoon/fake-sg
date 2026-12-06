@@ -8346,6 +8346,15 @@ def install_capture_request_tracing() -> None:
 
 install_capture_request_tracing()
 
+REST_INDEPENDENT_SECTIONS = {
+    name: globals()[f"capture_{name}"]
+    for name in (
+        "project_calendar_mutations", "user_calendar_mutations", "recurring_calendar_mutations",
+        "calendar_precedence_mutations", "workday_rule_mutations", "uploaded_attachment",
+        "thumbnail_mutations", "web_url_attachments", "local_url_attachments", "work_schedule_api",
+    )
+}
+
 
 def refresh_sections(
     client: Shotgun, private_values: list[str | None], path: Path, sections: list[str],
@@ -8390,7 +8399,7 @@ def run_rest_sections(
     An existing fixture retains its other sections. The output is written only
     after every requested section succeeds and passes the privacy check.
     """
-    available = {**STANDALONE_SECTIONS, **REST_ONLY_SECTIONS}
+    available = {**REST_INDEPENDENT_SECTIONS, **STANDALONE_SECTIONS, **REST_ONLY_SECTIONS}
     unsupported = set(sections) - (set(REST_SECTIONS) & available.keys())
     if unsupported:
         raise ValueError(f"Sections are not standalone REST captures: {', '.join(sorted(unsupported))}")
@@ -8627,7 +8636,9 @@ def main() -> None:
         help="Choose the API to capture (default: both)",
     )
     parser.add_argument(
-        "--section", action="append", choices=sorted(set(STANDALONE_SECTIONS) | set(REST_ONLY_SECTIONS)),
+        "--section", action="append", choices=sorted(
+            set(STANDALONE_SECTIONS) | set(REST_ONLY_SECTIONS) | set(REST_INDEPENDENT_SECTIONS)
+        ),
         help="Recapture only this standalone section of an existing fixture (repeatable)",
     )
     parser.add_argument(
@@ -8659,8 +8670,8 @@ def main() -> None:
         unsupported = set(args.section) - set(REST_SECTIONS)
         if unsupported:
             parser.error(f"Sections are JSON-RPC-only: {', '.join(sorted(unsupported))}")
-    if args.api == "rpc" and args.section and set(args.section) & REST_ONLY_SECTIONS.keys():
-        parser.error("REST-only sections require --api rest or both")
+    if args.api == "rpc" and args.section and set(args.section) - STANDALONE_SECTIONS.keys():
+        parser.error("These sections require --api rest or both")
     if args.api in ("rpc", "both"):
         write_query_matrix(query_file=DEFAULT_QUERY_FILE)
     server, settings = shotgun_settings(args)

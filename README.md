@@ -396,6 +396,8 @@ REST-only `rest_protocol`, `rest_auth`, `rest_records`, `rest_uploads`,
 `rest_schema`, and `rest_site` sections. The authentication capture requires
 login/password credentials and records claim shapes, not claim values. Add `--slow` to wait
 for an access token to expire and capture the expired-bearer response.
+Seed-independent file and calendar sections, such as `uploaded_attachment`
+and `work_schedule_api`, can also be recaptured with `--api rest --section`.
 The `rest_entity_path_forms` and `rest_entity_link_mismatches` sections check
 entity naming without saving the source schema or unrelated records.
 `--custom-entities` also temporarily enables unused custom entity types for

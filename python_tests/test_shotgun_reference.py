@@ -76,6 +76,8 @@ def test_rest_sections_select_shared_standalone_captures() -> None:
         ("rpc", ["dotted_queries"], True, False),
         ("rest", ["dotted_queries"], False, True),
         ("both", ["permission_queries"], True, False),
+        ("rest", ["uploaded_attachment"], False, True),
+        ("both", ["uploaded_attachment"], False, True),
     ],
 )
 def test_capture_api_selection(
