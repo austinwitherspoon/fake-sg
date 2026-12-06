@@ -45,6 +45,62 @@ def exchanges(value: Any) -> Iterator[dict[str, Any]]:
             yield from exchanges(child)
 
 
+def ordered_observation_cases(
+    observations: dict[str, Any], exchange_metadata: dict[str, list[dict[str, Any]]],
+    stages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Convert ordered dictionary-observation stages into exchange replay cases.
+
+    The returned cases compare recorded exchanges, not the derived observation
+    values; callers must separately verify those values.
+    """
+    cases = []
+    seen: set[str] = set()
+    previous = None
+    for stage in stages:
+        if not isinstance(stage, dict) or not isinstance(stage.get("actions"), list):
+            raise ValueError("Invalid observation stage")
+        before, after = stage.get("before"), stage.get("after")
+        if (before is None) == (after is None) or set(stage) - {"before", "after", "actions"}:
+            raise ValueError("Observation stage requires exactly one boundary")
+        name = before if before is not None else after
+        if not isinstance(name, str) or name not in observations:
+            raise ValueError("Observation stage references an unknown observation")
+        if before is not None:
+            if name in seen or not isinstance(exchange_metadata.get(name), list):
+                raise ValueError("Observation stage has duplicate or missing exchanges")
+            seen.add(name)
+            previous = name
+        elif previous != name:
+            raise ValueError("Observation cleanup is not after its observation")
+        recorded: list[dict[str, Any]] = []
+        interventions = []
+        for action in stage["actions"]:
+            if not isinstance(action, dict):
+                raise ValueError("Invalid observation setup action")
+            if action.get("method") == "rest_exchanges":
+                items = action.get("rest_exchanges")
+                if not isinstance(items, list):
+                    raise ValueError("Invalid observation setup exchanges")
+                recorded.extend(items)
+            else:
+                interventions.append({"before_exchange": len(recorded), "action": action})
+        if before is not None:
+            recorded.extend(exchange_metadata[name])
+        if recorded:
+            cases.append({"label": name if before is not None else f"{name}/cleanup",
+                          "rest_exchanges": recorded, "interventions": interventions})
+        elif interventions:
+            if before is not None or not cases:
+                raise ValueError("Observation stage has actions but no exchanges")
+            cases[-1].setdefault("teardown", []).extend(item["action"] for item in interventions)
+        elif before is not None:
+            raise ValueError("Observation has no recorded exchanges")
+    if seen != set(exchange_metadata):
+        raise ValueError("Observation stages do not cover every exchange")
+    return cases
+
+
 def spec_coverage(snapshot: dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
     """Return covered and missing spec path-method pairs from captured exchanges.
 
@@ -705,6 +761,11 @@ def replay_rest_cases(
             method = action["method"]
             if method not in {"rest_exchanges", "rest_create", "rest_upload_bytes", "activity_stream_snapshot"} and action.get("rest_exchanges"):
                 raise ValueError(f"Embedded exchanges for {method} are not yet supported")
+            if method == "wait_for_timestamp_boundary":
+                if action.get("kwargs") != {}:
+                    raise ValueError("Invalid timestamp boundary wait")
+                time.sleep(1.1)
+                return
             if method == "activity_stream_snapshot":
                 kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
                 reject_unresolved_replay_input(kwargs)

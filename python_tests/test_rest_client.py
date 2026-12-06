@@ -1138,8 +1138,10 @@ def test_rest_trace_normalizes_generated_entity_names() -> None:
     assert trace.normalize("custom Booking 41") == "custom Booking 41"
     trace.remember_entity({"type": "Task", "id": 43}, "Task")
     assert trace.normalize("Task 43 dependent on Task 44") == "Task <Task#2> dependent on Task 44"
+    trace.remember_entity({"type": "Asset", "id": 45}, "Asset")
+    assert trace.normalize("New Asset 45") == "New Asset <Asset#3>"
     trace.remember_entity({"type": "PageSetting", "id": 44}, "PageSetting")
-    assert trace.normalize("PageSetting_44") == "PageSetting_<PageSetting#3>"
+    assert trace.normalize("PageSetting_44") == "PageSetting_<PageSetting#4>"
     assert trace.normalize("PageSetting_45") == "PageSetting_45"
 
 

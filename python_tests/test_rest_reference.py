@@ -14,12 +14,63 @@ import pytest
 
 from rest_reference import (
     bind_auth_response, bind_entity_results, bound_auth_request, compare_rest_response, exchanges, jwt_claim_shapes,
-    paired_query_results,
+    ordered_observation_cases, paired_query_results,
     prepare_rest_request, reject_unresolved_replay_input, replay_rest_cases, replay_rest_exchange, replay_seeded_rest_cases,
     resolve_entity_placeholders, resolve_replay_input, spec_coverage,
     validate_entity_dependencies,
 )
 from scripts.shotgun_rest_client import RestResponse, RestShotgun
+
+
+def test_ordered_observation_cases_preserves_interventions_and_cleanup() -> None:
+    """Keep setup exchanges, RPC actions, observations, and cleanup in capture order."""
+    first, second, observed, cleanup = ({"name": name} for name in ("first", "second", "observed", "cleanup"))
+    create = {"method": "create", "kwargs": {}}
+    stages = [
+        {"before": "one", "actions": [
+            {"method": "rest_exchanges", "rest_exchanges": [first]},
+            create,
+            {"method": "rest_exchanges", "rest_exchanges": [second]},
+        ]},
+        {"after": "one", "actions": [{"method": "rest_exchanges", "rest_exchanges": [cleanup]}]},
+    ]
+    cases = ordered_observation_cases({"one": True}, {"one": [observed]}, stages)
+    assert cases == [
+        {"label": "one", "rest_exchanges": [first, second, observed],
+         "interventions": [{"before_exchange": 1, "action": create}]},
+        {"label": "one/cleanup", "rest_exchanges": [cleanup], "interventions": []},
+    ]
+    with pytest.raises(ValueError, match="every exchange"):
+        ordered_observation_cases({"one": True}, {"one": [observed], "missing": []}, stages)
+    with pytest.raises(ValueError, match="unknown observation"):
+        ordered_observation_cases({"one": True}, {"one": [observed]}, [
+            {"before": "other", "actions": []},
+        ])
+    with pytest.raises(ValueError, match="cleanup"):
+        ordered_observation_cases({"one": True}, {"one": [observed]}, [stages[1]])
+
+
+def test_replay_waits_between_timestamp_sensitive_exchanges() -> None:
+    """Wait for a new timestamp second before replaying a retirement cascade."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client = MagicMock()
+    client.raw.return_value = RestResponse(200, headers, b"{}")
+    exchange = {
+        "request": {"method": "GET", "path": "/api/v1.1/test", "query": [],
+                    "content-type": None, "accept": None, "authorization_present": True,
+                    "body_encoding": "none", "body": None},
+        "response": {"status": 200, "content-type": "application/json", "body": {}},
+    }
+    action = {"method": "wait_for_timestamp_boundary", "kwargs": {}}
+    case = {"label": "timestamp", "rest_exchanges": [exchange],
+            "interventions": [{"before_exchange": 0, "action": action}]}
+    with patch("rest_reference.time.sleep") as wait:
+        replay_rest_cases(client, MagicMock(), [case])
+        wait.assert_called_once_with(1.1)
+        action["kwargs"] = {"seconds": 50}
+        with pytest.raises(ValueError, match="Invalid timestamp boundary"):
+            replay_rest_cases(client, MagicMock(), [case])
 
 
 def test_uppercase_synthetic_prefix_is_resolved_without_changing_case() -> None:

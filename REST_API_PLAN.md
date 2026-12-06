@@ -1097,6 +1097,10 @@ error-body differences. So:
   Activity replay checks signed uploads and stream snapshots, binds update and
   original event IDs, and resolves paging bounds and self links against the
   fresh stream. All 108 activity cases have replayed against the reference.
+  Dictionary observation stages can be converted into ordered exchange cases,
+  including intervening RPC setup and timestamp-boundary waits. The 26
+  relationship observations' exchanges replay against the reference, but
+  their derived observation values still need separate replay checks.
   Site replay verifies redacted info/spec metadata and retires scoped workday
   rules on success or failure. Schema replay tracks its uniquely named
   synthetic field through retirement and revival and cleans it up on failure.

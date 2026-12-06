@@ -1535,9 +1535,11 @@ class CaptureRequestTrace:
             if self.rest:
                 if value in self.upload_timestamps:
                     return "<datetime:iso>"
-                generated_name = re.fullmatch(r"(Booking|New Published File Type) (\d+)", value)
+                generated_name = re.fullmatch(r"(Booking|New Published File Type|New Asset) (\d+)", value)
                 if generated_name:
-                    kind = "Booking" if generated_name.group(1) == "Booking" else "PublishedFileType"
+                    kind = {
+                        "Booking": "Booking", "New Published File Type": "PublishedFileType", "New Asset": "Asset",
+                    }[generated_name.group(1)]
                     replacement = self.dynamic_ids.get((kind, int(generated_name.group(2))))
                     if replacement:
                         value = f"{generated_name.group(1)} {replacement}"
@@ -6595,13 +6597,20 @@ def capture_relationship_mutations(
             return str(error)
         raise RuntimeError(f"Synthetic {method} unexpectedly succeeded")
 
+    def wait_for_timestamp_boundary() -> None:
+        """Separate updates and retirements that must occur in different seconds."""
+        sleep(1.1)
+        if trace and trace.rest:
+            timeline.collect_gap(trace.sequence)
+            timeline.pending.append({"method": "wait_for_timestamp_boundary", "kwargs": {}})
+
     try:
         timestamp_initial_sequence = trace.sequence if trace else 0
         parent = create("Asset", {"project": project, "code": "relationship mutation parent"})
         timestamps = read(parent, ["created_at", "updated_at"])
         timestamp_initial = timestamps["created_at"] is not None and timestamps["created_at"] == timestamps["updated_at"]
         record_case_requests(["timestamp_initial"], timestamp_initial_sequence)
-        sleep(1.1)
+        wait_for_timestamp_boundary()
         timestamp_unchanged_sequence = trace.sequence if trace else 0
         client.update("Asset", parent["id"], {"code": "relationship mutation parent"})
         timestamp_unchanged = read(parent, ["updated_at"])["updated_at"] == timestamps["updated_at"]
@@ -6724,7 +6733,7 @@ def capture_relationship_mutations(
         cascade_entities = (cascade_asset, retired_asset, cascade_shot, retired_task, cascade_version, cascade_note)
         client.delete("Asset", retired_asset["id"])
         client.delete("Task", retired_task["id"])
-        sleep(1.1)
+        wait_for_timestamp_boundary()
         project_retired_sequence = trace.sequence if trace else 0
         client.delete("Project", cascade_project["id"])
         project_retired = [read(entity, [], retired=True) is not None for entity in cascade_entities]
