@@ -491,6 +491,29 @@ def test_replay_validates_observations_for_redacted_site_data() -> None:
         replay_rest_cases(client, MagicMock(), cases)
 
 
+def test_replay_checks_entity_links_without_retaining_site_records() -> None:
+    """Validate any available record's canonical plural in a redacted probe."""
+    request = {"method": "GET", "path": "/api/v1.1/entity/assets", "query": [],
+               "content-type": None, "accept": None, "authorization_present": True,
+               "body_encoding": "none", "body": None}
+    cases = [{"entity_type": "Asset", "has_record": False, "matches": None,
+              "rest_exchanges": [{"request": request,
+                                  "response": {"status": 200, "content-type": "application/json",
+                                               "body": "<site-data>"}}]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client = MagicMock()
+    client.raw.return_value = RestResponse(
+        200, headers, b'{"data":[{"links":{"self":"https://example.invalid/api/v1.1/entity/assets/42"}}]}',
+    )
+    replay_rest_cases(client, MagicMock(), cases)
+    client.raw.return_value = RestResponse(
+        200, headers, b'{"data":[{"links":{"self":"https://example.invalid/api/v1.1/entity/asset/42"}}]}',
+    )
+    with pytest.raises(AssertionError, match="unexpected plural"):
+        replay_rest_cases(client, MagicMock(), cases)
+
+
 def test_replay_schema_cleanup_tracks_creation_and_retirement() -> None:
     """Retire only the expected synthetic field, and avoid deleting it twice."""
     suffix = "123456789abc"

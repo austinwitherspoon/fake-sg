@@ -673,6 +673,20 @@ def replay_rest_cases(
                         raise AssertionError("REST spec digest differs")
                     if sorted(response.json()["paths"]) != case["paths"]:
                         raise AssertionError("REST spec paths differ")
+                if "has_record" in case and "matches" in case:
+                    records = response.json().get("data")
+                    if not isinstance(records, list):
+                        raise AssertionError("REST entity link probe did not return a record list")
+                    if records:
+                        if not isinstance(records[0], dict) or not isinstance(records[0].get("links"), dict):
+                            raise AssertionError("REST entity record has no self link")
+                        link = records[0]["links"].get("self")
+                        if not isinstance(link, str):
+                            raise AssertionError("REST entity record has no self link")
+                        actual = re.search(r"/entity/([^/]+)/\d+$", urlsplit(link).path)
+                        expected = unquote(urlsplit(exchange["request"]["path"]).path.rsplit("/", 1)[-1])
+                        if actual is None or actual.group(1) != expected:
+                            raise AssertionError("REST entity self link uses an unexpected plural")
                 if "access_claims" in case or "refresh_claims" in case:
                     body = response.json()
                     for field, observation in (("access_token", "access_claims"), ("refresh_token", "refresh_claims")):
