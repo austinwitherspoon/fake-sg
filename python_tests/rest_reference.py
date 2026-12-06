@@ -7,6 +7,7 @@ import copy
 import hashlib
 import json
 import re
+import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
@@ -415,8 +416,9 @@ def replay_rest_cases(
     client: RestShotgun, setup_client: Shotgun, cases: list[dict[str, Any]], *,
     entities: dict[str, int] | None = None, auth_values: dict[str, str] | None = None,
     substitutions: dict[str, str] | None = None, caller_values: list[str] | None = None,
+    allow_expiry_wait: bool = False,
 ) -> None:
-    """Replay ordered cases with create setup and REST teardown, retiring owned records on exit."""
+    """Replay ordered cases and clean up records; expiry waits require explicit opt-in."""
     entities = entities if entities is not None else {}
     owned: set[tuple[str, int]] = set()
     owned_fields: set[tuple[str, str]] = set()
@@ -424,6 +426,7 @@ def replay_rest_cases(
     changed_preferences: dict[str, str] = {}
     substitutions = dict(substitutions or {})
     upload_info: dict[str, Any] | None = None
+    expiry_deadlines: dict[str, float] = {}
 
     with ExitStack() as cleanup:
         def retire_owned(target: Any, kind: str, entity_id: int) -> None:
@@ -620,8 +623,15 @@ def replay_rest_cases(
                 case_exchanges = case.get("rest_exchanges", [])
                 if not case_exchanges:
                     raise ValueError("Replay case has no recorded exchange")
-                if case.get("bindings", {}).get("wait_for_expiry"):
-                    raise ValueError("Replay token expiry waits are not yet supported")
+                wait_for = case.get("bindings", {}).get("wait_for_expiry")
+                if wait_for:
+                    if not allow_expiry_wait:
+                        raise ValueError("Replay token expiry waits require explicit opt-in")
+                    if wait_for not in expiry_deadlines:
+                        raise ValueError("Replay token expiry has no preceding grant")
+                    remaining = expiry_deadlines[wait_for] - time.monotonic()
+                    if remaining > 0:
+                        time.sleep(remaining)
                 interventions = case.get("interventions", [])
                 if not isinstance(interventions, list):
                     raise ValueError("Invalid replay interventions")
@@ -756,6 +766,11 @@ def replay_rest_cases(
                     for field, observation in (("access_token", "access_claims"), ("refresh_token", "refresh_claims")):
                         if observation in case and jwt_claim_shapes(body[field]) != case[observation]:
                             raise AssertionError(f"REST {field} claim shape differs")
+                if case.get("bindings", {}).get("response", {}).get("access_token"):
+                    lifetime = response.json().get("expires_in")
+                    if type(lifetime) is not int or lifetime < 1:
+                        raise ValueError("Replay token grant has no valid expiry")
+                    expiry_deadlines[case["label"]] = time.monotonic() + lifetime + 1
                 for field, original in (("access_changed", "<client_access_token>"),
                                         ("refresh_changed", "<client_refresh_token>")):
                     if field in case:

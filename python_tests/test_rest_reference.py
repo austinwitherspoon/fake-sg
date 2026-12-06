@@ -240,6 +240,42 @@ def test_replay_exchange_saves_tokens_only_after_matching_response() -> None:
     assert client.raw.call_count == 1
 
 
+def test_replay_expiry_wait_uses_the_fresh_grant_and_requires_opt_in() -> None:
+    """Wait for the replayed token rather than relying on captured timestamps."""
+    request = {"method": "POST", "path": "/api/v1.1/auth/access_token", "query": [],
+               "content-type": None, "accept": None, "authorization_present": False,
+               "body_encoding": "none", "body": None}
+    cases = [{
+        "label": "grant", "bindings": {"response": {"access_token": "<expired>"}},
+        "rest_exchanges": [{"request": request, "response": {
+            "status": 200, "content-type": "application/json",
+            "body": {"access_token": "<token>", "expires_in": 10}}}],
+    }, {
+        "label": "expired", "bindings": {"wait_for_expiry": "grant",
+                                          "headers": {"Authorization": "Bearer <expired>"}},
+        "rest_exchanges": [{"request": {**request, "method": "GET", "authorization_present": True}, "response": {
+            "status": 401, "content-type": "application/json", "body": {}}}],
+    }]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client = MagicMock()
+    grant = RestResponse(200, headers, b'{"access_token":"actual-secret","expires_in":10}')
+    expired = RestResponse(401, headers, b"{}")
+    client.raw.side_effect = [grant, expired]
+    with patch("rest_reference.time.monotonic", side_effect=[100.0, 103.0]), \
+            patch("rest_reference.time.sleep") as sleep:
+        replay_rest_cases(client, MagicMock(), cases, auth_values={}, allow_expiry_wait=True)
+    sleep.assert_called_once_with(8.0)
+    assert client.raw.call_args.kwargs["headers"]["Authorization"] == "Bearer actual-secret"
+
+    client.raw.side_effect = [grant]
+    with patch("rest_reference.time.sleep") as sleep, pytest.raises(ValueError, match="explicit opt-in"):
+        replay_rest_cases(client, MagicMock(), cases, auth_values={})
+    sleep.assert_not_called()
+    with pytest.raises(ValueError, match="no preceding grant"):
+        replay_rest_cases(client, MagicMock(), cases[1:], auth_values={}, allow_expiry_wait=True)
+
+
 @pytest.mark.parametrize("match", [True, False])
 def test_replay_cases_retires_owned_setup_even_on_failure(match: bool) -> None:
     """Always clean up replay-created records, including after a response mismatch."""

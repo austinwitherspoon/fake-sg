@@ -1054,7 +1054,8 @@ error-body differences. So:
   only after the whole response matches. Individual exchanges can be replayed
   and compared, including token bindings. Ordered case replay supports create
   setup, session creation, retirement, and recorded REST teardown, with
-  cleanup on failure. Authentication replay checks claim shapes and rotation;
+  cleanup on failure. Authentication replay checks claim shapes and rotation
+  and can explicitly opt in to waiting for a freshly granted token to expire;
   supported interventions run at their recorded exchange boundaries, and
   synthetic file uploads use temporary files. Signed-upload replay carries
   forward the live URL signature, expiration, and transfer information.
