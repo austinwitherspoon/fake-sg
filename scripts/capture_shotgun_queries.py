@@ -3837,13 +3837,52 @@ def capture_work_schedule_api(
     """Capture work_schedule_read, work_schedule_update, duration recalculation, and faults."""
     rules_client = rpc_setup_client(client, setup_client)
     trace = _ACTIVE_REQUEST_TRACE.get()
-    project = client.create("Project", {"name": f"synthetic ws api {uuid4().hex}"})
+    setup_actions = []
+
+    def create_setup(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create a synthetic setup record through RPC and capture its identity."""
+        entity = rules_client.create(entity_type, data)
+        if isinstance(client, RestShotgun) and trace:
+            trace.remember_entity(entity, entity_type)
+            setup_actions.append(rest_create_setup(entity, data))
+        return entity
+
+    def retire_rule(record_id: int) -> None:
+        """Retire a recorded calendar rule before the next schedule stage."""
+        deleted = rules_client.delete("WorkDayRule", record_id)
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "WorkDayRule", "entity_id": record_id},
+                "result": deleted,
+            })
+
+    def retire_owned_rules(owner_field: str, owner: dict[str, Any]) -> None:
+        """Find and retire current rules for one synthetic owner."""
+        filters = [[owner_field, "is", owner]]
+        rules = rules_client.find("WorkDayRule", filters, ["id"])
+        if isinstance(client, RestShotgun) and trace:
+            for rule in rules:
+                trace.remember_entity(rule, "WorkDayRule")
+            setup_actions.append({
+                "method": "find", "kwargs": {"entity_type": "WorkDayRule", "filters": filters, "fields": ["id"]},
+                "result": rules,
+            })
+        for rule in rules:
+            retire_rule(rule["id"])
+
+    def stage(name: str) -> None:
+        """Place pending setup before a named dictionary-shaped observation."""
+        if isinstance(client, RestShotgun) and trace and setup_actions:
+            trace.section_setup.append({"before": name, "actions": trace.normalize(setup_actions)})
+            setup_actions.clear()
+
+    project = create_setup("Project", {"name": f"synthetic ws api {uuid4().hex}"})
     user = None
     created_tasks: list[int] = []
     created_rules: list[int] = []
     fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
     try:
-        user = client.create("HumanUser", {
+        user = create_setup("HumanUser", {
             "login": f"fake_sg_ws_{uuid4().hex}", "firstname": "Schedule",
             "lastname": "Api", "sg_status_list": "dis",
         })
@@ -3878,10 +3917,14 @@ def capture_work_schedule_api(
                 project=proj_ref if use_project else None,
                 user=user_ref if use_user else None,
             )
-            return attach_captured_request({
+            case = attach_captured_request({
                 "label": label, "start_date": start, "end_date": end,
                 "use_project": use_project, "use_user": use_user, "result": result,
             }, request_sequence)
+            if setup_actions and trace:
+                case["setup"] = trace.normalize(setup_actions)
+                setup_actions.clear()
+            return case
 
         read_cases: list[dict[str, Any]] = [
             read_case("studio_week", "2026-12-05", "2026-12-13"),
@@ -3915,7 +3958,7 @@ def capture_work_schedule_api(
                 data["project"] = proj_ref
             if spec["owner"] in ("user", "both"):
                 data["user"] = user_ref
-            created_rules.append(rules_client.create("WorkDayRule", data)["id"])
+            created_rules.append(create_setup("WorkDayRule", data)["id"])
 
         read_cases.extend([
             read_case("project_reasons_and_ties", "2026-12-07", "2026-12-12", use_project=True),
@@ -3925,8 +3968,9 @@ def capture_work_schedule_api(
 
         # Clean rules before testing work_schedule_update & duration recalculation.
         for rule_id in created_rules:
-            rules_client.delete("WorkDayRule", rule_id)
+            retire_rule(rule_id)
         created_rules.clear()
+        stage("update_payloads")
 
         # Test work_schedule_update replacement & return payload.
         updates_sequence = trace.sequence if trace else 0
@@ -3955,8 +3999,8 @@ def capture_work_schedule_api(
         record_case_requests(["after_updates_read"], after_updates_sequence)
 
         # Clean rules before duration recalculation scenarios.
-        retire_calendar_rules(rules_client, "project", proj_ref)
-        retire_calendar_rules(rules_client, "user", user_ref)
+        retire_owned_rules("project", proj_ref)
+        retire_owned_rules("user", user_ref)
 
         task_specs = [
             ("unsplit", {"start_date": "2026-12-07", "duration": 1440}, None),
@@ -3986,11 +4030,26 @@ def capture_work_schedule_api(
         ]
         tasks: list[tuple[str, int]] = []
         for label, initial, splits in task_specs:
-            task = client.create("Task", {"project": proj_ref, "content": f"ws {label}", **initial})
+            data = {"project": proj_ref, "content": f"ws {label}", **initial}
+            sequence = trace.sequence if trace else 0
+            task = client.create("Task", data)
             created_tasks.append(task["id"])
+            if isinstance(client, RestShotgun) and trace:
+                action = rest_create_setup(task, data)
+                action["method"] = "rest_create"
+                action["rest_exchanges"] = trace.exchanges_since(sequence)
+                setup_actions.append(action)
             if splits:
-                client.update("Task", task["id"], {"splits": splits})
+                sequence = trace.sequence if trace else 0
+                updated = client.update("Task", task["id"], {"splits": splits})
+                if isinstance(client, RestShotgun) and trace:
+                    setup_actions.append({
+                        "method": "rest_update", "kwargs": {
+                            "entity_type": "Task", "entity_id": task["id"], "data": {"splits": splits},
+                        }, "result": updated, "rest_exchanges": trace.exchanges_since(sequence),
+                    })
             tasks.append((label, task["id"]))
+        stage("after_dur_off")
 
         def snapshot_tasks() -> dict[str, dict[str, Any]]:
             """Read scheduling fields for all synthetic tasks."""
@@ -4082,7 +4141,9 @@ def capture_work_schedule_api(
             else:
                 if not isinstance(client, RestShotgun):
                     raise RuntimeError(f"Expected fault for work schedule case {label}")
-                error_cases.append({"label": label, "method": method, "result": result})
+                error_cases.append({
+                    "label": label, "method": method, "result": trace.normalize(result) if trace else result,
+                })
 
         payload = {
             "rule_specs": rule_specs,
@@ -4108,22 +4169,47 @@ def capture_work_schedule_api(
         return payload
     finally:
         for tid in created_tasks:
+            sequence = trace.sequence if trace else 0
             try:
-                client.update("Task", tid, {"splits": None})
-            except Fault:
-                pass
-            client.delete("Task", tid)
-        retire_calendar_rules(rules_client, "project", entity_link(project))
+                updated = client.update("Task", tid, {"splits": None})
+                update_result = {"result": updated}
+            except Fault as error:
+                update_result = {"error": str(error)}
+            if isinstance(client, RestShotgun) and trace:
+                setup_actions.append({
+                    "method": "rest_update", "kwargs": {
+                        "entity_type": "Task", "entity_id": tid, "data": {"splits": None},
+                    }, **update_result, "rest_exchanges": trace.exchanges_since(sequence),
+                })
+            sequence = trace.sequence if trace else 0
+            deleted = client.delete("Task", tid)
+            if isinstance(client, RestShotgun) and trace:
+                setup_actions.append({
+                    "method": "rest_delete", "kwargs": {"entity_type": "Task", "entity_id": tid},
+                    "result": deleted, "rest_exchanges": trace.exchanges_since(sequence),
+                })
+        retire_owned_rules("project", entity_link(project))
         if user is not None:
-            retire_calendar_rules(rules_client, "user", entity_link(user))
+            retire_owned_rules("user", entity_link(user))
         for rule_id in created_rules:
             try:
                 rules_client.delete("WorkDayRule", rule_id)
             except Fault:
                 pass
         if user is not None:
-            client.delete("HumanUser", user["id"])
-        client.delete("Project", project["id"])
+            deleted = rules_client.delete("HumanUser", user["id"])
+            if isinstance(client, RestShotgun):
+                setup_actions.append({
+                    "method": "delete", "kwargs": {"entity_type": "HumanUser", "entity_id": user["id"]},
+                    "result": deleted,
+                })
+        deleted = rules_client.delete("Project", project["id"])
+        if isinstance(client, RestShotgun) and trace:
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": project["id"]},
+                "result": deleted,
+            })
+            trace.section_setup.append({"after": "error_cases", "actions": trace.normalize(setup_actions)})
 
 
 def capture_web_url_attachments(

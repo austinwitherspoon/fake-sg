@@ -1998,6 +1998,58 @@ def test_follow_capture_records_retirement_and_revival() -> None:
     assert len(cases[-1]["teardown"]) == 10
 
 
+def test_work_schedule_capture_records_ordered_setup_stages() -> None:
+    """Keep schedule rule, task, and teardown stages in replay order."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    identities = iter(range(1, 100))
+    setup.create.side_effect = lambda entity_type, data: {"type": entity_type, "id": next(identities)}
+    setup.find.return_value = []
+    setup.delete.return_value = True
+
+    def update_schedule(*args: object, **kwargs: object) -> dict:
+        """Return the fields consumed from a schedule update."""
+        return {
+            "date": args[0] if args else kwargs.get("date"),
+            "working": args[1] if len(args) > 1 else kwargs.get("working"),
+            "description": kwargs.get("description"),
+            "project": kwargs.get("project"), "user": kwargs.get("user"),
+        }
+
+    row = {field: None for field in [
+        "start_date", "due_date", "duration", "milestone", "splits", "split_durations",
+    ]}
+    metadata = capture_shotgun_queries.CAPTURED_SETUP_METADATA
+    metadata.pop("work_schedule_api", None)
+    try:
+        with (
+            patch.object(client, "work_schedule_read", return_value={}),
+            patch.object(client, "work_schedule_update", side_effect=update_schedule),
+            patch.object(client, "create", side_effect=lambda entity_type, data: {
+                "type": entity_type, "id": next(identities),
+            }),
+            patch.object(client, "update", return_value={}),
+            patch.object(client, "delete", return_value=True),
+            patch.object(client, "find_one", return_value=row),
+        ):
+            result = capture_shotgun_queries.capture_work_schedule_api(client, [], setup_client=setup)
+        assert len(result["read_cases"][0]["setup"]) == 2
+        assert len(result["read_cases"][1]["setup"]) == 11
+        stages = metadata["work_schedule_api"]
+        assert [stage.get("before", stage.get("after")) for stage in stages] == [
+            "update_payloads", "after_dur_off", "error_cases",
+        ]
+        assert len(stages[0]["actions"]) == 11
+        assert any(action["method"] == "rest_create" for action in stages[1]["actions"])
+        assert stages[-1]["actions"][-1]["kwargs"]["entity_type"] == "Project"
+        invalid_working = next(case for case in result["error_cases"] if case["label"] == "update_bad_working")
+        assert invalid_working["result"]["project"]["id"].startswith("<Project#")
+    finally:
+        metadata.pop("work_schedule_api", None)
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [
