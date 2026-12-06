@@ -485,6 +485,49 @@ def test_paired_seeded_mutations_match_with_documented_exceptions(rest_snapshot,
         assert actual["outcome"] == expected["outcome"], label
         if expected["outcome"] == "error":
             assert actual["error"]["type"] == expected["error"]["type"], label
+            rpc_message = expected["error"]["message"]
+            rest_message = actual["error"]["message"]
+            if label in {"delete_missing", "revive_missing"}:
+                assert rpc_message.endswith("Entity of type [Asset] with id=-1 does not exist."), label
+                assert rest_message == "HTTP 302", label
+            elif label in {"create_invalid_number", "invalid_number_type"}:
+                assert "expected [Integer, NilClass]" in rpc_message, label
+                assert rest_message == "Invalid data for 'number' data type", label
+            elif label == "invalid_datetime_format":
+                assert rpc_message.endswith("(UTC Offset)"), label
+                assert rest_message == rpc_message.replace("(UTC) or ", "(UTC), ") + (
+                    " or any ISO8601 compatible string."
+                ), label
+            elif label == "missing_project":
+                assert rpc_message.startswith("API create() missing 'project' attribute:\n")
+                assert rest_message == "API create() missing 'project' attribute: {\"code\" => \"missing project\"}"
+            elif label == "create_unknown_field":
+                assert rest_message == rpc_message.split(":\n", 1)[0] + ".", label
+            else:
+                if label in {"batch_failure", "batch_create_failure"}:
+                    prefix = "API batch() request with index 1 failed.  All requests rolled back.\n"
+                    assert rpc_message.startswith(prefix), label
+                    rpc_message = rpc_message.removeprefix(prefix)
+                if " CRUD ERROR #" in rpc_message:
+                    rest_expected, count = re.subn(
+                        r"^API (?:create|update)\(\) CRUD ERROR #\d+: ", "", rpc_message,
+                    )
+                    assert count == 1, label
+                else:
+                    rest_expected = rpc_message.replace(":\n", ": ", 1).replace(
+                        '"\nCorrect format', '" Correct format', 1,
+                    )
+                    if "sg_fake_sg_checkbox expected " in rest_expected:
+                        rest_expected = rest_expected.replace(
+                            "[FalseClass, TrueClass]", "[String, FalseClass, TrueClass]",
+                        )
+                    if label in {"invalid_multi_null", "invalid_multi_integer"}:
+                        rest_expected = rest_expected.replace("[Array]", "[Array, Hash]")
+                    if label in {"invalid_float_integer", "invalid_currency_integer"}:
+                        rest_expected = rest_expected.replace(
+                            "[BigDecimal, Float, NilClass]", "[String, BigDecimal, Float, NilClass]",
+                        )
+                assert rest_message == rest_expected, label
             continue
         assert expected["outcome"] == "result", label
         rpc_result = copy.deepcopy(expected["result"])
