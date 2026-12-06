@@ -6883,26 +6883,11 @@ def preserve_previous_standalone_sections(
             query_results[section] = previous_results[section]
 
 
-def main() -> None:
-    """Seed a developer-provided server and save its query results as a fixture."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    add_server_arguments(parser)
-    parser.add_argument("--project-name")
-    parser.add_argument("--output", type=Path, default=DEFAULT_QUERY_FILE)
-    parser.add_argument(
-        "--section", action="append", choices=sorted(STANDALONE_SECTIONS),
-        help="Recapture only this standalone section of an existing fixture (repeatable)",
-    )
-    parser.add_argument(
-        "--thumbnail-fixtures", nargs=2, type=Path, metavar=("SOURCE_DIR", "OUTPUT_DIR"),
-        help="Capture JPEG references for the known synthetic thumbnail source fixtures",
-    )
-    args = parser.parse_args()
-    write_query_matrix(query_file=DEFAULT_QUERY_FILE)
-    if args.section and args.thumbnail_fixtures:
-        parser.error("--section and --thumbnail-fixtures cannot be combined")
-    server, settings = shotgun_settings(args)
-    private_values = private_connection_values(server, settings)
+def run_rpc_capture(
+    args: argparse.Namespace, server: str, settings: dict[str, Any],
+    private_values: list[str | None],
+) -> None:
+    """Run the existing JSON-RPC capture with its own client and output."""
     client = Shotgun(server, **settings)
     CAPTURED_REQUEST_METADATA.clear()
     if args.thumbnail_fixtures:
@@ -7003,6 +6988,29 @@ def main() -> None:
         f"Saved {len(query_results['queries'])} queries "
         f"({errors} explicit faults) to {args.output.name}"
     )
+
+
+def main() -> None:
+    """Seed a developer-provided server and save its query results as a fixture."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_server_arguments(parser)
+    parser.add_argument("--project-name")
+    parser.add_argument("--output", type=Path, default=DEFAULT_QUERY_FILE)
+    parser.add_argument(
+        "--section", action="append", choices=sorted(STANDALONE_SECTIONS),
+        help="Recapture only this standalone section of an existing fixture (repeatable)",
+    )
+    parser.add_argument(
+        "--thumbnail-fixtures", nargs=2, type=Path, metavar=("SOURCE_DIR", "OUTPUT_DIR"),
+        help="Capture JPEG references for the known synthetic thumbnail source fixtures",
+    )
+    args = parser.parse_args()
+    write_query_matrix(query_file=DEFAULT_QUERY_FILE)
+    if args.section and args.thumbnail_fixtures:
+        parser.error("--section and --thumbnail-fixtures cannot be combined")
+    server, settings = shotgun_settings(args)
+    private_values = private_connection_values(server, settings)
+    run_rpc_capture(args, server, settings, private_values)
 
 
 if __name__ == "__main__":
