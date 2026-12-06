@@ -32,7 +32,7 @@ use sort::{compare_sort_values, json_to_sort_sql_value, shotgun_lower, sort_expr
 
 /// Distinct error categories for Shotgun `read` execution.
 #[derive(Debug)]
-pub(super) enum ReadError {
+pub(crate) enum ReadError {
     /// Client-facing Shotgun API fault (returned as HTTP 200 JSON exception code 104).
     Fault(String),
     /// Internal server or SQLite failure (returned as HTTP 500).

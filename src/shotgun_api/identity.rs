@@ -29,7 +29,7 @@ use crate::{
 
 /// A caller's identity, matched to user records by name for attribution and permissions.
 #[derive(Clone, Debug)]
-pub(super) enum Claim {
+pub(crate) enum Claim {
     Human(String),
     Script(String),
 }

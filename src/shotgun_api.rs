@@ -26,12 +26,12 @@ mod event_log;
 mod export_page;
 pub(crate) mod follow;
 pub(crate) mod footage;
-mod identity;
+pub(crate) mod identity;
 pub(crate) mod json_text;
 mod nav;
 mod note_thread;
 mod permissions;
-mod read;
+pub(crate) mod read;
 mod ruby;
 mod schedule;
 mod schema_ops;
@@ -226,7 +226,7 @@ fn auth_fault(error: identity::AuthError) -> Response {
 /// supports: no S3 uploads, no browser or app-session-launcher login flows,
 /// and only the default (password) authentication method. The page limit
 /// comes from the cloned `api_max_entities_per_page` preference.
-fn op_info(context: &OpContext) -> Result<Value, read::ReadError> {
+pub(crate) fn op_info(context: &OpContext) -> Result<Value, read::ReadError> {
     let conn = context.database.open_read_only()?;
     let page_limit = SitePreferences::load(&conn)?.api_max_entities_per_page();
     Ok(json!({
@@ -487,16 +487,16 @@ fn is_argument_fault(method: &str, message: &str) -> bool {
 }
 
 /// Shared state needed to execute an API operation for one caller.
-struct OpContext {
-    schema: SharedSchema,
-    database: Database,
-    claim: Option<identity::Claim>,
-    origin: Option<String>,
-    options: ServerOptions,
+pub(crate) struct OpContext {
+    pub(crate) schema: SharedSchema,
+    pub(crate) database: Database,
+    pub(crate) claim: Option<identity::Claim>,
+    pub(crate) origin: Option<String>,
+    pub(crate) options: ServerOptions,
 }
 
 /// Read requested site preferences, rejecting a missing or invalid preference list.
-fn op_preferences_read(
+pub(crate) fn op_preferences_read(
     context: &OpContext,
     params: Option<&Value>,
 ) -> Result<Value, read::ReadError> {
@@ -515,13 +515,16 @@ fn op_preferences_read(
 }
 
 /// Read records through the shared engine for the current caller.
-fn op_read(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+pub(crate) fn op_read(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     read::read(&schema, &context.database, params, context.claim.as_ref())
 }
 
 /// Run a mutation through the shared engine with caller and session attribution.
-fn op_write(
+pub(crate) fn op_write(
     context: &OpContext,
     method: &str,
     params: Option<&Value>,
@@ -540,49 +543,70 @@ fn op_write(
 }
 
 /// Run a summary against the shared engine for the current caller.
-fn op_summarize(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+pub(crate) fn op_summarize(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     summarize::summarize(&schema, &context.database, params, context.claim.as_ref())
 }
 
 /// Search display names through the shared search engine for the current caller.
-fn op_text_search(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+pub(crate) fn op_text_search(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     text_search::text_search(&schema, &context.database, params, context.claim.as_ref())
 }
 
 /// Follow an entity through the shared social engine.
-fn op_follow(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+pub(crate) fn op_follow(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     follow::follow(&schema, &context.database, params)
 }
 
 /// Remove a follow through the shared social engine.
-fn op_unfollow(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+pub(crate) fn op_unfollow(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     follow::unfollow(&schema, &context.database, params)
 }
 
 /// Read an entity's followers through the shared social engine.
-fn op_followers(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+pub(crate) fn op_followers(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     follow::followers(&schema, &context.database, params)
 }
 
 /// Read a user's followed entities through the shared social engine.
-fn op_following(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+pub(crate) fn op_following(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     follow::following(&schema, &context.database, params)
 }
 
 /// Read the full schema through the shared schema engine.
-fn op_schema_read(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+pub(crate) fn op_schema_read(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     schema_ops::schema_read(&schema, &context.database, params)
 }
 
 /// Read entity metadata through the shared schema engine.
-fn op_schema_entity_read(
+pub(crate) fn op_schema_entity_read(
     context: &OpContext,
     params: Option<&Value>,
 ) -> Result<Value, read::ReadError> {
@@ -591,7 +615,7 @@ fn op_schema_entity_read(
 }
 
 /// Read field metadata through the shared schema engine.
-fn op_schema_field_read(
+pub(crate) fn op_schema_field_read(
     context: &OpContext,
     params: Option<&Value>,
 ) -> Result<Value, read::ReadError> {
@@ -600,7 +624,7 @@ fn op_schema_field_read(
 }
 
 /// Create a schema field for the current caller and session.
-fn op_schema_field_create(
+pub(crate) fn op_schema_field_create(
     context: &OpContext,
     params: Option<&Value>,
     session_uuid: Option<&str>,
@@ -616,7 +640,7 @@ fn op_schema_field_create(
 }
 
 /// Update a schema field for the current caller and session.
-fn op_schema_field_update(
+pub(crate) fn op_schema_field_update(
     context: &OpContext,
     params: Option<&Value>,
     session_uuid: Option<&str>,
@@ -632,7 +656,7 @@ fn op_schema_field_update(
 }
 
 /// Retire a schema field for the current caller and session.
-fn op_schema_field_delete(
+pub(crate) fn op_schema_field_delete(
     context: &OpContext,
     params: Option<&Value>,
     session_uuid: Option<&str>,
@@ -648,7 +672,7 @@ fn op_schema_field_delete(
 }
 
 /// Read work schedules through the shared schedule engine.
-fn op_work_schedule_read(
+pub(crate) fn op_work_schedule_read(
     context: &OpContext,
     params: Option<&Value>,
 ) -> Result<Value, read::ReadError> {
@@ -657,7 +681,7 @@ fn op_work_schedule_read(
 }
 
 /// Update a work schedule for the current caller and session.
-fn op_work_schedule_update(
+pub(crate) fn op_work_schedule_update(
     context: &OpContext,
     params: Option<&Value>,
     session_uuid: Option<&str>,
@@ -673,12 +697,12 @@ fn op_work_schedule_update(
 }
 
 /// Read locally stored user subscriptions.
-fn op_user_subscriptions_read(context: &OpContext) -> Result<Value, read::ReadError> {
+pub(crate) fn op_user_subscriptions_read(context: &OpContext) -> Result<Value, read::ReadError> {
     subscriptions::user_subscriptions_read(&context.database)
 }
 
 /// Create locally stored user subscriptions.
-fn op_user_subscriptions_create(
+pub(crate) fn op_user_subscriptions_create(
     context: &OpContext,
     params: Option<&Value>,
 ) -> Result<Value, read::ReadError> {
@@ -686,13 +710,16 @@ fn op_user_subscriptions_create(
 }
 
 /// Read a Note conversation using the shared activity engine.
-fn op_note_thread(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+pub(crate) fn op_note_thread(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     note_thread::note_thread_contents(&schema, &context.database, params, context.claim.as_ref())
 }
 
 /// Read an activity stream for the current caller.
-fn op_activity_stream(
+pub(crate) fn op_activity_stream(
     context: &OpContext,
     params: Option<&Value>,
 ) -> Result<Value, read::ReadError> {
@@ -701,25 +728,34 @@ fn op_activity_stream(
 }
 
 /// Expand project navigation for the current caller.
-fn op_nav_expand(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+pub(crate) fn op_nav_expand(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     nav::nav_expand(&schema, &context.database, params, context.claim.as_ref())
 }
 
 /// Search project navigation for the current caller.
-fn op_nav_search(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+pub(crate) fn op_nav_search(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     nav::nav_search(&schema, &context.database, params, context.claim.as_ref())
 }
 
 /// Export a Page layout for the current caller.
-fn op_export_page(context: &OpContext, params: Option<&Value>) -> Result<Value, read::ReadError> {
+pub(crate) fn op_export_page(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, read::ReadError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     export_page::export_page(&schema, &context.database, params, context.claim.as_ref())
 }
 
 /// Update the current caller's last-accessed Project state.
-fn op_update_project_last_accessed(
+pub(crate) fn op_update_project_last_accessed(
     context: &OpContext,
     params: Option<&Value>,
 ) -> Result<Value, read::ReadError> {
