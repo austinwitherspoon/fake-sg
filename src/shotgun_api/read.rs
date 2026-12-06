@@ -1229,13 +1229,13 @@ pub(super) fn read_in_transaction(
     {
         return Err(fault(permissions.entity_fault(name, rule)?));
     }
-    for (path, message) in deferred.messages {
+    for (path, error) in deferred.messages {
         if let (Some(permissions), Some(path)) = (&permissions, path)
             && !permissions.path_visible(name, &path)?
         {
             continue;
         }
-        return Err(fault(message));
+        return Err(error);
     }
     let has_retired_table: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
@@ -1252,7 +1252,7 @@ pub(super) fn read_in_transaction(
         if transaction.query_row(&exists.sql, params_from_iter(&exists.params), |row| {
             row.get::<_, bool>(0)
         })? {
-            return Err(fault(validate::crud_error(name)));
+            return Err(validate::crud_error(name));
         }
     }
     let mut request = ReadRequest::parse(params)?;

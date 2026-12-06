@@ -317,7 +317,7 @@ pub(super) fn strict_link_type<'a>(
 #[derive(Default)]
 pub(super) struct Deferred {
     /// `CRUD ERROR #10` messages and the filter paths that caused them, if any.
-    pub(super) messages: Vec<(Option<String>, String)>,
+    pub(super) messages: Vec<(Option<String>, super::ReadError)>,
     /// References of a disallowed type in strict `in` and `not_in` filters;
     /// the read fails if any visible filter references an existing, active entity.
     pub(super) references: Vec<(Option<String>, String, i64)>,
@@ -341,10 +341,10 @@ impl<'a> Validator<'a> {
         self.deferred.messages.push((
             self.current_path.clone(),
             match detail {
-                Some(detail) => format!(
+                Some(detail) => fault(format!(
                     "API read() CRUD ERROR #10: Please check your filters for possible invalid value, {detail}. -- Read failed for entity type [{}]",
                     self.entity_name
-                ),
+                )),
                 None => crud_error(self.entity_name),
             },
         ));
@@ -787,9 +787,18 @@ pub(super) fn invalid_relation_fault(
     }))
 }
 
-/// Return Shotgun's generic fault for a query that failed while running SQL.
-pub(super) fn crud_error(entity_name: &str) -> String {
-    format!("API read() CRUD ERROR #10: Read failed for entity type [{entity_name}]")
+/// Preserve both transport messages for a query that failed while running SQL.
+pub(super) fn crud_error(entity_name: &str) -> super::ReadError {
+    let summary = format!("Read failed for entity type [{entity_name}]");
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("API read() CRUD ERROR #10: {summary}"),
+        summary: Some(summary),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
 }
 
 /// Reject keys that do not belong to a filter node.
@@ -1236,6 +1245,23 @@ mod tests {
     //! Check value parsers against behavior observed on a real Shotgun site.
 
     use super::*;
+
+    /// Keep the generic SQL failure's RPC prefix out of its REST title.
+    #[test]
+    fn crud_fault_retains_transport_messages() {
+        let super::super::ReadError::Structured(fault) = crud_error("Task") else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() CRUD ERROR #10: Read failed for entity type [Task]"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("Read failed for entity type [Task]")
+        );
+        assert!(matches!(fault.kind, FaultKind::Validation));
+    }
 
     /// Keep the RPC message and REST source for an unknown filter path distinct.
     #[test]
