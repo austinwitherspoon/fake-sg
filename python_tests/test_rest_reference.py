@@ -1,5 +1,6 @@
 """Check REST reference capture metadata without connecting to a server."""
 
+import base64
 import hashlib
 import json
 from email.message import Message
@@ -8,7 +9,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from rest_reference import (
-    bind_auth_response, bind_entity_results, bound_auth_request, compare_rest_response, exchanges, paired_query_results,
+    bind_auth_response, bind_entity_results, bound_auth_request, compare_rest_response, exchanges, jwt_claim_shapes,
+    paired_query_results,
     prepare_rest_request, replay_rest_cases, replay_rest_exchange, resolve_entity_placeholders, spec_coverage,
     validate_entity_dependencies,
 )
@@ -261,6 +263,55 @@ def test_replay_cases_retires_owned_setup_even_on_failure(match: bool) -> None:
         with pytest.raises(AssertionError, match="project: REST status differs"):
             replay_rest_cases(client, setup, cases, substitutions={"<uuid>": "synthetic"})
         setup.delete.assert_called_once_with("Project", 9)
+
+
+def test_replay_cases_binds_synthetic_login_and_session_before_retirement() -> None:
+    """Replay dependent authentication setup and avoid retiring the same user twice."""
+    request = {"method": "POST", "path": "/api/v1.1/auth/access_token", "query": [],
+               "content-type": "application/x-www-form-urlencoded", "accept": None,
+               "authorization_present": False, "body_encoding": "form",
+               "body": [["username", "<private>"], ["session_token", "<private>"]]}
+    exchange = {"request": request,
+                "response": {"status": 200, "content-type": "application/json", "body": {}}}
+    cases = [{
+        "label": "grant", "setup": [
+            {"method": "create", "kwargs": {"entity_type": "HumanUser",
+                                            "data": {"login": "synthetic-<uuid>"}},
+             "result": {"type": "HumanUser", "id": "<HumanUser#1>"},
+             "bindings": {"login": "<sudo_login>"}},
+            {"method": "get_session_token", "kwargs": {}, "result": "<session_token>"},
+        ],
+        "bindings": {"form": {"username": "<sudo_login>", "session_token": "<session_token>"}},
+        "rest_exchanges": [exchange],
+    }, {
+        "label": "retired", "setup": [{
+            "method": "delete", "kwargs": {"entity_type": "HumanUser", "entity_id": "<HumanUser#1>"},
+            "result": True,
+        }], "rest_exchanges": [exchange],
+        "bindings": {"form": {"username": "<sudo_login>", "session_token": "<session_token>"}},
+    }]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client = MagicMock()
+    client.raw.side_effect = [RestResponse(200, headers, b"{}"), RestResponse(200, headers, b"{}")]
+    setup = MagicMock()
+    setup.create.return_value = {"type": "HumanUser", "id": 9}
+    setup.get_session_token.return_value = "synthetic-session"
+    setup.delete.return_value = True
+    values: dict[str, str] = {}
+    replay_rest_cases(client, setup, cases, auth_values=values, substitutions={"<uuid>": "synthetic"})
+    assert values == {"<sudo_login>": "synthetic-synthetic", "<session_token>": "synthetic-session"}
+    assert client.raw.call_args.kwargs["body"] == b"username=synthetic-synthetic&session_token=synthetic-session"
+    setup.delete.assert_called_once_with(entity_type="HumanUser", entity_id=9)
+
+
+def test_jwt_claim_shapes_omit_claim_values() -> None:
+    """Compare token structure without retaining claim data."""
+    payload = base64.urlsafe_b64encode(b'{"sub":"private","scope":["example"],"exp":123}').rstrip(b"=").decode()
+    assert jwt_claim_shapes(f"e30.{payload}.signature") == {
+        "claims": "<claims:exp,scope,sub>",
+        "shape": {"exp": "int", "scope": ["str"], "sub": "str"},
+    }
 
 
 def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:

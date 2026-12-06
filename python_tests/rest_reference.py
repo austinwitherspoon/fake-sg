@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import json
@@ -416,6 +417,23 @@ def replay_rest_cases(
                             if path.endswith(f"/entity/{_entity_path(kind)}/{entity_id}"):
                                 owned.remove((kind, entity_id))
                 return
+            if method == "get_session_token":
+                if auth_values is None or action.get("result") != "<session_token>":
+                    raise ValueError("Session-token setup requires an authentication binding")
+                token = setup_client.get_session_token()
+                if not isinstance(token, str) or not token:
+                    raise ValueError("Replay setup did not return a session token")
+                auth_values["<session_token>"] = token
+                return
+            if method == "delete":
+                kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
+                reject_unresolved_replay_input(kwargs)
+                result = setup_client.delete(**kwargs)
+                if result != action.get("result"):
+                    raise AssertionError("Replay setup deletion result differs")
+                if result:
+                    owned.discard((kwargs["entity_type"], kwargs["entity_id"]))
+                return
             if method not in {"create", "rest_create"}:
                 raise ValueError(f"Unsupported replay action: {method}")
             target = client if method == "rest_create" else setup_client
@@ -427,6 +445,11 @@ def replay_rest_cases(
             owned.add((result["type"], result["id"]))
             cleanup.callback(retire_owned, target, result["type"], result["id"])
             bind_entity_results(action["result"], result, entities)
+            login_binding = action.get("bindings", {}).get("login")
+            if login_binding:
+                if auth_values is None or not isinstance(kwargs.get("data", {}).get("login"), str):
+                    raise ValueError("Replay setup login binding is invalid")
+                auth_values[login_binding] = kwargs["data"]["login"]
 
         for case in cases:
             try:
@@ -442,6 +465,8 @@ def replay_rest_cases(
                     raise ValueError("Replay case has no recorded exchange")
                 if case.get("upload_binding"):
                     raise ValueError("Replay upload bindings are not yet supported")
+                if case.get("bindings", {}).get("wait_for_expiry"):
+                    raise ValueError("Replay token expiry waits are not yet supported")
                 for exchange in case_exchanges:
                     response = replay_rest_exchange(
                         client, exchange, entities, bindings=case.get("bindings"), auth_values=auth_values,
@@ -456,10 +481,39 @@ def replay_rest_cases(
                     }
                     if cors_headers != case["cors_headers"]:
                         raise AssertionError("REST response CORS headers differ")
+                if "access_claims" in case or "refresh_claims" in case:
+                    body = response.json()
+                    for field, observation in (("access_token", "access_claims"), ("refresh_token", "refresh_claims")):
+                        if observation in case and jwt_claim_shapes(body[field]) != case[observation]:
+                            raise AssertionError(f"REST {field} claim shape differs")
+                for field, original in (("access_changed", "<client_access_token>"),
+                                        ("refresh_changed", "<client_refresh_token>")):
+                    if field in case:
+                        if auth_values is None or original not in auth_values:
+                            raise ValueError(f"Missing authentication binding: {original}")
+                        token_field = "access_token" if field == "access_changed" else "refresh_token"
+                        if (response.json()[token_field] != auth_values[original]) != case[field]:
+                            raise AssertionError(f"REST {field} observation differs")
                 for action in case.get("teardown", []):
                     action_step(action)
             except (AssertionError, ValueError) as error:
                 raise type(error)(f"{case.get('label', '<unlabelled>')}: {error}") from error
+
+
+def jwt_claim_shapes(token: str) -> dict[str, Any]:
+    """Describe JWT claim names and types without retaining their values."""
+    payload = token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+    def shape(value: Any) -> Any:
+        """Represent nested claim values by their types."""
+        if isinstance(value, dict):
+            return {key: shape(item) for key, item in sorted(value.items())}
+        if isinstance(value, list):
+            return [shape(item) for item in value]
+        return type(value).__name__
+
+    return {"claims": f"<claims:{','.join(sorted(claims))}>", "shape": shape(claims)}
 
 
 def validate_entity_dependencies(
