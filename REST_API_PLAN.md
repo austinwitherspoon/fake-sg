@@ -1067,6 +1067,8 @@ error-body differences. So:
   normalizes synthetic Project IDs in navigation faults.
   Distinct generated user logins, email values, and Status codes receive
   independent synthetic bindings so their uniqueness survives replay.
+  Seeded case replay recreates the recorded seed operations with fresh names,
+  resolves links and connection IDs, and retires its created records on exit.
   Successful single-record and batch REST creates are also registered for
   cleanup before their responses are compared.
   PageSettings cannot be retired on the reference server, so replay only

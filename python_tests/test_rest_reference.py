@@ -15,7 +15,7 @@ import pytest
 from rest_reference import (
     bind_auth_response, bind_entity_results, bound_auth_request, compare_rest_response, exchanges, jwt_claim_shapes,
     paired_query_results,
-    prepare_rest_request, reject_unresolved_replay_input, replay_rest_cases, replay_rest_exchange,
+    prepare_rest_request, reject_unresolved_replay_input, replay_rest_cases, replay_rest_exchange, replay_seeded_rest_cases,
     resolve_entity_placeholders, resolve_replay_input, spec_coverage,
     validate_entity_dependencies,
 )
@@ -27,6 +27,57 @@ def test_uppercase_synthetic_prefix_is_resolved_without_changing_case() -> None:
     assert resolve_replay_input("<prefix:upper> <prefix>", {}, {"<prefix>": "fsgnavAb1"}) == "FSGNAVAB1 fsgnavAb1"
     with pytest.raises(ValueError, match="unresolved replay placeholder"):
         reject_unresolved_replay_input("<prefix:upper>")
+
+
+def test_seeded_replay_remaps_and_cleans_up_on_failure() -> None:
+    """Recreate linked seed records with fresh names and clean them up if replay fails."""
+    nonce = "abcdef123456"
+    seed = {
+        "project_code": f"FAKE_SG_FILTERS_{nonce}",
+        "entities": {"project": {"type": "Project", "id": 1}, "user": {"type": "HumanUser", "id": 2}},
+        "operations": [
+            {"method": "create", "entity_type": "Project", "id": 1, "key": "project",
+             "data": {"code": f"FAKE_SG_FILTERS_{nonce}"}},
+            {"method": "create", "entity_type": "HumanUser", "id": 2, "key": "user",
+             "data": {"login": f"fake_sg_reference_{nonce}", "projects": [{"type": "Project", "id": 1}]}},
+        ],
+    }
+    setup = MagicMock()
+    setup.create.side_effect = [{"type": "Project", "id": 10}, {"type": "HumanUser", "id": 20}]
+    setup.find_one.return_value = {"id": 1}
+    setup.delete.return_value = True
+    with patch("rest_reference.replay_rest_cases", side_effect=AssertionError("replay failed")) as replay:
+        with pytest.raises(AssertionError, match="replay failed"):
+            replay_seeded_rest_cases(MagicMock(), setup, seed, [{"label": nonce}])
+    project_data = setup.create.call_args_list[0].args[1]
+    user_data = setup.create.call_args_list[1].args[1]
+    assert project_data["code"] != seed["project_code"]
+    assert user_data["projects"] == [{"type": "Project", "id": 10}]
+    assert user_data["login"].endswith(project_data["code"][-12:])
+    assert replay.call_args.kwargs["entities"] == {"<Project#seed:project>": 10, "<HumanUser#seed:user>": 20}
+    assert replay.call_args.args[2][0]["label"] == project_data["code"][-12:]
+    assert [call.args for call in setup.delete.call_args_list] == [("HumanUser", 20), ("Project", 10)]
+
+
+def test_seeded_replay_rejects_unowned_links_and_cleans_partial_seed() -> None:
+    """Do not link a synthetic record to an unrelated reference-site entity."""
+    seed = {
+        "project_code": "FAKE_SG_FILTERS_abcdef123456",
+        "entities": {"project": {"type": "Project", "id": 1}},
+        "operations": [
+            {"method": "create", "entity_type": "Project", "id": 1, "key": "project", "data": {}},
+            {"method": "create", "entity_type": "Asset", "id": 2, "key": "asset",
+             "data": {"project": {"type": "Project", "id": 99}}},
+        ],
+    }
+    setup = MagicMock()
+    setup.create.return_value = {"type": "Project", "id": 10}
+    setup.find_one.return_value = {"id": 10}
+    setup.delete.return_value = True
+    with pytest.raises(ValueError, match="unknown entity"):
+        replay_seeded_rest_cases(MagicMock(), setup, seed, [])
+    setup.create.assert_called_once()
+    setup.delete.assert_called_once_with("Project", 10)
 
 
 def test_spec_coverage_prefers_literal_routes() -> None:

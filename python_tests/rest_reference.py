@@ -436,6 +436,122 @@ def replay_rest_exchange(
     return response
 
 
+def replay_seeded_rest_cases(
+    client: RestShotgun, setup_client: Shotgun, seed: dict[str, Any], cases: list[dict[str, Any]], *,
+    entities: dict[str, int] | None = None, auth_values: dict[str, str] | None = None,
+    substitutions: dict[str, str] | None = None, caller_values: list[str] | None = None,
+) -> None:
+    """Recreate a captured synthetic seed, replay its cases, and retire its records."""
+    project_code = seed.get("project_code")
+    match = re.fullmatch(r"FAKE_SG_FILTERS_([0-9a-f]{12})", project_code or "")
+    if not match:
+        raise ValueError("Seed project code is not synthetic")
+    old_nonce, new_nonce = match.group(1), uuid4().hex[:12]
+    source_entities = seed["entities"]
+    source_ids: dict[tuple[str, int], int] = {}
+    created_ids: set[tuple[str, int]] = set()
+    bindings = dict(entities or {})
+
+    def remap(value: Any) -> Any:
+        """Replace captured seed links and its unique suffix in setup data."""
+        if isinstance(value, str):
+            return value.replace(old_nonce, new_nonce)
+        if isinstance(value, list):
+            return [remap(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(remap(item) for item in value)
+        if isinstance(value, dict):
+            result = {key: remap(item) for key, item in value.items()}
+            if isinstance(value.get("type"), str) and type(value.get("id")) is int:
+                identity = (value["type"], value["id"])
+                if identity not in source_ids:
+                    raise ValueError("Seed setup references an unknown entity")
+                result["id"] = source_ids[identity]
+            return result
+        return value
+
+    with ExitStack() as cleanup:
+        def retire(kind: str, entity_id: int) -> None:
+            """Retire a created record unless a replay or cascade already retired it."""
+            if setup_client.find_one(kind, [["id", "is", entity_id]], ["id"], include_archived_projects=True):
+                if not setup_client.delete(kind, entity_id):
+                    raise RuntimeError(f"Failed to retire synthetic {kind}")
+
+        for operation in seed["operations"]:
+            method, kind = operation["method"], operation["entity_type"]
+            original_id = operation["id"]
+            identity = (kind, original_id)
+            if method == "create":
+                if identity in source_ids:
+                    raise ValueError("Duplicate seed entity")
+                created = setup_client.create(kind, remap(operation["data"]))
+                if created.get("type") != kind or type(created.get("id")) is not int:
+                    raise ValueError("Seed create returned an invalid entity")
+                source_ids[identity] = created["id"]
+                created_ids.add(identity)
+                cleanup.callback(retire, kind, created["id"])
+            elif method == "find_one":
+                filters = operation["filters"]
+                if not isinstance(filters, list) or not filters or any(
+                    not isinstance(item, list) or len(item) != 3 or item[1] != "is"
+                    or not isinstance(item[2], dict) or not isinstance(item[2].get("type"), str)
+                    or type(item[2].get("id")) is not int
+                    or (item[2]["type"], item[2]["id"]) not in created_ids
+                    for item in filters
+                ):
+                    raise ValueError("Seed lookup must reference only created synthetic entities")
+                found = setup_client.find_one(kind, remap(operation["filters"]), operation["fields"])
+                if not found or found.get("type") != kind or type(found.get("id")) is not int:
+                    raise ValueError("Seed connection lookup failed")
+                if identity in source_ids:
+                    raise ValueError("Duplicate seed entity")
+                source_ids[identity] = found["id"]
+            elif method in {"update", "delete", "upload_thumbnail"}:
+                if identity not in source_ids:
+                    raise ValueError("Seed operation references an unknown entity")
+                entity_id = source_ids[identity]
+                if method == "update":
+                    options = {}
+                    if "multi_entity_update_modes" in operation:
+                        options["multi_entity_update_modes"] = operation["multi_entity_update_modes"]
+                    setup_client.update(kind, entity_id, remap(operation["data"]), **options)
+                elif method == "delete":
+                    if not setup_client.delete(kind, entity_id):
+                        raise RuntimeError(f"Failed to retire synthetic {kind}")
+                else:
+                    if operation.get("content") != "thumbnail_base64":
+                        raise ValueError("Unknown synthetic thumbnail")
+                    with TemporaryDirectory() as directory:
+                        path = Path(directory) / "synthetic.png"
+                        path.write_bytes(base64.b64decode(seed["thumbnail_base64"], validate=True))
+                        setup_client.upload_thumbnail(kind, entity_id, str(path))
+            else:
+                raise ValueError(f"Unsupported seed operation: {method}")
+            key = operation.get("key")
+            if key is not None:
+                expected = source_entities[key]
+                if expected != {"type": kind, "id": original_id}:
+                    raise ValueError("Seed entity identity does not match its operation")
+                bindings[f"<{kind}#seed:{key}>"] = source_ids[identity]
+
+        def rename(value: Any) -> Any:
+            """Apply the fresh seed suffix to captured case inputs and outputs."""
+            if isinstance(value, str):
+                return value.replace(old_nonce, new_nonce)
+            if isinstance(value, dict):
+                return {key: rename(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [rename(item) for item in value]
+            if isinstance(value, tuple):
+                return tuple(rename(item) for item in value)
+            return value
+
+        replay_rest_cases(
+            client, setup_client, rename(cases), entities=bindings, auth_values=auth_values,
+            substitutions=substitutions, caller_values=caller_values,
+        )
+
+
 def replay_rest_cases(
     client: RestShotgun, setup_client: Shotgun, cases: list[dict[str, Any]], *,
     entities: dict[str, int] | None = None, auth_values: dict[str, str] | None = None,
