@@ -1023,10 +1023,15 @@ class CaptureRequestTrace:
         body = exchange.get("response", {}).get("body")
         if self.rest and request_path.endswith("/activity_stream") and isinstance(body, dict):
             data = body.get("data")
-            if isinstance(data, dict) and isinstance(data.get("updates"), list):
-                for update in data["updates"]:
-                    if isinstance(update, dict) and isinstance(update.get("id"), int):
-                        self.remember_entity({"type": "ActivityUpdate", "id": update["id"]}, "ActivityUpdate")
+            if isinstance(data, dict):
+                for key in ("latest_update_id", "earliest_update_id"):
+                    boundary = data.get(key)
+                    if isinstance(boundary, int) and boundary > 0:
+                        self.remember_entity({"type": "ActivityUpdate", "id": boundary}, "ActivityUpdate")
+                if isinstance(data.get("updates"), list):
+                    for update in data["updates"]:
+                        if isinstance(update, dict) and isinstance(update.get("id"), int):
+                            self.remember_entity({"type": "ActivityUpdate", "id": update["id"]}, "ActivityUpdate")
         exchange = copy.deepcopy(exchange)
         if "response" in exchange and "body" in exchange["response"]:
             exchange["response"]["body"] = normalize_timestamps(exchange["response"]["body"])
@@ -1092,7 +1097,7 @@ class CaptureRequestTrace:
                     normalized[key] = "<code>"
                 elif self.rest and key == "id" and isinstance(item, int) and "update_type" in value:
                     normalized[key] = self.dynamic_ids.get(("ActivityUpdate", item), item)
-                elif self.rest and key in {"latest_update_id", "earliest_update_id"} and isinstance(item, int):
+                elif self.rest and key in {"latest_update_id", "earliest_update_id", "min_id", "max_id"} and isinstance(item, int):
                     normalized[key] = self.dynamic_ids.get(("ActivityUpdate", item), item)
                 elif key == "entity_id" and isinstance(item, int) and isinstance(value.get("entity_type"), str):
                     normalized[key] = self.dynamic_ids.get((value["entity_type"], item), item)

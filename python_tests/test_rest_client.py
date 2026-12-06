@@ -899,6 +899,15 @@ def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:
     assert trace.normalize({"query": [("min_id", "51"), ("max_id", "51")]})["query"] == [
         ("min_id", data["latest_update_id"]), ("max_id", data["latest_update_id"]),
     ]
+    assert trace.normalize({"min_id": 51})["min_id"] == data["latest_update_id"]
+    trace.record_request("activity_stream_read", {})
+    trace.record_rest_exchange({
+        "request": {"path": "/api/v1.1/entity/assets/1/activity_stream"},
+        "response": {"body": {"data": {"latest_update_id": 100, "earliest_update_id": 0, "updates": []}}},
+    })
+    empty = trace.exchanges_since(1)[0]["response"]["body"]["data"]
+    assert empty["latest_update_id"].startswith("<ActivityUpdate#")
+    assert empty["earliest_update_id"] == 0
 
 
 def test_rest_trace_normalizes_caller_and_project_ids_in_urls() -> None:
