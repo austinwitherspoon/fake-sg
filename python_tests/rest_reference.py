@@ -10,6 +10,7 @@ import re
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -133,23 +134,17 @@ def ordered_observation_cases(
     return cases
 
 
-def thumbnail_mutation_cases(
-    observations: dict[str, Any], exchange_metadata: dict[str, list[dict[str, Any]]],
-    setup: list[dict[str, Any]],
+def file_upload_cases(
+    groups: list[tuple[str, list[dict[str, Any]]]], setup: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Replay the shared thumbnail upload sequence once, then its clearing sequence."""
-    names = {"image_path_matches", "filmstrip_path_matches", "both_cleared"}
-    if set(observations) != names or set(exchange_metadata) != names or not isinstance(setup, list):
-        raise ValueError("Invalid thumbnail observations")
-    uploads = exchange_metadata["image_path_matches"]
-    cleared = exchange_metadata["both_cleared"]
-    if not uploads or uploads != exchange_metadata["filmstrip_path_matches"] or not cleared:
-        raise ValueError("Incomplete thumbnail exchange metadata")
+    """Arrange file exchanges with fresh upload signatures, bytes, and completion data."""
+    if not isinstance(setup, list) or not groups or any(not exchanges for _, exchanges in groups):
+        raise ValueError("Incomplete file upload exchange metadata")
     cases = []
-    for group, recorded in (("uploads", uploads), ("cleared", cleared)):
+    for group, recorded in groups:
         for index, exchange in enumerate(recorded):
             request = exchange["request"]
-            case: dict[str, Any] = {"label": f"thumbnail/{group}/{index}", "rest_exchanges": [exchange]}
+            case: dict[str, Any] = {"label": f"file/{group}/{index}", "rest_exchanges": [exchange]}
             if not cases:
                 case["setup"] = copy.deepcopy(setup)
             if request["path"].endswith("/_upload"):
@@ -158,17 +153,32 @@ def thumbnail_mutation_cases(
                     case["upload_binding"] = {"capture": "start"}
                 elif method == "PUT":
                     if not isinstance(request.get("body_bytes"), bytes):
-                        raise ValueError("Thumbnail transfer has no synthetic bytes")
+                        raise ValueError("File transfer has no synthetic bytes")
                     case["body_bytes"] = request["body_bytes"]
                     case["upload_binding"] = {"capture": "transfer"}
                 elif method == "POST":
                     case["upload_binding"] = {"apply_upload_info": True}
                 else:
-                    raise ValueError("Unexpected thumbnail upload method")
+                    raise ValueError("Unexpected file upload method")
             if index == len(recorded) - 1:
-                case["thumbnail_observation"] = group
+                case["file_observation"] = group
             cases.append(case)
     return cases
+
+
+def thumbnail_mutation_cases(
+    observations: dict[str, Any], exchange_metadata: dict[str, list[dict[str, Any]]],
+    setup: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Replay the shared thumbnail upload sequence once, then its clearing sequence."""
+    names = {"image_path_matches", "filmstrip_path_matches", "both_cleared"}
+    if set(observations) != names or set(exchange_metadata) != names:
+        raise ValueError("Invalid thumbnail observations")
+    uploads = exchange_metadata["image_path_matches"]
+    cleared = exchange_metadata["both_cleared"]
+    if not uploads or uploads != exchange_metadata["filmstrip_path_matches"] or not cleared:
+        raise ValueError("Incomplete thumbnail exchange metadata")
+    return file_upload_cases([("uploads", uploads), ("cleared", cleared)], setup)
 
 
 def thumbnail_observation_checker(
@@ -190,7 +200,7 @@ def thumbnail_observation_checker(
                     field, entity_id = meta.get("attribute_name"), meta.get("new_value")
                     if field in {"image", "filmstrip_image"} and type(entity_id) is int:
                         thumbnails[field] = entity_id
-        group = case.get("thumbnail_observation")
+        group = case.get("file_observation")
         if group is None:
             return
         records = response.json()["data"]
@@ -221,6 +231,78 @@ def thumbnail_observation_checker(
         if any(value != observations[name] or type(value) is not type(observations[name])
                for name, value in actual.items()):
             raise AssertionError(f"Thumbnail observation differs: {group}")
+
+    return check
+
+
+def uploaded_attachment_cases(
+    observations: dict[str, Any], exchange_metadata: dict[str, list[dict[str, Any]]],
+    setup: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Replay the shared attachment upload exchanges once for all observations."""
+    names = {
+        "name", "content_type", "link_type", "file_size", "created_at", "attachment_identity_matches",
+        "download_path_matches", "owner_value_matches", "project_matches", "linked_to_asset", "tag_names",
+    }
+    if set(observations) != names or set(exchange_metadata) != names:
+        raise ValueError("Invalid uploaded attachment observations")
+    recorded = exchange_metadata["name"]
+    if not recorded or any(exchanges != recorded for exchanges in exchange_metadata.values()):
+        raise ValueError("Incomplete uploaded attachment exchange metadata")
+    return file_upload_cases([("attachment", recorded)], setup)
+
+
+def uploaded_attachment_checker(
+    observations: dict[str, Any], entities: dict[str, int], *, project_token: str, tag_prefix: str,
+) -> Callable[[dict[str, Any], list[RestResponse]], None]:
+    """Check attachment metadata, relationships, and owner values after replay."""
+    if not tag_prefix:
+        raise ValueError("Attachment replay requires a synthetic tag prefix")
+    attachment: dict[str, Any] | None = None
+
+    def check(case: dict[str, Any], responses: list[RestResponse]) -> None:
+        """Gather the attachment record and compare the final derived observations."""
+        nonlocal attachment
+        if len(responses) != 1:
+            raise ValueError("Attachment case must have one response")
+        request = case["rest_exchanges"][0]["request"]
+        if request["path"].endswith("/entity/attachments/_search"):
+            fields = request.get("body", {}).get("fields", [])
+            if "this_file" in fields:
+                data = responses[0].json()["data"]
+                if not isinstance(data, list) or len(data) != 1:
+                    raise ValueError("Attachment observation requires one record")
+                attachment = data[0]
+        if case.get("file_observation") != "attachment":
+            return
+        if attachment is None:
+            raise ValueError("Attachment record was not observed")
+        owners = responses[0].json()["data"]
+        if not isinstance(owners, list) or len(owners) != 1:
+            raise ValueError("Attachment observation requires one owner")
+        owner = owners[0]
+        attributes = attachment["attributes"]
+        links = attachment["relationships"]
+        value = attributes["this_file"]
+        attachment_id = attachment["id"]
+        project = links["project"]["data"]
+        owner_links = links["attachment_links"]["data"]
+        tags = links["tags"]["data"]
+        timestamp = datetime.fromisoformat(attributes["created_at"].replace("Z", "+00:00"))
+        if timestamp.utcoffset() is None:
+            raise ValueError("Attachment creation time has no timezone")
+        actual = {
+            "name": value["name"], "content_type": value["content_type"], "link_type": value["link_type"],
+            "file_size": attributes["file_size"], "created_at": timestamp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "attachment_identity_matches": value.get("type") == "Attachment" and value.get("id") == attachment_id,
+            "download_path_matches": urlsplit(value["url"]).path == f"/file_serve/attachment/{attachment_id}",
+            "owner_value_matches": owner["attributes"]["sg_creative_brief"] == value,
+            "project_matches": project["id"] == entities.get(project_token),
+            "linked_to_asset": any(link["type"] == "Asset" and link["id"] == owner["id"] for link in owner_links),
+            "tag_names": sorted(tag["name"].replace(tag_prefix, "<tag>") for tag in tags),
+        }
+        if actual != observations or any(type(value) is not type(observations[name]) for name, value in actual.items()):
+            raise AssertionError("Uploaded attachment observations differ")
 
     return check
 

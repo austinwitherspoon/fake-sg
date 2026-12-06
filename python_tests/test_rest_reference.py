@@ -18,7 +18,7 @@ from rest_reference import (
     prepare_rest_request, reject_unresolved_replay_input, replay_rest_cases, replay_rest_exchange, replay_seeded_rest_cases,
     resolve_entity_placeholders, resolve_replay_input, spec_coverage, work_schedule_cases,
     thumbnail_mutation_cases, thumbnail_observation_checker, work_schedule_observation_checker,
-    validate_entity_dependencies,
+    uploaded_attachment_cases, uploaded_attachment_checker, validate_entity_dependencies,
 )
 from scripts.shotgun_rest_client import RestResponse, RestShotgun
 
@@ -231,6 +231,45 @@ def test_thumbnail_observations_replay_once_and_check_derived_values() -> None:
     metadata["filmstrip_path_matches"] = []
     with pytest.raises(ValueError, match="Incomplete thumbnail"):
         thumbnail_mutation_cases(observations, metadata, [])
+
+
+def test_uploaded_attachment_checks_derived_observations() -> None:
+    """Compare the uploaded file and its owner, relationships, and normalized tags."""
+    observations = {
+        "name": "file", "content_type": "text/plain", "link_type": "upload", "file_size": 5,
+        "created_at": "2020-01-02T00:04:05Z", "attachment_identity_matches": True,
+        "download_path_matches": True, "owner_value_matches": True, "project_matches": True,
+        "linked_to_asset": True, "tag_names": ["<tag>", "<tag>_other"],
+    }
+    recorded = [
+        {"request": {"method": "POST", "path": "/entity/attachments/_search", "body": {"fields": ["this_file"]}}},
+        {"request": {"method": "POST", "path": "/entity/assets/_search", "body": {"fields": ["sg_creative_brief"]}}},
+    ]
+    metadata = {name: copy.deepcopy(recorded) for name in observations}
+    cases = uploaded_attachment_cases(observations, metadata, [])
+    assert len(cases) == 2
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    value = {"type": "Attachment", "id": 20, "url": "https://example.invalid/file_serve/attachment/20",
+             "name": "file", "content_type": "text/plain", "link_type": "upload"}
+    attachment = {"data": [{"id": 20, "attributes": {"this_file": value, "file_size": 5,
+                  "created_at": "2020-01-02T03:04:05+03:00"}, "relationships": {
+                      "project": {"data": {"id": 10}},
+                      "attachment_links": {"data": [{"type": "Asset", "id": 9}]},
+                      "tags": {"data": [{"name": "synthetic_tag_other"}, {"name": "synthetic_tag"}]},
+                  }}]}
+    owner = {"data": [{"id": 9, "attributes": {"sg_creative_brief": value}}]}
+    checker = uploaded_attachment_checker(
+        observations, {"<Project#0>": 10}, project_token="<Project#0>", tag_prefix="synthetic_tag",
+    )
+    checker(cases[0], [RestResponse(200, headers, json.dumps(attachment).encode())])
+    checker(cases[1], [RestResponse(200, headers, json.dumps(owner).encode())])
+    owner["data"][0]["attributes"]["sg_creative_brief"] = None
+    with pytest.raises(AssertionError, match="attachment observations differ"):
+        checker(cases[1], [RestResponse(200, headers, json.dumps(owner).encode())])
+    metadata["name"] = []
+    with pytest.raises(ValueError, match="Incomplete uploaded attachment"):
+        uploaded_attachment_cases(observations, metadata, [])
 
 
 def test_work_schedule_cases_interleave_stages_and_local_faults() -> None:

@@ -1021,6 +1021,8 @@ error-body differences. So:
   including event-log range boundaries and thumbnail IDs in image URLs.
   Thumbnail replay runs the shared upload exchanges once and checks the
   image, filmstrip, and clearing observations against the resulting records.
+  Attachment replay likewise checks the file metadata, owner, project, links,
+  and synthetic tags while cleaning up the uploaded file and tags.
   Fixed dates supplied to synthetic creates retain their RPC wire values.
   Caller IDs are normalized by entity type even when numeric IDs collide.
   Boolean and decimal-string IDs retain their input types when normalized.
