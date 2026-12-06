@@ -56,6 +56,21 @@ def test_rest_and_rpc_captures_use_distinct_seeds_and_paired_case_ids(rest_snaps
         assert set(rest_ids) == set(rpc_ids), section
 
 
+def test_paired_dotted_queries_have_matching_outcomes(rest_snapshot, snapshot) -> None:
+    """Compare dotted-path results across transports while allowing their fault text to differ."""
+    rpc = {case["label"]: case for case in snapshot["dotted_queries"]}
+    rest = {case["label"]: case for case in rest_snapshot["dotted_queries"]}
+    assert rpc.keys() == rest.keys()
+    for label, expected in rpc.items():
+        actual = rest[label]
+        assert actual["outcome"] == expected["outcome"], label
+        if expected["outcome"] == "result":
+            assert actual["result"] == expected["result"], label
+        else:
+            assert expected["outcome"] == "error", label
+            assert actual.get("fault_type") != "RestUntranslatable", label
+
+
 def test_rest_snapshot_records_optional_expired_token(rest_snapshot) -> None:
     """Validate the expiry fault and opt-in replay dependency when captured."""
     cases = {case["label"]: case for case in rest_snapshot["rest_auth"]}
