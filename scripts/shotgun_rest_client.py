@@ -106,6 +106,7 @@ def _record_exchange(request: Request, response: RestResponse) -> None:
             "query": _redact_query(parse_qsl(url.query, keep_blank_values=True)),
             "content-type": request_content_type or None,
             "accept": request.get_header("Accept"),
+            "authorization_present": request.has_header("Authorization"),
             "body": _capture_body(request.data, request_content_type),
         },
         "response": {

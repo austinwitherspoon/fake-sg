@@ -1032,6 +1032,9 @@ error-body differences. So:
   main mutation capture retains its final Asset and Shot cleanup.
   Upload captures retain their final cleanup and explicit synthetic overrides
   for the invalid-signature and expired-URL cases.
+  Exchanges record whether an Authorization header was present without storing
+  its value. Protocol captures retain their synthetic CORS request headers and
+  final cleanup.
   Export capture records its seeded records, structured web forms, preference
   save/restore, interleaved retirements, and cleanup. Task setup uses REST to
   preserve the source's observed scheduling behavior.

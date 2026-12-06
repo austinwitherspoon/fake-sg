@@ -113,6 +113,7 @@ def capture_rest_protocol(client: RestShotgun, private_values: list[str | None])
     project_data = {"name": f"synthetic rest protocol {uuid4().hex}"}
     project = client.create("Project", project_data)
     assets = []
+    cases = None
     try:
         code = f"synthetic_rest_protocol_{uuid4().hex}"
         asset_data = {"project": entity_link(project), "code": code}
@@ -208,13 +209,18 @@ def capture_rest_protocol(client: RestShotgun, private_values: list[str | None])
         }))
         for label, method, request_path, kwargs in requests:
             response = client.raw(method, request_path, **kwargs)
-            cases.append({
+            case = {
                 "label": label,
                 "cors_headers": {
                     key.lower(): value for key, value in response.headers.items()
                     if key.lower().startswith("access-control-") or key.lower() == "vary"
                 },
-            })
+            }
+            if label == "options":
+                case["request_headers"] = {
+                    "Origin": "https://example.invalid", "Access-Control-Request-Method": "GET",
+                }
+            cases.append(case)
         trace = _ACTIVE_REQUEST_TRACE.get()
         if trace is not None:
             for entity in [project, *assets]:
@@ -229,6 +235,8 @@ def capture_rest_protocol(client: RestShotgun, private_values: list[str | None])
         for asset in assets:
             client.delete("Asset", asset["id"])
         client.delete("Project", project["id"])
+        if cases is not None:
+            cases.finish_rest_teardown()
 
 
 def simple_filter_value(values: list[Any]) -> str:

@@ -673,6 +673,8 @@ def test_capture_records_exchanges_per_case_and_scrubs_secrets() -> None:
                    headers={"Content-Type": "application/x-www-form-urlencoded", "Authorization": "Bearer secret"},
                    body=b"password=hidden&grant_type=password")
         cases.append(attach_captured_request({"label": "second"}, marker))
+        client.raw("GET", "/unauthenticated", authenticated=False)
+        cases.append({"label": "third"})
         return cases
 
     headers = Message()
@@ -682,7 +684,9 @@ def test_capture_records_exchanges_per_case_and_scrubs_secrets() -> None:
     second = HTTPError("https://example.invalid", 401, "failure", headers,
                        io.BytesIO(b'{"access_token":"hidden"}'))
     with patch("scripts.shotgun_rest_client.build_opener") as build:
-        build.return_value.open.side_effect = [first, second]
+        build.return_value.open.side_effect = [
+            first, second, HTTPError("https://example.invalid", 401, "failure", Message(), io.BytesIO(b"")),
+        ]
         cases = capture(client, [])
     one = cases[0]["rest_exchanges"]
     two = cases[1]["rest_exchanges"]
@@ -694,6 +698,9 @@ def test_capture_records_exchanges_per_case_and_scrubs_secrets() -> None:
     assert two[0]["request"]["body"] == [["password", "<private>"], ["grant_type", "password"]]
     assert two[0]["request"]["query"] == [("session_token", "<private>"), ("password", "<private>")]
     assert two[0]["response"]["body"] == {"access_token": "<token>"}
+    assert one[0]["request"]["authorization_present"] is True
+    assert two[0]["request"]["authorization_present"] is True
+    assert cases[2]["rest_exchanges"][0]["request"]["authorization_present"] is False
     assert "secret" not in repr(cases) and "hidden" not in repr(cases)
 
 
