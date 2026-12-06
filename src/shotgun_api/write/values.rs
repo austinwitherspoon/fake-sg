@@ -732,11 +732,14 @@ pub(super) fn color_value(
         )));
     }
     let text = value.as_str().ok_or_else(|| {
-        fault(format!(
-            "API {method}() {entity}.{field} expected [String, NilClass] data type(s) but got {}:\n{}",
-            ruby_class(value),
-            crate::shotgun_api::read::ruby_value(value)
-        ))
+        crate::shotgun_api::fault::invalid_field_type(
+            method,
+            entity,
+            field,
+            "[String, NilClass]",
+            "[String, NilClass]",
+            value,
+        )
     })?;
     let input = if task { text.trim() } else { text };
     if task {
@@ -980,6 +983,26 @@ mod tests {
     //! Check structured scalar validation faults.
 
     use super::*;
+
+    /// Preserve the reference color type fault in both transport formats.
+    #[test]
+    fn invalid_color_type_has_reference_title() {
+        let ReadError::Structured(fault) =
+            color_value("update", "Status", "bg_color", &json!([1, 2, 3])).unwrap_err()
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API update() Status.bg_color expected [String, NilClass] data type(s) but got Array:\n[1, 2, 3]"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API update() Status.bg_color expected [String, NilClass] data type(s) but got Array: [1, 2, 3]"
+            )
+        );
+    }
 
     /// Keep the reference REST title separate from the existing RPC message.
     #[test]
