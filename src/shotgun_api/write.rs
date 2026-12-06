@@ -620,22 +620,27 @@ fn validate_publish_status(
         "Publish status publish_status '{requested}' is invalid, accepted values are: draft, pending_publication, published."
     );
     if creating {
-        return if invalid {
-            Err(super::fault::crud_failure(
-                "create",
+        let failure = if invalid {
+            Some((
                 2,
                 format!("Create failed for [{name}]: Validation failed: {invalid_message}"),
             ))
         } else if requested.is_empty() {
-            Err(super::fault::crud_failure(
-                "create",
+            Some((
                 6,
                 format!(
                     "Create failed for [{name}]: Validation failed: Publish status can't go from published to "
                 ),
             ))
         } else {
-            Ok(())
+            None
+        };
+        return match failure {
+            Some((number, title)) if name == "Note" => Err(super::fault::crud_failure_with_uuid(
+                "create", number, title,
+            )),
+            Some((number, title)) => Err(super::fault::crud_failure("create", number, title)),
+            None => Ok(()),
         };
     }
     let current: Option<String> = transaction.query_row(
@@ -4122,7 +4127,11 @@ mod tests {
             };
             assert_eq!(fault.summary.as_deref(), Some(title));
             assert_eq!(fault.message, format!("{rpc_prefix}{title}"));
-            assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
+            assert!(matches!(
+                (creating, fault.kind),
+                (true, super::super::fault::FaultKind::CrudWithUuid)
+                    | (false, super::super::fault::FaultKind::Crud)
+            ));
         }
     }
 

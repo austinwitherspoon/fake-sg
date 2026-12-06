@@ -438,14 +438,15 @@ pub(super) fn password_value(
         return Ok(Some(SqlValue::Text(hash_credential(text)?.stored)));
     }
     Err(if creating {
-        crate::shotgun_api::fault::crud_failure(
-            "create",
-            6,
-            format!(
-                "Create failed for [{entity}]: Validation failed: {}",
-                problems.join(", ")
-            ),
-        )
+        let title = format!(
+            "Create failed for [{entity}]: Validation failed: {}",
+            problems.join(", ")
+        );
+        if entity == "HumanUser" {
+            crate::shotgun_api::fault::crud_failure_with_uuid("create", 6, title)
+        } else {
+            crate::shotgun_api::fault::crud_failure("create", 6, title)
+        }
     } else {
         crate::shotgun_api::fault::crud_failure(
             "update",
@@ -1321,6 +1322,15 @@ mod tests {
         assert_eq!(fault.summary.as_deref(), Some(title));
         assert!(matches!(
             fault.kind,
+            crate::shotgun_api::fault::FaultKind::CrudWithUuid
+        ));
+        let ReadError::Structured(update) =
+            password_value(false, "HumanUser", "password_proxy", &json!(" ")).unwrap_err()
+        else {
+            panic!("expected a structured update fault");
+        };
+        assert!(matches!(
+            update.kind,
             crate::shotgun_api::fault::FaultKind::Crud
         ));
     }
