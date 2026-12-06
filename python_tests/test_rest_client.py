@@ -1622,6 +1622,31 @@ def test_rest_project_calendar_capture_records_project_setup() -> None:
     setup.delete.assert_called_once_with("Project", 1)
 
 
+def test_rest_user_calendar_capture_records_project_and_users() -> None:
+    """Create the calendar project and assignees before replaying their schedules."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    setup.create.side_effect = [
+        {"type": "Project", "id": 1}, {"type": "HumanUser", "id": 2}, {"type": "HumanUser", "id": 3},
+    ]
+    setup.find.return_value = []
+    fields = {name: None for name in ("start_date", "due_date", "duration", "splits", "split_durations")}
+    with (
+        patch.object(client, "work_schedule_update"),
+        patch.object(client, "create", return_value={"type": "Task", "id": 4}),
+        patch.object(client, "update"),
+        patch.object(client, "find_one", return_value=fields),
+        patch.object(client, "delete"),
+    ):
+        cases = capture_shotgun_queries.capture_user_calendar_mutations(client, [], setup_client=setup)
+    assert [operation["result"]["type"] for operation in cases[0]["setup"]] == [
+        "Project", "HumanUser", "HumanUser",
+    ]
+    assert setup.delete.call_count == 3
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [

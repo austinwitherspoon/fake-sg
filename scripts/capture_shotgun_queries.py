@@ -3413,16 +3413,27 @@ def capture_user_calendar_mutations(
 ) -> list[dict[str, Any]]:
     """Capture disposable users' dated calendar overrides and reassignment effects."""
     rules_client = rpc_setup_client(client, setup_client)
-    project = client.create("Project", {"name": f"synthetic calendar {uuid4().hex}"})
+    project_data = {"name": f"synthetic calendar {uuid4().hex}"}
+    project = rules_client.create("Project", project_data)
     users = []
+    user_data = []
     cases = CaptureCases()
     fields = ["start_date", "due_date", "duration", "splits", "split_durations"]
     try:
         for name in ("first", "second"):
-            users.append(client.create("HumanUser", {
+            data = {
                 "login": f"fake_sg_calendar_{name}_{uuid4().hex}",
                 "firstname": name, "lastname": "Calendar", "sg_status_list": "dis",
-            }))
+            }
+            user_data.append(data)
+            users.append(rules_client.create("HumanUser", data))
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(project, "Project")
+            for user in users:
+                trace.remember_entity(user, "HumanUser")
+            if isinstance(client, RestShotgun):
+                cases._request_sequence = trace.sequence
         client.work_schedule_update(
             "2026-12-09", False, description="synthetic project holiday",
             project=project, recalculate_field="due_date",
@@ -3470,13 +3481,18 @@ def capture_user_calendar_mutations(
                 cases.append(case)
             finally:
                 client.delete("Task", task["id"])
+        if isinstance(client, RestShotgun) and trace:
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(project, project_data),
+                *[rest_create_setup(user, data) for user, data in zip(users, user_data)],
+            ])
     finally:
         retire_calendar_rules(rules_client, "project", project)
         for user in users:
             retire_calendar_rules(rules_client, "user", user)
-        client.delete("Project", project["id"])
+        rules_client.delete("Project", project["id"])
         for user in users:
-            client.delete("HumanUser", user["id"])
+            rules_client.delete("HumanUser", user["id"])
     return cases
 
 
