@@ -41,7 +41,7 @@ reference sections replay green.
 - [x] Translate results back to `shotgun_api3` shapes: merge `attributes`
   and `relationships[*].data` into flat dicts and parse datetimes like
   `convert_datetimes_to_utc=False`.
-- [ ] Raise `Fault(title)` for REST errors with the full error on
+- [x] Raise `Fault(title)` for REST errors with the full error on
   `fault.rest_error`; raise `AuthenticationFault` for 401s.
 - [ ] Keep setup helpers such as `seed_project` on a plain JSON-RPC client.
 
