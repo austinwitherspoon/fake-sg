@@ -61,7 +61,7 @@ reference sections replay green.
   `rest_spec: {"sha256","paths"}`, and REST-only sections.
 - [ ] Seed a separate project for each REST run; pair cases with the RPC
   pickle by section and case ID.
-- [x] Add `REST_SECTIONS` listing which standalone sections run through the
+- [ ] Add `REST_SECTIONS` listing which standalone sections run through the
   adapter (all phase exit sections, not `authentication_queries`,
   `permission_queries`, or `subscription_queries`).
 
