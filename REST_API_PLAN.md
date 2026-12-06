@@ -983,9 +983,9 @@ error-body differences. So:
   same filter. Site-wide schema and info probes and HTML response documents
   replace response bodies with `<site-data>` rather than saving unrelated site
   data; JSON returned with a `text/html` content type is still captured. The
-  two-character text-search probe keeps only its specifically seeded Shot and
-  redacts raw result bodies and follow-up search bodies, which may contain
-  unrelated site records and IDs.
+  two-character text-search probe redacts its global response, records only
+  the seeded Shot's match, and limits subsequent metadata reads to that Shot.
+  Replay checks the seeded match without retaining unrelated results.
 - The first `rest_protocol`, `rest_records`, `rest_uploads`, and `rest_site`
   cases record ordered `setup` operations and placeholder results, so replay
   can create their disposable entities through JSON-RPC and retire the test

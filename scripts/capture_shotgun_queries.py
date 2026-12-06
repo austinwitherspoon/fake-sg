@@ -7054,22 +7054,28 @@ def _capture_summarize_queries(
 
 
 def scoped_short_rest_text_search(
-    client: RestShotgun, synthetic_ids: set[tuple[str, int]],
+    client: RestShotgun, synthetic_ids: set[tuple[str, int]], captured_matches: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Keep the short-text probe's unrelated site records out of the capture."""
     recorder = REST_EXCHANGE_RECORDER.get()
 
     def redact(exchange: dict[str, Any]) -> None:
-        """Discard source search results and follow-up requests containing source IDs."""
-        exchange["response"]["body"] = "<site-data>"
-        if exchange["request"]["path"].endswith("/_search"):
-            exchange["request"]["body"] = "<site-data>"
+        """Discard source search results while retaining synthetic-only metadata reads."""
+        if exchange["request"]["path"].endswith("/_text_search"):
+            body = exchange["response"].get("body")
+            if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+                raise ValueError("Short REST text search returned invalid results")
+            captured_matches.extend(
+                item for item in body["data"]
+                if isinstance(item, dict) and (item.get("type"), item.get("id")) in synthetic_ids
+            )
+            exchange["response"]["body"] = "<site-data>"
         if recorder is not None:
             recorder(exchange)
 
     token = REST_EXCHANGE_RECORDER.set(redact) if recorder is not None else None
     try:
-        result = client.text_search("ab", {"Shot": []})
+        result = client._text_search("ab", {"Shot": []}, allowed_records=synthetic_ids)
     finally:
         if token is not None:
             REST_EXCHANGE_RECORDER.reset(token)
@@ -7198,10 +7204,13 @@ def _capture_text_search_queries(
         })
         run("ts/html_escape", lambda: client.text_search(f'{prefix} "q"&<x>', {"Shot": []}))
         run("ts/fault_short_empty", lambda: client.text_search("", {"Shot": []}))
+        scoped_matches: list[dict[str, Any]] = []
         run("ts/fault_short_two", lambda: (
-            scoped_short_rest_text_search(client, {("Shot", short_match["id"])})
+            scoped_short_rest_text_search(client, {("Shot", short_match["id"])}, scoped_matches)
             if isinstance(client, RestShotgun) else client.text_search("ab", {"Shot": []})
         ))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["scoped_search_matches"] = trace.normalize(scoped_matches)
         run("ts/fault_unknown_entity", lambda: client.text_search(prefix, {"NoSuchEntity": []}))
         def missing_text() -> Any:
             """Call the raw display-name RPC with its required text omitted."""

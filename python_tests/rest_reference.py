@@ -188,7 +188,7 @@ def resolve_replay_input(value: Any, entities: dict[str, int], substitutions: di
 def reject_unresolved_replay_input(value: Any) -> None:
     """Reject redactions that need an explicit replay binding."""
     if isinstance(value, str) and re.search(
-        r"<(?:private|token|caller|uuid|origin|prefix|signature|expiration|datetime(?::[a-z]+)?)>", value,
+        r"<(?:private|token|caller|uuid|origin|prefix|signature|expiration|site-data|datetime(?::[a-z]+)?)>", value,
     ):
         raise ValueError("Captured request contains an unresolved replay placeholder")
     if isinstance(value, dict):
@@ -825,6 +825,28 @@ def replay_rest_cases(
                         query_overrides=upload_binding.get("query_overrides"),
                         on_response=record_schema_field,
                     )
+                    if "scoped_search_matches" in case and request["path"].endswith("/_text_search"):
+                        expected_matches = case["scoped_search_matches"]
+                        if not isinstance(expected_matches, list) or not expected_matches:
+                            raise ValueError("Scoped text search has no synthetic matches")
+                        identifiers = {
+                            (item["type"], resolve_entity_placeholders(item["id"], entities))
+                            for item in expected_matches
+                        }
+                        data = response.json().get("data")
+                        if not isinstance(data, list):
+                            raise ValueError("Scoped text search returned invalid results")
+                        matches = [
+                            item for item in data
+                            if isinstance(item, dict) and (item.get("type"), item.get("id")) in identifiers
+                        ]
+                        scoped_exchange = {
+                            **exchange, "response": {**exchange["response"], "body": {"data": expected_matches}},
+                        }
+                        scoped_response = RestResponse(
+                            response.status, response.headers, json.dumps({"data": matches}).encode(),
+                        )
+                        compare_rest_response(scoped_exchange, scoped_response, entities, caller_values=caller_values)
                     capture = upload_binding.get("capture")
                     if capture == "start":
                         document = response.json()

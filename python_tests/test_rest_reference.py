@@ -327,6 +327,29 @@ def test_replay_checks_untranslatable_text_search_without_http() -> None:
     replay_rest_cases(client, MagicMock(), cases, entities={"<Project#1>": 9})
 
 
+def test_replay_checks_scoped_search_matches_without_exposing_other_results() -> None:
+    """Compare only the recorded synthetic matches from a redacted global search."""
+    request = {"method": "POST", "path": "/api/v1.1/entity/_text_search", "query": [],
+               "content-type": "application/json", "accept": None, "authorization_present": True,
+               "body_encoding": "json", "body": {"text": "ab"}}
+    expected = {"type": "Shot", "id": "<Shot#1>", "attributes": {"name": "ab"}}
+    case = {"label": "short", "scoped_search_matches": [expected], "rest_exchanges": [{
+        "request": request, "response": {"status": 200, "content-type": "application/json", "body": "<site-data>"},
+    }]}
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client = MagicMock()
+    records = [{"type": "Shot", "id": 9, "attributes": {"name": "ab"}},
+               {"type": "Shot", "id": 10, "attributes": {"name": "other"}}]
+    client.raw.return_value = RestResponse(200, headers, json.dumps({"data": records}).encode())
+    replay_rest_cases(client, MagicMock(), [case], entities={"<Shot#1>": 9})
+    client.raw.return_value = RestResponse(200, headers, json.dumps({"data": records[1:]}).encode())
+    with pytest.raises(AssertionError, match="body differs"):
+        replay_rest_cases(client, MagicMock(), [case], entities={"<Shot#1>": 9})
+    with pytest.raises(ValueError, match="unresolved"):
+        prepare_rest_request({**request, "body": "<site-data>"}, {})
+
+
 @pytest.mark.parametrize("match", [True, False])
 def test_replay_embedded_rest_create_cleans_up_on_response_mismatch(match: bool) -> None:
     """Replay setup exchanges and retire the created record even if comparison fails."""

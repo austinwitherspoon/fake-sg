@@ -10,6 +10,7 @@ from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
 from urllib.request import Request
@@ -1265,37 +1266,36 @@ def test_short_rest_text_search_excludes_unrelated_site_records() -> None:
         client = RestShotgun("https://example.invalid", login="user", password="pw")
     exchanges = []
 
-    def search(text: str, entity_types: dict) -> dict:
-        """Return synthetic and unrelated matches while recording their exchanges."""
+    def search(method: str, path: str, **kwargs: Any) -> dict:
+        """Return synthetic and unrelated raw search matches."""
         recorder = REST_EXCHANGE_RECORDER.get()
         assert recorder is not None
+        data = [
+            {"type": "Shot", "id": 1, "attributes": {"name": "synthetic"}},
+            {"type": "Shot", "id": 99, "attributes": {"name": "unrelated site record"}},
+        ]
         recorder({
-            "request": {"path": "/api/v1.1/entity/_text_search", "body": {"text": text}},
-            "response": {"body": {"data": ["unrelated site record"]}},
+            "request": {"path": "/api/v1.1/entity/_text_search", "body": kwargs["json_body"]},
+            "response": {"body": {"data": data}},
         })
-        recorder({
-            "request": {"path": "/api/v1.1/entity/shots/_search", "body": {"id": 99}},
-            "response": {"body": {"data": ["unrelated site record"]}},
-        })
-        return {"terms": [text], "matches": [
-            {"type": "Shot", "id": 1, "name": "synthetic"},
-            {"type": "Shot", "id": 99, "name": "unrelated site record"},
-        ]}
+        return {"data": data}
 
     recording = REST_EXCHANGE_RECORDER.set(exchanges.append)
+    captured_matches: list[dict] = []
     try:
-        with patch.object(client, "text_search", side_effect=search):
-            result = capture_shotgun_queries.scoped_short_rest_text_search(client, {("Shot", 1)})
+        with patch.object(client, "_rest_json", side_effect=search), \
+                patch.object(client, "find", return_value=[{"type": "Shot", "id": 1, "project": None}]) as find:
+            result = capture_shotgun_queries.scoped_short_rest_text_search(client, {("Shot", 1)}, captured_matches)
     finally:
         REST_EXCHANGE_RECORDER.reset(recording)
-    assert result["matches"] == [{"type": "Shot", "id": 1, "name": "synthetic"}]
-    assert exchanges[0]["request"]["body"] == {"text": "ab"}
-    assert exchanges[1]["request"]["body"] == "<site-data>"
-    assert all(exchange["response"]["body"] == "<site-data>" for exchange in exchanges)
-    assert "unrelated site record" not in repr((result, exchanges))
-    with patch.object(client, "text_search", return_value={"terms": ["ab"], "matches": []}):
+    assert result["matches"][0]["id"] == 1
+    find.assert_called_once_with("Shot", [["id", "in", [1]]], ["project", "image"])
+    assert exchanges[0]["response"]["body"] == "<site-data>"
+    assert captured_matches == [{"type": "Shot", "id": 1, "attributes": {"name": "synthetic"}}]
+    assert "unrelated site record" not in repr((result, exchanges, captured_matches))
+    with patch.object(client, "_text_search", return_value={"terms": ["ab"], "matches": []}):
         with pytest.raises(RuntimeError, match="did not return its synthetic records"):
-            capture_shotgun_queries.scoped_short_rest_text_search(client, {("Shot", 1)})
+            capture_shotgun_queries.scoped_short_rest_text_search(client, {("Shot", 1)}, [])
 
 
 def test_rest_trace_normalizes_caller_and_project_ids_in_urls() -> None:
@@ -2065,6 +2065,7 @@ def test_rest_text_search_capture_records_synthetic_scope() -> None:
 
     with (
         patch.object(client, "text_search", side_effect=search),
+        patch.object(client, "_text_search", side_effect=search),
         patch.object(client, "_call_rpc", side_effect=RestUntranslatable("not representable")),
     ):
         cases = capture_shotgun_queries.capture_text_search_queries(client, [], setup_client=setup)

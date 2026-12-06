@@ -561,6 +561,13 @@ class RestShotgun(Shotgun):
         limit: int | None = None,
     ) -> dict:
         """Search display names and reconstruct Shotgun's match metadata."""
+        return self._text_search(text, entity_types, project_ids, limit)
+
+    def _text_search(
+        self, text: str, entity_types: dict[str, Any], project_ids: list | None = None,
+        limit: int | None = None, *, allowed_records: set[tuple[str, int]] | None = None,
+    ) -> dict:
+        """Reconstruct search matches, optionally restricting metadata reads to synthetic records."""
         if project_ids is not None:
             raise RestUntranslatable("project_ids has no REST text search translation")
         if not isinstance(entity_types, dict):
@@ -586,6 +593,8 @@ class RestShotgun(Shotgun):
             json_body=self._transform_outbound(payload),
         )
         records = result["data"] if limit != 0 else []
+        if allowed_records is not None:
+            records = [item for item in records if (item["type"], item["id"]) in allowed_records]
         metadata: dict[tuple[str, int], dict] = {}
         for entity_type in {item["type"] for item in records}:
             ids = [item["id"] for item in records if item["type"] == entity_type]
