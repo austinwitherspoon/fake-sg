@@ -135,7 +135,7 @@ reference sections replay green.
 
 ## Phase 1: Engine refactor and REST skeleton
 
-- [ ] Add `OpContext` (schema, database, caller claim, origin,
+- [x] Add `OpContext` (schema, database, caller claim, origin,
   `ServerOptions`) and extract each `shotgun_api::dispatch` arm into an
   `op_*` operation returning `Result<Value, Fault>` (§3.2). Ship alone with no
   behavior change; the full pytest suite must pass.
