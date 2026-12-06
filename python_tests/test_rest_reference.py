@@ -71,6 +71,24 @@ def test_paired_dotted_queries_have_matching_outcomes(rest_snapshot, snapshot) -
             assert actual.get("fault_type") != "RestUntranslatable", label
 
 
+def test_paired_follow_queries_match_except_follower_uuids(rest_snapshot, snapshot) -> None:
+    """Compare social results after removing the RPC wrapper and RPC-only follower UUIDs."""
+    rpc = {case["label"]: case for case in snapshot["follow_queries"]}
+    rest = {case["label"]: case for case in rest_snapshot["follow_queries"]}
+    assert rpc.keys() == rest.keys()
+    for label, expected in rpc.items():
+        actual = rest[label]
+        assert actual["outcome"] == expected["outcome"], label
+        if expected["outcome"] == "error":
+            continue
+        result = expected["result"]
+        if isinstance(result, dict) and set(result) == {"results"}:
+            result = result["results"]
+        if "followers" in label and isinstance(result, list):
+            result = [{key: value for key, value in item.items() if key != "uuid"} for item in result]
+        assert actual["result"] == result, label
+
+
 def test_rest_snapshot_records_optional_expired_token(rest_snapshot) -> None:
     """Validate the expiry fault and opt-in replay dependency when captured."""
     cases = {case["label"]: case for case in rest_snapshot["rest_auth"]}
