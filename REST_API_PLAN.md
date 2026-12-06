@@ -1059,7 +1059,9 @@ error-body differences. So:
   synthetic file uploads use temporary files. Signed-upload replay carries
   forward the live URL signature, expiration, and transfer information.
   Site replay verifies redacted info/spec metadata and retires scoped workday
-  rules on success or failure. Other setup actions still need implementation. Custom
+  rules on success or failure. Schema replay tracks its uniquely named
+  synthetic field through retirement and revival and cleans it up on failure.
+  Other setup actions still need implementation. Custom
   entity cases record preference changes and restoration; replay must restore
   the flags even if a case fails.
 - The capture runs as `--api rpc|rest|both` (default `both`). It writes the

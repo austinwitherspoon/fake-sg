@@ -761,7 +761,10 @@ def capture_rest_schema(client: RestShotgun, private_values: list[str | None]) -
         if not candidate.startswith("sg_synthetic_rest_schema_") or suffix not in candidate:
             raise RuntimeError("The created schema field did not have the expected synthetic name")
         field_name = candidate
-        cases.append({"label": "create"})
+        cases.append({
+            "label": "create",
+            "schema_binding": {"entity_type": "Asset", "name_prefix": "sg_synthetic_rest_schema_fsg"},
+        })
         path = f"/schema/assets/fields/{quote(field_name, safe='')}"
         response = client.raw("GET", path)
         if response.status != 200:

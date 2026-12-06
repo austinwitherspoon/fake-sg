@@ -7,12 +7,12 @@ import copy
 import hashlib
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 from scripts.capture_shotgun_queries import CaptureRequestTrace
 from scripts.shotgun_rest_client import RestResponse, RestShotgun, _capture_body, _entity_path
@@ -390,6 +390,7 @@ def replay_rest_exchange(
     request_headers: dict[str, str] | None = None, body_bytes: bytes | None = None,
     substitutions: dict[str, str] | None = None, caller_values: list[str] | None = None,
     query_overrides: dict[str, str] | None = None,
+    on_response: Callable[[RestResponse], None] | None = None,
 ) -> RestResponse:
     """Send and compare one recorded exchange, saving successful token bindings."""
     if bindings and bindings.get("response") and auth_values is None:
@@ -400,6 +401,8 @@ def replay_rest_exchange(
         query_overrides=query_overrides,
     )
     response = client.raw(**prepared)
+    if on_response is not None:
+        on_response(response)
     compare_rest_response(exchange, response, entities, caller_values=caller_values)
     if bindings and bindings.get("response"):
         assert auth_values is not None
@@ -415,6 +418,8 @@ def replay_rest_cases(
     """Replay ordered cases with create setup and REST teardown, retiring owned records on exit."""
     entities = entities if entities is not None else {}
     owned: set[tuple[str, int]] = set()
+    owned_fields: set[tuple[str, str]] = set()
+    known_fields: set[tuple[str, str]] = set()
     substitutions = dict(substitutions or {})
     upload_info: dict[str, Any] | None = None
 
@@ -439,6 +444,23 @@ def replay_rest_cases(
             for rule in setup_client.find("WorkDayRule", [[owner_field, "is", owner]], ["id"]):
                 setup_client.delete("WorkDayRule", rule["id"])
 
+        def retire_schema_field(entity_type: str, field_name: str) -> None:
+            """Retire only a schema field created by this replay."""
+            if (entity_type, field_name) in owned_fields:
+                setup_client.schema_field_delete(entity_type, field_name)
+
+        def update_schema_state(request: dict[str, Any], response: RestResponse) -> None:
+            """Track retirement and revival of a known synthetic schema field."""
+            if not 200 <= response.status < 300:
+                return
+            path = resolve_replay_input(request["path"], entities, substitutions)
+            for kind, name in known_fields:
+                if unquote(path).rstrip("/").endswith(f"/schema/{_entity_path(kind)}/fields/{name}"):
+                    if request["method"] == "DELETE":
+                        owned_fields.discard((kind, name))
+                    elif request["method"] == "POST":
+                        owned_fields.add((kind, name))
+
         def action_step(action: dict[str, Any]) -> None:
             """Execute a supported setup or cleanup action in its recorded order."""
             method = action["method"]
@@ -449,6 +471,7 @@ def replay_rest_cases(
                     response = replay_rest_exchange(
                         client, exchange, entities, auth_values=auth_values,
                         substitutions=substitutions, caller_values=caller_values,
+                        on_response=lambda result: update_schema_state(exchange["request"], result),
                     )
                     request = exchange["request"]
                     if request["method"] == "DELETE" and 200 <= response.status < 300:
@@ -580,12 +603,39 @@ def replay_rest_cases(
                         if not isinstance(body, dict) or "upload_info" not in body:
                             raise ValueError("Upload completion has no recorded upload_info")
                         body["upload_info"] = copy.deepcopy(upload_info)
+                    schema_binding = case.get("schema_binding")
+                    if schema_binding is not None:
+                        if schema_binding != {
+                            "entity_type": "Asset", "name_prefix": "sg_synthetic_rest_schema_fsg",
+                        }:
+                            raise ValueError("Invalid synthetic schema cleanup binding")
+                        suffix = substitutions.get("<uuid>")
+                        if not isinstance(suffix, str) or not re.fullmatch(r"[0-9a-f]{12,32}", suffix):
+                            raise ValueError("Schema replay requires a synthetic hexadecimal suffix")
+
+                    def record_schema_field(response: RestResponse) -> None:
+                        """Track lifecycle changes only for the specifically created field."""
+                        if not 200 <= response.status < 300:
+                            return
+                        if schema_binding is not None:
+                            link = response.json().get("links", {}).get("self")
+                            if not isinstance(link, str):
+                                raise ValueError("Schema creation response has no field link")
+                            name = unquote(urlsplit(link).path.rsplit("/", 1)[-1])
+                            if name != schema_binding["name_prefix"] + suffix:
+                                raise ValueError("Schema creation returned an unexpected field name")
+                            known_fields.add(("Asset", name))
+                            owned_fields.add(("Asset", name))
+                            cleanup.callback(retire_schema_field, "Asset", name)
+                        update_schema_state(exchange["request"], response)
+
                     response = replay_rest_exchange(
                         client, exchange, entities, bindings=case.get("bindings"), auth_values=auth_values,
                         request_headers=case.get("request_headers"),
                         body_bytes=case.get("body_bytes") if exchange["request"].get("body_encoding") == "bytes" else None,
                         substitutions=substitutions, caller_values=caller_values,
                         query_overrides=upload_binding.get("query_overrides"),
+                        on_response=record_schema_field,
                     )
                     capture = upload_binding.get("capture")
                     if capture == "start":

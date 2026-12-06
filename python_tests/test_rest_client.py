@@ -1483,6 +1483,9 @@ def test_rest_schema_capture_retires_disposable_field(fail_update: bool) -> None
             assert [case["label"] for case in cases] == [
                 "entity", "fields", "create", "read", "update", "delete", "revive",
             ]
+            assert cases[2]["schema_binding"] == {
+                "entity_type": "Asset", "name_prefix": "sg_synthetic_rest_schema_fsg",
+            }
     cleanup.assert_called_once_with("Asset", "sg_synthetic_rest_schema_fsg123456789abc")
 
 

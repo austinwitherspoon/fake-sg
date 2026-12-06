@@ -491,6 +491,41 @@ def test_replay_validates_observations_for_redacted_site_data() -> None:
         replay_rest_cases(client, MagicMock(), cases)
 
 
+def test_replay_schema_cleanup_tracks_creation_and_retirement() -> None:
+    """Retire only the expected synthetic field, and avoid deleting it twice."""
+    suffix = "123456789abc"
+    name = "sg_synthetic_rest_schema_fsg" + suffix
+    request = {"method": "POST", "path": "/api/v1.1/schema/assets/fields", "query": [],
+               "content-type": "application/json", "accept": None, "authorization_present": True,
+               "body_encoding": "json", "body": {}}
+    case = {"label": "create", "schema_binding": {
+        "entity_type": "Asset", "name_prefix": "sg_synthetic_rest_schema_fsg",
+    }, "rest_exchanges": [{"request": request, "response": {
+        "status": 201, "content-type": "application/json",
+        "body": {"links": {"self": "/api/v1.1/schema/assets/fields/sg_synthetic_rest_schema_fsg<uuid>"}},
+    }}]}
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    created = RestResponse(201, headers, json.dumps({"links": {
+        "self": f"/api/v1.1/schema/assets/fields/{name}",
+    }}).encode())
+    client, setup = MagicMock(), MagicMock()
+    client.raw.return_value = created
+    replay_rest_cases(client, setup, [case], substitutions={"<uuid>": suffix})
+    setup.schema_field_delete.assert_called_once_with("Asset", name)
+
+    deleted_case = {"label": "delete", "rest_exchanges": [{
+        "request": {**request, "method": "DELETE",
+                    "path": "/api/v1.1/schema/assets/fields/sg_synthetic_rest_schema_fsg<uuid>"},
+        "response": {"status": 999, "content-type": "application/json", "body": {}},
+    }]}
+    setup.reset_mock()
+    client.raw.side_effect = [created, RestResponse(200, headers, b"{}")]
+    with pytest.raises(AssertionError, match="delete: REST status differs"):
+        replay_rest_cases(client, setup, [case, deleted_case], substitutions={"<uuid>": suffix})
+    setup.schema_field_delete.assert_not_called()
+
+
 def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:
     """Learn created IDs from typed nested records without overwriting prior bindings."""
     expected = {"data": [{"data": {"type": "Asset", "id": "<Asset#1>"}}]}
