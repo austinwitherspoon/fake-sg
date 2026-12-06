@@ -196,7 +196,20 @@ pub(super) struct ReadParams {
     pub(super) fields: Option<Vec<String>>,
     /// Requested sort keys in priority order.
     pub(super) sort: Option<Vec<SortKey>>,
+    /// `page[size]`, at most [`MAX_PAGE_SIZE`].
+    pub(super) page_size: Option<i64>,
+    /// `page[number]`, starting at 1.
+    pub(super) page_number: Option<i64>,
 }
+
+/// The default `page[size]` when the client sends none.
+pub(super) const DEFAULT_PAGE_SIZE: i64 = 500;
+
+/// The largest accepted `page[size]`.
+///
+/// The reference accepts 5000 and rejects 5001, although its message says
+/// "size must be less than 5000".
+pub(super) const MAX_PAGE_SIZE: i64 = 5000;
 
 /// Why read parameters were rejected.
 #[derive(Debug)]
@@ -234,6 +247,15 @@ pub(super) fn validate_read(
             })
             .collect()
     });
+    if let Some(page) = params.get("page") {
+        match page {
+            Value::Object(page) => {
+                result.page_size = page_integer(page, "size", Some(MAX_PAGE_SIZE), &mut failures);
+                result.page_number = page_integer(page, "number", None, &mut failures);
+            }
+            _ => failures.add(&["page"], "must be a hash"),
+        }
+    }
     if failures.is_empty() {
         Ok(result)
     } else {
@@ -303,6 +325,80 @@ fn name_list(
         ),
     }
     None
+}
+
+/// Validate one positive `page` integer, recording the first rule it breaks.
+fn page_integer(
+    page: &Map<String, Value>,
+    name: &str,
+    maximum: Option<i64>,
+    failures: &mut Failures,
+) -> Option<i64> {
+    let value = page.get(name)?;
+    let Some(number) = coerce_integer(value) else {
+        failures.add(&["page", name], "must be an integer");
+        return None;
+    };
+    if number <= 0 {
+        failures.add(&["page", name], "must be greater than 0");
+        return None;
+    }
+    if let Some(maximum) = maximum
+        && number > maximum
+    {
+        failures.add(&["page", name], &format!("must be less than {maximum}"));
+        return None;
+    }
+    Some(number)
+}
+
+/// Coerce a parameter to an integer the way dry-types' params coercion does.
+///
+/// Strings go through Ruby's `Integer(text, 10)`: surrounding whitespace, one
+/// sign, and single underscores between digits are allowed, and leading
+/// zeros are still decimal. JSON integers pass through and JSON fractions are
+/// truncated toward zero. Booleans, `null`, and anything else fail. Values
+/// too large for `i64` saturate, since every caller then rejects them or
+/// treats them as out of range anyway.
+pub(super) fn coerce_integer(value: &Value) -> Option<i64> {
+    match value {
+        Value::String(text) => ruby_integer(text),
+        Value::Number(number) => number.as_i64().or_else(|| {
+            let float = number.as_f64()?;
+            float.is_finite().then(|| float.trunc() as i64)
+        }),
+        _ => None,
+    }
+}
+
+/// Parse a decimal integer with Ruby's `Integer(text, 10)` syntax.
+fn ruby_integer(text: &str) -> Option<i64> {
+    let ruby_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r');
+    let text = text.trim_matches(ruby_space);
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let bytes = digits.as_bytes();
+    let well_formed = bytes.first().is_some_and(u8::is_ascii_digit)
+        && bytes.last().is_some_and(u8::is_ascii_digit)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || *byte == b'_')
+        && !digits.contains("__");
+    if !well_formed {
+        return None;
+    }
+    let magnitude = digits
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .fold(0_i64, |total, digit| {
+            total
+                .saturating_mul(10)
+                .saturating_add(i64::from(digit - b'0'))
+        });
+    Some(if negative { -magnitude } else { magnitude })
 }
 
 #[cfg(test)]
@@ -501,6 +597,95 @@ mod tests {
                 check(body.clone(), ReadKind::Search).unwrap_err(),
                 expected,
                 "{body}"
+            );
+        }
+    }
+
+    /// Coerce page numbers like Ruby and enforce the reference's limits.
+    #[test]
+    fn page_limits_follow_reference() {
+        for (size, expected) in [
+            ("1", 1),
+            ("4999", 4999),
+            ("5000", 5000),
+            (" 5", 5),
+            ("5 ", 5),
+            ("+5", 5),
+            ("05", 5),
+            ("010", 10),
+            ("1_0", 10),
+        ] {
+            let parsed = check(
+                json!({"page": {"size": size, "number": "2"}}),
+                ReadKind::List,
+            )
+            .unwrap();
+            assert_eq!(parsed.page_size, Some(expected), "{size}");
+            assert_eq!(parsed.page_number, Some(2));
+        }
+        for (size, message) in [
+            ("0", "size must be greater than 0"),
+            ("-1", "size must be greater than 0"),
+            ("5001", "size must be less than 5000"),
+            ("99999999999999999999999", "size must be less than 5000"),
+            ("abc", "size must be an integer"),
+            ("1.5", "size must be an integer"),
+            ("1e2", "size must be an integer"),
+            ("0x10", "size must be an integer"),
+            ("1__0", "size must be an integer"),
+            ("_1", "size must be an integer"),
+            ("", "size must be an integer"),
+        ] {
+            assert_eq!(
+                check(json!({"page": {"size": size}}), ReadKind::List).unwrap_err(),
+                json!({"page": {"size": [message]}}),
+                "{size}"
+            );
+        }
+        assert_eq!(
+            check(
+                json!({"page": {"number": "0", "size": "0"}}),
+                ReadKind::List
+            )
+            .unwrap_err(),
+            json!({"page": {
+                "size": ["size must be greater than 0"],
+                "number": ["number must be greater than 0"],
+            }})
+        );
+        assert_eq!(
+            check(json!({"page": "5"}), ReadKind::List).unwrap_err(),
+            json!({"page": ["page must be a hash"]})
+        );
+    }
+
+    /// Truncate JSON fractions and reject non-numeric JSON page values in searches.
+    #[test]
+    fn search_page_values_coerce_json_numbers() {
+        let parsed = check(
+            json!({"page": {"size": 5000.9, "number": "2"}}),
+            ReadKind::Search,
+        )
+        .unwrap();
+        assert_eq!(
+            (parsed.page_size, parsed.page_number),
+            (Some(5000), Some(2))
+        );
+        assert_eq!(
+            check(json!({"page": {"size": 1.5}}), ReadKind::Search)
+                .unwrap()
+                .page_size,
+            Some(1)
+        );
+        for (size, message) in [
+            (json!(-0.5), "size must be greater than 0"),
+            (json!(true), "size must be an integer"),
+            (json!(null), "size must be an integer"),
+            (json!("1.5"), "size must be an integer"),
+        ] {
+            assert_eq!(
+                check(json!({"page": {"size": size}}), ReadKind::Search).unwrap_err(),
+                json!({"page": {"size": [message]}}),
             );
         }
     }
