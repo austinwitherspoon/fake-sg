@@ -46,9 +46,9 @@ from dotenv import load_dotenv
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
 
 if __package__:
-    from .shotgun_rest_client import REST_EXCHANGE_RECORDER, _SECRET_KEYS, _capture_body
+    from .shotgun_rest_client import REST_EXCHANGE_RECORDER, RestShotgun, _SECRET_KEYS, _capture_body
 else:
-    from shotgun_rest_client import REST_EXCHANGE_RECORDER, _SECRET_KEYS, _capture_body
+    from shotgun_rest_client import REST_EXCHANGE_RECORDER, RestShotgun, _SECRET_KEYS, _capture_body
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1426,6 +1426,8 @@ def seed_project(
     project_name: str | None,
 ) -> dict[str, Any]:
     """Create a project covering filter values and return its replay inputs."""
+    if isinstance(client, RestShotgun):
+        raise ValueError("Seed projects must be created with a JSON-RPC client")
     fields, definitions = find_test_fields(client)
     anchor = datetime.now(timezone.utc).replace(microsecond=0)
     suffix = uuid4().hex[:12]

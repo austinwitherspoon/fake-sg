@@ -605,3 +605,12 @@ def test_capture_token_grant_and_binary_body() -> None:
     }
     trace = capture_shotgun_queries.CaptureRequestTrace([])
     assert trace.normalize(captured[1])["request"]["body"] == captured[1]["request"]["body"]
+
+
+def test_seed_project_rejects_rest_client() -> None:
+    """Keep setup independent of REST features and the operations under capture."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    with pytest.raises(ValueError, match="JSON-RPC client"):
+        capture_shotgun_queries.seed_project(client, None)

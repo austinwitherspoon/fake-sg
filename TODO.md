@@ -43,7 +43,7 @@ reference sections replay green.
   `convert_datetimes_to_utc=False`.
 - [x] Raise `Fault(title)` for REST errors with the full error on
   `fault.rest_error`; raise `AuthenticationFault` for 401s.
-- [ ] Keep setup helpers such as `seed_project` on a plain JSON-RPC client.
+- [x] Keep setup helpers such as `seed_project` on a plain JSON-RPC client.
 
 ### Exchange recording (§5.3)
 
