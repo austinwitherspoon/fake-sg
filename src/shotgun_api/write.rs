@@ -99,9 +99,11 @@ fn missing_record_fault(method: &str, name: &str, id: i64) -> ReadError {
 
 /// Match the source fault for an entity reference that is not a legal live target.
 fn illegal_link(owner: &str, field_name: &str) -> ReadError {
-    fault(format!(
-        "API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: Value is not legal."
-    ))
+    super::fault::crud_failure(
+        "update",
+        5,
+        format!("Update failed for [{owner}.{field_name}]: Value is not legal."),
+    )
 }
 
 /// Ruby classes the source accepts for single-entity field values.
@@ -2479,10 +2481,14 @@ fn update_with(
                 && field_changed
                 && super::dependency::causes_loop(schema, transaction, id)?
             {
-                return Err(fault(format!(
-                    "API update() CRUD ERROR #5: Update failed for [Task.{field_name}]: {}",
-                    super::dependency::LOOP
-                )));
+                return Err(super::fault::crud_failure(
+                    "update",
+                    5,
+                    format!(
+                        "Update failed for [Task.{field_name}]: {}",
+                        super::dependency::LOOP
+                    ),
+                ));
             }
         } else if matches!(field.data_type, FieldType::Entity(_)) {
             if creating
@@ -2510,9 +2516,11 @@ fn update_with(
                 let (kind, target_id) = entity_hash(schema, method, value)?;
                 if let Some(detail) = link_type_error(method, name, field_name, field, kind, false)?
                 {
-                    return Err(fault(format!(
-                        "API update() CRUD ERROR #5: Update failed for [{name}.{field_name}]: {detail}"
-                    )));
+                    return Err(super::fault::crud_failure(
+                        "update",
+                        5,
+                        format!("Update failed for [{name}.{field_name}]: {detail}"),
+                    ));
                 }
                 if target_id <= 0 {
                     return Err(illegal_link(name, field_name));
@@ -3896,5 +3904,27 @@ mod tests {
             format!("API create() CRUD ERROR #6: {summary}")
         );
         assert_eq!(error.summary.as_deref(), Some(summary));
+    }
+
+    /// Keep a bad reference's create and update fault titles distinct.
+    #[test]
+    fn illegal_link_preserves_create_and_update_titles() {
+        let ReadError::Structured(update) = illegal_link("Note", "project") else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            update.summary.as_deref(),
+            Some("Update failed for [Note.project]: Value is not legal.")
+        );
+        let ReadError::Structured(create) = create_update_fault(ReadError::Structured(update))
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            create.summary.as_deref(),
+            Some(
+                "Invalid field value, update failed [5 - Update failed for [Note.project]: Value is not legal.]"
+            )
+        );
     }
 }
