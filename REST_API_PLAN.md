@@ -1058,7 +1058,8 @@ error-body differences. So:
   supported interventions run at their recorded exchange boundaries, and
   synthetic file uploads use temporary files. Signed-upload replay carries
   forward the live URL signature, expiration, and transfer information.
-  Other setup actions still need implementation. Custom
+  Site replay verifies redacted info/spec metadata and retires scoped workday
+  rules on success or failure. Other setup actions still need implementation. Custom
   entity cases record preference changes and restoration; replay must restore
   the flags even if a case fails.
 - The capture runs as `--api rpc|rest|both` (default `both`). It writes the

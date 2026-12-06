@@ -449,6 +449,48 @@ def test_replay_signed_upload_binds_actual_signature_and_upload_info() -> None:
     setup.delete.assert_any_call("Asset", 9)
 
 
+def test_replay_cleans_owned_calendar_rules_after_failure() -> None:
+    """Retire synthetic workday rules before their replay-owned project on failure."""
+    request = {"method": "PUT", "path": "/api/v1.1/schedule/work_day_rules", "query": [],
+               "content-type": "application/json", "accept": None, "authorization_present": True,
+               "body_encoding": "json", "body": {"project_id": "<Project#1>"}}
+    cases = [{
+        "label": "schedule", "setup": [{"method": "create",
+            "kwargs": {"entity_type": "Project", "data": {"name": "synthetic"}},
+            "result": {"type": "Project", "id": "<Project#1>"}}],
+        "rest_exchanges": [{"request": request,
+                            "response": {"status": 201, "content-type": "application/json", "body": {}}}],
+    }]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    client.raw.return_value = RestResponse(400, headers, b"{}")
+    setup.create.return_value = {"type": "Project", "id": 9}
+    setup.find.return_value = [{"type": "WorkDayRule", "id": 12}]
+    with pytest.raises(AssertionError, match="schedule: REST status differs"):
+        replay_rest_cases(client, setup, cases)
+    assert [call.args for call in setup.delete.call_args_list] == [("WorkDayRule", 12), ("Project", 9)]
+    setup.find.assert_called_once_with("WorkDayRule", [["project", "is", {"type": "Project", "id": 9}]], ["id"])
+
+
+def test_replay_validates_observations_for_redacted_site_data() -> None:
+    """Check safe info metadata even when the response body itself is redacted."""
+    request = {"method": "GET", "path": "/api/v1.1", "query": [], "content-type": None, "accept": None,
+               "authorization_present": True, "body_encoding": "none", "body": None}
+    cases = [{"label": "info", "keys": ["api_version", "version"], "api_version": "1.1",
+              "rest_exchanges": [{"request": request,
+                                  "response": {"status": 200, "content-type": "application/json",
+                                               "body": "<site-data>"}}]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client = MagicMock()
+    client.raw.return_value = RestResponse(200, headers, b'{"data":{"api_version":"1.1","version":"synthetic"}}')
+    replay_rest_cases(client, MagicMock(), cases)
+    client.raw.return_value = RestResponse(200, headers, b'{"data":{"api_version":"1.1"}}')
+    with pytest.raises(AssertionError, match="info observation differs"):
+        replay_rest_cases(client, MagicMock(), cases)
+
+
 def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:
     """Learn created IDs from typed nested records without overwriting prior bindings."""
     expected = {"data": [{"data": {"type": "Asset", "id": "<Asset#1>"}}]}

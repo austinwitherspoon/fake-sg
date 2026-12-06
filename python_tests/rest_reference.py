@@ -421,7 +421,7 @@ def replay_rest_cases(
     with ExitStack() as cleanup:
         def retire_owned(target: Any, kind: str, entity_id: int) -> None:
             """Retire an owned record unless its recorded teardown already did so."""
-            if (kind, entity_id) in owned:
+            if type(entity_id) is int and (kind, entity_id) in owned:
                 target.delete(kind, entity_id)
 
         def retire_uploaded_attachments(kind: str, entity_id: int) -> None:
@@ -431,6 +431,13 @@ def replay_rest_cases(
             owner = {"type": kind, "id": entity_id}
             for attachment in setup_client.find("Attachment", [["attachment_links", "is", owner]], ["id"]):
                 setup_client.delete("Attachment", attachment["id"])
+
+        def retire_workday_rules(owner_field: str, owner: dict[str, Any]) -> None:
+            """Retire rules only while their synthetic owner still needs cleanup."""
+            if (owner["type"], owner["id"]) not in owned:
+                return
+            for rule in setup_client.find("WorkDayRule", [[owner_field, "is", owner]], ["id"]):
+                setup_client.delete("WorkDayRule", rule["id"])
 
         def action_step(action: dict[str, Any]) -> None:
             """Execute a supported setup or cleanup action in its recorded order."""
@@ -457,6 +464,19 @@ def replay_rest_cases(
                 if not isinstance(token, str) or not token:
                     raise ValueError("Replay setup did not return a session token")
                 auth_values["<session_token>"] = token
+                return
+            if method == "retire_calendar_rules":
+                kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
+                owner = kwargs.get("owner")
+                owner_field = kwargs.get("owner_field")
+                if (
+                    not isinstance(owner, dict) or not isinstance(owner.get("type"), str)
+                    or type(owner.get("id")) is not int or (owner["type"], owner["id"]) not in owned
+                    or owner_field not in {"project", "user"}
+                    or owner["type"] != {"project": "Project", "user": "HumanUser"}[owner_field]
+                ):
+                    raise ValueError("Calendar cleanup requires a replay-owned Project or user")
+                retire_workday_rules(owner_field, owner)
                 return
             if method == "delete":
                 kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
@@ -533,6 +553,15 @@ def replay_rest_cases(
                     if index == len(case_exchanges):
                         break
                     exchange = case_exchanges[index]
+                    request = exchange["request"]
+                    if request["method"] == "PUT" and request["path"].endswith("/schedule/work_day_rules"):
+                        body = resolve_replay_input(request.get("body"), entities, substitutions)
+                        if isinstance(body, dict):
+                            for field, kind in (("project_id", "Project"), ("user_id", "HumanUser")):
+                                entity_id = body.get(field)
+                                if (kind, entity_id) in owned:
+                                    owner = {"type": kind, "id": entity_id}
+                                    cleanup.callback(retire_workday_rules, field.removesuffix("_id"), owner)
                     upload_binding = case.get("upload_binding", {})
                     if not isinstance(upload_binding, dict) or set(upload_binding) - {
                         "capture", "apply_upload_info", "query_overrides",
@@ -585,6 +614,15 @@ def replay_rest_cases(
                     }
                     if cors_headers != case["cors_headers"]:
                         raise AssertionError("REST response CORS headers differ")
+                if "keys" in case and "api_version" in case:
+                    data = response.json().get("data")
+                    if not isinstance(data, dict) or sorted(data) != case["keys"] or data.get("api_version") != case["api_version"]:
+                        raise AssertionError("REST info observation differs")
+                if "sha256" in case and "paths" in case:
+                    if hashlib.sha256(response.body).hexdigest() != case["sha256"]:
+                        raise AssertionError("REST spec digest differs")
+                    if sorted(response.json()["paths"]) != case["paths"]:
+                        raise AssertionError("REST spec paths differ")
                 if "access_claims" in case or "refresh_claims" in case:
                     body = response.json()
                     for field, observation in (("access_token", "access_claims"), ("refresh_token", "refresh_claims")):
