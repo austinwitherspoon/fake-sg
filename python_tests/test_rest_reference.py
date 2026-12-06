@@ -269,6 +269,42 @@ def test_paired_thumbnails_match(rest_snapshot, snapshot) -> None:
     assert rest_snapshot["thumbnail_mutations"] == snapshot["thumbnail_mutations"]
 
 
+def test_paired_relationship_mutations_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare relationship observations and verify transport-specific faults."""
+    expected = copy.deepcopy(snapshot["relationship_mutations"])
+    actual = rest_snapshot["relationship_mutations"]
+    metadata = rest_snapshot["_rest_exchange_metadata"]["relationship_mutations"]
+    assert expected.keys() == actual.keys()
+    for key in ("invalid_action_type", "batch_create_failure"):
+        assert expected[key] is True and actual[key] is False, key
+        response = metadata[key][0]["response"]
+        assert response["status"] == 400
+        title = response["body"]["errors"][0]["title"]
+        if key == "invalid_action_type":
+            assert title.startswith("Update failed for [ActionMenuItem.entity_type]: 'NotAnEntity'"), key
+        else:
+            assert title.startswith("Update failed for [Asset.sg_fake_sg_list]:"), key
+        expected[key] = False
+    for key in ("tracking_error", "duplicate_connection_error", "duplicate_revive_error"):
+        expected[key], count = re.subn(r"^API \w+\(\) CRUD ERROR #\d+: ", "", expected[key])
+        assert count == 1, key
+    colors = []
+    for error in expected["task_color_errors"]:
+        text, count = re.subn(r"^API \w+\(\) CRUD ERROR #\d+: ", "", error)
+        assert count == 1
+        colors.append(text)
+    expected["task_color_errors"] = colors
+    assert len(expected["saved_filters"]) == len(actual["saved_filters"]) == 4
+    assert all(
+        result == {"outcome": "error", "type": "Fault", "message": "Action not allowed"}
+        for result in actual["saved_filters"]
+    )
+    expected["saved_filters"] = copy.deepcopy(actual["saved_filters"])
+    assert "SavedFilter.filters expected" in expected["saved_filter_error"]
+    expected["saved_filter_error"] = "Action not allowed"
+    assert actual == expected
+
+
 def test_paired_uploaded_attachments_match_with_documented_exception(rest_snapshot, snapshot) -> None:
     """Compare upload observations and the captured content-type difference."""
     expected = copy.deepcopy(snapshot["uploaded_attachment"])

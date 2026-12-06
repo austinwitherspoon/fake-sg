@@ -504,6 +504,9 @@ input, which pins down the mapping.
   update, and delete with `Action not allowed`. Shared captures create and
   clean up their SavedFilter through the RPC setup client and record each REST
   update fault instead of inventing a successful result.
+- Relationship validation errors omit RPC's CRUD prefix in REST. REST batch
+  faults report the failing request directly instead of wrapping it in an
+  `API batch()` index message.
 - **WorkDayRule:** direct REST create, update, delete, and revive also return
   `Action not allowed`. Calendar captures use RPC for rule setup and cleanup;
   rule-mutation cases record the REST faults and the actual resulting state.
