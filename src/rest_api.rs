@@ -84,12 +84,8 @@ async fn dispatch(
             .into_response();
     }
     let accept = supported_accept.as_deref();
-    if method == Method::POST
-        && matches!(
-            uri.path().trim_end_matches('/'),
-            "/api/v1/auth/access_token" | "/api/v1.1/auth/access_token"
-        )
-    {
+    let route = RestPath::parse(uri.path()).map(|path| path.route);
+    if method == Method::POST && route == Some("auth/access_token") {
         return token::grant(
             schema,
             database,
@@ -100,10 +96,7 @@ async fn dispatch(
         )
         .await;
     }
-    let info = matches!(
-        uri.path(),
-        "/api/v1" | "/api/v1/" | "/api/v1.1" | "/api/v1.1/"
-    );
+    let info = route == Some("");
     if info && (method == Method::GET || method == Method::HEAD) {
         let body = json!({
             "data": {
@@ -140,7 +133,8 @@ async fn dispatch(
         )
             .into_response();
     }
-    if requires_authentication(&method, uri.path())
+    let route = route.unwrap_or_default();
+    if requires_authentication(&method, route)
         && let Err(response) = bearer::authenticate(
             database,
             &headers,
@@ -151,12 +145,12 @@ async fn dispatch(
     {
         return response;
     }
-    if is_entity_write(&method, uri.path())
+    if is_entity_write(&method, route)
         && let Some(response) = validate_entity_write_body(&headers, &body, content_type(accept))
     {
         return response;
     }
-    if is_query(&method, uri.path()) {
+    if is_query(&method, route) {
         if let Some(response) = validate_query_body(&body, is_json, content_type(accept)) {
             return response;
         }
@@ -187,16 +181,43 @@ async fn dispatch(
     error::not_found(content_type(accept), method == Method::HEAD)
 }
 
+/// A supported REST path split into the version prefix the client called and its route.
+///
+/// `/api/v1` and `/api/v1.1` behave the same, but the reference builds every
+/// link with the prefix the client used, so the prefix is kept with the route.
+/// `/api/v2` and other prefixes are not supported and only reach the generic
+/// unknown-route responses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RestPath<'a> {
+    /// The called version prefix, either `/api/v1` or `/api/v1.1`.
+    #[allow(
+        dead_code,
+        reason = "record and collection links will be built from the called prefix"
+    )]
+    prefix: &'static str,
+    /// The path below the prefix, without leading or trailing slashes.
+    route: &'a str,
+}
+
+impl<'a> RestPath<'a> {
+    /// Split a request path, accepting trailing slashes but no other version.
+    fn parse(path: &'a str) -> Option<Self> {
+        ["/api/v1.1", "/api/v1"].into_iter().find_map(|prefix| {
+            let rest = path.strip_prefix(prefix)?;
+            if !rest.is_empty() && !rest.starts_with('/') {
+                return None;
+            }
+            Some(Self {
+                prefix,
+                route: rest.strip_prefix('/').unwrap_or(rest).trim_end_matches('/'),
+            })
+        })
+    }
+}
+
 /// Identify create, batch, and update routes whose body uses ordinary JSON.
-fn is_entity_write(method: &Method, path: &str) -> bool {
-    let path = path.trim_end_matches('/');
-    let Some(path) = path
-        .strip_prefix("/api/v1.1/")
-        .or_else(|| path.strip_prefix("/api/v1/"))
-    else {
-        return false;
-    };
-    let parts: Vec<_> = path.split('/').collect();
+fn is_entity_write(method: &Method, route: &str) -> bool {
+    let parts: Vec<_> = route.split('/').collect();
     match parts.as_slice() {
         ["entity", entity] => {
             *method == Method::POST && !entity.is_empty() && *entity != "_text_search"
@@ -212,18 +233,11 @@ fn is_entity_write(method: &Method, path: &str) -> bool {
 }
 
 /// Match the query endpoints whose bodies are parsed after bearer authentication.
-fn is_query(method: &Method, path: &str) -> bool {
+fn is_query(method: &Method, route: &str) -> bool {
     if *method != Method::POST {
         return false;
     }
-    let path = path.trim_end_matches('/');
-    let Some(path) = path
-        .strip_prefix("/api/v1.1/")
-        .or_else(|| path.strip_prefix("/api/v1/"))
-    else {
-        return false;
-    };
-    match path.split('/').collect::<Vec<_>>().as_slice() {
+    match route.split('/').collect::<Vec<_>>().as_slice() {
         ["entity", "_text_search"] => true,
         ["entity", entity, "_search" | "_summarize"] => !entity.is_empty(),
         _ => false,
@@ -388,15 +402,8 @@ fn validate_json_hash_shape(body: &[u8], content_type: &'static str) -> Option<R
 }
 
 /// Match only reference routes that authenticate before validating their parameters.
-fn requires_authentication(method: &Method, path: &str) -> bool {
-    let path = path.trim_end_matches('/');
-    let Some(path) = path
-        .strip_prefix("/api/v1.1/")
-        .or_else(|| path.strip_prefix("/api/v1/"))
-    else {
-        return false;
-    };
-    let parts: Vec<_> = path.split('/').collect();
+fn requires_authentication(method: &Method, route: &str) -> bool {
+    let parts: Vec<_> = route.split('/').collect();
     let read = *method == Method::GET || *method == Method::HEAD;
     let post = *method == Method::POST;
     let put = *method == Method::PUT;
@@ -985,11 +992,8 @@ mod tests {
             HeaderValue::from_static("application/json"),
         );
         assert!(validate_entity_write_body(&headers, b"{}", "application/json").is_none());
-        assert!(!is_entity_write(
-            &Method::POST,
-            "/api/v1/entity/_text_search"
-        ));
-        assert!(!is_entity_write(&Method::POST, "/api/v1/entity/assets/42"));
+        assert!(!is_entity_write(&Method::POST, "entity/_text_search"));
+        assert!(!is_entity_write(&Method::POST, "entity/assets/42"));
         let file = tempfile::NamedTempFile::new().unwrap();
         rusqlite::Connection::open(file.path()).unwrap();
         let app = crate::app(
@@ -1279,6 +1283,35 @@ mod tests {
         let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(result["errors"][0]["title"], "Shotgun Server Error");
         assert_eq!(result["errors"][0]["code"], 100);
+    }
+
+    /// Keep the called version prefix and reject other versions and lookalike prefixes.
+    #[test]
+    fn rest_paths_keep_the_called_prefix() {
+        for (path, expected) in [
+            ("/api/v1", Some(("/api/v1", ""))),
+            ("/api/v1/", Some(("/api/v1", ""))),
+            ("/api/v1.1", Some(("/api/v1.1", ""))),
+            (
+                "/api/v1.1/entity/assets/",
+                Some(("/api/v1.1", "entity/assets")),
+            ),
+            (
+                "/api/v1/entity/assets/1",
+                Some(("/api/v1", "entity/assets/1")),
+            ),
+            ("/api/v1//entity", Some(("/api/v1", "/entity"))),
+            ("/api/v2/entity/assets", None),
+            ("/api/v10/entity/assets", None),
+            ("/api/v1.1x", None),
+            ("/entity/assets", None),
+        ] {
+            assert_eq!(
+                RestPath::parse(path).map(|path| (path.prefix, path.route)),
+                expected,
+                "{path}"
+            );
+        }
     }
 
     /// Accept only the exact api3 filter media types on query endpoints.

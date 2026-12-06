@@ -147,8 +147,8 @@ reference sections replay green.
 - [x] Add `src/rest_api.rs` and `src/rest_api/` with module docs (§3.1).
 - [x] Merge `rest_api::routes` in `src/lib.rs` and add `/api/v1` to
   `prefixed_route`'s prefix list.
-- [ ] Route under `/api/v1` and `/api/v1.1` with links using the called
-  prefix; `/api/v2` returns 404.
+- [x] Route under `/api/v1` and `/api/v1.1`, keeping the called prefix
+  (`RestPath`) for the links built in phase 3; `/api/v2` returns 404.
 - [ ] `rest_api/error.rs`: `RestError` and rendering (`id` as 32-hex, `null`
   for unparseable bodies with no charset, `1` for upload signature errors),
   and conversion from `Fault` and auth errors.
