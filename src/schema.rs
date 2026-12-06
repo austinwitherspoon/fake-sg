@@ -33,6 +33,59 @@ pub struct Entity {
     pub fields: BTreeMap<String, Field>,
 }
 
+impl Entity {
+    /// Return the singular underscored name (`asset`) from the JavaScript schema.
+    ///
+    /// The REST API uses it for links such as a created field's `self` link.
+    /// It is `None` when the clone has no JavaScript metadata for the type.
+    pub fn name_underscored(&self) -> Option<&str> {
+        self.javascript_name("name_underscored")
+    }
+
+    /// Return the plural underscored name (`assets`) from the JavaScript schema.
+    ///
+    /// The REST API builds record and `related` links with it. Reading the
+    /// clone's value keeps irregular and custom-entity plurals exact.
+    pub fn name_pluralized_underscored(&self) -> Option<&str> {
+        self.javascript_name("name_pluralized_underscored")
+    }
+
+    /// Read one string property of the JavaScript schema without modifying it.
+    fn javascript_name(&self, key: &str) -> Option<&str> {
+        self.javascript_schema.as_ref()?.get(key)?.as_str()
+    }
+}
+
+#[cfg(test)]
+mod entity_tests {
+    //! Check typed accessors over raw JavaScript entity metadata.
+
+    use super::*;
+
+    /// Read both REST names and tolerate missing or non-string metadata.
+    #[test]
+    fn javascript_names_are_read_from_metadata() {
+        let entity = Entity {
+            javascript_schema: Some(serde_json::json!({
+                "name_underscored": "event_log_entry",
+                "name_pluralized_underscored": "event_log_entries",
+            })),
+            ..Entity::default()
+        };
+        assert_eq!(entity.name_underscored(), Some("event_log_entry"));
+        assert_eq!(
+            entity.name_pluralized_underscored(),
+            Some("event_log_entries")
+        );
+        assert_eq!(Entity::default().name_underscored(), None);
+        let malformed = Entity {
+            javascript_schema: Some(serde_json::json!({"name_underscored": 1})),
+            ..Entity::default()
+        };
+        assert_eq!(malformed.name_underscored(), None);
+    }
+}
+
 /// Physical SQLite column layout for a field, preventing incomplete or conflicting storage.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum FieldStorage {
