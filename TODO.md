@@ -67,7 +67,7 @@ reference sections replay green.
 
 ### REST-only capture sections (§5.4)
 
-- [ ] `rest_protocol`: version prefixes; 404s for unknown routes, methods,
+- [x] `rest_protocol`: version prefixes; 404s for unknown routes, methods,
   and IDs; trailing slash, HEAD, OPTIONS (with CORS headers), and `Accept`
   variants; every 415 case; invalid JSON (empty, garbage, array-for-hash);
   paging boundaries (0, 1, 4999, 5000, 5001, `abc`, past the end); link

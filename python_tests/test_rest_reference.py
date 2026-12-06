@@ -71,6 +71,42 @@ def test_rest_snapshot_records_optional_expired_token(rest_snapshot) -> None:
     assert response["body"]["errors"][0]["detail"] == "Token Expired"
 
 
+def test_rest_protocol_capture_covers_routing_and_negotiation(rest_snapshot) -> None:
+    """Keep the reference cases needed to replay protocol and validation boundaries."""
+    cases = {case["label"]: case for case in rest_snapshot["rest_protocol"]}
+    expected_statuses = {
+        200: {
+            "version_1", "version_1_1", "trailing_slash", "head", "options",
+            "accept_html", "accept_json", "accept_any", "default_order",
+            "link_parameters", "link_wildcard", "page_size_1", "page_size_4999",
+            "page_size_5000", "page_past_end",
+        },
+        302: {"version_2", "unknown_path", "unknown_method", "nonnumeric_id"},
+        400: {"invalid_empty", "invalid_garbage", "invalid_array", "sort_empty",
+              "page_size_0", "page_size_5001", "page_size_abc"},
+        401: {"auth_before_validation", "auth_before_content_type"},
+        404: {"version_2_json", "unknown_path_json", "unknown_method_json", "nonnumeric_id_json", "missing_id"},
+        406: {"accept_api3_hash", "unknown_accept_api3_hash"},
+        415: {
+            "search_wrong_content_type", "summarize_wrong_content_type", "text_search_wrong_content_type",
+            "search_text_content_type", "summarize_text_content_type", "text_search_text_content_type",
+            "create_wrong_content_type", "update_wrong_content_type", "batch_wrong_content_type",
+            "token_wrong_content_type",
+        },
+    }
+    assert set(cases) >= set().union(*expected_statuses.values())
+    for status, labels in expected_statuses.items():
+        for label in labels:
+            assert cases[label]["rest_exchanges"][0]["response"]["status"] == status, label
+    head = cases["head"]["rest_exchanges"][0]["response"]
+    options = cases["options"]["rest_exchanges"][0]["response"]
+    assert head["body"] == options["body"] == ""
+    assert options["content-type"] is None
+    assert cases["options"]["cors_headers"]["access-control-allow-origin"] == "https://example.invalid"
+    link = cases["link_parameters"]["rest_exchanges"][0]["response"]["body"]["links"]["self"]
+    assert "unknown" not in link and "fields=code%2Cdescription" in link
+
+
 def test_rest_snapshot_contains_only_synthetic_url_origins(rest_snapshot) -> None:
     """Reject reference-server origins while allowing the named synthetic URLs."""
     origins = set()
