@@ -47,6 +47,22 @@ fn fault(message: impl Into<String>) -> ReadError {
     ReadError::Fault(message.into())
 }
 
+/// Report an unknown mutation field in both observed transport formats.
+fn unknown_field_fault(method: &str, name: &str, field_name: &str, entry: &Value) -> ReadError {
+    ReadError::Structured(Box::new(super::fault::Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!(
+            "API {method}() {name}.{field_name} doesn't exist:\n{}",
+            super::read::ruby_value(entry)
+        ),
+        summary: Some(format!("API {method}() {name}.{field_name} doesn't exist.")),
+        field: None,
+        detail: None,
+        kind: super::fault::FaultKind::Validation,
+    }))
+}
+
 /// Match the source fault for an entity reference that is not a legal live target.
 fn illegal_link(owner: &str, field_name: &str) -> ReadError {
     fault(format!(
@@ -185,12 +201,10 @@ fn validate_fields(
         let value = entry
             .get("value")
             .ok_or_else(|| fault("Mutation field value is missing"))?;
-        let field = entity.fields.get(field_name).ok_or_else(|| {
-            fault(format!(
-                "API {method}() {name}.{field_name} doesn't exist:\n{}",
-                super::read::ruby_value(entry)
-            ))
-        })?;
+        let field = entity
+            .fields
+            .get(field_name)
+            .ok_or_else(|| unknown_field_fault(method, name, field_name, entry))?;
         // `Note.meta` is create-only on the source even though its metadata
         // only says it isn't editable.
         let create_only = field
@@ -3708,4 +3722,34 @@ fn validate_cross_project_link(
         return Err(illegal_link(owner, field_name));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Check mutation validation fault formats.
+
+    use super::*;
+
+    /// Preserve both observed formats for unknown mutation fields.
+    #[test]
+    fn unknown_field_has_transport_specific_text() {
+        let entry = json!({"field_name": "sg_does_not_exist", "value": "x"});
+        let ReadError::Structured(fault) =
+            unknown_field_fault("create", "Asset", "sg_does_not_exist", &entry)
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            format!(
+                "API create() Asset.sg_does_not_exist doesn't exist:\n{}",
+                super::super::read::ruby_value(&entry)
+            )
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("API create() Asset.sg_does_not_exist doesn't exist.")
+        );
+        assert!(fault.field.is_none());
+    }
 }
