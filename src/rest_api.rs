@@ -11,7 +11,10 @@ use serde_json::json;
 
 mod bearer;
 mod error;
-#[allow(dead_code, reason = "entity path resolution uses the inflector next")]
+#[allow(
+    dead_code,
+    reason = "REST entity routes resolve their paths in the read mapping"
+)]
 mod inflect;
 mod jwt;
 mod secrets;

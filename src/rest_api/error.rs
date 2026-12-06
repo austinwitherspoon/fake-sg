@@ -117,6 +117,25 @@ pub(super) fn not_found(content_type: &'static str, head: bool) -> Response {
     .render(content_type, head)
 }
 
+/// Return the 404 for an entity path that names no routable entity type.
+///
+/// The reference echoes the path segment exactly as the client sent it.
+#[allow(
+    dead_code,
+    reason = "REST entity routes resolve their paths in the read mapping"
+)]
+pub(super) fn unknown_entity_type(segment: &str) -> RestError {
+    RestError {
+        status: StatusCode::NOT_FOUND,
+        code: 103,
+        title: "Not Found".into(),
+        source: Value::Null,
+        detail: json!(format!("Entity type '{segment}' does not exist.")),
+        id: None,
+        crud_error_uuid: false,
+    }
+}
+
 /// Render the reference's generic server failure with a matching request ID.
 pub(super) fn server_error(content_type: &'static str) -> Response {
     let id = match crate::credentials::random_token() {
@@ -163,6 +182,17 @@ mod tests {
         assert_eq!(error.title, "REST title");
         assert_eq!(error.source, json!({"Asset.code": "invalid"}));
         assert_eq!(error.detail, Value::Null);
+    }
+
+    /// Echo the requested entity path in the reference's unknown-type 404.
+    #[test]
+    fn unknown_entity_type_echoes_the_path() {
+        let error = unknown_entity_type("nopes");
+        assert_eq!(error.status, StatusCode::NOT_FOUND);
+        assert_eq!(error.code, 103);
+        assert_eq!(error.title, "Not Found");
+        assert_eq!(error.source, Value::Null);
+        assert_eq!(error.detail, json!("Entity type 'nopes' does not exist."));
     }
 
     /// CRUD failures use code 104 and a null source even if the RPC code differs.

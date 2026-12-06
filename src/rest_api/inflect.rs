@@ -284,11 +284,96 @@ const SINGULAR_RULES: &[Rule] = &[
     suffix(&[""], &["s"], ""),
 ];
 
+/// Return whether a path segment can name an entity type at all.
+///
+/// The reference routes entity names made only of ASCII letters, digits, and
+/// underscores. Other segments, such as spaced or dashed names, never reach
+/// entity lookup and get the generic unknown-route response.
+pub(super) fn is_entity_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+/// Resolve a REST entity path segment to the entity type it names, if any.
+///
+/// Only types that `GET /schema` lists are routable: those with official
+/// metadata whose `use_<plural>` site preference is not turned off. A segment
+/// names a type when `camelize(singularize(underscore(segment)))` equals the
+/// type's `camelize(underscore(Type))`, which is how the reference accepts
+/// `assets`, `HumanUsers`, and `event_log_entrys` alike.
+pub(super) fn resolve_entity_type<'a>(
+    schema: &'a crate::schema::Schema,
+    preferences: &crate::preferences::SitePreferences,
+    segment: &str,
+) -> Option<&'a str> {
+    if !is_entity_segment(segment) {
+        return None;
+    }
+    let wanted = camelize(&singularize(&underscore(segment)));
+    schema
+        .entities
+        .iter()
+        .filter(|(name, entity)| {
+            entity.official_schema.is_some() && preferences.is_entity_enabled(name)
+        })
+        .map(|(name, _)| name.as_str())
+        .find(|name| camelize(&underscore(name)) == wanted)
+}
+
 #[cfg(test)]
 mod tests {
     //! Check the port against ActiveSupport's documented results.
 
+    use serde_json::json;
+
     use super::*;
+    use crate::{
+        preferences::SitePreferences,
+        schema::{Entity, Schema},
+    };
+
+    /// Build a schema whose listed types have official metadata, plus one internal type.
+    fn schema(names: &[&str]) -> Schema {
+        let mut schema = Schema::default();
+        for name in names {
+            schema.entities.insert(
+                (*name).to_owned(),
+                Entity {
+                    official_schema: Some(json!({"name": {"value": name}})),
+                    ..Entity::default()
+                },
+            );
+        }
+        schema
+            .entities
+            .insert("AppWelcome".to_owned(), Entity::default());
+        schema
+    }
+
+    /// Resolve loose names to listed types and reject internal or malformed names.
+    #[test]
+    fn entity_paths_resolve_to_listed_types() {
+        let schema = schema(&["Asset", "HumanUser"]);
+        let preferences = SitePreferences::default();
+        for (segment, expected) in [
+            ("assets", Some("Asset")),
+            ("Asset", Some("Asset")),
+            ("humanUsers", Some("HumanUser")),
+            ("humanuser", None),
+            ("human-users", None),
+            ("AppWelcome", None),
+            ("app_welcomes", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                resolve_entity_type(&schema, &preferences, segment),
+                expected,
+                "{segment}"
+            );
+        }
+    }
 
     /// Insert separators where Rails does and leave plain words untouched.
     #[test]
