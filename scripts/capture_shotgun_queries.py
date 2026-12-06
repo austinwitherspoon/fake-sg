@@ -4400,17 +4400,38 @@ def capture_mutations(
     return steps
 
 
+def saved_filter_updates(client: Shotgun, record_id: int) -> list[Any]:
+    """Capture each SavedFilter update, retaining REST faults as explicit outcomes."""
+    results = []
+    for value in ({"nested": [1, None]}, [], [1, 2], None):
+        try:
+            results.append(client.update("SavedFilter", record_id, {"filters": value})["filters"])
+        except AuthenticationFault:
+            raise
+        except Fault as error:
+            if not isinstance(client, RestShotgun):
+                raise
+            results.append({"outcome": "error", "type": type(error).__name__, "message": str(error)})
+    return results
+
+
 def capture_relationship_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
+    setup_client: Shotgun | None = None,
 ) -> dict[str, Any]:
     """Capture disposable reverse, connection, and dependent-retirement observations."""
     project = seed["entities"]["secondary_project"]
     created: list[dict[str, Any]] = []
     trace = _ACTIVE_REQUEST_TRACE.get()
+    saved_setup = client
+    if isinstance(client, RestShotgun):
+        if setup_client is None or isinstance(setup_client, RestShotgun):
+            raise ValueError("REST SavedFilter setup requires a JSON-RPC client")
+        saved_setup = setup_client
 
     def create(kind: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create a synthetic entity and remember it for cleanup."""
-        entity = client.create(kind, data)
+        entity = (saved_setup if kind == "SavedFilter" else client).create(kind, data)
         created.append(entity)
         return entity
 
@@ -4536,10 +4557,7 @@ def capture_relationship_mutations(
         record_case_requests(["tracking_error"], tracking_error_sequence)
         saved = create("SavedFilter", {"code": "synthetic mutation filter", "entity_type": "Asset"})
         saved_filters_sequence = trace.sequence if trace else 0
-        saved_filters = [
-            client.update("SavedFilter", saved["id"], {"filters": value})["filters"]
-            for value in ({"nested": [1, None]}, [], [1, 2], None)
-        ]
+        saved_filters = saved_filter_updates(client, saved["id"])
         record_case_requests(["saved_filters"], saved_filters_sequence)
         saved_filter_error_sequence = trace.sequence if trace else 0
         saved_filter_error = fault_message(
@@ -4613,7 +4631,7 @@ def capture_relationship_mutations(
         return observations
     finally:
         for entity in reversed(created):
-            client.delete(entity["type"], entity["id"])
+            (saved_setup if entity["type"] == "SavedFilter" else client).delete(entity["type"], entity["id"])
 
 
 def save_query_results(path: Path, query_results: dict[str, Any]) -> None:

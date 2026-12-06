@@ -847,6 +847,19 @@ def test_raw_export_capture_translates_valid_page_and_rejects_bad_ids() -> None:
     export.assert_called_once_with(7, "csv", None)
 
 
+def test_saved_filter_updates_record_rest_faults() -> None:
+    """Retain reference SavedFilter write failures instead of reporting fake values."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    with patch.object(client, "update", side_effect=Fault("Action not allowed")) as update:
+        results = capture_shotgun_queries.saved_filter_updates(client, 1)
+    assert results == [
+        {"outcome": "error", "type": "Fault", "message": "Action not allowed"}
+    ] * 4
+    assert update.call_count == 4
+
+
 def test_rest_section_capture_is_isolated_and_atomic(tmp_path: Path) -> None:
     """Create and refresh a REST-only fixture without writing partial failures."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

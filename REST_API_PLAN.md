@@ -460,6 +460,10 @@ input, which pins down the mapping.
 - **Non-integer mutation IDs:** a numeric string in a REST path is coerced to
   an integer even though RPC rejects it. The adapter rejects non-integer IDs
   before update, delete, or revive to avoid changing the wrong record.
+- **SavedFilter:** the reference REST API permits reads but rejects create,
+  update, and delete with `Action not allowed`. Shared captures create and
+  clean up their SavedFilter through the RPC setup client and record each REST
+  update fault instead of inventing a successful result.
 
 ### 2.9 Other endpoints (Observed)
 
