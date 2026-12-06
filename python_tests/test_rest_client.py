@@ -667,6 +667,33 @@ def test_capture_records_exchanges_for_explicit_request_cases() -> None:
     assert "request" not in cases[0]
 
 
+def test_capture_records_exchanges_for_named_observations() -> None:
+    """Keep exchanges for dictionary observations derived from multiple REST calls."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+
+    @trace_capture_requests
+    def capture_named_observation(client: RestShotgun, private_values: list[str]) -> dict:
+        """Associate one REST request with a named derived result."""
+        trace = capture_shotgun_queries._ACTIVE_REQUEST_TRACE.get()
+        marker = trace.sequence
+        client.raw("GET", "/test")
+        capture_shotgun_queries.record_case_requests(["observation"], marker)
+        return {"observation": True}
+
+    response = HTTPError("https://example.invalid", 404, "failure", Message(), io.BytesIO(b""))
+    try:
+        with patch("scripts.shotgun_rest_client.build_opener") as build:
+            build.return_value.open.side_effect = response
+            capture_named_observation(client, [])
+        exchanges = capture_shotgun_queries.CAPTURED_EXCHANGE_METADATA["named_observation"]["observation"]
+        assert exchanges[0]["response"]["status"] == 404
+    finally:
+        capture_shotgun_queries.CAPTURED_REQUEST_METADATA.pop("named_observation", None)
+        capture_shotgun_queries.CAPTURED_EXCHANGE_METADATA.pop("named_observation", None)
+
+
 def test_capture_token_grant_and_binary_body() -> None:
     """Capture token grants and binary uploads without storing secrets or file bytes."""
     token_response = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

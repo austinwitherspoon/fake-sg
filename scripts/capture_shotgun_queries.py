@@ -844,6 +844,7 @@ class CaptureRequestTrace:
             self.rest_entity_paths["HumanUser"] = "HumanUser"
         self.entity_count = 0
         self.case_requests: dict[str, list[dict[str, Any]]] = {}
+        self.case_exchanges: dict[str, list[dict[str, Any]]] = {}
         self.rest_exchanges: list[tuple[int, dict[str, Any]]] = []
 
     def profile(self, frame: Any, event: str, value: Any) -> None:
@@ -1028,9 +1029,12 @@ class CaptureRequestTrace:
         requests = [
             self.normalize(request) for request in self.requests_since(sequence)
         ]
+        exchanges = self.exchanges_since(sequence)
         for case_name in case_names:
             if requests:
                 self.case_requests[case_name] = copy.deepcopy(requests)
+            if exchanges:
+                self.case_exchanges[case_name] = copy.deepcopy(exchanges)
 
     def latest_since(self, sequence: int) -> dict[str, Any] | None:
         """Return the latest normalized request if a call occurred since the marker."""
@@ -1204,6 +1208,7 @@ _ACTIVE_REQUEST_TRACE: ContextVar[CaptureRequestTrace | None] = ContextVar(
     default=None,
 )
 CAPTURED_REQUEST_METADATA: dict[str, dict[str, list[dict[str, Any]]]] = {}
+CAPTURED_EXCHANGE_METADATA: dict[str, dict[str, list[dict[str, Any]]]] = {}
 
 
 def record_case_requests(case_names: list[str], sequence: int) -> None:
@@ -1293,6 +1298,9 @@ def trace_capture_requests(function: Any) -> Any:
             if trace.case_requests:
                 section = function.__name__.removeprefix("capture_")
                 CAPTURED_REQUEST_METADATA[section] = trace.case_requests
+            if trace.case_exchanges:
+                section = function.__name__.removeprefix("capture_")
+                CAPTURED_EXCHANGE_METADATA[section] = trace.case_exchanges
             sys.setprofile(previous_profile)
             REST_EXCHANGE_RECORDER.reset(rest_token)
             _ACTIVE_REQUEST_TRACE.reset(token)
@@ -1714,6 +1722,7 @@ def captured_test_rows(
     excluded = {
         "format_version", "captured_at", "api_version", "server_version",
         "datetime_policy", "finished_at", "seed", "operator_matrix", "_request_metadata",
+        "_rest_exchange_metadata", "rest_api_version", "rest_spec",
     }
     rows: list[tuple[str, str, dict[str, Any] | list[Any] | str, Any]] = []
     for section, captured in query_results.items():
@@ -7959,8 +7968,10 @@ def run_rest_sections(
             "rest_spec": capture_rest_spec(client),
         }
     metadata = results.get("_request_metadata", {})
+    exchange_metadata = results.get("_rest_exchange_metadata", {})
     for section in sections:
         CAPTURED_REQUEST_METADATA.pop(section, None)
+        CAPTURED_EXCHANGE_METADATA.pop(section, None)
         function = available[section]
         arguments: dict[str, Any] = {"private_values": private_values}
         if "setup_client" in inspect.signature(function).parameters:
@@ -7970,11 +7981,19 @@ def run_rest_sections(
             metadata[section] = CAPTURED_REQUEST_METADATA[section]
         else:
             metadata.pop(section, None)
+        if section in CAPTURED_EXCHANGE_METADATA:
+            exchange_metadata[section] = CAPTURED_EXCHANGE_METADATA[section]
+        else:
+            exchange_metadata.pop(section, None)
         print(f"Captured {len(results[section])} {section} steps")
     if metadata:
         results["_request_metadata"] = metadata
     else:
         results.pop("_request_metadata", None)
+    if exchange_metadata:
+        results["_rest_exchange_metadata"] = exchange_metadata
+    else:
+        results.pop("_rest_exchange_metadata", None)
     check_public_data(results, private_values)
     save_query_results(output, results)
 
@@ -8005,6 +8024,7 @@ def run_rest_capture(
                 client._capture_caller_id = caller["id"]
             rest_private_values = [*private_values, *caller_values]
             CAPTURED_REQUEST_METADATA.clear()
+            CAPTURED_EXCHANGE_METADATA.clear()
             if args.section:
                 run_rest_sections(client, rest_private_values, args.output, args.section, server_version, setup)
                 return
@@ -8029,6 +8049,8 @@ def run_rest_capture(
                 print(f"Captured {len(results[section])} {section} steps")
             if CAPTURED_REQUEST_METADATA:
                 results["_request_metadata"] = copy.deepcopy(CAPTURED_REQUEST_METADATA)
+            if CAPTURED_EXCHANGE_METADATA:
+                results["_rest_exchange_metadata"] = copy.deepcopy(CAPTURED_EXCHANGE_METADATA)
             check_public_data(results, rest_private_values)
             save_query_results(args.output, results)
             print(f"Saved REST capture to {args.output.name}")
