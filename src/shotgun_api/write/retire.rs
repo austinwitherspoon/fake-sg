@@ -66,7 +66,7 @@ pub(super) fn retire(
         let detail = format!(
             "Delete failed for [{name} with id={id}]: Entity type {name} doesn't respond to retirement"
         );
-        return Err(if name == "PageSetting" {
+        return Err(if matches!(name, "PageSetting" | "PageHit") {
             crate::shotgun_api::fault::crud_failure("delete", 10, detail)
         } else {
             fault(format!("API delete() CRUD ERROR #10: {detail}"))
@@ -1510,40 +1510,45 @@ mod tests {
         }
     }
 
-    /// PageSetting delete failures retain the reference CRUD envelope.
+    /// Non-retireable PageSetting and PageHit delete failures retain CRUD envelopes.
     #[test]
-    fn page_setting_retirement_denial_is_structured() {
+    fn page_record_retirement_denial_is_structured() {
         let mut connection = rusqlite::Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
-                "CREATE TABLE PageSetting (id INTEGER); INSERT INTO PageSetting VALUES (1);",
+                "CREATE TABLE PageSetting (id INTEGER); INSERT INTO PageSetting VALUES (1); \
+                 CREATE TABLE PageHit (id INTEGER); INSERT INTO PageHit VALUES (1);",
             )
             .unwrap();
         let transaction = connection.transaction().unwrap();
         let mut schema = Schema::default();
-        schema.entities.insert(
-            "PageSetting".into(),
-            schema::Entity {
-                official_schema: Some(json!({})),
-                javascript_schema: Some(json!({"retireable": false})),
-                ..Default::default()
-            },
-        );
-        let Err(ReadError::Structured(fault)) = retire(
-            &schema,
-            &transaction,
-            "delete",
-            &json!({"type": "PageSetting", "id": 1}),
-        ) else {
-            panic!("expected a structured PageSetting retirement fault");
-        };
-        let title = "Delete failed for [PageSetting with id=1]: Entity type PageSetting doesn't respond to retirement";
-        assert_eq!(fault.summary.as_deref(), Some(title));
-        assert_eq!(
-            fault.message,
-            format!("API delete() CRUD ERROR #10: {title}")
-        );
-        assert!(matches!(fault.kind, FaultKind::Crud));
+        for kind in ["PageSetting", "PageHit"] {
+            schema.entities.insert(
+                kind.into(),
+                schema::Entity {
+                    official_schema: Some(json!({})),
+                    javascript_schema: Some(json!({"retireable": false})),
+                    ..Default::default()
+                },
+            );
+            let Err(ReadError::Structured(fault)) = retire(
+                &schema,
+                &transaction,
+                "delete",
+                &json!({"type": kind, "id": 1}),
+            ) else {
+                panic!("expected a structured {kind} retirement fault");
+            };
+            let title = format!(
+                "Delete failed for [{kind} with id=1]: Entity type {kind} doesn't respond to retirement"
+            );
+            assert_eq!(fault.summary.as_deref(), Some(title.as_str()));
+            assert_eq!(
+                fault.message,
+                format!("API delete() CRUD ERROR #10: {title}")
+            );
+            assert!(matches!(fault.kind, FaultKind::Crud));
+        }
     }
 
     /// Loop detection preserves the reference revival message and CRUD metadata.
