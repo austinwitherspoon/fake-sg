@@ -484,14 +484,7 @@ impl<'a> Validator<'a> {
         }
         let valid = kind.relations();
         if !valid.contains(&relation) {
-            return Err(fault(format!(
-                "API read() {}.{}'s '{}' data type doesn't support '{relation}' 'relation':\n{}\nValid relations:\n{}",
-                leaf.entity,
-                leaf.name,
-                leaf.data_type(),
-                condition.ruby(),
-                ruby::pretty_strings(valid.iter().copied())
-            )));
+            return Err(invalid_relation_fault(leaf, condition, valid));
         }
         match relation {
             "between" | "in_last" | "not_in_last" | "in_next" | "not_in_next"
@@ -729,24 +722,61 @@ impl Condition<'_> {
     fn ruby(&self) -> String {
         ruby_condition(self.path, self.relation, self.values)
     }
+
+    /// Render the compact condition used in REST fault source values.
+    fn inspect(&self) -> String {
+        ruby::inspect(&serde_json::json!({
+            "path": self.path,
+            "relation": self.relation,
+            "values": self.values,
+        }))
+    }
 }
 
 /// Preserve the RPC text and REST source details for an unknown filter field.
 fn missing_field_fault(entity_name: &str, condition: &Condition<'_>) -> super::ReadError {
     let field = format!("{entity_name}.{}", condition.path);
     let summary = format!("API read() {field} doesn't exist.");
-    let value = serde_json::json!({
-        "path": condition.path,
-        "relation": condition.relation,
-        "values": condition.values,
-    });
     super::ReadError::Structured(Box::new(Fault {
         code: 104,
         omit_rpc_code: false,
         message: format!("API read() {field} doesn't exist:\n{}", condition.ruby()),
         summary: Some(summary),
         field: Some(field),
-        detail: Some(format!(" does not exist. Value: {}", ruby::inspect(&value))),
+        detail: Some(format!(" does not exist. Value: {}", condition.inspect())),
+        kind: FaultKind::Validation,
+    }))
+}
+
+/// Preserve the source's relation fault in both RPC and REST formats.
+fn invalid_relation_fault(
+    leaf: &Leaf<'_>,
+    condition: &Condition<'_>,
+    valid: &[&str],
+) -> super::ReadError {
+    let field = format!("{}.{}", leaf.entity, leaf.name);
+    let title = format!(
+        "API read() {field}'s '{}' data type doesn't support '{}' 'relation'",
+        leaf.data_type(),
+        condition.relation
+    );
+    let valid_values = Value::Array(valid.iter().map(|value| Value::from(*value)).collect());
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!(
+            "{title}:\n{}\nValid relations:\n{}",
+            condition.ruby(),
+            ruby::pretty_strings(valid.iter().copied())
+        ),
+        summary: Some(title),
+        field: Some(field),
+        detail: Some(format!(
+            " data type doesn't support '{}' 'relation'. Value: {} Valid relations: {}",
+            condition.relation,
+            condition.inspect(),
+            ruby::inspect(&valid_values)
+        )),
         kind: FaultKind::Validation,
     }))
 }
@@ -1233,6 +1263,49 @@ mod tests {
             fault.detail.as_deref(),
             Some(
                 " does not exist. Value: {\"path\" => \"sg_fake_sg_no_such_field\", \"relation\" => \"is\", \"values\" => [\"x\"]}"
+            )
+        );
+    }
+
+    /// Keep reference REST source details without changing the RPC relation fault.
+    #[test]
+    fn invalid_relation_fault_retains_both_transport_details() {
+        let values = [serde_json::json!(-10), serde_json::json!(10)];
+        let leaf = Leaf {
+            entity: "Asset",
+            name: "sg_fake_sg_number",
+            data_type: None,
+        };
+        let condition = Condition {
+            path: "sg_fake_sg_number",
+            relation: "not_between",
+            values: &values,
+        };
+        let super::super::ReadError::Structured(fault) =
+            invalid_relation_fault(&leaf, &condition, NUMERIC)
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API read() Asset.sg_fake_sg_number's 'number' data type doesn't support 'not_between' 'relation'"
+            )
+        );
+        assert_eq!(fault.field.as_deref(), Some("Asset.sg_fake_sg_number"));
+        assert_eq!(
+            fault.detail.as_deref(),
+            Some(
+                " data type doesn't support 'not_between' 'relation'. Value: {\"path\" => \"sg_fake_sg_number\", \"relation\" => \"not_between\", \"values\" => [-10, 10]} Valid relations: [\"is\", \"is_not\", \"greater_than\", \"less_than\", \"between\", \"in\", \"not_in\"]"
+            )
+        );
+        assert_eq!(
+            fault.message,
+            format!(
+                "{}:\n{}\nValid relations:\n{}",
+                fault.summary.as_deref().unwrap(),
+                condition.ruby(),
+                ruby::pretty_strings(NUMERIC.iter().copied())
             )
         );
     }
