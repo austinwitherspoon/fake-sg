@@ -9,6 +9,8 @@ from typing import Any
 
 from scripts.capture_shotgun_queries import CaptureRequestTrace
 
+ENTITY_PLACEHOLDER = re.compile(r"<([A-Za-z][A-Za-z0-9_]*)#(?:seed:[A-Za-z0-9_]+|[0-9]+)>")
+
 
 def exchanges(value: Any) -> Iterator[dict[str, Any]]:
     """Find recorded request/response exchanges anywhere in a capture."""
@@ -149,3 +151,66 @@ def bind_auth_response(
             raise ValueError(f"Authentication response is missing token field: {field}")
         pending[name] = value
     values.update(pending)
+
+
+def resolve_entity_placeholders(value: Any, entities: dict[str, int]) -> Any:
+    """Resolve typed entity IDs in nested requests and links.
+
+    An exact placeholder retains its numeric ID type; placeholders embedded in
+    paths or text are rendered as decimal strings. Missing bindings fail
+    explicitly instead of sending a partially substituted request.
+    """
+    if isinstance(value, str):
+        def find_id(match: re.Match[str]) -> int:
+            """Look up one synthetic entity and reject an unbound identity."""
+            token = match.group()
+            if token not in entities:
+                raise ValueError(f"Missing entity binding: {token}")
+            return entities[token]
+
+        match = ENTITY_PLACEHOLDER.fullmatch(value)
+        if match:
+            return find_id(match)
+        return ENTITY_PLACEHOLDER.sub(lambda item: str(find_id(item)), value)
+    if isinstance(value, list):
+        return [resolve_entity_placeholders(item, entities) for item in value]
+    if isinstance(value, tuple):
+        return tuple(resolve_entity_placeholders(item, entities) for item in value)
+    if isinstance(value, dict):
+        return {key: resolve_entity_placeholders(item, entities) for key, item in value.items()}
+    return value
+
+
+def bind_entity_results(expected: Any, actual: Any, entities: dict[str, int]) -> None:
+    """Bind typed record identities from a response, rejecting conflicting IDs.
+
+    Only matching typed records bind identities; the caller must separately
+    compare the full response, including fields not involved in binding.
+    """
+    pending = dict(entities)
+
+    def visit(reference: Any, result: Any) -> None:
+        """Walk matching response containers and collect their typed identities."""
+        if isinstance(reference, dict) and isinstance(result, dict):
+            token = reference.get("id")
+            match = ENTITY_PLACEHOLDER.fullmatch(token) if isinstance(token, str) else None
+            if match and reference.get("type") == match.group(1):
+                result_id = result.get("id")
+                if (
+                    result.get("type") != reference["type"]
+                    or isinstance(result_id, bool)
+                    or not isinstance(result_id, int)
+                ):
+                    raise ValueError(f"Invalid response identity for {token}")
+                if token in pending and pending[token] != result_id:
+                    raise ValueError(f"Conflicting response identity for {token}")
+                pending[token] = result_id
+            for key, item in reference.items():
+                if key in result:
+                    visit(item, result[key])
+        elif isinstance(reference, list) and isinstance(result, list):
+            for item, output in zip(reference, result):
+                visit(item, output)
+
+    visit(expected, actual)
+    entities.update(pending)

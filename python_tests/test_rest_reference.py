@@ -2,7 +2,10 @@
 
 import pytest
 
-from rest_reference import bind_auth_response, bound_auth_request, exchanges, paired_query_results, spec_coverage
+from rest_reference import (
+    bind_auth_response, bind_entity_results, bound_auth_request, exchanges, paired_query_results,
+    resolve_entity_placeholders, spec_coverage,
+)
 
 
 def test_spec_coverage_prefers_literal_routes() -> None:
@@ -89,3 +92,32 @@ def test_auth_bindings_fail_when_data_is_missing() -> None:
         bound_auth_request({"body": ["password"]}, {"form": {"password": "<password>"}}, {})
     with pytest.raises(ValueError, match="missing token field"):
         bind_auth_response({}, {"response": {"refresh_token": "<rotated>"}}, {})
+
+
+def test_entity_placeholders_resolve_in_ids_and_paths() -> None:
+    """Preserve numeric IDs while substituting embedded IDs in request paths."""
+    payload = {
+        "id": "<Asset#1>",
+        "path": "/api/v1.1/entity/assets/<Asset#1>/relationships/project",
+        "links": [("<Project#seed:project>", "<uuid>")],
+    }
+    assert resolve_entity_placeholders(payload, {"<Asset#1>": 42, "<Project#seed:project>": 7}) == {
+        "id": 42,
+        "path": "/api/v1.1/entity/assets/42/relationships/project",
+        "links": [(7, "<uuid>")],
+    }
+    with pytest.raises(ValueError, match="Missing entity binding"):
+        resolve_entity_placeholders(payload, {"<Asset#1>": 42})
+
+
+def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:
+    """Learn created IDs from typed nested records without overwriting prior bindings."""
+    expected = {"data": [{"data": {"type": "Asset", "id": "<Asset#1>"}}]}
+    entities = {}
+    bind_entity_results(expected, {"data": [{"data": {"type": "Asset", "id": 42}}]}, entities)
+    assert entities == {"<Asset#1>": 42}
+    with pytest.raises(ValueError, match="Conflicting response identity"):
+        bind_entity_results(expected, {"data": [{"data": {"type": "Asset", "id": 43}}]}, entities)
+    with pytest.raises(ValueError, match="Invalid response identity"):
+        bind_entity_results(expected, {"data": [{"data": {"type": "Shot", "id": 42}}]}, entities)
+    assert entities == {"<Asset#1>": 42}
