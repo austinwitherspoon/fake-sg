@@ -655,9 +655,13 @@ pub(super) fn serializable_value(
 ) -> Result<SqlValue, ReadError> {
     match value {
         Value::Null => Ok(SqlValue::Null),
-        Value::Array(_) if (entity, field) == ("Project", "tracking_settings") => Err(fault(
-            "API update() CRUD ERROR #5: Update failed for [Project.tracking_settings]: no implicit conversion of String into Integer",
-        )),
+        Value::Array(_) if (entity, field) == ("Project", "tracking_settings") => {
+            Err(crate::shotgun_api::fault::crud_failure(
+                "update",
+                5,
+                "Update failed for [Project.tracking_settings]: no implicit conversion of String into Integer".into(),
+            ))
+        }
         _ => Ok(SqlValue::Text(value.to_string())),
     }
 }
@@ -736,9 +740,13 @@ pub(super) fn color_value(
     }
     let task_help = "Unsupported format for Task color field. The Task color can not be nil, the expected format is r,g,b where the values of r,g and b are in the range 0-255. The value of the color can also be set using the legacy color strings which are; Blue, Orange, Pink, Red, Green, Purple, Grey and Black. The value can also be set to the value pipeline_step to indicate that the Gantt bar should render using the color of the Task's Pipeline Step.";
     if value.is_null() {
-        return Err(fault(format!(
-            "API update() CRUD ERROR #5: Update failed for [Task.color]:  (task.rb) Value cannot be nil for Task.color.{task_help}"
-        )));
+        return Err(crate::shotgun_api::fault::crud_failure(
+            "update",
+            5,
+            format!(
+                "Update failed for [Task.color]:  (task.rb) Value cannot be nil for Task.color.{task_help}"
+            ),
+        ));
     }
     let text = value.as_str().ok_or_else(|| {
         crate::shotgun_api::fault::invalid_field_type(
@@ -807,9 +815,11 @@ pub(super) fn color_value(
     } else {
         "The value is not a valid color expression"
     };
-    Err(fault(format!(
-        "API update() CRUD ERROR #5: Update failed for [Task.color]:  (task.rb) {problem}: [{input}]{task_help}"
-    )))
+    Err(crate::shotgun_api::fault::crud_failure(
+        "update",
+        5,
+        format!("Update failed for [Task.color]:  (task.rb) {problem}: [{input}]{task_help}"),
+    ))
 }
 
 /// Trim source-style ASCII boundaries and treat Unicode whitespace-only text as null.
@@ -1111,6 +1121,29 @@ mod tests {
                 format!("API {method}() CRUD ERROR #{code}: {rest_title}")
             );
             assert_eq!(fault.summary.as_deref(), Some(rest_title.as_str()));
+            assert!(matches!(
+                fault.kind,
+                crate::shotgun_api::fault::FaultKind::Crud
+            ));
+        }
+    }
+
+    /// Keep scalar storage failures structured for REST and unchanged for RPC.
+    #[test]
+    fn task_color_and_serializable_failures_are_crud_faults() {
+        let errors = [
+            color_value("update", "Task", "color", &json!("bad")).unwrap_err(),
+            serializable_value("Project", "tracking_settings", &json!([])).unwrap_err(),
+        ];
+        for error in errors {
+            let ReadError::Structured(fault) = error else {
+                panic!("expected a structured fault");
+            };
+            let title = fault.summary.as_deref().unwrap();
+            assert_eq!(
+                fault.message,
+                format!("API update() CRUD ERROR #5: {title}")
+            );
             assert!(matches!(
                 fault.kind,
                 crate::shotgun_api::fault::FaultKind::Crud
