@@ -158,6 +158,78 @@ def test_replay_rejects_untranslatable_schedule_owner_without_http() -> None:
     replay_rest_cases(client, MagicMock(), [case])
 
 
+def test_export_web_replay_restores_preference_on_failure() -> None:
+    """Restore a saved site flag and reject Page forms outside the replay's ownership."""
+    client, setup = MagicMock(), MagicMock()
+    setup.create.side_effect = [
+        {"type": "Project", "id": 9}, {"type": "Page", "id": 10},
+    ]
+    setup.find_one.return_value = {"id": 1}
+    setup.delete.return_value = True
+    state = {"value": "no", "page_forms": []}
+
+    def web(_client: object, _setup: object, path: str, data: dict | None = None) -> dict:
+        """Simulate the preference page and capture a synthetic Page form."""
+        if path == "/preferences/get_prefs":
+            body = json.dumps({"prefs": {"enable_export_csv_api": {"value": state["value"]}}})
+        elif path == "/preferences/update_prefs":
+            state["value"] = data["enable_export_csv_api"]
+            body = ""
+        else:
+            state["page_forms"].append(data)
+            body = "Page available for export"
+        return {"status": 200, "content_type": "text/html", "body": body}
+
+    page_data = {"id": "<Page#2>", "csv_spec": '{"project":{"type":"Project","id":"<Project#1>"}}'}
+    case = {"label": "web", "setup": [
+        {"method": "save_web_preference", "kwargs": {"name": "enable_export_csv_api"},
+         "result": "<previous:enable_export_csv_api>"},
+        {"method": "create", "kwargs": {"entity_type": "Project", "data": {}},
+         "result": {"type": "Project", "id": "<Project#1>"}},
+        {"method": "create", "kwargs": {"entity_type": "Page", "data": {}},
+         "result": {"type": "Page", "id": "<Page#2>"}},
+        {"method": "web", "kwargs": {"path": "/preferences/update_prefs", "data": {
+            "pref_type": "site", "enable_export_csv_api": "yes",
+        }}, "result": {"status": 200}},
+    ], "outcome": "result", "request": {"method": "web", "kwargs": {
+        "path": "/page/set_page_exportable", "data": page_data,
+    }}, "result": {"status": 200, "content_type": "text/html", "body": "Page available for export"}}
+    with patch("rest_reference.web_session_request", side_effect=web):
+        replay_rest_cases(client, setup, [case])
+        assert state["value"] == "no"
+        assert json.loads(state["page_forms"][0]["csv_spec"])["project"]["id"] == 9
+        setup.create.side_effect = [{"type": "Project", "id": 9}, {"type": "Page", "id": 10}]
+        bad = copy.deepcopy(case)
+        bad["request"]["kwargs"]["data"]["id"] = 99
+        with pytest.raises(ValueError, match="replay-owned Page"):
+            replay_rest_cases(client, setup, [bad])
+        assert state["value"] == "no"
+
+
+def test_replay_cleans_url_attachment_created_with_owner() -> None:
+    """Retire an implicit URL attachment before retiring its synthetic owner."""
+    client, setup = MagicMock(), MagicMock()
+    setup.create.return_value = {"type": "Version", "id": 9}
+    setup.find.return_value = [{"type": "Attachment", "id": 12}]
+    setup.find_one.return_value = {"id": 9}
+    setup.delete.return_value = True
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client.raw.return_value = RestResponse(200, headers, b"{}")
+    case = {"label": "url", "setup": [{
+        "method": "create", "kwargs": {"entity_type": "Version",
+                                      "data": {"sg_uploaded_movie": {"url": "https://example.invalid/file"}}},
+        "result": {"type": "Version", "id": "<Version#1>"},
+    }], "rest_exchanges": [{
+        "request": {"method": "GET", "path": "/api/v1.1/test", "query": [],
+                    "content-type": None, "accept": None, "authorization_present": True,
+                    "body_encoding": "none", "body": None},
+        "response": {"status": 200, "content-type": "application/json", "body": {}},
+    }]}
+    replay_rest_cases(client, setup, [case])
+    assert [call.args for call in setup.delete.call_args_list] == [("Attachment", 12), ("Version", 9)]
+
+
 def test_work_schedule_observation_checker_validates_tasks_and_faults() -> None:
     """Recompute schedule snapshots and preserve nonstandard HTTP fault messages."""
     headers = Message()

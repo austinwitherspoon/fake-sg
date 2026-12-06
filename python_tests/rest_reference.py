@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 from urllib.request import HTTPSHandler, Request, build_opener
 from uuid import uuid4
@@ -43,6 +44,32 @@ def exchanges(value: Any) -> Iterator[dict[str, Any]]:
     elif isinstance(value, (list, tuple)):
         for child in value:
             yield from exchanges(child)
+
+
+def web_session_request(
+    client: RestShotgun, setup_client: Shotgun, path: str, data: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Send a session-authenticated web request and return its status and decoded text."""
+    token = setup_client.get_session_token()
+    if not isinstance(token, str) or not token:
+        raise ValueError("Web replay requires a session token")
+    request = Request(
+        client.base_url.rstrip("/") + path,
+        data=None if data is None else urlencode(data).encode(),
+        headers={"Cookie": f"_session_id={token}"},
+        method="GET" if data is None else "POST",
+    )
+    opener = build_opener(HTTPSHandler(context=client._ssl_context))
+    try:
+        response = opener.open(request)
+    except HTTPError as error:
+        response = error
+    with response:
+        return {
+            "status": response.status,
+            "content_type": response.headers.get("content-type", "").split(";")[0],
+            "body": response.read().decode("utf-8"),
+        }
 
 
 def ordered_observation_cases(
@@ -936,6 +963,7 @@ def replay_rest_cases(
     owned_fields: set[tuple[str, str]] = set()
     known_fields: set[tuple[str, str]] = set()
     changed_preferences: dict[str, str] = {}
+    export_preference: dict[str, str] = {}
     substitutions = dict(substitutions or {})
     def bind_unique_values(value: Any) -> None:
         """Allocate one distinct value for each recorded synthetic uniqueness token."""
@@ -975,6 +1003,14 @@ def replay_rest_cases(
             owner = {"type": kind, "id": entity_id}
             for attachment in setup_client.find("Attachment", [["attachment_links", "is", owner]], ["id"]):
                 setup_client.delete("Attachment", attachment["id"])
+
+        def cleanup_new_url_attachments(kind: str, entity_id: int, data: Any) -> None:
+            """Arrange cleanup for URL attachments created with an owned record."""
+            if isinstance(data, dict) and any(
+                isinstance(value, dict) and "id" not in value and ("url" in value or "local_path" in value)
+                for value in data.values()
+            ):
+                cleanup.callback(retire_uploaded_attachments, kind, entity_id)
 
         def retire_workday_rules(owner_field: str, owner: dict[str, Any]) -> None:
             """Retire rules only while their synthetic owner still needs cleanup."""
@@ -1021,6 +1057,65 @@ def replay_rest_cases(
                 custom_preference(name, previous)
             del changed_preferences[name]
 
+        def export_preference_value() -> str:
+            """Read the export flag without retaining unrelated preferences."""
+            result = web_session_request(client, setup_client, "/preferences/get_prefs")
+            if result["status"] != 200:
+                raise ValueError("Could not read the export preference")
+            value = json.loads(result["body"])["prefs"]["enable_export_csv_api"]["value"]
+            if value not in {"yes", "no"}:
+                raise ValueError("Invalid export preference")
+            return value
+
+        def restore_export_preference() -> None:
+            """Restore the saved export flag after success or failure."""
+            if "previous" not in export_preference:
+                return
+            previous = export_preference["previous"]
+            if export_preference_value() != previous:
+                result = web_session_request(client, setup_client, "/preferences/update_prefs", {
+                    "pref_type": "site", "enable_export_csv_api": previous,
+                })
+                if not 200 <= result["status"] < 300 or export_preference_value() != previous:
+                    raise ValueError("Could not restore the export preference")
+            del export_preference["previous"]
+
+        def replay_web(kwargs: dict[str, Any]) -> dict[str, Any]:
+            """Replay a permitted export web form against an owned synthetic Page."""
+            kwargs = copy.deepcopy(kwargs)
+            path = kwargs.get("path")
+            if path not in {"/page/set_page_exportable", "/preferences/update_prefs"}:
+                raise ValueError("Unsupported replay web endpoint")
+            data = kwargs.get("data")
+            json_fields = kwargs.get("json_form_fields", {})
+            if not isinstance(json_fields, dict) or set(json_fields) - {"csv_spec"}:
+                raise ValueError("Invalid replay web JSON fields")
+            if data is not None and not isinstance(data, dict):
+                raise ValueError("Invalid replay web form")
+            if data is None and json_fields:
+                raise ValueError("Replay web JSON fields require a form")
+            if isinstance(data, dict) and "csv_spec" in data:
+                if json_fields:
+                    raise ValueError("Duplicate replay web CSV specification")
+                json_fields = {"csv_spec": json.loads(data.pop("csv_spec"))}
+            data = resolve_replay_input(data, entities, substitutions)
+            json_fields = resolve_replay_input(json_fields, entities, substitutions)
+            reject_unresolved_replay_input(data)
+            reject_unresolved_replay_input(json_fields)
+            if data is not None:
+                data.update({name: json.dumps(value) for name, value in json_fields.items()})
+            if path == "/page/set_page_exportable" and data is not None:
+                if ("Page", data.get("id")) not in owned:
+                    raise ValueError("Export web form requires a replay-owned Page")
+            elif path == "/preferences/update_prefs":
+                if (
+                    "previous" not in export_preference or not isinstance(data, dict)
+                    or set(data) != {"pref_type", "enable_export_csv_api"}
+                    or data["pref_type"] != "site" or data["enable_export_csv_api"] not in {"yes", "no"}
+                ):
+                    raise ValueError("Export preference update requires a saved preference")
+            return web_session_request(client, setup_client, path, data)
+
         def update_schema_state(request: dict[str, Any], response: RestResponse) -> None:
             """Track retirement and revival of a known synthetic schema field."""
             if not 200 <= response.status < 300:
@@ -1043,6 +1138,25 @@ def replay_rest_cases(
                 if action.get("kwargs") != {}:
                     raise ValueError("Invalid timestamp boundary wait")
                 time.sleep(1.1)
+                return
+            if method == "save_web_preference":
+                if (
+                    action.get("kwargs") != {"name": "enable_export_csv_api"} or export_preference
+                    or action.get("result") != "<previous:enable_export_csv_api>"
+                ):
+                    raise ValueError("Invalid export preference save")
+                export_preference["previous"] = export_preference_value()
+                cleanup.callback(restore_export_preference)
+                return
+            if method == "restore_web_preference":
+                if action.get("kwargs") != {"name": "enable_export_csv_api"} or not export_preference:
+                    raise ValueError("Invalid export preference restore")
+                restore_export_preference()
+                return
+            if method == "web":
+                result = replay_web(action["kwargs"])
+                if result["status"] != action["result"]["status"]:
+                    raise AssertionError("Replay web setup status differs")
                 return
             if method == "activity_stream_snapshot":
                 kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
@@ -1328,6 +1442,7 @@ def replay_rest_cases(
                     owned.add((kind, entity_id))
                     known_records.add((kind, entity_id))
                     cleanup.callback(retire_owned, kind, entity_id)
+                    cleanup_new_url_attachments(kind, entity_id, action["kwargs"].get("data"))
                     bind_entity_results(action["result"], result, entities)
 
                 for exchange in recorded:
@@ -1346,6 +1461,7 @@ def replay_rest_cases(
             owned.add((result["type"], result["id"]))
             known_records.add((result["type"], result["id"]))
             cleanup.callback(retire_owned, result["type"], result["id"])
+            cleanup_new_url_attachments(result["type"], result["id"], kwargs.get("data"))
             bind_entity_results(action["result"], result, entities)
             login_binding = action.get("bindings", {}).get("login")
             if login_binding:
@@ -1390,6 +1506,17 @@ def replay_rest_cases(
                     case_client = sudo_clients[login]
                 case_exchanges = case.get("rest_exchanges", [])
                 if not case_exchanges:
+                    request = case.get("request")
+                    if (
+                        isinstance(request, dict) and request.get("method") == "web"
+                        and isinstance(request.get("kwargs"), dict) and case.get("outcome") == "result"
+                    ):
+                        result = replay_web(request["kwargs"])
+                        if result != case.get("result"):
+                            raise AssertionError("Replay web observation differs")
+                        for action in case.get("teardown", []):
+                            action_step(action)
+                        continue
                     error_info = case.get("error")
                     if (
                         case.get("client_validation_error") is True

@@ -1105,6 +1105,10 @@ error-body differences. So:
   Work-schedule captures replay their reads, staged rule and Task setup,
   observations, validation faults, and scoped cleanup in order; derived
   schedule data, recalculated Task fields, and faults are checked.
+  Export replay saves and restores the site flag even on failure, checks web
+  forms on owned Pages, and cleans up URL attachments created with records.
+  The first 15 export cases replay; unknown-Page web mutations and CSV
+  comparisons still require safe replay handling.
   Site replay verifies redacted info/spec metadata and retires scoped workday
   rules on success or failure. Schema replay tracks its uniquely named
   synthetic field through retirement and revival and cleans it up on failure.

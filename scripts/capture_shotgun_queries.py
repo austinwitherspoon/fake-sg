@@ -9062,6 +9062,8 @@ def capture_export_page_queries(
     def run(label: str, action: Callable[[], Any]) -> Any:
         """Record one observation with any immediately preceding setup."""
         nonlocal in_case
+        if trace and trace.rest:
+            recorder.steps._request_sequence = trace.sequence
         in_case = True
         try:
             result = recorder.run(label, action)
