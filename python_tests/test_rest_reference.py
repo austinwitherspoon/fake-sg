@@ -18,7 +18,7 @@ from rest_reference import (
     prepare_rest_request, replay_rest_cases, replay_rest_exchange, resolve_entity_placeholders, spec_coverage,
     validate_entity_dependencies,
 )
-from scripts.shotgun_rest_client import RestResponse
+from scripts.shotgun_rest_client import RestResponse, RestShotgun
 
 
 def test_spec_coverage_prefers_literal_routes() -> None:
@@ -290,6 +290,25 @@ def test_replay_expiry_wait_uses_the_fresh_grant_and_requires_opt_in() -> None:
     sleep.assert_not_called()
     with pytest.raises(ValueError, match="no preceding grant"):
         replay_rest_cases(client, MagicMock(), cases[1:], auth_values={}, allow_expiry_wait=True)
+
+
+def test_replay_checks_untranslatable_mutations_without_http() -> None:
+    """Verify local adapter faults without risking an accidental server mutation."""
+    client = object.__new__(RestShotgun)
+    client.config = MagicMock(convert_datetimes_to_utc=False)
+    case = {"label": "mode", "outcome": "error", "fault_type": "RestUntranslatable",
+            "message": "REST update does not expose multi_entity_update_modes",
+            "request": {"method": "update", "kwargs": {
+                "entity_type": "Asset", "entity_id": "<Asset#1>", "data": {"tags": []},
+                "multi_entity_update_modes": {"tags": "add"}}}}
+    replay_rest_cases(client, MagicMock(), [case], entities={"<Asset#1>": 42})
+    with pytest.raises(AssertionError, match="translation fault differs"):
+        replay_rest_cases(client, MagicMock(), [{**case, "message": "unexpected"}],
+                          entities={"<Asset#1>": 42})
+    missing_mode = copy.deepcopy(case)
+    del missing_mode["request"]["kwargs"]["multi_entity_update_modes"]
+    with pytest.raises(AssertionError, match="Unexpected REST request"):
+        replay_rest_cases(client, MagicMock(), [missing_mode], entities={"<Asset#1>": 42})
 
 
 @pytest.mark.parametrize("match", [True, False])

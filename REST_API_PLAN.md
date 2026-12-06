@@ -1063,6 +1063,8 @@ error-body differences. So:
   their responses are compared.
   Known typed record IDs in echoed Ruby fault hashes are normalized for replay.
   Summary comparisons evaluate recorded sums of freshly bound record IDs.
+  Request-only update/delete translation faults are checked locally with HTTP
+  disabled, rather than being mistaken for successful empty exchanges.
   Signed-upload replay carries
   forward the live URL signature, expiration, and transfer information.
   Site replay verifies redacted info/spec metadata and retires scoped workday

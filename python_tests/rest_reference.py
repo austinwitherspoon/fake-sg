@@ -13,11 +13,12 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 from urllib.request import HTTPSHandler, Request, build_opener
 
 from scripts.capture_shotgun_queries import CaptureRequestTrace
-from scripts.shotgun_rest_client import RestResponse, RestShotgun, _NoRedirect, _capture_body, _entity_path
+from scripts.shotgun_rest_client import RestResponse, RestShotgun, RestUntranslatable, _NoRedirect, _capture_body, _entity_path
 from shotgun_api3 import Shotgun
 
 ENTITY_PLACEHOLDER = re.compile(r"<([A-Za-z][A-Za-z0-9_]*)#(?:seed:[A-Za-z0-9_]+|[0-9]+)>")
@@ -677,7 +678,26 @@ def replay_rest_cases(
                     action_step(action)
                 case_exchanges = case.get("rest_exchanges", [])
                 if not case_exchanges:
-                    raise ValueError("Replay case has no recorded exchange")
+                    request = case.get("request")
+                    if (
+                        case.get("outcome") != "error" or case.get("fault_type") != "RestUntranslatable"
+                        or not isinstance(request, dict) or request.get("method") not in {"update", "delete"}
+                        or not isinstance(request.get("kwargs"), dict)
+                    ):
+                        raise ValueError("Replay case has no recorded exchange")
+                    kwargs = resolve_replay_input(request["kwargs"], entities, substitutions)
+                    reject_unresolved_replay_input(kwargs)
+                    with patch.object(client, "raw", side_effect=AssertionError("Unexpected REST request")):
+                        try:
+                            getattr(client, request["method"])(**kwargs)
+                        except RestUntranslatable as error:
+                            if str(error) != case.get("message"):
+                                raise AssertionError("REST translation fault differs") from error
+                        else:
+                            raise AssertionError("REST translation unexpectedly succeeded")
+                    for action in case.get("teardown", []):
+                        action_step(action)
+                    continue
                 wait_for = case.get("bindings", {}).get("wait_for_expiry")
                 if wait_for:
                     if not allow_expiry_wait:
