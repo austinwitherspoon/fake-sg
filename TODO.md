@@ -181,7 +181,7 @@ reference sections replay green.
 - [x] `session_token` grant through `authenticate_session`.
 - [x] `refresh_token` grant with rotation of both tokens.
 - [x] `scope=sudo_as_login:<login>` through `identity::sudo`.
-- [ ] Token endpoint faults from the §2.3 table, with `source: {}` (400) and
+- [x] Token endpoint faults from the §2.3 table, with `source: {}` (400) and
   `source: null` (401).
 - [x] Respect `ServerOptions.authentication`: any password works when off,
   but session and refresh tokens are always checked.

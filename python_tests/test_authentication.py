@@ -205,6 +205,24 @@ def test_rest_token_grants_use_shared_credentials_and_sessions(database):
         payload = token.split(".")[1]
         return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
 
+    for fields, expected_status, expected_code, expected_title in [
+        ({}, 400, 103, "Missing grant_type"),
+        ({"grant_type": "unknown"}, 400, 103, "Unsupported grant_type"),
+        ({"grant_type": "password", "username": CALLER_LOGIN}, 400, 103, "Missing or invalid authentication arguments"),
+        ({"grant_type": "password", "username": CALLER_LOGIN, "password": "wrong"}, 400, 102, f"Can't authenticate user '{CALLER_LOGIN}'."),
+        ({"grant_type": "client_credentials", "client_id": "rest-script", "client_secret": "wrong"}, 400, 102, "Can't authenticate script 'rest-script'"),
+        ({"grant_type": "session_token", "session_token": "invalid"}, 400, 102, "Can't authenticate session token ending with 'alid'"),
+        ({"grant_type": "refresh_token", "refresh_token": "invalid"}, 401, 102, "Unauthorized"),
+        ({"grant_type": "client_credentials", "client_id": "rest-script", "client_secret": "rest-key", "scope": "sudo_as_login:missing"}, 400, 102, "Cannot 'sudo' - unknown or retired user: 'missing'"),
+    ]:
+        status, response = grant(first, **fields)
+        error = response["errors"][0]
+        assert (status, error["status"], error["code"], error["title"]) == (
+            expected_status, expected_status, expected_code, expected_title,
+        )
+        assert error["source"] == (None if expected_status == 401 else {})
+        assert error["detail"] is None
+
     status, password = grant(first, grant_type="password", username=CALLER_LOGIN, password=CALLER_PASSWORD)
     assert status == 200
     caller_claims = claims(password["access_token"])
