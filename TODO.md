@@ -276,7 +276,7 @@ reference sections replay green.
   does not exist.`, 104).
 - [x] `DELETE /entity/{entity}/{id}` returning 204; second delete uses code
   103.
-- [ ] `POST /entity/{entity}/{id}?revive=true` with `meta.did_revive`,
+- [x] `POST /entity/{entity}/{id}?revive=true` with `meta.did_revive`,
   `revive is missing`, and `revive must be true`.
 - [ ] `POST /entity/_batch`: exact CamelCase `entity` (code 104 otherwise),
   `request_type` and `data` checks, batch-specific field fault text.

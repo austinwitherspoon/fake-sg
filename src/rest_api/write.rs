@@ -510,6 +510,75 @@ pub(super) async fn delete(
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// Render a dry-validation-style parameter fault (`400`, code `103`).
+fn parameter_invalid(source: Value, content_type: &'static str) -> Response {
+    RestError {
+        status: StatusCode::BAD_REQUEST,
+        code: 103,
+        title: "Request Parameters invalid.".into(),
+        source,
+        detail: Value::Null,
+        id: None,
+        crud_error_uuid: false,
+    }
+    .render(content_type, false)
+}
+
+/// Handle `POST /entity/{entity}/{id}?revive=true` through the shared revive engine.
+pub(super) async fn revive(
+    prefix: &'static str,
+    entity_path: &str,
+    record_id: i64,
+    query: Option<&str>,
+    context: OpContext,
+    content_type: &'static str,
+) -> Response {
+    let revive_value = query.and_then(|query| {
+        form_urlencoded::parse(query.as_bytes())
+            .filter(|(key, _)| key == "revive")
+            .map(|(_, value)| value.into_owned())
+            .last()
+    });
+    match revive_value.as_deref() {
+        None => {
+            return parameter_invalid(json!({"revive": ["revive is missing"]}), content_type);
+        }
+        Some("true") => {}
+        Some(_) => {
+            return parameter_invalid(json!({"revive": ["revive must be true"]}), content_type);
+        }
+    }
+    let (entity_type, plural) = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entity_type) = resolve_entity(&schema, entity_path).map(str::to_owned) else {
+            return unknown_entity_error(entity_path, content_type);
+        };
+        let plural = plural_path(&schema, &entity_type);
+        (entity_type, plural)
+    };
+    let params = json!({"type": entity_type, "id": record_id});
+    let result = match run_op(context, content_type, false, move |ctx| {
+        op_write(ctx, "revive", Some(&params), None)
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let did_revive = result.as_bool().unwrap_or(false);
+    let body = json!({
+        "data": {"type": entity_type, "id": record_id},
+        "links": {"self": format!("{prefix}/entity/{plural}/{record_id}")},
+        "meta": {"did_revive": did_revive},
+    });
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, content_type)],
+        body.to_string(),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     //! Verify REST entity write routes through the full application router.
@@ -1235,5 +1304,103 @@ mod tests {
             body["errors"][0]["detail"],
             format!("Entity of type [Asset] with id={id} does not exist.")
         );
+    }
+
+    /// Revive validates the `revive` parameter and reports `meta.did_revive`.
+    #[tokio::test]
+    async fn revive_validates_query_and_returns_did_revive() {
+        let (app, bearer, _file) = test_app().await;
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/entity/assets")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(
+                        json!({"code": "ToRevive", "project": {"type": "Project", "id": 1}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(created.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let id = serde_json::from_slice::<Value>(&bytes).unwrap()["data"]["id"]
+            .as_i64()
+            .unwrap();
+
+        let deleted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v1.1/entity/assets/{id}"))
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+        for (query, message) in [
+            ("", "revive is missing"),
+            ("?revive=false", "revive must be true"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/v1.1/entity/assets/{id}{query}"))
+                        .header(header::ACCEPT, "application/json")
+                        .header(header::AUTHORIZATION, &bearer)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["errors"][0]["code"], 103);
+            assert_eq!(body["errors"][0]["title"], "Request Parameters invalid.");
+            assert_eq!(body["errors"][0]["source"], json!({"revive": [message]}));
+        }
+
+        for expected in [true, false] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/v1.1/entity/assets/{id}?revive=true"))
+                        .header(header::ACCEPT, "application/json")
+                        .header(header::AUTHORIZATION, &bearer)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["data"], json!({"type": "Asset", "id": id}));
+            assert_eq!(
+                body["links"],
+                json!({"self": format!("/api/v1.1/entity/assets/{id}")})
+            );
+            assert_eq!(body["meta"], json!({"did_revive": expected}));
+        }
     }
 }
