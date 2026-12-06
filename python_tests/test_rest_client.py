@@ -960,10 +960,13 @@ def test_capture_redacts_signed_urls_in_exchanges() -> None:
     try:
         with patch("scripts.shotgun_rest_client.build_opener") as build:
             build.return_value.open.side_effect = response
-            client.raw("GET", "/upload?signature=secret&x=1")
+            client.raw("GET", "/upload?Signature=secret&x=1&expiration=2&Expires=3&AccessKeyId=4&x=5")
     finally:
         REST_EXCHANGE_RECORDER.reset(marker)
-    assert captured[0]["request"]["query"] == [("signature", "<signature>"), ("x", "1")]
+    assert captured[0]["request"]["query"] == [
+        ("Signature", "<signature>"), ("x", "1"), ("expiration", "<expiration>"),
+        ("Expires", "<expires>"), ("AccessKeyId", "<accesskeyid>"), ("x", "5"),
+    ]
     assert "secret" not in repr(captured) and "123" not in repr(captured)
 
 

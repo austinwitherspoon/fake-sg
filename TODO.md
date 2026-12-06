@@ -108,18 +108,18 @@ reference sections replay green.
 
 ### Normalization (§5.6)
 
-- [ ] Replace JWTs with `<token>` and decoded claims with
+- [x] Replace JWTs with `<token>` and decoded claims with
   `<claims:{sorted names}>`.
-- [ ] Replace dashed UUIDs (`upload_id`, batch delete `uuid`, `jti`) with
+- [x] Replace dashed UUIDs (`upload_id`, batch delete `uuid`, `jti`) with
   `<uuid>`.
-- [ ] Replace absolute URL origins with `<origin>`.
-- [ ] Replace `signature`, `expiration`, `Expires`, `Signature`, and
+- [x] Replace absolute URL origins with `<origin>`.
+- [x] Replace `signature`, `expiration`, `Expires`, `Signature`, and
   `AccessKeyId` query values with placeholders, keeping names and order.
-- [ ] Route IDs in link paths (`/entity/<plural>/<id>`, `/entity/<Type>/<id>`,
+- [x] Route IDs in link paths (`/entity/<plural>/<id>`, `/entity/<Type>/<id>`,
   `…/projects/<id>/…`) through `dynamic_ids`, learning plurals from response
   records and request paths.
-- [ ] Replace server timestamps with `<datetime:iso>` or `<datetime:ruby>`.
-- [ ] Replace the caller's login and display name with `<caller>`.
+- [x] Replace server timestamps with `<datetime:iso>` or `<datetime:ruby>`.
+- [x] Replace the caller's login and display name with `<caller>`.
 
 ### Capture and fixture tests
 
