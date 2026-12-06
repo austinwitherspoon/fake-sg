@@ -22,7 +22,7 @@ from rest_reference import (
     uploaded_attachment_cases, uploaded_attachment_checker, validate_entity_dependencies,
 )
 from scripts.shotgun_rest_client import RestResponse, RestShotgun
-from scripts.capture_shotgun_queries import REST_SECTIONS, check_rest_public_data
+from scripts.capture_shotgun_queries import CaptureRequestTrace, REST_SECTIONS, check_rest_public_data
 
 
 def test_rest_snapshot_spec_privacy_and_paired_filters(rest_snapshot, snapshot) -> None:
@@ -130,6 +130,34 @@ def test_paired_reference_sections_match_in_order(rest_snapshot, snapshot, secti
             if key not in {"request", "rest_exchanges", "setup", "teardown"}
         }
         assert rest_data == rpc_data, (section, index)
+
+
+def test_paired_mutation_defaults_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare create defaults after normalizing independently seeded project IDs."""
+    traces = []
+    for fixture in (snapshot, rest_snapshot):
+        trace = CaptureRequestTrace([], rest=True)
+        trace.remember_seed_entities(fixture["seed"])
+        traces.append(trace)
+    rpc, rest = snapshot["mutation_defaults"], rest_snapshot["mutation_defaults"]
+    assert len(rpc) == len(rest) == 6
+    missing_false = [
+        {"archived", "is_template"},
+        {"sg_keep", "sg_fake_sg_checkbox"},
+        {"sg_fake_sg_checkbox"},
+        set(),
+        {"flagged"},
+        {"client_note"},
+    ]
+    for index, (expected, actual, missing) in enumerate(zip(rpc, rest, missing_false)):
+        assert actual["entity_type"] == expected["entity_type"], index
+        assert traces[1].normalize(actual["data"]) == traces[0].normalize(expected["data"]), index
+        assert actual["fields"] == expected["fields"], index
+        values = copy.deepcopy(expected["values"])
+        for field in missing:
+            assert values[field] is False and actual["values"][field] is None, (index, field)
+            values[field] = None
+        assert actual["values"] == values, index
 
 
 def test_paired_thumbnails_match(rest_snapshot, snapshot) -> None:
