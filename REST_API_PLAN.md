@@ -1019,6 +1019,9 @@ error-body differences. So:
   sudo identity, stream snapshot and offset paging bounds, and scoped cleanup.
   Fixed dates supplied to synthetic creates retain their RPC wire values.
   Caller IDs are normalized by entity type even when numeric IDs collide.
+  Export capture records its seeded records, structured web forms, preference
+  save/restore, interleaved retirements, and cleanup. Task setup uses REST to
+  preserve the source's observed scheduling behavior.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions

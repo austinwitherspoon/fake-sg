@@ -1397,6 +1397,12 @@ class CaptureRequestTrace:
                         else self.normalize(project_id, "Project")
                         for project_id in item
                     ]
+                elif key == "values" and value.get("path") == "id" and isinstance(kind, str) and isinstance(item, list):
+                    normalized[key] = [
+                        self.dynamic_ids.get((kind, record_id), record_id)
+                        if isinstance(record_id, int) and not isinstance(record_id, bool) else record_id
+                        for record_id in item
+                    ]
                 elif self.rest and key == "query" and isinstance(item, list):
                     pairs = []
                     for pair in item:
@@ -8578,21 +8584,53 @@ def capture_export_page_queries(
     prefix = f"fsgexp{uuid4().hex[:10]}"
     recorder = RawRpcRecorder(client, prefix)
     recorder.verbatim_keys = {"results"}
-    run, rpc, create = recorder.run, recorder.rpc, recorder.create
-    recorder.caller = client.find_one("HumanUser", [["login", "is", client.config.user_login]], ["name"])
-    if isinstance(client, RestShotgun):
-        if setup_client is None or isinstance(setup_client, RestShotgun):
-            raise ValueError("REST export capture requires an RPC setup client for the web session")
-        web_client = setup_client
-    else:
-        web_client = client
+    rpc = recorder.rpc
+    web_client = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
+    in_case = False
+    cleaning_up = False
+    retired: set[tuple[str, int]] = set()
+    recorder.caller = web_client.find_one("HumanUser", [["login", "is", client.config.user_login]], ["name"])
     cookie = f"_session_id={web_client.get_session_token()}"
+
+    def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create export seed records, preserving REST Task scheduling behavior."""
+        if isinstance(client, RestShotgun) and trace and entity_type == "Task":
+            sequence = trace.sequence
+            entity = recorder.create(entity_type, data)
+            action = rest_create_setup(entity, data)
+            action["method"] = "rest_create"
+            action["rest_exchanges"] = trace.exchanges_since(sequence)
+            setup_actions.append(action)
+            return entity
+        return recorder.create_setup(web_client, setup_actions, entity_type, data)
+
+    def run(label: str, action: Callable[[], Any]) -> Any:
+        """Record one observation with any immediately preceding setup."""
+        nonlocal in_case
+        in_case = True
+        try:
+            result = recorder.run(label, action)
+        finally:
+            in_case = False
+        if setup_actions and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
+            setup_actions.clear()
+        return result
 
     def web(path: str, data: dict[str, Any] | None) -> dict[str, Any]:
         """Send a web form with the session cookie; return status, media type, and body."""
-        trace = _ACTIVE_REQUEST_TRACE.get()
+        recorded_data = copy.deepcopy(data)
+        if trace and recorded_data and "csv_spec" in recorded_data:
+            try:
+                csv_spec = json.loads(recorded_data["csv_spec"])
+            except json.JSONDecodeError:
+                pass
+            else:
+                recorded_data["csv_spec"] = json.dumps(trace.normalize(csv_spec))
         if trace:
-            recorded_request = {"path": path, "data": data}
+            recorded_request = {"path": path, "data": recorded_data}
             if path == "/page/set_page_exportable":
                 recorded_request["entity_type"] = "Page"
             trace.record_request("web", recorded_request)
@@ -8604,7 +8642,16 @@ def capture_export_page_queries(
                 status, kind, text = response.status, response.headers.get("content-type", ""), response.read()
         except HTTPError as error:
             status, kind, text = error.code, error.headers.get("content-type", ""), error.read()
-        return {"status": status, "content_type": kind.split(";")[0], "body": text.decode("utf-8")}
+        result = {"status": status, "content_type": kind.split(";")[0], "body": text.decode("utf-8")}
+        if isinstance(client, RestShotgun) and not in_case and not cleaning_up:
+            kwargs = {"path": path, "data": recorded_data}
+            if path == "/page/set_page_exportable":
+                kwargs["entity_type"] = "Page"
+                if recorded_data and "csv_spec" in recorded_data:
+                    kwargs["data"] = dict(recorded_data)
+                    kwargs["json_form_fields"] = {"csv_spec": json.loads(kwargs["data"].pop("csv_spec"))}
+            setup_actions.append({"method": "web", "kwargs": kwargs, "result": {"status": status}})
+        return result
 
     def preference() -> Any:
         """Read the current ``enable_export_csv_api`` value from the preferences page."""
@@ -8614,7 +8661,9 @@ def capture_export_page_queries(
 
     def set_preference(value: str) -> None:
         """Change ``enable_export_csv_api`` through the site preferences page."""
-        web("/preferences/update_prefs", {"pref_type": "site", "enable_export_csv_api": value})
+        result = web("/preferences/update_prefs", {"pref_type": "site", "enable_export_csv_api": value})
+        if not 200 <= result["status"] < 300:
+            raise RuntimeError(f"Could not change the export preference: HTTP {result['status']}")
 
     def csv_ids(value: Any) -> Any:
         """Replace created record IDs that appear as whole CSV cells."""
@@ -8629,6 +8678,11 @@ def capture_export_page_queries(
         return value
 
     previous = preference()
+    if isinstance(client, RestShotgun):
+        setup_actions.append({
+            "method": "save_web_preference", "kwargs": {"name": "enable_export_csv_api"},
+            "result": "<previous:enable_export_csv_api>",
+        })
     project = create("Project", {"name": f"{prefix} export"})
     try:
         when = datetime(2026, 2, 3, 16, 5, 6)
@@ -8774,21 +8828,47 @@ def capture_export_page_queries(
             "columns": ["name", "archived", "is_template"], "sorts": [],
         })
         check("other_entity_type", spec("Asset", ["code"], type="Asset"))
-        client.delete("Shot", second_shot["id"])
+        deleted = web_client.delete("Shot", second_shot["id"])
+        if deleted is not True:
+            raise RuntimeError("Could not retire the synthetic export Shot")
+        retired.add(("Shot", second_shot["id"]))
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "Shot", "entity_id": second_shot["id"]},
+                "result": deleted,
+            })
         check("retired_row", spec("Shot", ["code"]))
-        client.delete("Page", page["id"])
+        deleted = web_client.delete("Page", page["id"])
+        if deleted is not True:
+            raise RuntimeError("Could not retire the synthetic export Page")
+        retired.add(("Page", page["id"]))
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "Page", "entity_id": page["id"]},
+                "result": deleted,
+            })
         run("fault/retired_page", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": None}))
         check_public_data(recorder.steps, private_values)
         return recorder.steps
     finally:
-        set_preference(previous)
-        client.delete("Project", project["id"])
-        for (entity_type, record_id) in list(recorder.tokens):
-            if entity_type in {"Tag", "Page"}:
-                try:
-                    client.delete(entity_type, record_id)
-                except Fault:
-                    pass
+        cleaning_up = True
+        try:
+            set_preference(previous)
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).append({
+                    "method": "restore_web_preference", "kwargs": {"name": "enable_export_csv_api"},
+                })
+        finally:
+            records = sorted(recorder.tokens, key=lambda record: record[0] == "Project")
+            for entity_type, record_id in records:
+                if entity_type not in {"Tag", "Page", "Project"} or (entity_type, record_id) in retired:
+                    continue
+                deleted = web_client.delete(entity_type, record_id)
+                if isinstance(client, RestShotgun) and trace and recorder.steps:
+                    recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                        "method": "delete", "kwargs": {"entity_type": entity_type, "entity_id": record_id},
+                        "result": deleted,
+                    }]))
 
 
 def capture_follow_queries(

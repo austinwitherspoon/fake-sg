@@ -997,6 +997,19 @@ def test_rest_trace_normalizes_navigation_paths_and_prefixes() -> None:
     assert trace.normalize("fsgnavabc sample") == "<prefix> sample"
 
 
+def test_rest_trace_normalizes_structured_id_filter_operands() -> None:
+    """Keep IDs in web export specifications tied to their entity type."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.remember_entity({"type": "Project", "id": 10}, "Project")
+    spec = {"type": "Project", "filters": {"conditions": [
+        {"path": "id", "relation": "is", "values": [10]},
+        {"path": "name", "relation": "is", "values": [10]},
+    ]}}
+    conditions = trace.normalize(spec)["filters"]["conditions"]
+    assert conditions[0]["values"] == ["<Project#0>"]
+    assert conditions[1]["values"] == [10]
+
+
 def test_raw_recorder_disambiguates_typed_caller_id() -> None:
     """Keep the caller identifiable when another entity type shares its numeric ID."""
     client = MagicMock(spec=Shotgun)
