@@ -11,7 +11,7 @@ from email.message import Message
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
@@ -83,6 +83,10 @@ def test_text_json_exchange_body_is_structured_and_redacted() -> None:
         "access_token": "<token>", "value": 1,
     }
     assert _capture_body(b"<html>failure</html>", "text/html") == "<html>failure</html>"
+    assert _capture_body(
+        b"grant_type=client_credentials&client_id=private&client_secret=secret",
+        "application/x-www-form-urlencoded",
+    ) == [["grant_type", "client_credentials"], ["client_id", "<private>"], ["client_secret", "<private>"]]
 
 
 @pytest.mark.parametrize(("status", "fault_type"), [(302, Fault), (401, AuthenticationFault)])
@@ -791,6 +795,28 @@ def test_rest_protocol_capture_rejects_unscoped_records() -> None:
             capture_shotgun_queries.capture_rest_protocol(client, [])
     assert raw.call_count == 1
     assert delete.call_count == 3
+
+
+def test_rest_auth_capture_keeps_only_claim_shapes_and_retires_once() -> None:
+    """Capture claim structure without token contents and avoid a second user retirement."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    setup.create.return_value = {"type": "HumanUser", "id": 2}
+    setup.get_session_token.return_value = "session-secret"
+    jwt = "header.eyJ1c2VyIjp7ImlkIjoyLCJ0eXBlIjoiSHVtYW5Vc2VyIn0sImlhdCI6MX0.signature"
+    response = RestResponse(200, Message(), json.dumps({
+        "access_token": jwt, "refresh_token": jwt,
+    }).encode())
+    with patch.object(client, "raw", return_value=response):
+        cases = capture_shotgun_queries.capture_rest_auth(client, ["pw"], setup_client=setup)
+    assert cases[0]["access_claims"] == {
+        "claims": "<claims:iat,user>", "shape": {"iat": "int", "user": {"id": "int", "type": "str"}},
+    }
+    assert jwt not in repr(cases)
+    assert "session-secret" not in repr(cases)
+    setup.delete.assert_called_once_with("HumanUser", 2)
 
 
 @pytest.mark.parametrize(

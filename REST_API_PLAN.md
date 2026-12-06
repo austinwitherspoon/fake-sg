@@ -135,7 +135,7 @@ version has no webhook endpoints. They return the generic 404 (§2.6).
 | `password` | `username`, `password`, optional `scope` | 200 |
 | `client_credentials` | `client_id` (script name), `client_secret` (key), optional `scope` | 200 |
 | `refresh_token` | `refresh_token` | 200 |
-| `session_token` | `session_token` | 200 (**to verify** the success claims) |
+| `session_token` | `session_token` | 200 (claim names and shapes captured) |
 
 The success body is
 `{"token_type":"Bearer","access_token":"<JWT>","expires_in":600,"refresh_token":"<JWT>"}`.
@@ -168,6 +168,7 @@ These token faults use `"source": {}`. The 401 faults use `"source": null`.
 Other endpoints need `Authorization: Bearer <access_token>`. A missing,
 malformed, or non-Bearer header returns **401**
 `{"status":401,"code":102,"title":"Unauthorized","source":null,...}`.
+The reference also accepts the lowercase `bearer` scheme.
 **To verify:** the body for an expired token (needs a 600 s wait), for a
 retired user's token, and for the script and session grant claim sets
 (`auth_type`, `session_uuid`).

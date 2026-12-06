@@ -25,7 +25,7 @@ REST_EXCHANGE_RECORDER: ContextVar[Callable[[dict], None] | None] = ContextVar(
     "fake_sg_rest_exchange_recorder", default=None,
 )
 _SECRET_KEYS = {
-    "password", "client_secret", "api_key", "session_token", "session_id",
+    "password", "client_id", "client_secret", "api_key", "session_token", "session_id",
     "access_token", "refresh_token", "auth_token",
 }
 _SIGNED_QUERY_KEYS = {"signature", "expiration", "expires", "accesskeyid"}

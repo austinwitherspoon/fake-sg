@@ -265,6 +265,112 @@ def capture_rest_simple_filters(
     return cases
 
 
+def capture_rest_auth(
+    client: RestShotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
+    """Capture token grants and bearer validation without retaining credential or claim values."""
+    setup = rpc_setup_client(client, setup_client)
+    login, password = client.config.user_login, client.config.user_password
+    if not login or not password:
+        raise ValueError("REST authentication capture requires login and password credentials")
+    suffix = uuid4().hex
+    user_login = f"fake_sg_rest_sudo_{suffix}"
+    user = setup.create("HumanUser", {
+        "login": user_login, "firstname": "Synthetic", "lastname": "REST Sudo", "sg_status_list": "act",
+    })
+    retired = False
+    try:
+        session_token = setup.get_session_token()
+        if not session_token:
+            raise RuntimeError("The reference did not issue an RPC session token")
+        cases = CaptureCases()
+
+        def claim_shapes(token: str) -> dict[str, Any]:
+            """Record JWT claim names and types, never their potentially private values."""
+            payload = token.split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+            def shape(value: Any) -> Any:
+                """Describe nested claim types without retaining claim contents."""
+                if isinstance(value, dict):
+                    return {key: shape(item) for key, item in sorted(value.items())}
+                if isinstance(value, list):
+                    return [shape(item) for item in value]
+                return type(value).__name__
+
+            return {"claims": f"<claims:{','.join(sorted(claims))}>", "shape": shape(claims)}
+
+        def grant(label: str, values: dict[str, str], *, expect_success: bool = False) -> dict[str, Any]:
+            """Record a token grant and return its decoded response for dependent grants."""
+            response = client.raw(
+                "POST", "/auth/access_token", authenticated=False,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                body=urlencode(values).encode("utf-8"),
+            )
+            body = response.json()
+            case: dict[str, Any] = {"label": label}
+            if expect_success:
+                if response.status != 200:
+                    client._raise_rest_error(response)
+                case["access_claims"] = claim_shapes(body["access_token"])
+                case["refresh_claims"] = claim_shapes(body["refresh_token"])
+            cases.append(case)
+            return body
+
+        password_grant = {"grant_type": "password", "username": login, "password": password}
+        grant("password", password_grant, expect_success=True)
+        refreshed = grant("refresh", {
+            "grant_type": "refresh_token", "refresh_token": client.refresh_token,
+        }, expect_success=True)
+        cases[-1]["refresh_changed"] = refreshed["refresh_token"] != client.refresh_token
+        cases[-1]["access_changed"] = refreshed["access_token"] != client.access_token
+        grant("refresh_rotation", {
+            "grant_type": "refresh_token", "refresh_token": refreshed["refresh_token"],
+        }, expect_success=True)
+        grant("session_token", {"grant_type": "session_token", "session_token": session_token}, expect_success=True)
+        grant("sudo_valid", {**password_grant, "scope": f"sudo_as_login:{user_login}"}, expect_success=True)
+        setup.delete("HumanUser", user["id"])
+        retired = True
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace is not None:
+            cases._request_sequence = trace.sequence
+        grant("sudo_retired", {**password_grant, "scope": f"sudo_as_login:{user_login}"})
+        grant("sudo_unknown", {**password_grant, "scope": f"sudo_as_login:fake_sg_missing_{suffix}"})
+        for label, values in (
+            ("missing_grant", {}),
+            ("unknown_grant", {"grant_type": "fake_sg_unknown"}),
+            ("missing_username", {"grant_type": "password", "password": "synthetic"}),
+            ("missing_password", {"grant_type": "password", "username": "fake_sg_missing"}),
+            ("bad_password", {"grant_type": "password", "username": "fake_sg_missing", "password": "synthetic"}),
+            ("bad_script", {"grant_type": "client_credentials", "client_id": "fake_sg_missing", "client_secret": "synthetic"}),
+            ("bad_session", {"grant_type": "session_token", "session_token": "fake_sg_invalid"}),
+            ("bad_refresh", {"grant_type": "refresh_token", "refresh_token": "fake_sg_invalid"}),
+        ):
+            grant(label, values)
+        script_name = os.environ.get("SHOTGUN_SCRIPT_NAME")
+        api_key = os.environ.get("SHOTGUN_API_KEY")
+        if script_name and api_key:
+            grant("script", {
+                "grant_type": "client_credentials", "client_id": script_name, "client_secret": api_key,
+            }, expect_success=True)
+        for label, authorization in (
+            ("bearer_missing", None),
+            ("bearer_invalid", "Bearer fake_sg_invalid"),
+            ("bearer_basic", "Basic fake_sg_invalid"),
+            ("bearer_lowercase", f"bearer {client.access_token}"),
+            ("bearer_extra", f"Bearer {client.access_token} extra"),
+            ("bearer_valid", f"Bearer {client.access_token}"),
+        ):
+            headers = {"Authorization": authorization} if authorization is not None else {}
+            client.raw("GET", "/entity/assets/999999999", headers=headers, authenticated=False)
+            cases.append({"label": label})
+        check_public_data(cases, [*private_values, session_token, user_login, api_key, script_name])
+        return cases
+    finally:
+        if not retired:
+            setup.delete("HumanUser", user["id"])
+
+
 class CaptureRequestTrace:
     """Keep the most recent top-level Shotgun call while one capture runs."""
 
@@ -7257,7 +7363,7 @@ STANDALONE_SECTIONS = {
     "page_settings_queries": capture_page_settings_queries,
 }
 
-REST_ONLY_SECTIONS = {"rest_protocol": capture_rest_protocol}
+REST_ONLY_SECTIONS = {"rest_protocol": capture_rest_protocol, "rest_auth": capture_rest_auth}
 
 REST_SECTIONS = (
     "queries", "dotted_queries", "mutations", "mutation_defaults",
@@ -7269,7 +7375,7 @@ REST_SECTIONS = (
     "summarize_queries", "text_search_queries", "page_settings_queries",
     "uploaded_attachment", "thumbnail_mutations", "web_url_attachments", "local_url_attachments",
     "activity_queries", "navigation_queries", "export_page_queries", "follow_queries",
-    "work_schedule_api", "rest_protocol", "rest_simple_filters",
+    "work_schedule_api", "rest_protocol", "rest_simple_filters", "rest_auth",
 )
 
 
