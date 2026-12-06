@@ -17,11 +17,17 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
+import functools
+import html
+import inspect
 import json
 import os
 import pickle
 import re
+import sys
 from collections import OrderedDict
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from importlib.metadata import version
 from pathlib import Path
@@ -42,6 +48,306 @@ from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunErr
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_QUERY_FILE = ROOT / "python_tests" / "test_data" / "shotgun_queries.pkl"
+_SHOTGUN_CLIENT_TYPE = Shotgun
+
+
+class CaptureRequestTrace:
+    """Keep the most recent top-level Shotgun call while one capture runs."""
+
+    def __init__(self, private_values: list[str | None]) -> None:
+        """Start a trace and remember secrets that must not enter the fixture."""
+        self.private_values = [value for value in private_values if value]
+        self.sequence = 0
+        self.latest_request: dict[str, Any] | None = None
+        self.requests: list[dict[str, Any]] = []
+        self.active_frames: set[int] = set()
+        self.root_frame: int | None = None
+        self.root_request: dict[str, Any] | None = None
+        self.dynamic_ids: dict[tuple[str, int], str] = {}
+        self.entity_count = 0
+        self.case_requests: dict[str, list[dict[str, Any]]] = {}
+
+    def profile(self, frame: Any, event: str, value: Any) -> None:
+        """Capture arguments from public Shotgun methods and note created record IDs."""
+        frame_id = id(frame)
+        if event == "call":
+            client = frame.f_locals.get("self")
+            method = frame.f_code.co_name
+            member = getattr(type(client), method, None)
+            if (
+                not isinstance(client, _SHOTGUN_CLIENT_TYPE)
+                or method.startswith("_")
+                or not callable(member)
+            ):
+                return
+            if not self.active_frames:
+                request = self.request_from_frame(frame, method)
+                self.latest_request = request
+                self.sequence += 1
+                self.requests.append(request)
+                self.root_frame = frame_id
+                self.root_request = request
+            self.active_frames.add(frame_id)
+        elif event == "return" and frame_id in self.active_frames:
+            if frame_id == self.root_frame and self.root_request:
+                self.remember_created(self.root_request, value)
+                self.root_frame = None
+                self.root_request = None
+            self.active_frames.remove(frame_id)
+
+    def request_from_frame(self, frame: Any, method: str) -> dict[str, Any]:
+        """Copy the bound arguments for one public Shotgun method call."""
+        client = frame.f_locals["self"]
+        signature = inspect.signature(getattr(type(client), method))
+        kwargs: dict[str, Any] = {}
+        for parameter in list(signature.parameters.values())[1:]:
+            if parameter.kind in {
+                inspect.Parameter.VAR_POSITIONAL,
+                inspect.Parameter.VAR_KEYWORD,
+            }:
+                continue
+            if parameter.name not in frame.f_locals:
+                continue
+            value = frame.f_locals[parameter.name]
+            if parameter.default is not inspect.Parameter.empty and value == parameter.default:
+                continue
+            kwargs[parameter.name] = copy.deepcopy(value)
+        return {"method": method, "kwargs": kwargs}
+
+    def remember_created(self, request: dict[str, Any], result: Any) -> None:
+        """Assign stable placeholders to IDs returned by create and batch calls."""
+        method = request["method"]
+        kwargs = request["kwargs"]
+        if method == "create" and isinstance(result, dict):
+            entity_type = kwargs.get("entity_type")
+            self.remember_entity(result, entity_type)
+        elif method == "batch" and isinstance(result, list):
+            requests = kwargs.get("requests", [])
+            for operation, response in zip(requests, result):
+                if operation.get("request_type") == "create" and isinstance(response, dict):
+                    self.remember_entity(response, operation.get("entity_type"))
+
+    def remember_entity(self, entity: dict[str, Any], entity_type: Any) -> None:
+        """Assign one placeholder to a newly created entity."""
+        kind = entity.get("type", entity_type)
+        entity_id = entity.get("id")
+        if isinstance(kind, str) and isinstance(entity_id, int):
+            key = (kind, entity_id)
+            if key not in self.dynamic_ids:
+                self.dynamic_ids[key] = f"<{kind}#{self.entity_count}>"
+                self.entity_count += 1
+
+    def remember_seed_entities(self, seed: dict[str, Any]) -> None:
+        """Replace source-site IDs in requests with stable seed-entity placeholders."""
+        def remember(value: Any, label: str) -> None:
+            """Record typed entity references found in one seed value."""
+            if isinstance(value, dict):
+                kind = value.get("type")
+                entity_id = value.get("id")
+                if isinstance(kind, str) and isinstance(entity_id, int):
+                    self.dynamic_ids.setdefault(
+                        (kind, entity_id), f"<{kind}#seed:{label}>",
+                    )
+                for key, item in value.items():
+                    if key not in {"id", "type"}:
+                        remember(item, f"{label}_{key}")
+            elif isinstance(value, list):
+                for index, item in enumerate(value):
+                    remember(item, f"{label}_{index}")
+
+        for name, entity in seed.get("entities", {}).items():
+            remember(entity, str(name))
+        for name in ("project", "mutation_shot", "mutation_asset"):
+            if name in seed:
+                remember(seed[name], name)
+
+    def record_request(self, method: str, kwargs: dict[str, Any]) -> None:
+        """Record one explicitly captured request such as raw JSON-RPC."""
+        self.latest_request = {"method": method, "kwargs": copy.deepcopy(kwargs)}
+        self.sequence += 1
+        self.requests.append(self.latest_request)
+
+    def requests_since(self, sequence: int) -> list[dict[str, Any]]:
+        """Return requests recorded after one list or case began capturing."""
+        return self.requests[sequence:]
+
+    def record_case_requests(self, case_names: list[str], sequence: int) -> None:
+        """Associate the calls since one marker with each derived observation."""
+        requests = [
+            self.normalize(request) for request in self.requests_since(sequence)
+        ]
+        for case_name in case_names:
+            if requests:
+                self.case_requests[case_name] = copy.deepcopy(requests)
+
+    def latest_since(self, sequence: int) -> dict[str, Any] | None:
+        """Return the latest normalized request if a call occurred since the marker."""
+        if self.sequence <= sequence or self.latest_request is None:
+            return None
+        return self.normalize(self.latest_request)
+
+    def normalize(self, value: Any, entity_type: str | None = None) -> Any:
+        """Replace generated IDs, UUIDs, temporary paths, and private values."""
+        if isinstance(value, dict):
+            kind = value.get("type", value.get("entity_type", entity_type))
+            normalized = {}
+            for key, item in value.items():
+                if key == "auth":
+                    normalized[key] = "<auth>"
+                elif key.lower() in {"password", "api_key", "session_id", "session_token"}:
+                    normalized[key] = "<private>"
+                elif (
+                    key in {"created_by", "updated_by"}
+                    and isinstance(item, dict)
+                    and item.get("type") == "HumanUser"
+                ):
+                    normalized[key] = "<caller>"
+                elif key == "code" and isinstance(item, str) and re.fullmatch(r"[0-9a-f]{6}", item):
+                    normalized[key] = "<code>"
+                elif key == "id" and isinstance(item, int) and isinstance(kind, str):
+                    normalized[key] = self.dynamic_ids.get((kind, item), item)
+                elif key == "entity_id" and isinstance(item, int) and isinstance(kind, str):
+                    normalized[key] = self.dynamic_ids.get((kind, item), item)
+                elif (
+                    key in {"id", "entity_id"}
+                    and isinstance(item, str)
+                    and item.isdecimal()
+                    and isinstance(kind, str)
+                ):
+                    normalized[key] = self.dynamic_ids.get((kind, int(item)), item)
+                elif key == "project_ids" and isinstance(item, list):
+                    normalized[key] = [
+                        self.dynamic_ids.get(("Project", project_id), project_id)
+                        if isinstance(project_id, int)
+                        else self.dynamic_ids.get(("Project", int(project_id)), project_id)
+                        if isinstance(project_id, str) and project_id.isdecimal()
+                        else self.normalize(project_id, "Project")
+                        for project_id in item
+                    ]
+                else:
+                    normalized[key] = self.normalize(item, kind)
+            return normalized
+        if isinstance(value, list):
+            if len(value) >= 3 and value[0] == "id" and isinstance(entity_type, str):
+                operator, operands = value[1], value[2]
+                if operator == "is" and isinstance(operands, int):
+                    operands = self.dynamic_ids.get((entity_type, operands), operands)
+                elif operator in {"in", "not_in"} and isinstance(operands, list):
+                    operands = [
+                        self.dynamic_ids.get((entity_type, item), item)
+                        if isinstance(item, int) else item
+                        for item in operands
+                    ]
+                return [value[0], operator, operands, *[
+                    self.normalize(item, entity_type) for item in value[3:]
+                ]]
+            return [self.normalize(item, entity_type) for item in value]
+        if isinstance(value, tuple):
+            return tuple(self.normalize(item, entity_type) for item in value)
+        if isinstance(value, datetime):
+            return "<datetime>"
+        if isinstance(value, str):
+            for private_value in self.private_values:
+                value = value.replace(private_value, "<private>")
+            value = re.sub(r"[0-9a-f]{32}", "<uuid>", value, flags=re.IGNORECASE)
+            value = re.sub(
+                r"(?<=fsg)[0-9a-f]{12}", "<uuid>", value, flags=re.IGNORECASE,
+            )
+            temporary_directory = os.environ.get("TEMP") or os.environ.get("TMP")
+            if temporary_directory:
+                value = value.replace(temporary_directory, "<tempdir>")
+            return value
+        return value
+
+
+_ACTIVE_REQUEST_TRACE: ContextVar[CaptureRequestTrace | None] = ContextVar(
+    "fake_sg_capture_request_trace",
+    default=None,
+)
+CAPTURED_REQUEST_METADATA: dict[str, dict[str, list[dict[str, Any]]]] = {}
+
+
+def record_case_requests(case_names: list[str], sequence: int) -> None:
+    """Associate traced Shotgun calls with results derived from those calls."""
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    if trace is not None:
+        trace.record_case_requests(case_names, sequence)
+
+
+def attach_captured_request(record: dict[str, Any], sequence: int) -> dict[str, Any]:
+    """Add the call made during one recorded step when request tracing is active."""
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    request = trace.latest_since(sequence) if trace else None
+    if request:
+        record["request"] = request
+    return record
+
+
+class CaptureCases(list[Any]):
+    """Attach the latest traced API request to each captured case."""
+
+    def __init__(self) -> None:
+        """Start a case list at the current request-trace position."""
+        super().__init__()
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        self._request_sequence = trace.sequence if trace else 0
+
+    def append(self, item: Any) -> None:
+        """Add one case and include its most recent API request when available."""
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if (
+            trace
+            and trace.sequence > self._request_sequence
+            and isinstance(item, dict)
+            and "request" not in item
+            and not ("method" in item and "kwargs" in item)
+        ):
+            requests = trace.requests_since(self._request_sequence)
+            normalized = [trace.normalize(request) for request in requests]
+            item["request"] = normalized[0] if len(normalized) == 1 else normalized
+        if trace:
+            self._request_sequence = trace.sequence
+        super().append(item)
+
+    def __reduce__(self) -> tuple[type[list[Any]], tuple[list[Any]]]:
+        """Serialize recorded cases as a built-in list for portable fixtures."""
+        return list, (list(self),)
+
+
+def trace_capture_requests(function: Any) -> Any:
+    """Trace Shotgun calls during one capture without changing its public arguments."""
+    @functools.wraps(function)
+    def traced(client: Shotgun, *args: Any, **kwargs: Any) -> Any:
+        """Run one capture with a request trace active for its recorded cases."""
+        if _ACTIVE_REQUEST_TRACE.get() is not None:
+            return function(client, *args, **kwargs)
+        bound = inspect.signature(function).bind_partial(client, *args, **kwargs)
+        private_values = bound.arguments.get("private_values", [])
+        trace = CaptureRequestTrace(private_values)
+        for argument in bound.arguments.values():
+            if isinstance(argument, dict) and isinstance(argument.get("entities"), dict):
+                trace.remember_seed_entities(argument)
+        token = _ACTIVE_REQUEST_TRACE.set(trace)
+        previous_profile = sys.getprofile()
+        sys.setprofile(trace.profile)
+        try:
+            result = function(client, *args, **kwargs)
+            if function.__name__ == "capture_queries" and isinstance(result, dict):
+                trace.case_requests = {
+                    query["query_id"]: [trace.normalize({
+                        "method": query["method"], "kwargs": query["kwargs"],
+                    })]
+                    for query in result.get("queries", [])
+                }
+            return result
+        finally:
+            if trace.case_requests:
+                section = function.__name__.removeprefix("capture_")
+                CAPTURED_REQUEST_METADATA[section] = trace.case_requests
+            sys.setprofile(previous_profile)
+            _ACTIVE_REQUEST_TRACE.reset(token)
+
+    return traced
 DEFAULT_QUERY_MATRIX_FILE = ROOT / "TEST_QUERIES.md"
 THUMBNAIL_FIXTURE_SOURCES = (
     "gray.png",
@@ -282,8 +588,237 @@ def make_filter_matrix(
     }
 
 
-def render_query_matrix() -> str:
-    """Render the static filter test matrix without server-specific data."""
+def python_cell(value: str) -> str:
+    """Render Python-like source safely inside one Markdown table cell."""
+    escaped = html.escape(value).replace("|", "&#124;").replace("\n", "<br>")
+    return f"<code>{escaped}</code>"
+
+
+def python_repr(value: Any) -> str:
+    """Format a captured value as a readable Python object representation."""
+    return pformat(value, width=100, sort_dicts=False, compact=True)
+
+
+def format_shotgun_call(method: str, kwargs: dict[str, Any]) -> str:
+    """Format captured Shotgun API arguments as a call with defaults omitted."""
+    if method == "_call_rpc":
+        arguments = [python_repr(kwargs["method"])]
+        if kwargs.get("params") is not None:
+            arguments.append(python_repr(kwargs["params"]))
+        return f"sg._call_rpc({', '.join(arguments)})"
+    if method == "web":
+        arguments = [python_repr(kwargs["path"])]
+        if kwargs.get("data") is not None:
+            arguments.append(python_repr(kwargs["data"]))
+        return f"web({', '.join(arguments)})"
+    if method == "json_rpc":
+        arguments = [python_repr(kwargs["method_name"])]
+        if kwargs.get("params") is not None:
+            arguments.append(python_repr(kwargs["params"]))
+        if kwargs.get("auth") is not None:
+            arguments.append(f"auth={python_repr(kwargs['auth'])}")
+        return f"json_rpc({', '.join(arguments)})"
+    if method == "http_post":
+        arguments = [python_repr(kwargs["path"])]
+        if kwargs.get("data") is not None:
+            arguments.append(f"data={python_repr(kwargs['data'])}")
+        return f"http.post({', '.join(arguments)})"
+    if method in {"find", "find_one"} and {"entity_type", "filters"} <= kwargs.keys():
+        arguments = [python_repr(kwargs["entity_type"]), python_repr(kwargs["filters"])]
+        fields = kwargs.get("fields")
+        if fields is not None:
+            arguments.append(python_repr(fields))
+        defaults = {
+            "fields": None,
+            "order": None,
+            "filter_operator": None,
+            "limit": 0,
+            "retired_only": False,
+            "page": 0,
+            "include_archived_projects": True,
+            "additional_filter_presets": None,
+        }
+        for key, value in kwargs.items():
+            if key in {"entity_type", "filters", "fields"}:
+                continue
+            if (
+                key in defaults and value == defaults[key]
+                or key == "filter_operator" and value == "all"
+            ):
+                continue
+            arguments.append(f"{key}={python_repr(value)}")
+        return f"sg.{method}({', '.join(arguments)})"
+
+    defaults = {"return_fields": None}
+    arguments = [
+        f"{key}={python_repr(value)}"
+        for key, value in kwargs.items()
+        if key not in defaults or value != defaults[key]
+    ]
+    return f"sg.{method}({', '.join(arguments)})"
+
+
+def format_request(
+    section: str, case: str, request: dict[str, Any] | list[Any] | str,
+) -> str:
+    """Format a recorded request as a Python API call or an explicit missing-input note."""
+    if isinstance(request, list):
+        return "; ".join(
+            format_request(section, case, item) if isinstance(item, dict)
+            else python_repr(item)
+            for item in request
+        )
+    if isinstance(request, dict):
+        if "method" in request and "kwargs" in request:
+            return format_shotgun_call(request["method"], request["kwargs"])
+        if section == "mutation_defaults":
+            return format_shotgun_call(
+                "create",
+                {
+                    "entity_type": request["entity_type"],
+                    "data": request["data"],
+                    "return_fields": request["fields"],
+                },
+            )
+        if "captured_input" in request:
+            return f"# captured input: {python_repr(request['captured_input'])}"
+        if request:
+            return f"# captured input: {python_repr(request)}"
+    method = {
+        "dotted_queries": "find",
+        "summarize_queries": "summarize",
+        "text_search_queries": "text_search",
+    }.get(section)
+    if method:
+        return f"sg.{method}(...)  # {case}; arguments not stored in fixture"
+    return f"# {case}; request arguments not stored in fixture"
+
+
+def format_result(result: Any) -> str:
+    """Format a recorded return value or exception without capture metadata."""
+    if result == "Not separately captured.":
+        return "<result not separately captured>"
+    if isinstance(result, dict):
+        error = result.get("error")
+        if isinstance(error, dict):
+            exception_type = error.get("type", "Fault")
+            message = error.get("message", "")
+            return f"{exception_type}({message!r})"
+        if "fault" in result and "message" in result:
+            return f"{result['fault']}({result['message']!r})"
+        if result.get("outcome") == "error" and "message" in result:
+            return f"Fault({result['message']!r})"
+        if result.get("outcome") == "result" and "result" in result:
+            return python_repr(result["result"])
+        if isinstance(error, str):
+            return f"Fault({error!r})"
+    return python_repr(result)
+
+
+def captured_case_parts(
+    record: dict[str, Any], section: str,
+) -> tuple[dict[str, Any] | list[Any] | str, Any]:
+    """Separate the recorded request/input from its result or captured fault."""
+    metadata = {
+        "label", "query_id", "outcome", "started_at", "finished_at", "elapsed_seconds",
+    }
+    outputs = {"result", "error", "fault", "message", "response", "values"}
+    outputs.add("request")
+    input_data = {key: value for key, value in record.items() if key not in metadata | outputs}
+    result_data = {
+        key: record[key]
+        for key in ("outcome", "result", "error", "fault", "message", "response")
+        if key in record
+    }
+    if "values" in record and section == "mutation_defaults":
+        input_data.pop("values", None)
+        result_data = record["values"]
+    elif "values" in record and section == "booking_mutations":
+        input_data.pop("values", None)
+        result_data["values"] = record["values"]
+    elif "retired" in record and "active_after_revive" in record:
+        input_data = {key: record[key] for key in ("kind",) if key in record}
+        result_data.update(
+            retired=record["retired"],
+            active_after_revive=record["active_after_revive"],
+        )
+    elif section == "calendar_precedence_mutations" and "due_date" in record:
+        input_data = {"rules": record["rules"]}
+        result_data = {"due_date": record["due_date"]}
+    elif section == "workday_rule_mutations" and {
+        "owner", "created", "deleted", "revived",
+    } <= record.keys():
+        input_data = {"owner": record["owner"]}
+        result_data = {
+            key: record[key] for key in ("created", "deleted", "revived")
+        }
+    if "request" in record:
+        input_data = record["request"]
+    return input_data or "Request arguments not stored in fixture.", result_data or "Not separately captured."
+
+
+def captured_test_rows(
+    query_results: dict[str, Any],
+) -> list[tuple[str, str, dict[str, Any] | list[Any] | str, Any]]:
+    """Collect every captured case, including named observations in dictionary sections."""
+    excluded = {
+        "format_version", "captured_at", "api_version", "server_version",
+        "datetime_policy", "finished_at", "seed", "operator_matrix", "_request_metadata",
+    }
+    rows: list[tuple[str, str, dict[str, Any] | list[Any] | str, Any]] = []
+    for section, captured in query_results.items():
+        if section in excluded:
+            continue
+        request_metadata = query_results.get("_request_metadata", {}).get(section, {})
+        if isinstance(captured, list):
+            for index, record in enumerate(captured, start=1):
+                if isinstance(record, dict):
+                    case = record.get("query_id") or record.get("label") or f"case-{index:03d}"
+                    request, result = captured_case_parts(record, section)
+                    if case in request_metadata:
+                        request = request_metadata[case]
+                else:
+                    case = f"case-{index:03d}"
+                    request, result = "Request arguments not stored in fixture.", record
+                rows.append((section, str(case), request, result))
+        elif isinstance(captured, dict):
+            for name, value in captured.items():
+                if section == "work_schedule_api" and name in {"rule_specs", "task_specs"}:
+                    continue
+                if (
+                    isinstance(value, list)
+                    and value
+                    and all(isinstance(item, dict) and "label" in item for item in value)
+                ):
+                    for record in value:
+                        request, result = captured_case_parts(record, section)
+                        if request == "Request arguments not stored in fixture.":
+                            request = request_metadata.get(record.get("label"), request)
+                        rows.append((section, f"{name}/{record['label']}", request, result))
+                elif section == "work_schedule_api" and name == "update_payloads":
+                    rows.append(
+                        (
+                            section, name,
+                            request_metadata.get(name, {"captured_input": value}),
+                            value,
+                        )
+                    )
+                else:
+                    request = request_metadata.get(name, "Request arguments not stored in fixture.")
+                    rows.append((section, str(name), request, value))
+        else:
+            rows.append((section, section, "Request arguments not stored in fixture.", captured))
+    return rows
+
+
+def render_query_matrix(query_results: dict[str, Any]) -> str:
+    """Render the operator matrix and every captured test with its recorded result."""
+    operator_matrix = query_results["operator_matrix"]
+    rows = captured_test_rows(query_results)
+    sections: dict[str, list[tuple[str, dict[str, Any] | list[Any] | str, Any]]] = {}
+    for section, case, request, result in rows:
+        sections.setdefault(section, []).append((case, request, result))
+
     lines = [
         "# Shotgun Query Test Matrix",
         "",
@@ -291,31 +826,53 @@ def render_query_matrix() -> str:
         "replayable synthetic seed data, and results or faults captured from a real Shotgun server.",
         "Tests replay the queries against fake-sg with that seed data to compare behavior.",
         "",
-        "Each supported field-type/operator pair is captured for both `find` and `find_one`.",
-        "This table is generated from the script's static filter definitions; it does not depend on",
-        "the server, its schema, or capture timestamps.",
+        f"This document lists all {len(rows)} captured cases in the fixture, including every saved",
+        "query and mutation section. The request/input column shows recorded inputs; where the",
+        "fixture only stores a label and result, that limitation is called out. Capture timestamps",
+        "and elapsed timings are omitted.",
+        "",
+        "## Filter operator matrix",
         "",
         "| Field type | Supported filter operators |",
         "| --- | --- |",
     ]
-    for kind, operators in sorted(VALID_FILTERS.items()):
+    for kind, details in sorted(operator_matrix.items()):
+        operators = [
+            operator for operator, supported in details["operators"].items() if supported
+        ]
         supported = ", ".join(f"`{operator}`" for operator in operators) or "None"
         lines.append(f"| `{kind}` | {supported} |")
-    lines.extend(
-        [
-            "",
-            "Additional queries cover filter combinations, sorting, pagination, retired and archived",
-            "records, dotted and reverse fields, Connection relationships, and invalid requests.",
-            "",
-        ]
-    )
+    lines.extend(["", "## Captured cases by section", "", "| Section | Cases |", "| --- | ---: |"])
+    for section, cases in sections.items():
+        lines.append(f"| `{section}` | {len(cases)} |")
+    lines.extend(["", "## Captured requests and results", ""])
+    for section, cases in sections.items():
+        lines.extend(
+            [
+                f"### `{section}` ({len(cases)} cases)",
+                "",
+                "| Case | Request / input | Result |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for case, request, result in cases:
+            lines.append(
+                f"| `{case}` | {python_cell(format_request(section, case, request))} | "
+                f"{python_cell(format_result(result))} |"
+            )
+        lines.append("")
     return "\n".join(lines)
 
 
-def write_query_matrix(path: Path = DEFAULT_QUERY_MATRIX_FILE) -> None:
-    """Overwrite the generated matrix file using platform-independent line endings."""
+def write_query_matrix(
+    path: Path = DEFAULT_QUERY_MATRIX_FILE,
+    query_file: Path = DEFAULT_QUERY_FILE,
+) -> None:
+    """Overwrite the generated document from the trusted captured query fixture."""
+    with query_file.open("rb") as stream:
+        query_results = pickle.load(stream)
     with path.open("w", encoding="utf-8", newline="\n") as stream:
-        stream.write(render_query_matrix())
+        stream.write(render_query_matrix(query_results))
 
 
 def filter_arguments(
@@ -1123,7 +1680,7 @@ def capture_parent_retirement_mutations(
 ) -> list[dict[str, Any]]:
     """Capture dependent retirement and revival using uniquely named synthetic records."""
     project = seed["entities"]["secondary_project"]
-    cases = []
+    cases = CaptureCases()
     for kind in ("Episode", "Playlist", "PublishedFile", "FilesystemLocation", "HumanUser"):
         marker = f"fake-sg-cascade-{uuid4().hex[:16]}"
         data = {"name": marker} if kind == "HumanUser" else {"project": project, "code": marker}
@@ -1170,7 +1727,7 @@ def capture_booking_mutations(
     project = seed["entities"]["secondary_project"]
     dates = {"start_date": "2031-02-04", "end_date": "2031-02-06"}
     fields = ["start_date", "end_date", "vacation"]
-    cases = []
+    cases = CaptureCases()
     for label, data in (
         ("missing_project", {"vacation": False, **dates}),
         ("vacation_with_project", {"project": project, "vacation": True, **dates}),
@@ -1241,7 +1798,7 @@ def capture_task_schedule_mutations(
         {"start_date": "2026-12-10", "due_date": "2026-12-07"},
         {"duration": 960, "due_date": "2026-12-10"},
     ]
-    cases = []
+    cases = CaptureCases()
     for initial in initials:
         for update in updates:
             task = client.create("Task", {
@@ -1273,7 +1830,7 @@ def capture_task_create_mutations(
         {"start": "2026-12-07", "end": "2026-12-08"},
         {"start": "2026-12-10", "end": "2026-12-11"},
     ]
-    cases = []
+    cases = CaptureCases()
     for data in (
         {"splits": splits},
         {"splits": splits, "start_date": "2026-12-01", "duration": 1},
@@ -1403,7 +1960,7 @@ def capture_task_split_mutations(
         ({"splits": splits}, {"splits": [first, {"start": "2026-12-12", "end": "2026-12-13"}]}),
         ({"splits": splits}, {"splits": [first, {"start": "2026-12-11", "end": "2026-12-10"}]}),
     ]
-    cases = []
+    cases = CaptureCases()
     for setup, update in transitions:
         task = client.create("Task", {"project": project, "content": "synthetic split reference"})
         try:
@@ -1441,7 +1998,7 @@ def capture_project_calendar_mutations(
 ) -> list[dict[str, Any]]:
     """Capture schedules using a disposable project's dated workday exception."""
     project = client.create("Project", {"name": f"synthetic calendar {uuid4().hex}"})
-    cases = []
+    cases = CaptureCases()
     fields = ["start_date", "due_date", "duration", "splits", "split_durations"]
     try:
         client.work_schedule_update(
@@ -1486,7 +2043,7 @@ def capture_user_calendar_mutations(
     """Capture disposable users' dated calendar overrides and reassignment effects."""
     project = client.create("Project", {"name": f"synthetic calendar {uuid4().hex}"})
     users = []
-    cases = []
+    cases = CaptureCases()
     fields = ["start_date", "due_date", "duration", "splits", "split_durations"]
     try:
         for name in ("first", "second"):
@@ -1557,7 +2114,7 @@ def capture_recurring_calendar_mutations(
     """Capture project and user weekly rules with optional inclusive date bounds."""
     project = client.create("Project", {"name": f"synthetic weekly calendar {uuid4().hex}"})
     user = None
-    cases = []
+    cases = CaptureCases()
     try:
         user = client.create("HumanUser", {
             "login": f"fake_sg_weekly_{uuid4().hex}", "firstname": "Weekly",
@@ -1605,7 +2162,7 @@ def capture_calendar_precedence_mutations(
     """Capture conflicting project and user rule precedence and equal-priority ties."""
     project = client.create("Project", {"name": f"synthetic rule priority {uuid4().hex}"})
     user = None
-    cases = []
+    cases = CaptureCases()
     try:
         user = client.create("HumanUser", {
             "login": f"fake_sg_priority_{uuid4().hex}", "firstname": "Priority",
@@ -1658,7 +2215,7 @@ def capture_workday_rule_mutations(
     project = client.create("Project", {"name": f"synthetic rule changes {uuid4().hex}"})
     user = None
     tasks = []
-    cases = []
+    cases = CaptureCases()
     fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
     try:
         user = client.create("HumanUser", {
@@ -1722,6 +2279,7 @@ def capture_work_schedule_api(
     client: Shotgun, private_values: list[str | None],
 ) -> dict[str, Any]:
     """Capture work_schedule_read, work_schedule_update, duration recalculation, and faults."""
+    trace = _ACTIVE_REQUEST_TRACE.get()
     project = client.create("Project", {"name": f"synthetic ws api {uuid4().hex}"})
     user = None
     created_tasks: list[int] = []
@@ -1746,15 +2304,16 @@ def capture_work_schedule_api(
             label: str, start: str, end: str, *, use_project: bool = False, use_user: bool = False,
         ) -> dict[str, Any]:
             """Capture one work_schedule_read call."""
+            request_sequence = trace.sequence if trace else 0
             result = client.work_schedule_read(
                 start, end,
                 project=proj_ref if use_project else None,
                 user=user_ref if use_user else None,
             )
-            return {
+            return attach_captured_request({
                 "label": label, "start_date": start, "end_date": end,
                 "use_project": use_project, "use_user": use_user, "result": result,
-            }
+            }, request_sequence)
 
         read_cases: list[dict[str, Any]] = [
             read_case("studio_week", "2026-12-05", "2026-12-13"),
@@ -1802,6 +2361,7 @@ def capture_work_schedule_api(
         created_rules.clear()
 
         # Test work_schedule_update replacement & return payload.
+        updates_sequence = trace.sequence if trace else 0
         upd_1 = client.work_schedule_update(
             "2026-12-08", False, description="  synthetic holiday  ", project=proj_ref,
         )
@@ -1811,6 +2371,7 @@ def capture_work_schedule_api(
         upd_user = client.work_schedule_update(
             "2026-12-12", True, description="synthetic sat", user=user_ref,
         )
+        record_case_requests(["update_payloads"], updates_sequence)
         update_payloads = [
             {
                 "date": res["date"], "working": res["working"], "description": res["description"],
@@ -1818,10 +2379,12 @@ def capture_work_schedule_api(
             }
             for res in (upd_1, upd_2, upd_user)
         ]
+        after_updates_sequence = trace.sequence if trace else 0
         after_updates_read = {
             "project": client.work_schedule_read("2026-12-08", "2026-12-08", project=proj_ref),
             "user": client.work_schedule_read("2026-12-12", "2026-12-12", user=user_ref),
         }
+        record_case_requests(["after_updates_read"], after_updates_sequence)
 
         # Clean rules before duration recalculation scenarios.
         retire_calendar_rules(client, "project", proj_ref)
@@ -1871,24 +2434,30 @@ def capture_work_schedule_api(
                 out[label] = {field: row[field] for field in fields}
             return out
 
+        after_dur_off_sequence = trace.sequence if trace else 0
         client.work_schedule_update(
             "2026-12-09", False, description="synthetic dur off",
             project=proj_ref, recalculate_field="duration",
         )
         after_dur_off = snapshot_tasks()
+        record_case_requests(["after_dur_off"], after_dur_off_sequence)
+        after_dur_on_sequence = trace.sequence if trace else 0
         client.work_schedule_update(
             "2026-12-09", True, description="synthetic dur on",
             project=proj_ref, recalculate_field="duration",
         )
         after_dur_on = snapshot_tasks()
+        record_case_requests(["after_dur_on"], after_dur_on_sequence)
+        after_due_off_sequence = trace.sequence if trace else 0
         client.work_schedule_update(
             "2026-12-09", False, description="synthetic due off",
             project=proj_ref, recalculate_field="due_date",
         )
         after_due_off = snapshot_tasks()
+        record_case_requests(["after_due_off"], after_due_off_sequence)
 
         # Validation faults
-        error_cases: list[dict[str, Any]] = []
+        error_cases: list[dict[str, Any]] = CaptureCases()
         for label, method, call_params in (
             ("read_reversed", "work_schedule_read", {
                 "start_date": "2026-12-10", "end_date": "2026-12-08", "project": None, "user": None,
@@ -1928,6 +2497,8 @@ def capture_work_schedule_api(
                 "project": None, "user": {"type": "HumanUser", "id": 99999999}, "recalculate_field": None,
             }),
         ):
+            if trace:
+                trace.record_request("_call_rpc", {"method": method, "params": call_params})
             try:
                 client._call_rpc(method, call_params)
             except AuthenticationFault:
@@ -1979,7 +2550,7 @@ def capture_web_url_attachments(
     """Capture Attachment creation and links for repeated web URL writes."""
     project = client.create("Project", {"name": f"synthetic web attachments {uuid4().hex}"})
     asset = None
-    cases = []
+    cases = CaptureCases()
     try:
         asset = client.create("Asset", {"project": project, "code": "synthetic web attachments"})
         for value in (
@@ -2030,7 +2601,7 @@ def capture_local_url_attachments(
         "windows": f"Z:\\fake_sg_reference_{suffix}",
     }
     storage = project = asset = None
-    cases = []
+    cases = CaptureCases()
     try:
         storage = client.create("LocalStorage", {
             "code": f"synthetic_{suffix}", **{f"{key}_path": value for key, value in roots.items()},
@@ -2108,6 +2679,7 @@ def capture_thumbnail_mutations(
     client: Shotgun, private_values: list[str | None],
 ) -> dict[str, Any]:
     """Capture thumbnail and filmstrip URL shapes and clearing behavior."""
+    trace = _ACTIVE_REQUEST_TRACE.get()
     project = asset = None
     try:
         project = client.create("Project", {"name": f"synthetic thumbnails {uuid4().hex}"})
@@ -2115,15 +2687,19 @@ def capture_thumbnail_mutations(
         with TemporaryDirectory() as directory:
             path = Path(directory) / "synthetic.png"
             path.write_bytes(base64.b64decode(PIXEL_PNG))
+            image_sequence = trace.sequence if trace else 0
             thumbnail_id = client.upload_thumbnail("Asset", asset["id"], str(path))
             client.upload_filmstrip_thumbnail("Asset", asset["id"], str(path))
         record = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
+        record_case_requests(["image_path_matches", "filmstrip_path_matches"], image_sequence)
         result = {
             "image_path_matches": urlsplit(record["image"]).path == f"/thumbnail/api_image/{thumbnail_id}",
             "filmstrip_path_matches": urlsplit(record["filmstrip_image"]).path == f"/thumbnail/filmstrip/Asset/{asset['id']}",
         }
+        clear_sequence = trace.sequence if trace else 0
         client.update("Asset", asset["id"], {"image": None})
         cleared = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
+        record_case_requests(["both_cleared"], clear_sequence)
         result["both_cleared"] = cleared["image"] is None and cleared["filmstrip_image"] is None
         check_public_data(result, private_values)
         return result
@@ -2188,6 +2764,7 @@ def capture_thumbnail_sharing(
     client: Shotgun, private_values: list[str | None],
 ) -> dict[str, Any]:
     """Capture shared thumbnail IDs, atomic failures, and clearing semantics."""
+    trace = _ACTIVE_REQUEST_TRACE.get()
     project = None
     assets = []
     try:
@@ -2201,6 +2778,7 @@ def capture_thumbnail_sharing(
             image_id = client.upload_thumbnail("Asset", source["id"], str(path))
             film_id = client.upload_filmstrip_thumbnail("Asset", source["id"], str(path))
         invalid_fault = False
+        invalid_sequence = trace.sequence if trace else 0
         try:
             client.share_thumbnail([target, {"type": "Asset", "id": 2_000_000_000}], source_entity=source)
         except AuthenticationFault:
@@ -2208,14 +2786,25 @@ def capture_thumbnail_sharing(
         except ShotgunError:
             invalid_fault = True
         target_before = client.find_one("Asset", [["id", "is", target["id"]]], ["image"])
+        record_case_requests(["invalid_is_atomic"], invalid_sequence)
+        image_share_sequence = trace.sequence if trace else 0
         shared_image = client.share_thumbnail([target], source_entity=source)
+        record_case_requests(["image_id_matches"], image_share_sequence)
+        film_share_sequence = trace.sequence if trace else 0
         shared_film = client.share_thumbnail([target], source_entity=source, filmstrip_thumbnail=True)
+        record_case_requests(["film_id_matches"], film_share_sequence)
+        shared_urls_sequence = trace.sequence if trace else 0
         source_row = client.find_one("Asset", [["id", "is", source["id"]]], ["image", "filmstrip_image"])
         target_row = client.find_one("Asset", [["id", "is", target["id"]]], ["image", "filmstrip_image"])
+        record_case_requests(["image_url_matches", "film_url_targets_entity"], shared_urls_sequence)
+        chained_film_sequence = trace.sequence if trace else 0
         chained_film = client.share_thumbnail([second], source_entity=target, filmstrip_thumbnail=True)
+        record_case_requests(["chained_film_id_matches"], chained_film_sequence)
+        empty_clears_sequence = trace.sequence if trace else 0
         client.update("Asset", source["id"], {"image": None})
         empty_result = client.share_thumbnail([target], source_entity=source)
         cleared = client.find_one("Asset", [["id", "is", target["id"]]], ["image", "filmstrip_image"])
+        record_case_requests(["empty_clears_only_image"], empty_clears_sequence)
         result = {
             "invalid_is_atomic": invalid_fault and target_before["image"] is None,
             "image_id_matches": shared_image == image_id,
@@ -2239,6 +2828,7 @@ def capture_uploaded_attachment(
     client: Shotgun, private_values: list[str | None],
 ) -> dict[str, Any]:
     """Capture uploaded file metadata without recording source URLs or identities."""
+    trace = _ACTIVE_REQUEST_TRACE.get()
     suffix = uuid4().hex
     tag_prefix = f"synthetic_upload_{suffix}"
     project = asset = attachment_id = None
@@ -2249,6 +2839,7 @@ def capture_uploaded_attachment(
         with TemporaryDirectory() as directory:
             path = Path(directory) / "synthetic.txt"
             path.write_bytes(b"synthetic upload contents")
+            attachment_sequence = trace.sequence if trace else 0
             attachment_id = client.upload(
                 "Asset", asset["id"], str(path), field_name="sg_creative_brief",
                 display_name="Synthetic Display",
@@ -2260,6 +2851,11 @@ def capture_uploaded_attachment(
         ])
         tags = attachment["tags"]
         owner = client.find_one("Asset", [["id", "is", asset["id"]]], ["sg_creative_brief"])
+        record_case_requests([
+            "name", "content_type", "link_type", "file_size", "created_at",
+            "attachment_identity_matches", "download_path_matches", "owner_value_matches",
+            "project_matches", "linked_to_asset", "tag_names",
+        ], attachment_sequence)
         value = attachment["this_file"]
         result = {
             "name": value["name"],
@@ -2308,24 +2904,36 @@ def capture_actor_mutations(
     project = seed["entities"]["secondary_project"]
     created = []
     session = None
+    trace = _ACTIVE_REQUEST_TRACE.get()
     try:
+        asset_sequence = trace.sequence if trace else 0
         asset = client.create(
             "Asset", {"project": project, "code": "actor capture"},
             return_fields=["created_by", "updated_by"],
         )
+        record_case_requests(["created_by_actor", "updated_by_actor"], asset_sequence)
         created.append(asset)
+        version_sequence = trace.sequence if trace else 0
         version = client.create(
             "Version", {"project": project, "code": "actor capture"},
             return_fields=["created_by", "updated_by", "user"],
+        )
+        record_case_requests(
+            ["version_created_by_actor", "version_updated_by_actor", "version_user_actor"],
+            version_sequence,
         )
         created.append(version)
         session_settings = {"session_token": client.get_session_token(), "convert_datetimes_to_utc": False}
         if settings.get("ca_certs"):
             session_settings["ca_certs"] = settings["ca_certs"]
         session = Shotgun(client.base_url, **session_settings)
+        session_asset_sequence = trace.sequence if trace else 0
         session_asset = session.create(
             "Asset", {"project": project, "code": "session actor capture"},
             return_fields=["created_by", "updated_by"],
+        )
+        record_case_requests(
+            ["session_created_by_actor", "session_updated_by_actor"], session_asset_sequence,
         )
         created.append(session_asset)
         observations = {
@@ -2362,7 +2970,7 @@ class NoteMutationRecorder:
         self.client = client
         self.tokens: dict[tuple[str, int], str] = {}
         self.caller: dict[str, Any] | None = None
-        self.steps: list[dict[str, Any]] = []
+        self.steps: list[dict[str, Any]] = CaptureCases()
 
     def remember(self, value: Any) -> None:
         """Assign placeholders to records returned by create calls."""
@@ -2425,16 +3033,24 @@ class NoteMutationRecorder:
         Set ``creates`` when the call returns new records, such as a batch, so
         they receive placeholders before the result is normalized.
         """
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        request_sequence = trace.sequence if trace else 0
         try:
             result = call()
         except AuthenticationFault:
             raise
         except Fault as error:
-            self.steps.append({"label": label, "outcome": "error", "message": self.normalize(str(error))})
+            record = attach_captured_request({
+                "label": label, "outcome": "error", "message": self.normalize(str(error)),
+            }, request_sequence)
+            self.steps.append(record)
             return None
         if creates:
             self.remember(result)
-        self.steps.append({"label": label, "outcome": "result", "result": self.normalize(result)})
+        record = attach_captured_request({
+            "label": label, "outcome": "result", "result": self.normalize(result),
+        }, request_sequence)
+        self.steps.append(record)
         return result
 
 
@@ -3332,7 +3948,7 @@ def _capture_field_type_mutations(
     client: Shotgun, private_values: list[str | None],
 ) -> list[dict[str, Any]]:
     """Run the field type capture steps with client entity trimming already disabled."""
-    steps: list[dict[str, Any]] = []
+    steps: list[dict[str, Any]] = CaptureCases()
 
     def section(*records: dict[str, Any]) -> NoteMutationRecorder:
         """Start placeholders for one group of steps, sharing the step list.
@@ -3528,7 +4144,7 @@ def capture_mutations(
 ) -> list[dict[str, Any]]:
     """Capture mutation results and faults on disposable records in the secondary project."""
     project = seed["entities"]["secondary_project"]
-    steps: list[dict[str, Any]] = []
+    steps: list[dict[str, Any]] = CaptureCases()
     asset: dict[str, Any] | None = None
     shot: dict[str, Any] | None = None
 
@@ -3686,6 +4302,7 @@ def capture_relationship_mutations(
     """Capture disposable reverse, connection, and dependent-retirement observations."""
     project = seed["entities"]["secondary_project"]
     created: list[dict[str, Any]] = []
+    trace = _ACTIVE_REQUEST_TRACE.get()
 
     def create(kind: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create a synthetic entity and remember it for cleanup."""
@@ -3711,77 +4328,120 @@ def capture_relationship_mutations(
         raise RuntimeError(f"Synthetic {method} unexpectedly succeeded")
 
     try:
+        timestamp_initial_sequence = trace.sequence if trace else 0
         parent = create("Asset", {"project": project, "code": "relationship mutation parent"})
         timestamps = read(parent, ["created_at", "updated_at"])
         timestamp_initial = timestamps["created_at"] is not None and timestamps["created_at"] == timestamps["updated_at"]
+        record_case_requests(["timestamp_initial"], timestamp_initial_sequence)
         sleep(1.1)
+        timestamp_unchanged_sequence = trace.sequence if trace else 0
         client.update("Asset", parent["id"], {"code": "relationship mutation parent"})
         timestamp_unchanged = read(parent, ["updated_at"])["updated_at"] == timestamps["updated_at"]
+        record_case_requests(["timestamp_unchanged"], timestamp_unchanged_sequence)
+        timestamp_changed_sequence = trace.sequence if trace else 0
         client.update("Asset", parent["id"], {"code": "relationship mutation parent changed"})
         timestamp_changed = read(parent, ["updated_at"])["updated_at"] > timestamps["updated_at"]
+        record_case_requests(["timestamp_changed"], timestamp_changed_sequence)
+        generated_sequence = trace.sequence if trace else 0
         generated = create("Asset", {"project": project})
         generated_code = read(generated, ["code"])["code"]
         generated_default = generated_code == f"New Asset {generated['id']}"
+        record_case_requests(["generated_identifier"], generated_sequence)
+        batch_create_sequence = trace.sequence if trace else 0
         batch_create_error = fault_message("batch", requests=[
             {"request_type": "create", "entity_type": "Asset",
              "data": {"project": project, "code": "sequence rolled back"}},
             {"request_type": "update", "entity_type": "Asset", "entity_id": generated["id"],
              "data": {"sg_fake_sg_list": "invalid synthetic value"}},
         ])
+        record_case_requests(["batch_create_failure"], batch_create_sequence)
         after_rollback = create("Asset", {"project": project, "code": "sequence after rollback"})
         failed_create_consumes_id = after_rollback["id"] == generated["id"] + 2
+        record_case_requests(["failed_create_consumes_id"], batch_create_sequence)
         child = create("Asset", {"project": project, "code": "relationship mutation child"})
         shot = create("Shot", {"project": project, "code": "relationship mutation shot"})
+        reverse_assigned_sequence = trace.sequence if trace else 0
         client.update("Asset", parent["id"], {"sg_assets": [entity_link(child)]})
         child_link = read(child, ["sg_fake_sg_entity"])["sg_fake_sg_entity"]
         reverse_assigned = child_link is not None and child_link["id"] == parent["id"]
+        record_case_requests(["reverse_assigned"], reverse_assigned_sequence)
+        retired_target_sequence = trace.sequence if trace else 0
         client.delete("Asset", parent["id"])
         child_hidden = read(child, ["sg_fake_sg_entity"])["sg_fake_sg_entity"] is None
+        record_case_requests(["retired_target_is_null"], retired_target_sequence)
+        retired_owner_sequence = trace.sequence if trace else 0
         reverse_retired = read(parent, ["sg_assets"], retired=True)["sg_assets"]
         reverse_visible_on_retired_owner = any(link["id"] == child["id"] for link in reverse_retired)
+        record_case_requests(["retired_owner_reverse_visible"], retired_owner_sequence)
         client.revive("Asset", parent["id"])
+        reverse_cleared_sequence = trace.sequence if trace else 0
         client.update("Asset", parent["id"], {"sg_assets": []})
         reverse_cleared = read(child, ["sg_fake_sg_entity"])["sg_fake_sg_entity"] is None
+        record_case_requests(["reverse_cleared"], reverse_cleared_sequence)
         connection_data = {"asset": entity_link(parent), "shot": entity_link(shot)}
         first = create("AssetShotConnection", connection_data)
+        duplicate_connection_sequence = trace.sequence if trace else 0
         duplicate_error = fault_message("create", entity_type="AssetShotConnection", data=connection_data)
+        record_case_requests(["duplicate_connection_error"], duplicate_connection_sequence)
         client.delete("AssetShotConnection", first["id"])
+        replacement_sequence = trace.sequence if trace else 0
         second = create("AssetShotConnection", connection_data)
+        record_case_requests(["replacement_has_new_id"], replacement_sequence)
+        duplicate_revive_sequence = trace.sequence if trace else 0
         revive_error = fault_message("revive", entity_type="AssetShotConnection", entity_id=first["id"])
+        record_case_requests(["duplicate_revive_error"], duplicate_revive_sequence)
         client.delete("AssetShotConnection", second["id"])
+        original_revived_sequence = trace.sequence if trace else 0
         original_revived = client.revive("AssetShotConnection", first["id"])
+        record_case_requests(["original_connection_revived"], original_revived_sequence)
         task = create("Task", {"project": project, "content": "relationship mutation task", "entity": entity_link(parent)})
+        task_colors_sequence = trace.sequence if trace else 0
         task_colors = [
             client.update("Task", task["id"], {"color": value})["color"]
             for value in ("red", "001,002,003", "pipeline_step")
         ]
+        record_case_requests(["task_colors"], task_colors_sequence)
+        task_color_errors_sequence = trace.sequence if trace else 0
         task_color_errors = [
             fault_message("update", entity_type="Task", entity_id=task["id"], data={"color": value})
             for value in (None, "256,2,3", "1, 2, 3")
         ]
+        record_case_requests(["task_color_errors"], task_color_errors_sequence)
         action = create("ActionMenuItem", {"title": "synthetic mutation action"})
+        action_type_sequence = trace.sequence if trace else 0
         action_type = client.update("ActionMenuItem", action["id"], {"entity_type": "Asset"})["entity_type"]
+        record_case_requests(["action_type"], action_type_sequence)
+        invalid_action_type_sequence = trace.sequence if trace else 0
         invalid_action_type = fault_message(
             "update", entity_type="ActionMenuItem", entity_id=action["id"],
             data={"entity_type": "NotAnEntity"},
         ).startswith("API update() CRUD ERROR #5: Update failed for [ActionMenuItem.entity_type]: 'NotAnEntity' is not a valid entity type.")
+        record_case_requests(["invalid_action_type"], invalid_action_type_sequence)
         tracking_project = create("Project", {"name": "synthetic mutation tracking"})
         settings = {"nested": {"enabled": True}, "values": [1, None]}
+        tracking_settings_sequence = trace.sequence if trace else 0
         tracking_settings = client.update(
             "Project", tracking_project["id"], {"tracking_settings": settings},
         )["tracking_settings"]
+        record_case_requests(["tracking_settings"], tracking_settings_sequence)
+        tracking_error_sequence = trace.sequence if trace else 0
         tracking_error = fault_message(
             "update", entity_type="Project", entity_id=tracking_project["id"],
             data={"tracking_settings": []},
         )
+        record_case_requests(["tracking_error"], tracking_error_sequence)
         saved = create("SavedFilter", {"code": "synthetic mutation filter", "entity_type": "Asset"})
+        saved_filters_sequence = trace.sequence if trace else 0
         saved_filters = [
             client.update("SavedFilter", saved["id"], {"filters": value})["filters"]
             for value in ({"nested": [1, None]}, [], [1, 2], None)
         ]
+        record_case_requests(["saved_filters"], saved_filters_sequence)
+        saved_filter_error_sequence = trace.sequence if trace else 0
         saved_filter_error = fault_message(
             "update", entity_type="SavedFilter", entity_id=saved["id"], data={"filters": "invalid"},
         )
+        record_case_requests(["saved_filter_error"], saved_filter_error_sequence)
         cascade_project = create("Project", {"name": "synthetic cascade project"})
         cascade_asset = create("Asset", {"project": cascade_project, "code": "project cascade asset"})
         retired_asset = create("Asset", {"project": cascade_project, "code": "project cascade retired"})
@@ -3799,16 +4459,24 @@ def capture_relationship_mutations(
         client.delete("Asset", retired_asset["id"])
         client.delete("Task", retired_task["id"])
         sleep(1.1)
+        project_retired_sequence = trace.sequence if trace else 0
         client.delete("Project", cascade_project["id"])
         project_retired = [read(entity, [], retired=True) is not None for entity in cascade_entities]
+        record_case_requests(["project_retired"], project_retired_sequence)
+        project_revived_sequence = trace.sequence if trace else 0
         client.revive("Project", cascade_project["id"])
         project_revived = [read(entity, []) is not None for entity in cascade_entities]
+        record_case_requests(["project_revived"], project_revived_sequence)
         version = create("Version", {"project": project, "code": "relationship mutation version", "entity": entity_link(parent)})
         note = create("Note", {"project": project, "subject": "relationship mutation note", "note_links": [entity_link(parent)]})
+        dependent_retired_sequence = trace.sequence if trace else 0
         client.delete("Asset", parent["id"])
         dependent_retired = [read(entity, [], retired=True) is not None for entity in (task, version, note)]
+        record_case_requests(["dependent_retired"], dependent_retired_sequence)
+        dependent_revived_sequence = trace.sequence if trace else 0
         client.revive("Asset", parent["id"])
         dependent_revived = [read(entity, []) is not None for entity in (task, version, note)]
+        record_case_requests(["dependent_revived"], dependent_revived_sequence)
         observations = {
             "generated_identifier": generated_default,
             "failed_create_consumes_id": failed_create_consumes_id,
@@ -4267,12 +4935,23 @@ def _capture_text_search_queries(client: Shotgun, private_values: list[str | Non
         run("ts/fault_short_empty", lambda: client.text_search("", {"Shot": []}))
         run("ts/fault_short_two", lambda: client.text_search("ab", {"Shot": []}))
         run("ts/fault_unknown_entity", lambda: client.text_search(prefix, {"NoSuchEntity": []}))
-        run("ts/fault_missing_text", lambda: client._call_rpc("query_display_name_cache", {
-            "text": None,
-            "entity_types": {"Shot": {"logical_operator": "and", "conditions": []}},
-            "project_ids": [],
-            "max_results": None,
-        }))
+        def missing_text() -> Any:
+            """Call the raw display-name RPC with its required text omitted."""
+            params = {
+                "text": None,
+                "entity_types": {"Shot": {"logical_operator": "and", "conditions": []}},
+                "project_ids": [],
+                "max_results": None,
+            }
+            trace = _ACTIVE_REQUEST_TRACE.get()
+            if trace:
+                trace.record_request("_call_rpc", {
+                    "method": "query_display_name_cache",
+                    "params": params,
+                })
+            return client._call_rpc("query_display_name_cache", params)
+
+        run("ts/fault_missing_text", missing_text)
         check_public_data(recorder.steps, private_values)
         return recorder.steps
     finally:
@@ -4293,7 +4972,7 @@ def capture_authentication_queries(client: Shotgun, private_values: list[str | N
     password, which the capture reuses for session, precedence, and sudo checks,
     so it must be allowed to sudo (an admin role).
     """
-    steps: list[dict[str, Any]] = []
+    steps: list[dict[str, Any]] = CaptureCases()
     prefix = f"fsgauth{uuid4().hex}"
     ids: dict[int, str] = {}
     tokens: list[str] = []
@@ -4329,20 +5008,32 @@ def capture_authentication_queries(client: Shotgun, private_values: list[str | N
 
     def run(label: str, call: Any) -> Any:
         """Record one result or fault, including authentication faults."""
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        request_sequence = trace.sequence if trace else 0
         try:
             result = call()
         except Fault as error:
-            steps.append({
+            record = attach_captured_request({
                 "label": label, "outcome": "error",
                 "fault": type(error).__name__, "message": normalize(str(error)),
-            })
+            }, request_sequence)
+            steps.append(record)
             return None
-        steps.append({"label": label, "outcome": "result", "result": normalize(result)})
+        record = attach_captured_request({
+            "label": label, "outcome": "result", "result": normalize(result),
+        }, request_sequence)
+        steps.append(record)
         return result
 
     def rpc(auth: Any, method: str, params: Any = None, with_params: bool = True) -> Any:
         """Send one JSON-RPC call with an exact authentication argument."""
         caller = connect(session_token="unused")
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.record_request(
+                "json_rpc",
+                {"auth": auth, "method_name": method, "params": params if with_params else None},
+            )
         payload = {"method_name": method, "params": [] if auth is None else [auth]}
         if with_params and params is not None:
             payload["params"].append(params)
@@ -4656,7 +5347,7 @@ def capture_permission_queries(client: Shotgun, private_values: list[str | None]
     names become placeholders. The client must log in with a password as a
     caller allowed to edit permissions, whose session cookie the web pages use.
     """
-    steps: list[dict[str, Any]] = []
+    steps: list[dict[str, Any]] = CaptureCases()
     prefix = f"fsgperm{uuid4().hex[:12]}"
     ids: dict[tuple[str, int], str] = {}
     rules: dict[str, str] = {}
@@ -4702,16 +5393,30 @@ def capture_permission_queries(client: Shotgun, private_values: list[str | None]
 
     def run(label: str, call: Any) -> Any:
         """Record one result or fault."""
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        request_sequence = trace.sequence if trace else 0
         try:
             result = call()
         except Fault as error:
-            steps.append({"label": label, "outcome": "error", "message": normalize(str(error))})
+            record = attach_captured_request({
+                "label": label, "outcome": "error", "message": normalize(str(error)),
+            }, request_sequence)
+            steps.append(record)
             return None
-        steps.append({"label": label, "outcome": "result", "result": normalize(result)})
+        record = attach_captured_request({
+            "label": label, "outcome": "result", "result": normalize(result),
+        }, request_sequence)
+        steps.append(record)
         return result
 
     def web(path: str, data: dict[str, Any]) -> Any:
         """Post a form to a permission page with the client's session cookie."""
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.record_request(
+                "http_post",
+                {"path": path, "data": data, "cookie": "<session-cookie>"},
+            )
         body = urlencode(data).encode()
         request = Request(f"{client.base_url}{path}", data=body, headers={"Cookie": cookie}, method="POST")
         with urlopen(request) as response:
@@ -4922,7 +5627,7 @@ class RawRpcRecorder:
         self.tokens: dict[tuple[str, int], str] = {}
         self.updates: dict[int, str] = {}
         self.caller: dict[str, Any] | None = None
-        self.steps: list[dict[str, Any]] = []
+        self.steps: list[dict[str, Any]] = CaptureCases()
         # Keys whose string values only get name replacement, such as CSV text with dates.
         self.verbatim_keys: set[str] = set()
 
@@ -4938,7 +5643,14 @@ class RawRpcRecorder:
 
     def rpc(self, method: str, params: Any = None, auth: dict[str, Any] | None = None) -> Any:
         """Send one JSON-RPC call and return the whole decoded response body."""
-        payload = {"method_name": method, "params": [auth or self.client._auth_params()]}
+        auth_params = auth or self.client._auth_params()
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.record_request(
+                "json_rpc",
+                {"auth": auth_params, "method_name": method, "params": params},
+            )
+        payload = {"method_name": method, "params": [auth_params]}
         if params is not None:
             payload["params"].append(params)
         request = Request(
@@ -5033,14 +5745,22 @@ class RawRpcRecorder:
 
     def run(self, label: str, call: Any) -> Any:
         """Record one response, client result, or client fault and return the raw value."""
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        request_sequence = trace.sequence if trace else 0
         try:
             result = call()
         except AuthenticationFault:
             raise
         except Fault as error:
-            self.steps.append({"label": label, "outcome": "error", "message": self.normalize(str(error))})
+            record = attach_captured_request({
+                "label": label, "outcome": "error", "message": self.normalize(str(error)),
+            }, request_sequence)
+            self.steps.append(record)
             return None
-        self.steps.append({"label": label, "outcome": "result", "result": self.normalize(result)})
+        record = attach_captured_request({
+            "label": label, "outcome": "result", "result": self.normalize(result),
+        }, request_sequence)
+        self.steps.append(record)
         return result
 
 
@@ -5519,6 +6239,12 @@ def capture_export_page_queries(client: Shotgun, private_values: list[str | None
 
     def web(path: str, data: dict[str, Any] | None) -> dict[str, Any]:
         """Send a web form with the session cookie; return status, media type, and body."""
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            recorded_request = {"path": path, "data": data}
+            if path == "/page/set_page_exportable":
+                recorded_request["entity_type"] = "Page"
+            trace.record_request("web", recorded_request)
         body = None if data is None else urlencode(data).encode()
         request = Request(f"{client.base_url}{path}", data=body, headers={"Cookie": cookie},
                           method="GET" if data is None else "POST")
@@ -5820,6 +6546,22 @@ STANDALONE_SECTIONS = {
 }
 
 
+def install_capture_request_tracing() -> None:
+    """Wrap public capture functions and keep the section dispatch table in sync."""
+    for name, function in list(globals().items()):
+        if not name.startswith("capture_") or not callable(function):
+            continue
+        parameters = list(inspect.signature(function).parameters)
+        if not parameters or parameters[0] != "client":
+            continue
+        globals()[name] = trace_capture_requests(function)
+    for section, function in STANDALONE_SECTIONS.items():
+        STANDALONE_SECTIONS[section] = globals()[function.__name__]
+
+
+install_capture_request_tracing()
+
+
 def refresh_sections(
     client: Shotgun, private_values: list[str | None], path: Path, sections: list[str],
 ) -> None:
@@ -5827,10 +6569,30 @@ def refresh_sections(
     with path.open("rb") as stream:
         query_results = pickle.load(stream)
     for section in sections:
+        CAPTURED_REQUEST_METADATA.pop(section, None)
         query_results[section] = STANDALONE_SECTIONS[section](client, private_values)
         print(f"Captured {len(query_results[section])} {section} steps")
+    request_metadata = query_results.get("_request_metadata", {})
+    for section in sections:
+        if section in CAPTURED_REQUEST_METADATA:
+            request_metadata[section] = CAPTURED_REQUEST_METADATA[section]
+        else:
+            request_metadata.pop(section, None)
+    if request_metadata:
+        query_results["_request_metadata"] = request_metadata
+    else:
+        query_results.pop("_request_metadata", None)
     check_public_data(query_results, private_values)
     save_query_results(path, query_results)
+
+
+def preserve_previous_standalone_sections(
+    query_results: dict[str, Any], previous_results: dict[str, Any],
+) -> None:
+    """Keep independently captured sections that a full run did not recapture."""
+    for section in STANDALONE_SECTIONS:
+        if section not in query_results and section in previous_results:
+            query_results[section] = previous_results[section]
 
 
 def main() -> None:
@@ -5848,12 +6610,13 @@ def main() -> None:
         help="Capture JPEG references for the known synthetic thumbnail source fixtures",
     )
     args = parser.parse_args()
-    write_query_matrix()
+    write_query_matrix(query_file=DEFAULT_QUERY_FILE)
     if args.section and args.thumbnail_fixtures:
         parser.error("--section and --thumbnail-fixtures cannot be combined")
     server, settings = shotgun_settings(args)
     private_values = private_connection_values(server, settings)
     client = Shotgun(server, **settings)
+    CAPTURED_REQUEST_METADATA.clear()
     if args.thumbnail_fixtures:
         try:
             capture_thumbnail_fixtures(client, *args.thumbnail_fixtures)
@@ -5865,8 +6628,13 @@ def main() -> None:
             refresh_sections(client, private_values, args.output, args.section)
         finally:
             client.close()
+        write_query_matrix(query_file=args.output)
         return
     try:
+        previous_results: dict[str, Any] = {}
+        if args.output.resolve() == DEFAULT_QUERY_FILE.resolve() and args.output.is_file():
+            with args.output.open("rb") as stream:
+                previous_results = pickle.load(stream)
         shotgun_data_snapshot = seed_project(client, args.project_name)
         check_public_data(shotgun_data_snapshot, private_values)
         print(f"Created {len(shotgun_data_snapshot['entities'])} synthetic entities")
@@ -5932,10 +6700,14 @@ def main() -> None:
         query_results["uploaded_attachment"] = capture_uploaded_attachment(client, private_values)
         query_results["thumbnail_mutations"] = capture_thumbnail_mutations(client, private_values)
         query_results["thumbnail_sharing"] = capture_thumbnail_sharing(client, private_values)
+        preserve_previous_standalone_sections(query_results, previous_results)
+        if CAPTURED_REQUEST_METADATA:
+            query_results["_request_metadata"] = copy.deepcopy(CAPTURED_REQUEST_METADATA)
         check_public_data(query_results, private_values)
     finally:
         client.close()
     save_query_results(args.output, query_results)
+    write_query_matrix(query_file=args.output)
     print_query_results(query_results)
     errors = sum(record["outcome"] == "error" for record in query_results["queries"])
     print(

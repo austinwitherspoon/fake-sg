@@ -16,7 +16,7 @@ from typing import Any
 from unittest.mock import MagicMock, call
 
 import pytest
-from shotgun_api3.shotgun import AuthenticationFault, Fault, ShotgunError
+from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
 
 from scripts import capture_shotgun_queries
 from scripts.capture_shotgun_queries import (
@@ -123,8 +123,10 @@ def test_queries_cover_documented_filters(query_results: dict[str, Any]) -> None
         } == set(VALID_FILTERS.get(kind, ()))
 
 
-def test_query_matrix_is_deterministic_and_overwrites_file(tmp_path: Path) -> None:
-    """Write the same static filter matrix on each run, replacing old file contents."""
+def test_query_matrix_lists_every_capture_with_results(
+    query_results: dict[str, Any], tmp_path: Path,
+) -> None:
+    """Write every captured case and result deterministically, replacing old contents."""
     path = tmp_path / "TEST_QUERIES.md"
     path.write_text("stale content", encoding="utf-8")
 
@@ -132,11 +134,130 @@ def test_query_matrix_is_deterministic_and_overwrites_file(tmp_path: Path) -> No
     first = path.read_text(encoding="utf-8")
     write_query_matrix(path)
 
-    assert first == render_query_matrix() == path.read_text(encoding="utf-8")
+    assert first == render_query_matrix(query_results) == path.read_text(encoding="utf-8")
     assert "results or faults captured from a real Shotgun server" in first
     assert "| `checkbox` | `is`, `is_not` |" in first
-    assert "| `password` | None |" in first
+    assert "| Case | Request / input | Result |" in first
+    assert "| `queries` | 810 |" in first
+    assert "&lt;Project#seed:project&gt;" in first
+    expected_rows = {
+        f"| `{case}` | "
+        f"{capture_shotgun_queries.python_cell(capture_shotgun_queries.format_request(section, case, request))} | "
+        f"{capture_shotgun_queries.python_cell(capture_shotgun_queries.format_result(result))} |"
+        for section, case, request, result in capture_shotgun_queries.captured_test_rows(
+            query_results,
+        )
+    }
+    rendered_rows = {line for line in first.splitlines() if line.startswith("| `")}
+    assert expected_rows <= rendered_rows
+    for query in query_results["queries"]:
+        assert query["query_id"] in first
+    for section, records in query_results.items():
+        if section in {
+            "format_version", "captured_at", "api_version", "server_version",
+            "datetime_policy", "finished_at", "seed", "operator_matrix", "_request_metadata",
+        }:
+            continue
+        assert f"### `{section}` (" in first
+        if isinstance(records, list):
+            for index, record in enumerate(records, start=1):
+                case = record.get("label") or record.get("query_id") or f"case-{index:03d}"
+                assert f"| `{case}` |" in first
+        elif isinstance(records, dict):
+            for name, value in records.items():
+                if section == "work_schedule_api" and name in {"rule_specs", "task_specs"}:
+                    continue
+                if isinstance(value, list) and value and all(
+                    isinstance(item, dict) and "label" in item for item in value
+                ):
+                    for item in value:
+                        assert f"| `{name}/{item['label']}` |" in first
+                else:
+                    assert f"| `{name}` |" in first
     assert "stale content" not in first
+    assert all(
+        "request arguments not stored" not in capture_shotgun_queries.format_request(section, case, request)
+        and "arguments not stored in fixture" not in capture_shotgun_queries.format_request(section, case, request)
+        for section, case, request, _ in capture_shotgun_queries.captured_test_rows(query_results)
+    )
+    assert all(
+        "captured input:" not in capture_shotgun_queries.format_request(section, case, request)
+        and capture_shotgun_queries.format_result(result) != "<result not separately captured>"
+        for section, case, request, result in capture_shotgun_queries.captured_test_rows(query_results)
+    )
+
+
+def test_query_matrix_formats_calls_and_results_as_python() -> None:
+    """Show explicit non-default request arguments and unwrapped Python results or faults."""
+    request = capture_shotgun_queries.format_shotgun_call("find_one", {
+        "entity_type": "Shot",
+        "filters": [["code", "is", "sh010"]],
+        "fields": ["id", "code"],
+        "order": None,
+        "filter_operator": "all",
+        "retired_only": False,
+        "include_archived_projects": True,
+    })
+    assert request == "sg.find_one('Shot', [['code', 'is', 'sh010']], ['id', 'code'])"
+    assert capture_shotgun_queries.format_result({
+        "outcome": "result", "result": {"type": "Shot", "id": 123},
+    }) == "{'type': 'Shot', 'id': 123}"
+    assert capture_shotgun_queries.format_result({
+        "outcome": "error",
+        "error": {"type": "ShotgunFault", "message": "bad query"},
+    }) == "ShotgunFault('bad query')"
+    assert capture_shotgun_queries.format_request("export_page_queries", "web/first", {
+        "method": "web",
+        "kwargs": {"path": "/page/set_page_exportable", "data": {"exportable": "true"}},
+    }) == "web('/page/set_page_exportable', {'exportable': 'true'})"
+
+
+def test_capture_records_request_arguments_without_connecting() -> None:
+    """Keep the exact API call beside its captured result, without needing a server."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([])
+    assert trace.normalize(f"FSGTXT{'A' * 32}") == "FSGTXT<uuid>"
+    trace.remember_seed_entities({
+        "entities": {"secondary_project": {"type": "Project", "id": 123}},
+    })
+    assert trace.normalize({"project_ids": [123]}) == {
+        "project_ids": ["<Project#seed:secondary_project>"],
+    }
+    trace.remember_entity({"type": "Shot", "id": 456}, "Shot")
+    assert trace.normalize({"type": "Shot", "id": "456"}) == {
+        "type": "Shot", "id": "<Shot#0>",
+    }
+    assert trace.normalize({
+        "created_by": {"type": "HumanUser", "id": 789, "name": "Private Caller"},
+    }) == {"created_by": "<caller>"}
+
+    class StubShotgun(Shotgun):
+        """Return a stable result for checking the request-tracing hook."""
+
+        def find_one(
+            self, entity_type: str, filters: list[Any], fields: list[str] | None = None,
+        ) -> dict[str, Any]:
+            """Return one predictable entity for the request-capture test."""
+            return {"type": entity_type, "id": 123}
+
+    @capture_shotgun_queries.trace_capture_requests
+    def capture(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+        """Run one traced request and return its recorded step."""
+        cases = capture_shotgun_queries.CaptureCases()
+        result = client.find_one("Shot", [["code", "is", "sh010"]], ["id"])
+        cases.append({"label": "sample", "outcome": "result", "result": result})
+        return cases
+
+    client = StubShotgun.__new__(StubShotgun)
+    record = capture(client, [])
+
+    assert record[0]["request"] == {
+        "method": "find_one",
+        "kwargs": {
+            "entity_type": "Shot",
+            "filters": [["code", "is", "sh010"]],
+            "fields": ["id"],
+        },
+    }
 
 
 def test_queries_stay_in_seed_project(query_results: dict[str, Any]) -> None:
@@ -543,6 +664,8 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
     monkeypatch.setattr(sys, "argv", [
         "capture_shotgun_queries", "--output", str(path), "--project-name", "test project",
     ])
+    matrix_writer = MagicMock()
+    monkeypatch.setattr(capture_shotgun_queries, "write_query_matrix", matrix_writer)
     monkeypatch.setattr(
         capture_shotgun_queries, "shotgun_settings",
         lambda _args: ("https://example.invalid", {}),
@@ -581,8 +704,12 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
         with pytest.raises(AuthenticationFault):
             capture_shotgun_queries.main()
         assert path.read_bytes() == b"old fixture"
+        assert matrix_writer.call_args_list == [call(query_file=DEFAULT_QUERY_FILE)]
     else:
         capture_shotgun_queries.main()
+        assert matrix_writer.call_args_list == [
+            call(query_file=DEFAULT_QUERY_FILE), call(query_file=path),
+        ]
         with path.open("rb") as stream:
             saved = pickle.load(stream)
         assert saved["seed"]["operations"] == snapshot["operations"]
@@ -600,10 +727,12 @@ def test_section_recaptures_only_named_sections(monkeypatch: pytest.MonkeyPatch,
         pickle.dump({"queries": ["kept"], "field_type_mutations": ["old"]}, stream)
     client = MagicMock()
     step = MagicMock(return_value=[{"label": "new", "outcome": "result", "result": 1}])
+    matrix_writer = MagicMock()
     monkeypatch.setitem(capture_shotgun_queries.STANDALONE_SECTIONS, "field_type_mutations", step)
     monkeypatch.setattr(sys, "argv", [
         "capture_shotgun_queries", "--output", str(path), "--section", "field_type_mutations",
     ])
+    monkeypatch.setattr(capture_shotgun_queries, "write_query_matrix", matrix_writer)
     monkeypatch.setattr(
         capture_shotgun_queries, "shotgun_settings",
         lambda _args: ("https://example.invalid", {}),
@@ -613,5 +742,25 @@ def test_section_recaptures_only_named_sections(monkeypatch: pytest.MonkeyPatch,
     with path.open("rb") as stream:
         saved = pickle.load(stream)
     assert saved == {"queries": ["kept"], "field_type_mutations": step.return_value}
+    assert matrix_writer.call_args_list == [
+        call(query_file=DEFAULT_QUERY_FILE), call(query_file=path),
+    ]
     step.assert_called_once_with(client, ["https://example.invalid", "example.invalid", None, None])
     client.close.assert_called_once_with()
+
+
+def test_full_capture_preserves_independent_standalone_sections() -> None:
+    """Keep sections that a full primary capture does not refresh."""
+    current = {"queries": [], "field_type_mutations": ["new"]}
+    previous = {
+        "activity_queries": ["saved activity"],
+        "field_type_mutations": ["old"],
+    }
+
+    capture_shotgun_queries.preserve_previous_standalone_sections(current, previous)
+
+    assert current == {
+        "queries": [],
+        "field_type_mutations": ["new"],
+        "activity_queries": ["saved activity"],
+    }
