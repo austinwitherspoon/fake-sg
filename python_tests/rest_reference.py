@@ -104,7 +104,8 @@ def ordered_observation_cases(
 
 
 def relationship_observation_checker(
-    observations: dict[str, Any],
+    observations: dict[str, Any], entities: dict[str, int] | None = None, *,
+    caller_values: list[str] | None = None,
 ) -> Callable[[dict[str, Any], list[RestResponse]], None]:
     """Check relationship observations against the original, unnormalized responses."""
     state: dict[str, Any] = {}
@@ -118,7 +119,11 @@ def relationship_observation_checker(
             "reverse_assigned", "retired_target_is_null", "retired_owner_reverse_visible", "reverse_cleared",
             "original_connection_revived", "task_colors", "action_type", "tracking_settings",
             "project_retired", "project_revived", "dependent_retired", "dependent_revived",
+            "batch_create_failure", "duplicate_revive_error", "task_color_errors", "invalid_action_type",
+            "tracking_error", "saved_filters", "saved_filter_error",
         }:
+            if not label.endswith("/cleanup"):
+                raise ValueError(f"Unknown relationship observation: {label}")
             return
         if not responses:
             raise ValueError(f"Missing relationship observation response: {label}")
@@ -133,6 +138,47 @@ def relationship_observation_checker(
             if len(matches) != 1 or type(matches[0]) is not int:
                 raise ValueError("Missing original relationship connection")
             state["connection_id"] = matches[0]
+        fault_labels = {
+            "batch_create_failure", "duplicate_connection_error", "duplicate_revive_error",
+            "task_color_errors", "invalid_action_type", "tracking_error", "saved_filters", "saved_filter_error",
+        }
+        if label in fault_labels:
+            count = case["observation_exchange_count"]
+            relevant = responses[-count:]
+            trace = CaptureRequestTrace([], rest=True, caller_values=caller_values)
+            for token, entity_id in (entities or {}).items():
+                match = ENTITY_PLACEHOLDER.fullmatch(token)
+                if match:
+                    trace.dynamic_ids[(match.group(1), entity_id)] = token
+
+            def title(response: RestResponse) -> str:
+                """Return the normalized title of a recorded REST fault."""
+                if 200 <= response.status < 300:
+                    raise ValueError("Expected a relationship REST fault")
+                message = response.json()["errors"][0]["title"]
+                if label == "duplicate_revive_error":
+                    message = message.replace(f"id={state['connection_id']}", "id=<connection>")
+                return trace.normalize(message)
+
+            if label == "batch_create_failure":
+                actual = title(relevant[0]).startswith("API batch() request with index 1 failed.")
+            elif label == "invalid_action_type":
+                actual = title(relevant[0]).startswith(
+                    "API update() CRUD ERROR #5: Update failed for [ActionMenuItem.entity_type]: "
+                    "'NotAnEntity' is not a valid entity type."
+                )
+            elif label == "task_color_errors":
+                actual = [title(response) for response in relevant]
+            elif label == "saved_filters":
+                actual = [
+                    {"outcome": "error", "type": "Fault", "message": title(response)}
+                    if not 200 <= response.status < 300 else response.json()["data"]["attributes"]["filters"]
+                    for response in relevant
+                ]
+            else:
+                actual = title(relevant[-1])
+            if label not in observations or type(actual) is not type(observations[label]) or actual != observations[label]:
+                raise AssertionError(f"Relationship observation differs: {label}")
             return
         data = responses[-1].json()["data"]
         if label.startswith("timestamp_"):

@@ -85,7 +85,7 @@ def test_relationship_observation_checker_compares_raw_timestamps_and_ids() -> N
     check = relationship_observation_checker({
         "timestamp_initial": True, "timestamp_unchanged": True, "timestamp_changed": True,
         "generated_identifier": True, "failed_create_consumes_id": True,
-        "replacement_has_new_id": True,
+        "replacement_has_new_id": True, "duplicate_connection_error": "duplicate",
     })
     record = {"id": 10, "attributes": {"created_at": "2026-01-01T00:00:00Z",
                                       "updated_at": "2026-01-01T00:00:00Z", "code": "New Asset 10"}}
@@ -100,7 +100,10 @@ def test_relationship_observation_checker_compares_raw_timestamps_and_ids() -> N
         check({"label": "failed_create_consumes_id"}, [response({"id": 13})])
     check({"label": "duplicate_connection_error", "rest_exchanges": [
         {"request": {"method": "POST", "path": "/entity/asset_shot_connections"}},
-    ]}, [response({"id": 21})])
+        {"request": {"method": "POST", "path": "/entity/asset_shot_connections"}},
+    ], "observation_exchange_count": 1}, [
+        response({"id": 21}), RestResponse(400, headers, b'{"errors":[{"title":"duplicate"}]}'),
+    ])
     check({"label": "replacement_has_new_id"}, [response({"id": 22})])
     with pytest.raises(AssertionError, match="replacement_has_new_id"):
         check({"label": "replacement_has_new_id"}, [response({"id": 21})])
@@ -133,6 +136,28 @@ def test_relationship_observation_checker_checks_links_and_cascades() -> None:
     cascade[1] = response([{}])
     with pytest.raises(AssertionError, match="project_revived"):
         check({"label": "project_revived"}, cascade)
+
+
+def test_relationship_observation_checker_checks_fault_titles() -> None:
+    """Compare derived REST faults with their normalized reference observations."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    check = relationship_observation_checker({
+        "task_color_errors": ["invalid first", "invalid second"],
+        "saved_filters": [{"outcome": "error", "type": "Fault", "message": "invalid filter"}],
+    })
+
+    def fault(title: str) -> RestResponse:
+        """Create a REST fault carrying the supplied title."""
+        return RestResponse(400, headers, json.dumps({"errors": [{"title": title}]}).encode())
+
+    case = {"label": "task_color_errors", "observation_exchange_count": 2}
+    check(case, [fault("invalid first"), fault("invalid second")])
+    with pytest.raises(AssertionError, match="task_color_errors"):
+        check(case, [fault("invalid first"), fault("different")])
+    check({"label": "saved_filters", "observation_exchange_count": 1}, [fault("invalid filter")])
+    with pytest.raises(ValueError, match="Unknown relationship observation"):
+        check({"label": "unhandled"}, [fault("invalid")])
 
 
 def test_observation_callback_failure_still_cleans_owned_records() -> None:

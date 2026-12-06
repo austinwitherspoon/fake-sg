@@ -6780,6 +6780,8 @@ def capture_relationship_mutations(
             "project_retired": project_retired,
             "project_revived": project_revived,
         }
+        if trace and trace.rest:
+            observations = trace.normalize(observations)
         check_public_data(observations, private_values)
         return observations
     finally:
