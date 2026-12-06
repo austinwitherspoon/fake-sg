@@ -270,7 +270,7 @@ reference sections replay green.
   `options[fields]=`; unit test the datetime renderer.
 - [x] Translate write faults (invalid data, bad date_time, unknown create
   field).
-- [ ] `PUT /entity/{entity}/{id}`: write, re-read with `options[fields]` or
+- [x] `PUT /entity/{entity}/{id}`: write, re-read with `options[fields]` or
   all fields, add `links: {}` and `status: "successful"`; accept `{}`.
 - [ ] Update and delete of missing records (`Entity of type [...] with id=N
   does not exist.`, 104).

@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     schema::{FieldType, Schema},
-    shotgun_api::{OpContext, op_write},
+    shotgun_api::{OpContext, op_read, op_write},
 };
 
 use super::{error::RestError, run_op};
@@ -362,6 +362,108 @@ pub(super) async fn create(
     envelope.insert("data".into(), data);
     (
         StatusCode::CREATED,
+        [(header::CONTENT_TYPE, content_type)],
+        Value::Object(envelope).to_string(),
+    )
+        .into_response()
+}
+
+/// Handle `PUT /entity/{entity}/{id}` by updating, re-reading, and adding REST update metadata.
+pub(super) async fn update(
+    prefix: &'static str,
+    entity_path: &str,
+    record_id: i64,
+    query: Option<&str>,
+    context: OpContext,
+    body: &[u8],
+    content_type: &'static str,
+) -> Response {
+    let requested_fields = parse_options_fields(query);
+    let (entity_type, return_fields) = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entity_type) = resolve_entity(&schema, entity_path).map(str::to_owned) else {
+            return unknown_entity_error(entity_path, content_type);
+        };
+        let fields = resolve_return_fields(&schema, &entity_type, requested_fields.as_deref());
+        (entity_type, fields)
+    };
+    let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(body) else {
+        return super::error::server_error(content_type);
+    };
+    let is_empty_update = object.is_empty();
+    let update_params = json!({
+        "type": entity_type,
+        "id": record_id,
+        "fields": body_to_field_entries(&object),
+    });
+    let read_params = json!({
+        "type": entity_type,
+        "return_fields": return_fields,
+        "filters": {
+            "logical_operator": "and",
+            "conditions": [{"path": "id", "relation": "is", "values": [record_id]}],
+        },
+        "paging": {"entities_per_page": 1, "current_page": 1},
+        "include_archived_projects": true,
+    });
+    let entity_for_missing = entity_type.clone();
+    let schema = context.schema.clone();
+    let result = match run_op(context, content_type, false, move |ctx| {
+        if is_empty_update {
+            let read = op_read(ctx, Some(&read_params))?;
+            let record = read
+                .get("entities")
+                .and_then(Value::as_array)
+                .and_then(|entities| entities.first())
+                .cloned();
+            return record.ok_or_else(|| {
+                let detail = format!(
+                    "Entity of type [{entity_for_missing}] with id={record_id} does not exist."
+                );
+                crate::shotgun_api::fault::OpError::Fault(crate::shotgun_api::fault::Fault {
+                    code: 104,
+                    omit_rpc_code: false,
+                    message: format!("API update() CRUD ERROR #3: {detail}"),
+                    summary: Some("Not Found".into()),
+                    field: None,
+                    detail: Some(detail),
+                    kind: crate::shotgun_api::fault::FaultKind::NotFound,
+                })
+            });
+        }
+        let updated = op_write(ctx, "update", Some(&update_params), None)?;
+        let read = op_read(ctx, Some(&read_params))?;
+        let record = read
+            .get("entities")
+            .and_then(Value::as_array)
+            .and_then(|entities| entities.first())
+            .cloned()
+            .unwrap_or(updated);
+        Ok(record)
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let Some(record) = result.as_object() else {
+        return super::error::server_error(content_type);
+    };
+    let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+    let data = record_envelope(
+        &schema,
+        prefix,
+        &entity_type,
+        record,
+        requested_fields.as_deref(),
+        false,
+    );
+    let mut envelope = Map::new();
+    envelope.insert("data".into(), data);
+    envelope.insert("links".into(), json!({}));
+    envelope.insert("status".into(), json!("successful"));
+    (
+        StatusCode::OK,
         [(header::CONTENT_TYPE, content_type)],
         Value::Object(envelope).to_string(),
     )
@@ -878,5 +980,105 @@ mod tests {
             "API create() Asset.nope_field doesn't exist."
         );
         assert_eq!(body["errors"][0]["source"], json!({}));
+    }
+
+    /// Update re-reads requested or all fields in ISO format, adds links/status, and accepts `{}`.
+    #[tokio::test]
+    async fn put_entity_updates_re_reads_and_accepts_empty_body() {
+        let (app, bearer, _file) = test_app().await;
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/entity/assets")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(
+                        json!({"code": "Before", "project": {"type": "Project", "id": 1}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(created.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let id = serde_json::from_slice::<Value>(&bytes).unwrap()["data"]["id"]
+            .as_i64()
+            .unwrap();
+
+        let updated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/v1.1/entity/assets/{id}"))
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(json!({"description": "After"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(updated.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["data", "links", "status"]
+        );
+        assert_eq!(body["links"], json!({}));
+        assert_eq!(body["status"], "successful");
+        let attrs = body["data"]["attributes"].as_object().unwrap();
+        assert_eq!(attrs["code"], "Before");
+        assert_eq!(attrs["description"], "After");
+        assert_eq!(attrs["sg_count"], Value::Null);
+        assert!(attrs["created_at"].as_str().unwrap().contains('T'));
+        assert!(attrs["created_at"].as_str().unwrap().ends_with('Z'));
+
+        let noop = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/v1.1/entity/assets/{id}"))
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(noop.status(), StatusCode::OK);
+
+        let empty_fields = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/api/v1.1/entity/assets/{id}?options[fields]="))
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(json!({"description": "Quiet"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_fields.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(empty_fields.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["data"]["attributes"], json!({}));
+        assert_eq!(body["data"]["relationships"], json!({}));
+        assert_eq!(body["links"], json!({}));
+        assert_eq!(body["status"], "successful");
     }
 }

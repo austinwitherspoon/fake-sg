@@ -167,21 +167,43 @@ async fn dispatch(
     }
     if let Some(rest_path) = rest_path {
         let parts: Vec<_> = rest_path.route.split('/').collect();
-        if let ["entity", entity] = parts.as_slice()
-            && method == Method::POST
-            && !entity.is_empty()
-            && *entity != "_batch"
-            && *entity != "_text_search"
-        {
-            return write::create(
-                rest_path.prefix,
-                entity,
-                uri.query(),
-                context,
-                &body,
-                content_type(accept),
-            )
-            .await;
+        match parts.as_slice() {
+            ["entity", entity]
+                if method == Method::POST
+                    && !entity.is_empty()
+                    && *entity != "_batch"
+                    && *entity != "_text_search" =>
+            {
+                return write::create(
+                    rest_path.prefix,
+                    entity,
+                    uri.query(),
+                    context,
+                    &body,
+                    content_type(accept),
+                )
+                .await;
+            }
+            ["entity", entity, id]
+                if method == Method::PUT
+                    && !entity.is_empty()
+                    && !id.is_empty()
+                    && id.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                if let Ok(record_id) = id.parse::<i64>() {
+                    return write::update(
+                        rest_path.prefix,
+                        entity,
+                        record_id,
+                        uri.query(),
+                        context,
+                        &body,
+                        content_type(accept),
+                    )
+                    .await;
+                }
+            }
+            _ => {}
         }
     }
     if is_query(&method, route) {
