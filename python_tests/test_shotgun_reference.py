@@ -314,6 +314,13 @@ def test_query_matrix_lists_every_capture_with_results(
         and capture_shotgun_queries.format_result(result) != "<result not separately captured>"
         for section, case, request, result in capture_shotgun_queries.captured_test_rows(query_results)
     )
+    if rest_results is not None:
+        rest_rows = capture_shotgun_queries.rest_test_rows(rest_results)
+        for section in {row[0] for row in rest_rows}:
+            section_text = first.split(f"### REST `{section}`\n", 1)[1].split("\n### ", 1)[0]
+            cases = [case for row_section, case, _, _ in rest_rows if row_section == section]
+            for case in set(cases):
+                assert section_text.count(f"| `{case}` |") == cases.count(case)
 
 
 def test_query_matrix_includes_rest_requests_and_responses(query_results: dict[str, Any]) -> None:
@@ -337,6 +344,9 @@ def test_query_matrix_includes_rest_requests_and_responses(query_results: dict[s
     assert "200 {&#x27;data&#x27;: []}" in text
     assert "HEAD /api/v1.1/entity/assets/1" in text
     assert "| `head` |" in text
+    for section, case, _, _ in capture_shotgun_queries.rest_test_rows(results):
+        section_text = text.split(f"### REST `{section}`\n", 1)[1].split("\n### ", 1)[0]
+        assert f"| `{case}` |" in section_text
 
 
 def test_query_matrix_formats_calls_and_results_as_python() -> None:
