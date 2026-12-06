@@ -245,6 +245,45 @@ def test_paired_task_splits_match_with_documented_exceptions(rest_snapshot, snap
         assert rpc_data == rest_data, index
 
 
+def test_paired_workday_rules_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare rejected REST rule mutations and their captured Task states."""
+    rpc, rest = snapshot["workday_rule_mutations"], rest_snapshot["workday_rule_mutations"]
+    assert len(rpc) == len(rest) == 2
+    for owner_index, (expected, actual) in enumerate(zip(rpc, rest)):
+        assert expected["owner"] == actual["owner"] == ("user", "project")[owner_index]
+        for stage in ("created", "deleted", "revived"):
+            error = actual[stage]
+            assert {key: value for key, value in error.items() if key != "state"} == {
+                "outcome": "error", "type": "Fault", "message": "Action not allowed",
+            }
+            left, right = copy.deepcopy(expected[stage]), error["state"]
+            assert len(left) == len(right) == 5
+            rpc_due, rest_due = (
+                ("2026-12-09", "2026-12-10") if stage == "deleted"
+                else ("2026-12-10", "2026-12-09")
+            )
+            for task_index in ([1] if owner_index == 0 else [0, 1]):
+                assert left[task_index]["due_date"] == rpc_due
+                assert right[task_index]["due_date"] == rest_due
+                left[task_index]["due_date"] = rest_due
+            rpc_end, rest_end = (
+                ("2026-12-15", "2026-12-17") if stage == "deleted"
+                else ("2026-12-17", "2026-12-15")
+            )
+            assert left[4]["due_date"] == rpc_end and right[4]["due_date"] == rest_end
+            left[4]["due_date"] = rest_end
+            rpc_start = "2026-12-12" if stage == "deleted" else "2026-12-15"
+            rest_start = (
+                "2026-12-15" if stage == "deleted"
+                else "2026-12-14" if owner_index == 0 and stage == "created"
+                else "2026-12-12"
+            )
+            assert left[4]["splits"][1] == {"start": rpc_start, "end": rpc_end}
+            assert right[4]["splits"][1] == {"start": rest_start, "end": rest_end}
+            left[4]["splits"][1] = {"start": rest_start, "end": rest_end}
+            assert left == right, (owner_index, stage)
+
+
 def test_paired_web_url_attachments_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare URL writes while checking REST's extra Attachment identity."""
     rpc, rest = snapshot["web_url_attachments"], rest_snapshot["web_url_attachments"]
