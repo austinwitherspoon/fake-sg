@@ -71,15 +71,20 @@ async fn dispatch(
     let accept = headers
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok());
-    if accept.is_some_and(|value| {
-        value.split(',').all(|part| {
-            matches!(
-                part.split(';').next().unwrap_or("").trim(),
-                "application/vnd+shotgun.api3_array+json"
-                    | "application/vnd+shotgun.api3_hash+json"
-            )
-        })
-    }) {
+    let supported_accept = accept.map(|value| {
+        value
+            .split(',')
+            .filter(|part| {
+                !matches!(
+                    part.split(';').next().unwrap_or("").trim(),
+                    "application/vnd+shotgun.api3_array+json"
+                        | "application/vnd+shotgun.api3_hash+json"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    if accept.is_some_and(|value| !value.is_empty()) && supported_accept.as_deref() == Some("") {
         return (
             StatusCode::NOT_ACCEPTABLE,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -87,6 +92,7 @@ async fn dispatch(
         )
             .into_response();
     }
+    let accept = supported_accept.as_deref();
     if method == Method::POST
         && matches!(
             uri.path().trim_end_matches('/'),
@@ -151,7 +157,9 @@ async fn dispatch(
     {
         return response;
     }
-    if accept.is_none_or(|value| value.trim_start().starts_with("text/html")) {
+    if accept
+        .is_none_or(|value| value.trim().is_empty() || value.trim_start().starts_with("text/html"))
+    {
         return (
             StatusCode::FOUND,
             [
@@ -527,6 +535,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/missing")
+                    .header(
+                        header::ACCEPT,
+                        "application/vnd+shotgun.api3_array+json,text/html",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let response = app()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/missing")
+                    .header(header::ACCEPT, "")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
     }
 
     /// Keep HEAD bodies empty and return the observed CORS preflight headers.
