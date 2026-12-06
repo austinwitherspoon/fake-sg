@@ -115,6 +115,38 @@ def test_paired_summarize_queries_match_with_documented_exceptions(rest_snapshot
     assert differences == accepted_by_rest
 
 
+def test_paired_navigation_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare navigation data and explicitly classify REST validation faults."""
+    rpc = {case["label"]: case for case in snapshot["navigation_queries"]}
+    rest = {case["label"]: case for case in rest_snapshot["navigation_queries"]}
+    assert rpc.keys() == rest.keys()
+    invalid = {
+        "expand/root_empty_string", "expand/seed_extra_part", "expand/seed_type_only", "expand/seed_hash",
+        "expand/entity_fields", "expand/entity_fields_group", "expand/entity_fields_project",
+        "expand/entity_fields_list", "expand/null_path", "expand/no_path", "search/empty_string",
+        "search/unknown_criteria", "search/no_criteria", "search/both_criteria",
+    }
+    no_body = {"expand/no_params"}
+    assert invalid | no_body <= rpc.keys()
+    for label, expected in rpc.items():
+        actual = rest[label]
+        assert expected["outcome"] == "result", label
+        if actual["outcome"] == "result":
+            assert label not in invalid | no_body, label
+            assert actual["result"] == expected["result"], label
+        else:
+            assert actual["outcome"] == "error", label
+            if label in invalid:
+                assert actual["message"] == "Request Parameters invalid.", label
+            elif label in no_body:
+                assert actual["message"] == "No data in request body.", label
+            else:
+                result = expected["result"]
+                assert isinstance(result, dict), label
+                assert result.get("exception") is True or result.get("status") == "failed", label
+                assert actual["message"] == result.get("message", result.get("description")), label
+
+
 def test_paired_text_search_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare text searches, including REST's shorter minimum query length."""
     rpc = {case["label"]: case for case in snapshot["text_search_queries"]}

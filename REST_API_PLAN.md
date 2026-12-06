@@ -569,6 +569,9 @@ input, which pins down the mapping.
   - For a retired page the response is 422 with `text/csv` content type and
     body `Trying to perform export for retired Page id=1`.
   - A success returns CSV, like `export_page`.
+- **Navigation:** REST turns RPC's embedded exception or failed-result
+  messages into HTTP faults. It also rejects some inputs that RPC accepts,
+  including empty paths, extra path parts, and some entity field options.
 - **Project last accessed:** the body is `{"user_id":N}`. It returns
   `{"data":{"type":"Project","id"},"links":{"self"}}`. A missing `user_id`
   gives a validation fault.
