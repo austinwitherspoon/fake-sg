@@ -445,6 +445,9 @@ input, which pins down the mapping.
   `system_owned` values; the adapter presents them as `None` when requested.
   RPC returns `false`. PageSetting updates return decoded `settings_json` in
   REST, while RPC returns compact JSON text, including inside batch results.
+- REST rejects string values for `Note.meta` that RPC accepts. Its footage
+  `greater_than` filter also rejects the captured string operands that RPC
+  accepts.
 - Revive: `POST /entity/{e}/{id}?revive=true` returns 200
   `{"data":{"type","id"},"links":{"self"},"meta":{"did_revive":true|false}}`
   (`false` when the record was already active). A missing `revive` gives

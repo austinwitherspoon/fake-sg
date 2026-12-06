@@ -115,6 +115,41 @@ def test_paired_summarize_queries_match_with_documented_exceptions(rest_snapshot
     assert differences == accepted_by_rest
 
 
+def test_paired_field_types_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare field-type captures, including REST-only validation and ID shifts."""
+    rpc = {case["label"]: case for case in snapshot["field_type_mutations"]}
+    rest = {case["label"]: case for case in rest_snapshot["field_type_mutations"]}
+    assert rpc.keys() == rest.keys()
+    rest_faults = {
+        "footage_filter_6", "footage_filter_7", "jsonb_create_4", "jsonb_create_5",
+    }
+    shifted_ids = {
+        "jsonb_create_6": ("<Note#7>", "<Note#5>"),
+        "jsonb_create_7": ("<Note#8>", "<Note#6>"),
+        "jsonb_create_8": ("<Note#9>", "<Note#7>"),
+    }
+    for label, expected in rpc.items():
+        actual = rest[label]
+        if label in rest_faults:
+            assert expected["outcome"] == "result" and actual["outcome"] == "error", label
+            if label.startswith("footage"):
+                assert "numeric value" in actual["message"], label
+            else:
+                assert "Note.meta expected" in actual["message"] and "got String" in actual["message"], label
+            continue
+        assert actual["outcome"] == expected["outcome"], label
+        if expected["outcome"] == "error":
+            assert actual.get("fault_type") != "RestUntranslatable", label
+            continue
+        assert expected["outcome"] == "result", label
+        result = copy.deepcopy(expected["result"])
+        if label in shifted_ids:
+            rpc_id, rest_id = shifted_ids[label]
+            assert result["id"] == rpc_id and actual["result"]["id"] == rest_id, label
+            result["id"] = rest_id
+        assert actual["result"] == result, label
+
+
 def test_paired_note_mutations_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare Note mutations while checking known ordering and value differences."""
     rpc = {case["label"]: case for case in snapshot["note_mutations"]}
