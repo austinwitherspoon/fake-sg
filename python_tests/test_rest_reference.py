@@ -115,6 +115,28 @@ def test_paired_summarize_queries_match_with_documented_exceptions(rest_snapshot
     assert differences == accepted_by_rest
 
 
+@pytest.mark.parametrize(
+    "section",
+    ["parent_retirement_mutations", "project_calendar_mutations", "local_url_attachments"],
+)
+def test_paired_reference_sections_match_in_order(rest_snapshot, snapshot, section) -> None:
+    """Compare every captured outcome in sections with no observed differences."""
+    rpc, rest = snapshot[section], rest_snapshot[section]
+    assert len(rpc) == len(rest)
+    for index, (expected, actual) in enumerate(zip(rpc, rest)):
+        rpc_data = {key: value for key, value in expected.items() if key != "request"}
+        rest_data = {
+            key: value for key, value in actual.items()
+            if key not in {"request", "rest_exchanges", "setup", "teardown"}
+        }
+        assert rest_data == rpc_data, (section, index)
+
+
+def test_paired_thumbnails_match(rest_snapshot, snapshot) -> None:
+    """Compare every captured thumbnail mutation observation across transports."""
+    assert rest_snapshot["thumbnail_mutations"] == snapshot["thumbnail_mutations"]
+
+
 def test_paired_booking_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare Booking validation, stored state, and transport-specific echoes."""
     rpc = {case["label"]: case for case in snapshot["booking_mutations"]}
