@@ -139,6 +139,10 @@ version has no webhook endpoints. They return the generic 404 (§2.6).
   missing parameters even with an unsupported content type, while a valid
   filter body receives 415. An api3 media type with a `charset` parameter is
   also rejected after validation.
+- Query endpoints reject empty bodies and top-level non-object JSON after
+  authentication but before parameter and media-type validation. With a
+  non-`application/json` content type, malformed JSON is also parsed after
+  authentication using the later parser's diagnostics.
 - For entity create, update, and batch writes, an absent Content-Type is
   accepted; an explicitly supplied JSON type with a charset is rejected.
   An empty body produces `No data in request body.` before the media-type

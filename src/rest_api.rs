@@ -156,6 +156,11 @@ async fn dispatch(
     {
         return response;
     }
+    if is_query(&method, uri.path())
+        && let Some(response) = validate_query_body(&body, is_json, content_type(accept))
+    {
+        return response;
+    }
     if redirects_to_login(accept) {
         let response_type = if accept.is_some_and(|value| {
             value
@@ -202,6 +207,78 @@ fn is_entity_write(method: &Method, path: &str) -> bool {
     }
 }
 
+/// Match the query endpoints whose bodies are parsed after bearer authentication.
+fn is_query(method: &Method, path: &str) -> bool {
+    if *method != Method::POST {
+        return false;
+    }
+    let path = path.trim_end_matches('/');
+    let Some(path) = path
+        .strip_prefix("/api/v1.1/")
+        .or_else(|| path.strip_prefix("/api/v1/"))
+    else {
+        return false;
+    };
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        ["entity", "_text_search"] => true,
+        ["entity", entity, "_search" | "_summarize"] => !entity.is_empty(),
+        _ => false,
+    }
+}
+
+/// Parse query bodies and check their top-level shape before parameter or media checks.
+fn validate_query_body(
+    body: &[u8],
+    parsed_early: bool,
+    content_type: &'static str,
+) -> Option<Response> {
+    if body.is_empty() || (!parsed_early && body.iter().all(u8::is_ascii_whitespace)) {
+        return Some(no_data_in_body(content_type));
+    }
+    if !parsed_early && let Some(response) = deferred_body_error(body, content_type) {
+        return Some(response);
+    }
+    validate_json_hash_shape(body, content_type)
+}
+
+/// Return the common empty request body fault.
+fn no_data_in_body(content_type: &'static str) -> Response {
+    error::RestError {
+        status: StatusCode::BAD_REQUEST,
+        code: 103,
+        title: "No data in request body.".into(),
+        source: json!({}),
+        detail: serde_json::Value::Null,
+        id: None,
+        crud_error_uuid: false,
+    }
+    .render(content_type, false)
+}
+
+/// Render deferred JSON parser failures after authentication.
+fn deferred_body_error(body: &[u8], content_type: &'static str) -> Option<Response> {
+    let text = String::from_utf8_lossy(body);
+    match crate::shotgun_api::json_text::body_parse_error(&text) {
+        Some(crate::shotgun_api::json_text::RequestParseError::InvalidJson(detail)) => Some(
+            error::RestError {
+                status: StatusCode::BAD_REQUEST,
+                code: 103,
+                title: "Invalid JSON body".into(),
+                source: json!({"body": detail}),
+                detail: serde_json::Value::Null,
+                id: None,
+                crud_error_uuid: false,
+            }
+            .render(content_type, false),
+        ),
+        Some(crate::shotgun_api::json_text::RequestParseError::InvalidFloat) => {
+            eprintln!("REST JSON body parsing failed: invalid float");
+            Some(error::server_error(content_type))
+        }
+        None => None,
+    }
+}
+
 /// Check write body presence and explicit media types after bearer authentication.
 fn validate_entity_write_body(
     headers: &HeaderMap,
@@ -211,18 +288,7 @@ fn validate_entity_write_body(
     if body.is_empty()
         || (headers.get(header::CONTENT_TYPE).is_none() && body.iter().all(u8::is_ascii_whitespace))
     {
-        return Some(
-            error::RestError {
-                status: StatusCode::BAD_REQUEST,
-                code: 103,
-                title: "No data in request body.".into(),
-                source: json!({}),
-                detail: serde_json::Value::Null,
-                id: None,
-                crud_error_uuid: false,
-            }
-            .render(content_type, false),
-        );
+        return Some(no_data_in_body(content_type));
     }
     if let Some(media_type) = headers.get(header::CONTENT_TYPE)
         && media_type.as_bytes() != b"application/json"
@@ -241,68 +307,52 @@ fn validate_entity_write_body(
             .render(content_type, false),
         );
     }
-    if headers.get(header::CONTENT_TYPE).is_none() {
-        let text = String::from_utf8_lossy(body);
-        match crate::shotgun_api::json_text::body_parse_error(&text) {
-            Some(crate::shotgun_api::json_text::RequestParseError::InvalidJson(detail)) => {
-                return Some(
-                    error::RestError {
-                        status: StatusCode::BAD_REQUEST,
-                        code: 103,
-                        title: "Invalid JSON body".into(),
-                        source: json!({"body": detail}),
-                        detail: serde_json::Value::Null,
-                        id: None,
-                        crud_error_uuid: false,
-                    }
-                    .render(content_type, false),
-                );
-            }
-            Some(crate::shotgun_api::json_text::RequestParseError::InvalidFloat) => {
-                eprintln!("REST JSON body parsing failed: invalid float");
-                return Some(error::server_error(content_type));
-            }
-            None => {}
-        }
-    }
+    if headers.get(header::CONTENT_TYPE).is_none()
+        && let Some(response) = deferred_body_error(body, content_type)
     {
-        let text = String::from_utf8_lossy(body);
-        let text = text.trim_start();
-        let kind = match text.as_bytes().first() {
-            Some(b'{') => return None,
-            Some(b'[') => "Array",
-            Some(b'"') => "String",
-            Some(b't') => "TrueClass",
-            Some(b'f') => "FalseClass",
-            Some(b'n') if !text.starts_with("nan") => "NilClass",
-            Some(b'N' | b'I') => "Float",
-            Some(b'n') => "Float",
-            Some(b'-') if text.starts_with("-Infinity") => "Float",
-            Some(b'-' | b'0'..=b'9') => {
-                if text.contains(['.', 'e', 'E']) {
-                    "Float"
-                } else {
-                    "Integer"
-                }
-            }
-            _ => {
-                eprintln!("REST JSON body parser accepted an unknown top-level value");
-                return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
-            }
-        };
-        Some(
-            error::RestError {
-                status: StatusCode::BAD_REQUEST,
-                code: 103,
-                title: format!("Invalid JSON body. Expected Hash but received {kind}."),
-                source: json!({}),
-                detail: serde_json::Value::Null,
-                id: None,
-                crud_error_uuid: false,
-            }
-            .render(content_type, false),
-        )
+        return Some(response);
     }
+    validate_json_hash_shape(body, content_type)
+}
+
+/// Reject valid JSON values that are not the hash expected by mutation and query routes.
+fn validate_json_hash_shape(body: &[u8], content_type: &'static str) -> Option<Response> {
+    let text = String::from_utf8_lossy(body);
+    let text = text.trim_start();
+    let kind = match text.as_bytes().first() {
+        Some(b'{') => return None,
+        Some(b'[') => "Array",
+        Some(b'"') => "String",
+        Some(b't') => "TrueClass",
+        Some(b'f') => "FalseClass",
+        Some(b'n') if !text.starts_with("nan") => "NilClass",
+        Some(b'N' | b'I') => "Float",
+        Some(b'n') => "Float",
+        Some(b'-') if text.starts_with("-Infinity") => "Float",
+        Some(b'-' | b'0'..=b'9') => {
+            if text.contains(['.', 'e', 'E']) {
+                "Float"
+            } else {
+                "Integer"
+            }
+        }
+        _ => {
+            eprintln!("REST JSON body parser accepted an unknown top-level value");
+            return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    };
+    Some(
+        error::RestError {
+            status: StatusCode::BAD_REQUEST,
+            code: 103,
+            title: format!("Invalid JSON body. Expected Hash but received {kind}."),
+            source: json!({}),
+            detail: serde_json::Value::Null,
+            id: None,
+            crud_error_uuid: false,
+        }
+        .render(content_type, false),
+    )
 }
 
 /// Match only reference routes that authenticate before validating their parameters.
@@ -935,6 +985,78 @@ mod tests {
             .unwrap();
         let token: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let bearer = format!("Bearer {}", token["access_token"].as_str().unwrap());
+        for path in [
+            "/api/v1/entity/assets/_search",
+            "/api/v1.1/entity/assets/_summarize/",
+            "/api/v1/entity/_text_search",
+        ] {
+            for (media, body, authorized, title, source) in [
+                (
+                    "text/plain",
+                    "{",
+                    false,
+                    "Unauthorized",
+                    serde_json::Value::Null,
+                ),
+                (
+                    "text/plain",
+                    " ",
+                    true,
+                    "No data in request body.",
+                    json!({}),
+                ),
+                (
+                    "text/plain",
+                    "{",
+                    true,
+                    "Invalid JSON body",
+                    json!({"body": "unexpected character (after ) at line 1, column 1 in '{"}),
+                ),
+                (
+                    "application/vnd+shotgun.api3_array+json",
+                    "[]",
+                    true,
+                    "Invalid JSON body. Expected Hash but received Array.",
+                    json!({}),
+                ),
+                (
+                    "application/json",
+                    "null",
+                    true,
+                    "Invalid JSON body. Expected Hash but received NilClass.",
+                    json!({}),
+                ),
+            ] {
+                let mut request = Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, media);
+                if authorized {
+                    request = request.header(header::AUTHORIZATION, &bearer);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    if authorized {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::UNAUTHORIZED
+                    },
+                    "{path}: {media} {body}"
+                );
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(result["errors"][0]["title"], title, "{path}");
+                assert_eq!(result["errors"][0]["source"], source, "{path}");
+            }
+        }
         for (method, path) in [
             ("POST", "/api/v1/entity/assets"),
             ("POST", "/api/v1.1/entity/_batch/"),
