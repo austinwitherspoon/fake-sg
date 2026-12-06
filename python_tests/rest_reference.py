@@ -6,6 +6,8 @@ import re
 from collections.abc import Iterator
 from typing import Any
 
+from scripts.capture_shotgun_queries import CaptureRequestTrace
+
 
 def exchanges(value: Any) -> Iterator[dict[str, Any]]:
     """Find recorded request/response exchanges anywhere in a capture."""
@@ -57,3 +59,41 @@ def spec_coverage(snapshot: dict[str, Any]) -> tuple[set[tuple[str, str]], set[t
             if pair in expected:
                 covered.add(pair)
     return covered, expected - covered
+
+
+def paired_query_results(snapshot: dict[str, Any]) -> dict[str, tuple[str, Any]]:
+    """Normalize seed identities and compare query outcomes independently of capture time.
+
+    Fault messages are transport-specific; the fault type remains part of the
+    comparison. Duplicate query IDs are rejected instead of hiding a case.
+    """
+    trace = CaptureRequestTrace([], rest=True)
+    trace.remember_seed_entities(snapshot["seed"])
+    nonce = re.search(r"[0-9a-f]{12}$", snapshot["seed"]["project_code"])
+
+    def normalize_names(value: Any) -> Any:
+        """Replace the synthetic seed nonce in nested text values."""
+        if isinstance(value, str) and nonce:
+            return value.replace(nonce.group(), "<seed_nonce>")
+        if isinstance(value, list):
+            return [normalize_names(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(normalize_names(item) for item in value)
+        if isinstance(value, dict):
+            return {key: normalize_names(item) for key, item in value.items()}
+        return value
+
+    results = {}
+    for query in snapshot["queries"]:
+        query_id = query["query_id"]
+        if query_id in results:
+            raise ValueError(f"Duplicate query ID: {query_id}")
+        outcome = query["outcome"]
+        if outcome == "result":
+            result = normalize_names(trace.normalize(query["result"]))
+        elif outcome == "error":
+            result = query["error"]["type"]
+        else:
+            raise ValueError(f"Unknown query outcome: {outcome}")
+        results[query_id] = outcome, result
+    return results
