@@ -579,6 +579,202 @@ pub(super) async fn revive(
         .into_response()
 }
 
+/// Parsed REST batch subrequest ready for transactional execution.
+#[allow(
+    dead_code,
+    reason = "Batch execution will consume parsed items in the next commit"
+)]
+struct BatchItem {
+    request_type: String,
+    entity: String,
+    record_id: i64,
+    data: Map<String, Value>,
+    requested_fields: Option<Vec<String>>,
+}
+
+/// Validate a REST `_batch` body and convert each request into a typed `BatchItem`.
+fn parse_batch_requests(
+    schema: &Schema,
+    object: &Map<String, Value>,
+    content_type: &'static str,
+) -> Result<Vec<BatchItem>, Response> {
+    let Some(requests) = object.get("requests") else {
+        return Err(parameter_invalid(
+            json!({"requests": ["requests is missing"]}),
+            content_type,
+        ));
+    };
+    let Some(items) = requests.as_array() else {
+        return Err(parameter_invalid(
+            json!({"requests": ["requests must be an array"]}),
+            content_type,
+        ));
+    };
+
+    let mut param_errors = Map::new();
+    for (index, item) in items.iter().enumerate() {
+        let mut item_errors = Map::new();
+        let Some(obj) = item.as_object() else {
+            item_errors.insert("request_type".into(), json!(["request_type is missing"]));
+            param_errors.insert(index.to_string(), Value::Object(item_errors));
+            continue;
+        };
+        match obj.get("request_type").and_then(Value::as_str) {
+            None => {
+                item_errors.insert("request_type".into(), json!(["request_type is missing"]));
+            }
+            Some("create" | "update" | "delete") => {}
+            Some(_) => {
+                item_errors.insert(
+                    "request_type".into(),
+                    json!(["request_type must be one of: create, update, delete"]),
+                );
+            }
+        }
+        if obj
+            .get("entity")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            item_errors.insert("entity".into(), json!(["entity is missing"]));
+        }
+        if !item_errors.is_empty() {
+            param_errors.insert(index.to_string(), Value::Object(item_errors));
+        }
+    }
+    if !param_errors.is_empty() {
+        return Err(parameter_invalid(
+            json!({"requests": Value::Object(param_errors)}),
+            content_type,
+        ));
+    }
+
+    let mut parsed = Vec::with_capacity(items.len());
+    for item in items {
+        let obj = item.as_object().expect("validated object");
+        let request_type = obj["request_type"].as_str().expect("validated").to_owned();
+        let entity = obj["entity"].as_str().expect("validated").to_owned();
+        let Some(entity_schema) = schema
+            .entities
+            .get(&entity)
+            .filter(|e| e.official_schema.is_some())
+        else {
+            return Err(RestError {
+                status: StatusCode::BAD_REQUEST,
+                code: 104,
+                title: format!("Invalid entity type: entity type [{entity}] does not exist."),
+                source: Value::Null,
+                detail: Value::Null,
+                id: None,
+                crud_error_uuid: false,
+            }
+            .render(content_type, false));
+        };
+        let data = if matches!(request_type.as_str(), "create" | "update") {
+            let Some(data) = obj
+                .get("data")
+                .and_then(Value::as_object)
+                .filter(|map| !map.is_empty())
+            else {
+                return Err(parameter_invalid(
+                    json!({"data": ["data hash containing field/value pairs is required for the given request"]}),
+                    content_type,
+                ));
+            };
+            for field_name in data.keys() {
+                if !entity_schema.fields.contains_key(field_name) {
+                    return Err(RestError {
+                        status: StatusCode::BAD_REQUEST,
+                        code: 104,
+                        title: format!(
+                            "Invalid field name: field [{entity}.{field_name}] does not exist or user does not have access permission."
+                        ),
+                        source: Value::Null,
+                        detail: Value::Null,
+                        id: None,
+                        crud_error_uuid: false,
+                    }
+                    .render(content_type, false));
+                }
+            }
+            data.clone()
+        } else {
+            Map::new()
+        };
+        let record_id = obj
+            .get("record_id")
+            .and_then(|value| {
+                value
+                    .as_i64()
+                    .or_else(|| value.as_str().and_then(|s| s.parse::<i64>().ok()))
+            })
+            .unwrap_or(0);
+        let requested_fields = obj
+            .get("options")
+            .and_then(Value::as_object)
+            .and_then(|options| options.get("fields"))
+            .and_then(|fields| match fields {
+                Value::Array(list) => Some(
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                ),
+                Value::String(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        Some(Vec::new())
+                    } else {
+                        Some(
+                            trimmed
+                                .split(',')
+                                .map(|s| s.trim().to_owned())
+                                .filter(|s| !s.is_empty())
+                                .collect(),
+                        )
+                    }
+                }
+                _ => None,
+            });
+        parsed.push(BatchItem {
+            request_type,
+            entity,
+            record_id,
+            data,
+            requested_fields,
+        });
+    }
+    Ok(parsed)
+}
+
+/// Handle `POST /entity/_batch` validation and transactional execution.
+pub(super) async fn batch(
+    _prefix: &'static str,
+    context: OpContext,
+    body: &[u8],
+    content_type: &'static str,
+) -> Response {
+    let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(body) else {
+        return super::error::server_error(content_type);
+    };
+    let items = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        match parse_batch_requests(&schema, &object, content_type) {
+            Ok(items) => items,
+            Err(response) => return response,
+        }
+    };
+    if items.is_empty() {
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, content_type)],
+            json!({"data": []}).to_string(),
+        )
+            .into_response();
+    }
+    super::error::not_found(content_type, false)
+}
+
 #[cfg(test)]
 mod tests {
     //! Verify REST entity write routes through the full application router.
@@ -1402,5 +1598,87 @@ mod tests {
             );
             assert_eq!(body["meta"], json!({"did_revive": expected}));
         }
+    }
+
+    /// Validate batch `requests`, `request_type`, exact CamelCase `entity`, `data`, and field names.
+    #[tokio::test]
+    async fn batch_validates_entity_request_type_data_and_unknown_fields() {
+        let (app, bearer, _file) = test_app().await;
+
+        let post = |payload: Value| {
+            let app = app.clone();
+            let bearer = bearer.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/api/v1.1/entity/_batch")
+                            .header(header::ACCEPT, "application/json")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::AUTHORIZATION, &bearer)
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        // Plural entity name fails with 400 code 104.
+        let (status, body) = post(json!({
+            "requests": [{"request_type": "create", "entity": "assets", "data": {"code": "x"}}]
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errors"][0]["code"], 104);
+        assert_eq!(
+            body["errors"][0]["title"],
+            "Invalid entity type: entity type [assets] does not exist."
+        );
+        assert_eq!(body["errors"][0]["source"], Value::Null);
+
+        // Invalid request_type uses string index keys in source tree.
+        let (status, body) = post(json!({
+            "requests": [{"request_type": "bogus", "entity": "Asset", "data": {"code": "x"}}]
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errors"][0]["code"], 103);
+        assert_eq!(body["errors"][0]["title"], "Request Parameters invalid.");
+        assert_eq!(
+            body["errors"][0]["source"],
+            json!({"requests": {"0": {"request_type": ["request_type must be one of: create, update, delete"]}}})
+        );
+
+        // Empty data hash for update fails with batch data message.
+        let (status, body) = post(json!({
+            "requests": [{"request_type": "update", "entity": "Asset", "record_id": 1, "data": {}}]
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errors"][0]["code"], 103);
+        assert_eq!(
+            body["errors"][0]["source"],
+            json!({"data": ["data hash containing field/value pairs is required for the given request"]})
+        );
+
+        // Unknown field inside batch uses batch-specific code 104 text.
+        let (status, body) = post(json!({
+            "requests": [{"request_type": "create", "entity": "Asset", "data": {"nope": "x"}}]
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errors"][0]["code"], 104);
+        assert_eq!(
+            body["errors"][0]["title"],
+            "Invalid field name: field [Asset.nope] does not exist or user does not have access permission."
+        );
+        assert_eq!(body["errors"][0]["source"], Value::Null);
     }
 }

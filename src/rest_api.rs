@@ -168,6 +168,9 @@ async fn dispatch(
     if let Some(rest_path) = rest_path {
         let parts: Vec<_> = rest_path.route.split('/').collect();
         match parts.as_slice() {
+            ["entity", "_batch"] if method == Method::POST => {
+                return write::batch(rest_path.prefix, context, &body, content_type(accept)).await;
+            }
             ["entity", entity]
                 if method == Method::POST
                     && !entity.is_empty()
