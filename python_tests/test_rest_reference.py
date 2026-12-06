@@ -17,7 +17,7 @@ from rest_reference import (
     ordered_observation_cases, paired_query_results, relationship_observation_checker,
     prepare_rest_request, reject_unresolved_replay_input, replay_rest_cases, replay_rest_exchange, replay_seeded_rest_cases,
     resolve_entity_placeholders, resolve_replay_input, spec_coverage, work_schedule_cases,
-    work_schedule_observation_checker,
+    thumbnail_mutation_cases, thumbnail_observation_checker, work_schedule_observation_checker,
     validate_entity_dependencies,
 )
 from scripts.shotgun_rest_client import RestResponse, RestShotgun
@@ -183,6 +183,54 @@ def test_replay_binds_thumbnail_event_identity() -> None:
     bad["data"][0]["attributes"]["meta"]["new_value"] = 16
     with pytest.raises(ValueError, match="Conflicting response identity"):
         compare_rest_response(exchange, RestResponse(200, headers, json.dumps(bad).encode()), entities)
+
+
+def test_thumbnail_observations_replay_once_and_check_derived_values() -> None:
+    """Keep the shared upload sequence and check its image and clearing observations."""
+    def exchange(method, path, body_bytes=None):
+        """Create a minimal recorded request for the thumbnail replay planner."""
+        request = {"method": method, "path": path}
+        if body_bytes is not None:
+            request["body_bytes"] = body_bytes
+        return {"request": request}
+
+    start = exchange("GET", "/image/_upload")
+    transfer = exchange("PUT", "/image/_upload", b"image")
+    complete = exchange("POST", "/image/_upload")
+    read = exchange("POST", "/api/v1.1/entity/assets/_search")
+    read["request"]["body"] = {"filters": [["id", "is", "<Asset#1>"]]}
+    uploads = [start, transfer, complete, read]
+    observations = {"image_path_matches": True, "filmstrip_path_matches": True, "both_cleared": True}
+    metadata = {"image_path_matches": uploads, "filmstrip_path_matches": copy.deepcopy(uploads),
+                "both_cleared": [read]}
+    cases = thumbnail_mutation_cases(observations, metadata, [{"method": "create"}])
+    assert len(cases) == 5
+    assert cases[0]["setup"] == [{"method": "create"}]
+    assert [case.get("upload_binding") for case in cases[:3]] == [
+        {"capture": "start"}, {"capture": "transfer"}, {"apply_upload_info": True},
+    ]
+    assert cases[1]["body_bytes"] == b"image"
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    checker = thumbnail_observation_checker(observations, {"<Asset#1>": 9})
+    for field, identifier in (("image", 15), ("filmstrip_image", 16)):
+        event = {"data": [{"attributes": {"meta": {"field_data_type": "image",
+                  "attribute_name": field, "new_value": identifier}}}]}
+        checker({"rest_exchanges": [exchange("POST", "/entity/event_log_entries/_search")]},
+                [RestResponse(200, headers, json.dumps(event).encode())])
+    record = {"data": [{"type": "Asset", "id": 9, "attributes": {
+        "image": "https://example.invalid/thumbnail/api_image/15",
+        "filmstrip_image": "https://example.invalid/thumbnail/filmstrip/Asset/9?16",
+    }}]}
+    checker(cases[3], [RestResponse(200, headers, json.dumps(record).encode())])
+    record["data"][0]["attributes"] = {"image": None, "filmstrip_image": None}
+    checker(cases[4], [RestResponse(200, headers, json.dumps(record).encode())])
+    observations["both_cleared"] = False
+    with pytest.raises(AssertionError, match="Thumbnail observation differs"):
+        checker(cases[4], [RestResponse(200, headers, json.dumps(record).encode())])
+    metadata["filmstrip_path_matches"] = []
+    with pytest.raises(ValueError, match="Incomplete thumbnail"):
+        thumbnail_mutation_cases(observations, metadata, [])
 
 
 def test_work_schedule_cases_interleave_stages_and_local_faults() -> None:

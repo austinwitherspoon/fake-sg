@@ -133,6 +133,98 @@ def ordered_observation_cases(
     return cases
 
 
+def thumbnail_mutation_cases(
+    observations: dict[str, Any], exchange_metadata: dict[str, list[dict[str, Any]]],
+    setup: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Replay the shared thumbnail upload sequence once, then its clearing sequence."""
+    names = {"image_path_matches", "filmstrip_path_matches", "both_cleared"}
+    if set(observations) != names or set(exchange_metadata) != names or not isinstance(setup, list):
+        raise ValueError("Invalid thumbnail observations")
+    uploads = exchange_metadata["image_path_matches"]
+    cleared = exchange_metadata["both_cleared"]
+    if not uploads or uploads != exchange_metadata["filmstrip_path_matches"] or not cleared:
+        raise ValueError("Incomplete thumbnail exchange metadata")
+    cases = []
+    for group, recorded in (("uploads", uploads), ("cleared", cleared)):
+        for index, exchange in enumerate(recorded):
+            request = exchange["request"]
+            case: dict[str, Any] = {"label": f"thumbnail/{group}/{index}", "rest_exchanges": [exchange]}
+            if not cases:
+                case["setup"] = copy.deepcopy(setup)
+            if request["path"].endswith("/_upload"):
+                method = request["method"]
+                if method == "GET":
+                    case["upload_binding"] = {"capture": "start"}
+                elif method == "PUT":
+                    if not isinstance(request.get("body_bytes"), bytes):
+                        raise ValueError("Thumbnail transfer has no synthetic bytes")
+                    case["body_bytes"] = request["body_bytes"]
+                    case["upload_binding"] = {"capture": "transfer"}
+                elif method == "POST":
+                    case["upload_binding"] = {"apply_upload_info": True}
+                else:
+                    raise ValueError("Unexpected thumbnail upload method")
+            if index == len(recorded) - 1:
+                case["thumbnail_observation"] = group
+            cases.append(case)
+    return cases
+
+
+def thumbnail_observation_checker(
+    observations: dict[str, Any], entities: dict[str, int],
+) -> Callable[[dict[str, Any], list[RestResponse]], None]:
+    """Check thumbnail URLs and clearing against the replayed image events."""
+    thumbnails: dict[str, int] = {}
+
+    def check(case: dict[str, Any], responses: list[RestResponse]) -> None:
+        """Gather image event IDs and validate each final Asset observation."""
+        if len(responses) != 1:
+            raise ValueError("Thumbnail case must have one response")
+        response = responses[0]
+        request = case["rest_exchanges"][0]["request"]
+        if request["path"].endswith("/entity/event_log_entries/_search"):
+            for record in response.json()["data"]:
+                meta = record.get("attributes", {}).get("meta")
+                if isinstance(meta, dict) and meta.get("field_data_type") == "image":
+                    field, entity_id = meta.get("attribute_name"), meta.get("new_value")
+                    if field in {"image", "filmstrip_image"} and type(entity_id) is int:
+                        thumbnails[field] = entity_id
+        group = case.get("thumbnail_observation")
+        if group is None:
+            return
+        records = response.json()["data"]
+        if not isinstance(records, list) or len(records) != 1:
+            raise ValueError("Thumbnail observation requires one Asset")
+        record = records[0]
+        filters = request.get("body", {}).get("filters")
+        if (
+            not isinstance(filters, list) or len(filters) != 1 or not isinstance(filters[0], list)
+            or len(filters[0]) != 3 or filters[0][:2] != ["id", "is"]
+        ):
+            raise ValueError("Thumbnail observation has an invalid Asset filter")
+        if record.get("type") != "Asset" or record.get("id") != entities.get(filters[0][2]):
+            raise ValueError("Thumbnail observation has the wrong Asset")
+        attributes = record["attributes"]
+        if group == "uploads":
+            if set(thumbnails) != {"image", "filmstrip_image"}:
+                raise ValueError("Thumbnail upload events are missing")
+            actual = {
+                "image_path_matches": urlsplit(attributes["image"]).path == f"/thumbnail/api_image/{thumbnails['image']}",
+                "filmstrip_path_matches": urlsplit(attributes["filmstrip_image"]).path
+                == f"/thumbnail/filmstrip/Asset/{record['id']}",
+            }
+        elif group == "cleared":
+            actual = {"both_cleared": attributes["image"] is None and attributes["filmstrip_image"] is None}
+        else:
+            raise ValueError("Unknown thumbnail observation")
+        if any(value != observations[name] or type(value) is not type(observations[name])
+               for name, value in actual.items()):
+            raise AssertionError(f"Thumbnail observation differs: {group}")
+
+    return check
+
+
 def relationship_observation_checker(
     observations: dict[str, Any], entities: dict[str, int] | None = None, *,
     caller_values: list[str] | None = None,
