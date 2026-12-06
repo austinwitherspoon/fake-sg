@@ -203,3 +203,18 @@ def test_static_entity_dependencies_include_interventions() -> None:
     case["interventions"][0]["before_exchange"] = 2
     with pytest.raises(ValueError, match="Missing entity binding"):
         validate_entity_dependencies([case])
+
+
+def test_static_entity_dependencies_check_setup_exchanges() -> None:
+    """Validate embedded setup requests before binding their resulting identities."""
+    action = {
+        "kwargs": {},
+        "rest_exchanges": [{
+            "request": {"path": "/entity/assets/<Asset#0>"},
+            "response": {"status": 200, "body": {"type": "Asset", "id": "<Asset#0>"}},
+        }],
+        "result": {"type": "Asset", "id": "<Asset#0>"},
+    }
+    with pytest.raises(ValueError, match="Missing entity binding"):
+        validate_entity_dependencies([{"label": "setup", "setup": [action]}])
+    validate_entity_dependencies([{"label": "setup", "setup": [action]}], {"<Asset#0>": 1})

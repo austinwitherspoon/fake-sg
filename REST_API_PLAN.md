@@ -1021,6 +1021,8 @@ error-body differences. So:
   Caller IDs are normalized by entity type even when numeric IDs collide.
   Boolean and decimal-string IDs retain their input types when normalized.
   Static replay checks also validate request-only cases without HTTP exchanges.
+  Exchanges nested in setup, intervention, and teardown actions are checked
+  in order before their result identities are bound.
   Export capture records its seeded records, structured web forms, preference
   save/restore, interleaved retirements, and cleanup. Task setup uses REST to
   preserve the source's observed scheduling behavior.

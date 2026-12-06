@@ -262,6 +262,23 @@ def validate_entity_dependencies(
             for item in value:
                 remember(item)
 
+    def exchange_step(exchange: dict[str, Any]) -> None:
+        """Validate one exchange before learning identities in its response."""
+        request = exchange["request"]
+        for key in ("path", "query", "body"):
+            resolve_entity_placeholders(request.get(key), entities)
+        if 200 <= exchange["response"]["status"] < 300:
+            remember(exchange["response"].get("body"))
+
+    def action_step(action: Any, stage: str = "setup") -> None:
+        """Validate action exchanges in their recorded order."""
+        if not isinstance(action, dict) or not isinstance(action.get("kwargs"), dict):
+            raise ValueError(f"Invalid replay {stage} action")
+        resolve_entity_placeholders(action["kwargs"], entities)
+        for exchange in action.get("rest_exchanges", []):
+            exchange_step(exchange)
+        remember(action.get("result"))
+
     for case in cases:
         try:
             setup = case.get("setup", [])
@@ -274,10 +291,7 @@ def validate_entity_dependencies(
             if not isinstance(setup, list):
                 raise ValueError("Invalid replay setup")
             for action in setup:
-                if not isinstance(action, dict) or not isinstance(action.get("kwargs"), dict):
-                    raise ValueError("Invalid replay setup action")
-                resolve_entity_placeholders(action["kwargs"], entities)
-                remember(action.get("result"))
+                action_step(action)
             case_exchanges = case.get("rest_exchanges", [])
             interventions = case.get("interventions", [])
             previous_index = -1
@@ -296,21 +310,12 @@ def validate_entity_dependencies(
             for index in range(len(case_exchanges) + 1):
                 for entry in interventions:
                     if entry["before_exchange"] == index:
-                        action = entry["action"]
-                        resolve_entity_placeholders(action["kwargs"], entities)
-                        remember(action.get("result"))
+                        action_step(entry["action"])
                 if index == len(case_exchanges):
                     break
-                exchange = case_exchanges[index]
-                request = exchange["request"]
-                for key in ("path", "query", "body"):
-                    resolve_entity_placeholders(request.get(key), entities)
-                if 200 <= exchange["response"]["status"] < 300:
-                    remember(exchange["response"].get("body"))
+                exchange_step(case_exchanges[index])
             resolve_entity_placeholders(case.get("request"), entities)
             for action in case.get("teardown", []):
-                if not isinstance(action, dict) or not isinstance(action.get("kwargs"), dict):
-                    raise ValueError("Invalid replay teardown action")
-                resolve_entity_placeholders(action["kwargs"], entities)
+                action_step(action, "teardown")
         except ValueError as error:
             raise ValueError(f"{case.get('label', '<unlabelled>')}: {error}") from error
