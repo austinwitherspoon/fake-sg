@@ -430,6 +430,7 @@ pub(super) async fn upload_file(
     {
         Ok(Ok(id)) => format!("1:{id}").into_response(),
         Ok(Err(ReadError::Fault(message))) => format!("0:{message}").into_response(),
+        Ok(Err(ReadError::Structured(fault))) => format!("0:{}", fault.message).into_response(),
         Ok(Err(ReadError::Internal(error))) => {
             eprintln!("Shotgun upload internal error: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -608,6 +609,7 @@ Error(s) in creating thumbnail: {message}
         )
         .into_response(),
         Ok(Err(ReadError::Fault(message))) => format!("0:{message}").into_response(),
+        Ok(Err(ReadError::Structured(fault))) => format!("0:{}", fault.message).into_response(),
         Ok(Err(ReadError::Internal(error))) => {
             eprintln!("Shotgun thumbnail internal error: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -669,6 +671,7 @@ pub(super) async fn share_thumbnail(
         Ok(Ok(Some(id))) => format!("1:{id}").into_response(),
         Ok(Ok(None)) => "1:".into_response(),
         Ok(Err(ReadError::Fault(message))) => format!("0:{message}").into_response(),
+        Ok(Err(ReadError::Structured(fault))) => format!("0:{}", fault.message).into_response(),
         Ok(Err(ReadError::Internal(error))) => {
             eprintln!("Shotgun thumbnail sharing internal error: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

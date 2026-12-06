@@ -14,7 +14,10 @@ use super::filter::{ruby_condition, ruby_value};
 use super::{ReadResult, fault};
 use crate::preferences::SitePreferences;
 use crate::schema::{Entity, Field, FieldType, Schema};
-use crate::shotgun_api::{ruby, write};
+use crate::shotgun_api::{
+    fault::{Fault, FaultKind},
+    ruby, write,
+};
 
 /// Units accepted by relative date relations, in the order Shotgun lists them.
 const TIME_UNITS: [&str; 5] = ["HOUR", "DAY", "WEEK", "MONTH", "YEAR"];
@@ -448,10 +451,7 @@ impl<'a> Validator<'a> {
             _ => path.to_string(),
         };
         match resolve(schema, entity_name, entity, &resolved_path) {
-            Path::Missing => Err(fault(format!(
-                "API read() {entity_name}.{path} doesn't exist:\n{}",
-                condition.ruby()
-            ))),
+            Path::Missing => Err(missing_field_fault(entity_name, &condition)),
             Path::Leaf {
                 leaf,
                 disallowed_hop,
@@ -729,6 +729,26 @@ impl Condition<'_> {
     fn ruby(&self) -> String {
         ruby_condition(self.path, self.relation, self.values)
     }
+}
+
+/// Preserve the RPC text and REST source details for an unknown filter field.
+fn missing_field_fault(entity_name: &str, condition: &Condition<'_>) -> super::ReadError {
+    let field = format!("{entity_name}.{}", condition.path);
+    let summary = format!("API read() {field} doesn't exist.");
+    let value = serde_json::json!({
+        "path": condition.path,
+        "relation": condition.relation,
+        "values": condition.values,
+    });
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("API read() {field} doesn't exist:\n{}", condition.ruby()),
+        summary: Some(summary),
+        field: Some(field),
+        detail: Some(format!(" does not exist. Value: {}", ruby::inspect(&value))),
+        kind: FaultKind::Validation,
+    }))
 }
 
 /// Return Shotgun's generic fault for a query that failed while running SQL.
@@ -1183,6 +1203,39 @@ mod tests {
     //! Check value parsers against behavior observed on a real Shotgun site.
 
     use super::*;
+
+    /// Keep the RPC message and REST source for an unknown filter path distinct.
+    #[test]
+    fn unknown_field_fault_retains_both_transport_details() {
+        let values = [serde_json::json!("x")];
+        let condition = Condition {
+            path: "sg_fake_sg_no_such_field",
+            relation: "is",
+            values: &values,
+        };
+        let super::super::ReadError::Structured(fault) = missing_field_fault("Asset", &condition)
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() Asset.sg_fake_sg_no_such_field doesn't exist:\n{\"path\" => \"sg_fake_sg_no_such_field\", \"relation\" => \"is\", \"values\" => [\"x\"]}"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("API read() Asset.sg_fake_sg_no_such_field doesn't exist.")
+        );
+        assert_eq!(
+            fault.field.as_deref(),
+            Some("Asset.sg_fake_sg_no_such_field")
+        );
+        assert_eq!(
+            fault.detail.as_deref(),
+            Some(
+                " does not exist. Value: {\"path\" => \"sg_fake_sg_no_such_field\", \"relation\" => \"is\", \"values\" => [\"x\"]}"
+            )
+        );
+    }
 
     /// Convert offsets to UTC and roll hour 24 into the next day, rejecting bad fields.
     #[test]

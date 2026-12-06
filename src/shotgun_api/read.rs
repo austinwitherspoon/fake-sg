@@ -35,6 +35,8 @@ use sort::{compare_sort_values, json_to_sort_sql_value, shotgun_lower, sort_expr
 pub(crate) enum ReadError {
     /// Client-facing Shotgun API fault (returned as HTTP 200 JSON exception code 104).
     Fault(String),
+    /// A client fault with details needed by another transport.
+    Structured(Box<super::fault::Fault>),
     /// Internal server or SQLite failure (returned as HTTP 500).
     Internal(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -44,6 +46,7 @@ impl fmt::Display for ReadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Fault(message) => formatter.write_str(message),
+            Self::Structured(fault) => formatter.write_str(&fault.message),
             Self::Internal(error) => fmt::Display::fmt(error, formatter),
         }
     }

@@ -71,6 +71,11 @@ impl OpError {
                 detail: None,
                 kind: FaultKind::Unclassified,
             }),
+            ReadError::Structured(fault) => {
+                let mut fault = *fault;
+                fault.code = code;
+                Self::Fault(fault)
+            }
             ReadError::Internal(error) => Self::Internal(error),
         }
     }
@@ -131,5 +136,28 @@ mod tests {
             OpError::from_read(error, 103),
             OpError::Internal(_)
         ));
+    }
+
+    /// Keep structured transport details when an engine error crosses the operation boundary.
+    #[test]
+    fn preserves_structured_error_details() {
+        let error = ReadError::Structured(Box::new(Fault {
+            code: 104,
+            omit_rpc_code: false,
+            message: "RPC message".into(),
+            summary: Some("REST title".into()),
+            field: Some("Asset.code".into()),
+            detail: Some("invalid".into()),
+            kind: FaultKind::Validation,
+        }));
+        let OpError::Fault(fault) = OpError::from_read(error, 103) else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(fault.code, 103);
+        assert_eq!(fault.message, "RPC message");
+        assert_eq!(fault.summary.as_deref(), Some("REST title"));
+        assert_eq!(fault.field.as_deref(), Some("Asset.code"));
+        assert_eq!(fault.detail.as_deref(), Some("invalid"));
+        assert!(matches!(fault.kind, FaultKind::Validation));
     }
 }
