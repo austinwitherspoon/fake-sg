@@ -1056,7 +1056,8 @@ error-body differences. So:
   setup, session creation, retirement, and recorded REST teardown, with
   cleanup on failure. Authentication replay checks claim shapes and rotation
   and can explicitly opt in to waiting for a freshly granted token to expire;
-  supported interventions run at their recorded exchange boundaries, and
+  supported interventions run at their recorded exchange boundaries, embedded
+  REST setup creates replay their exchanges with failure cleanup, and
   synthetic file uploads use temporary files. Signed-upload replay carries
   forward the live URL signature, expiration, and transfer information.
   Site replay verifies redacted info/spec metadata and retires scoped workday

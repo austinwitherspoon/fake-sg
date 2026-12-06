@@ -502,7 +502,7 @@ def replay_rest_cases(
         def action_step(action: dict[str, Any]) -> None:
             """Execute a supported setup or cleanup action in its recorded order."""
             method = action["method"]
-            if method != "rest_exchanges" and action.get("rest_exchanges"):
+            if method not in {"rest_exchanges", "rest_create"} and action.get("rest_exchanges"):
                 raise ValueError(f"Embedded exchanges for {method} are not yet supported")
             if method == "rest_exchanges":
                 for exchange in action.get("rest_exchanges", []):
@@ -598,6 +598,40 @@ def replay_rest_cases(
                 return
             if method not in {"create", "rest_create"}:
                 raise ValueError(f"Unsupported replay action: {method}")
+            if method == "rest_create" and action.get("rest_exchanges"):
+                kind = action["kwargs"]["entity_type"]
+                expected_path = f"/entity/{_entity_path(kind)}"
+                recorded = action["rest_exchanges"]
+                creates = [
+                    exchange for exchange in recorded
+                    if exchange["request"]["method"] == "POST"
+                    and exchange["request"]["path"].rstrip("/").endswith(expected_path)
+                ]
+                if len(creates) != 1 or any(
+                    exchange is not creates[0] and exchange["request"]["method"] != "GET"
+                    for exchange in recorded
+                ):
+                    raise ValueError("REST setup create requires one matching recorded create")
+
+                def register_created(response: RestResponse) -> None:
+                    """Register a created record before comparing the response."""
+                    if not 200 <= response.status < 300:
+                        return
+                    result = response.json().get("data")
+                    if not isinstance(result, dict) or result.get("type") != kind or type(result.get("id")) is not int:
+                        raise ValueError("REST setup create returned an invalid entity")
+                    entity_id = result["id"]
+                    owned.add((kind, entity_id))
+                    cleanup.callback(retire_owned, client, kind, entity_id)
+                    bind_entity_results(action["result"], result, entities)
+
+                for exchange in recorded:
+                    replay_rest_exchange(
+                        client, exchange, entities, auth_values=auth_values,
+                        substitutions=substitutions, caller_values=caller_values,
+                        on_response=register_created if exchange is creates[0] else None,
+                    )
+                return
             target = client if method == "rest_create" else setup_client
             kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
             reject_unresolved_replay_input(kwargs)

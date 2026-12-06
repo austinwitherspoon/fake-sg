@@ -277,6 +277,47 @@ def test_replay_expiry_wait_uses_the_fresh_grant_and_requires_opt_in() -> None:
 
 
 @pytest.mark.parametrize("match", [True, False])
+def test_replay_embedded_rest_create_cleans_up_on_response_mismatch(match: bool) -> None:
+    """Replay setup exchanges and retire the created record even if comparison fails."""
+    request = {"method": "GET", "path": "/api/v1.1/schema/tasks/fields", "query": [],
+               "content-type": None, "accept": None, "authorization_present": True,
+               "body_encoding": "none", "body": None}
+    action = {
+        "method": "rest_create", "kwargs": {"entity_type": "Task", "data": {"content": "synthetic"}},
+        "result": {"type": "Task", "id": "<Task#1>"},
+        "rest_exchanges": [
+            {"request": request, "response": {
+                "status": 200, "content-type": "application/json", "body": "<site-data>"}},
+            {"request": {**request, "method": "POST", "path": "/api/v1.1/entity/tasks",
+                         "body_encoding": "json", "content-type": "application/json",
+                         "body": {"content": "synthetic"}},
+             "response": {"status": 201, "content-type": "application/json",
+                          "body": {"data": {"type": "Task", "id": "<Task#1>", "content": "synthetic"}}}},
+        ],
+    }
+    cases = [{"label": "observe", "setup": [action], "rest_exchanges": [{
+        "request": {**request, "path": "/api/v1.1/entity/tasks/<Task#1>"},
+        "response": {"status": 200, "content-type": "application/json", "body": {}},
+    }]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client = MagicMock()
+    content = "synthetic" if match else "unexpected"
+    client.raw.side_effect = [
+        RestResponse(200, headers, b"{}"),
+        RestResponse(201, headers, json.dumps({"data": {"type": "Task", "id": 9, "content": content}}).encode()),
+        RestResponse(200, headers, b"{}"),
+    ]
+    if match:
+        replay_rest_cases(client, MagicMock(), cases)
+        assert client.raw.call_args.kwargs["path"] == "/api/v1.1/entity/tasks/9"
+    else:
+        with pytest.raises(AssertionError, match="REST response body differs"):
+            replay_rest_cases(client, MagicMock(), cases)
+    client.delete.assert_called_once_with("Task", 9)
+
+
+@pytest.mark.parametrize("match", [True, False])
 def test_replay_cases_retires_owned_setup_even_on_failure(match: bool) -> None:
     """Always clean up replay-created records, including after a response mismatch."""
     request = {"method": "GET", "path": "/api/v1.1/entity/projects/<Project#1>", "query": [],
