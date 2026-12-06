@@ -578,6 +578,29 @@ pub(crate) fn op_rest_read(
     Ok(value)
 }
 
+/// Find the stored bytes behind an unexpanded file reference that a read returned.
+///
+/// Used by REST `alt=original`; see `upload::stored_file` for the references
+/// it understands. `None` means there are no bytes to serve.
+pub(crate) fn op_stored_file(
+    context: &OpContext,
+    reference: &str,
+) -> Result<Option<(String, crate::file_storage::StoredFile)>, fault::OpError> {
+    Ok(upload::stored_file(
+        &context.database,
+        &context.options.file_storage,
+        reference,
+    )?)
+}
+
+/// Serve stored file bytes with their content type, streaming directory-backed files.
+pub(crate) async fn stored_file_response(
+    content_type: &str,
+    file: crate::file_storage::StoredFile,
+) -> Response {
+    upload::file_response(content_type, file).await
+}
+
 /// Run a mutation through the shared engine with caller and session attribution.
 pub(crate) fn op_write(
     context: &OpContext,

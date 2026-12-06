@@ -22,6 +22,7 @@ use super::{
     search::{self, FilterMedia},
 };
 use crate::{
+    file_storage::StoredFile,
     preferences::SitePreferences,
     schema::FieldType,
     schema::Schema,
@@ -225,23 +226,41 @@ fn search_body(
     Ok(records.body(data, envelope::collection_links(&path, &shown, &params)))
 }
 
+/// A successful REST read: a JSON document, or stored file bytes for `alt=original`.
+pub(super) enum Reply {
+    /// A JSON body sent with the negotiated content type.
+    Json(Value),
+    /// Stored bytes sent with their own content type.
+    File(String, StoredFile),
+}
+
+impl From<Value> for Reply {
+    /// Treat a built JSON value as the response body.
+    fn from(body: Value) -> Self {
+        Self::Json(body)
+    }
+}
+
 /// Run a blocking read body builder and render its result or failure.
 ///
 /// `HEAD` requests get the same status and headers with an empty body.
 async fn respond<F>(request: ReadRequest, build: F) -> Response
 where
-    F: FnOnce(&ReadRequest) -> Result<Value, ReadFailure> + Send + 'static,
+    F: FnOnce(&ReadRequest) -> Result<Reply, ReadFailure> + Send + 'static,
 {
     let content_type = request.content_type;
     let head = request.head;
     let result = tokio::task::spawn_blocking(move || build(&request)).await;
     let mut response = match result {
-        Ok(Ok(body)) => (
+        Ok(Ok(Reply::Json(body))) => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, content_type)],
             body.to_string(),
         )
             .into_response(),
+        Ok(Ok(Reply::File(file_type, file))) => {
+            crate::shotgun_api::stored_file_response(&file_type, file).await
+        }
         Ok(Err(ReadFailure::Rest(error))) => return error.render(content_type, head),
         Ok(Err(ReadFailure::Rendered(response))) => response,
         Ok(Err(ReadFailure::Server)) => error::server_error(content_type),
@@ -356,7 +375,7 @@ fn read_row(
 /// All fields are returned unless `fields` names some; `options` choose
 /// active or retired records. The `self` link repeats the path as called,
 /// with `fields` and `options`.
-fn single_body(context: &OpContext, request: &RecordRequest) -> Result<Value, ReadFailure> {
+fn single_body(context: &OpContext, request: &RecordRequest) -> Result<Reply, ReadFailure> {
     let entity_type = entity_type(context, &request.read.segment)?;
     let params = validate_record(
         &parse_query(&request.query),
@@ -370,7 +389,7 @@ fn single_body(context: &OpContext, request: &RecordRequest) -> Result<Value, Re
     };
     let path = request.path();
     let links = json!({"self": envelope::self_link(&path, &params.read)});
-    Ok(records.body(record, links))
+    Ok(records.body(record, links).into())
 }
 
 /// Answer `GET /entity/{entity}/{id}/relationships/{field}` with one link field's value.
@@ -382,7 +401,7 @@ fn relationship_body(
     context: &OpContext,
     request: &RecordRequest,
     field: &str,
-) -> Result<Value, ReadFailure> {
+) -> Result<Reply, ReadFailure> {
     let entity_type = entity_type(context, &request.read.segment)?;
     let mut params = validate_record(
         &parse_query(&request.query),
@@ -412,20 +431,24 @@ fn relationship_body(
     };
     let data = row.remove(field).unwrap_or(Value::Null);
     let path = format!("{}/relationships/{field}", request.path());
-    Ok(json!({"data": data, "links": {"self": envelope::self_link(&path, &params.read)}}))
+    Ok(json!({"data": data, "links": {"self": envelope::self_link(&path, &params.read)}}).into())
 }
 
 /// Answer `GET /entity/{entity}/{id}/{field}` for an image or url field.
 ///
 /// Without `alt` the body is the field's value: an image URL, an attachment
-/// hash, or null. File bytes are not served yet, so `alt` answers with the
-/// reference's `File not found` 404. `options` are ignored, so retired
+/// hash, or null. `alt=original` and `alt=thumbnail` both stream the stored
+/// bytes: images as `image/jpeg`, attachments with their stored content type.
+/// The reference also serves an attachment's own bytes as its thumbnail;
+/// for images it serves the uploaded original for `alt=original`, but
+/// fake-sg keeps only the rendered JPEG, so both return that. A file without
+/// stored bytes is `File not found`. `options` are ignored, so retired
 /// records are not found.
 fn file_body(
     context: &OpContext,
     request: &RecordRequest,
     field: &str,
-) -> Result<Value, ReadFailure> {
+) -> Result<Reply, ReadFailure> {
     let entity_type = entity_type(context, &request.read.segment)?;
     let mut params = validate_record(&parse_query(&request.query), &request.id, RecordRoute::File)?;
     if !matches!(
@@ -464,9 +487,32 @@ fn file_body(
             };
             let data = row.remove(field).unwrap_or(Value::Null);
             let path = format!("{}/{field}", request.path());
-            Ok(json!({"data": data, "links": {"self": path}}))
+            Ok(json!({"data": data, "links": {"self": path}}).into())
         }
-        Some(_) => Err(file_not_found()),
+        Some(_) => {
+            // The unexpanded value names the stored file.
+            let mut result = crate::shotgun_api::op_read(context, Some(&read))?;
+            let Some(mut row) = result
+                .get_mut("entities")
+                .and_then(|rows| rows.as_array_mut())
+                .and_then(|rows| rows.pop())
+            else {
+                return Err(record_not_found(&entity_type, params.id, 104));
+            };
+            let value = row.get_mut(field).map(Value::take).unwrap_or(Value::Null);
+            let reference = match &value {
+                Value::String(url) => Some(url.as_str()),
+                Value::Object(link) => link.get("url").and_then(Value::as_str),
+                _ => None,
+            };
+            match reference {
+                Some(reference) => match crate::shotgun_api::op_stored_file(context, reference)? {
+                    Some((content_type, file)) => Ok(Reply::File(content_type, file)),
+                    None => Err(file_not_found()),
+                },
+                None => Err(file_not_found()),
+            }
+        }
     }
 }
 
@@ -509,14 +555,17 @@ pub(super) async fn search(
     media: Result<FilterMedia, Response>,
 ) -> Response {
     respond(request, move |request| {
-        search_body(&context, request, &query, &body, media)
+        search_body(&context, request, &query, &body, media).map(Reply::from)
     })
     .await
 }
 
 /// Handle `GET` and `HEAD` on `/entity/{entity}`.
 pub(super) async fn list(context: OpContext, request: ReadRequest, query: String) -> Response {
-    respond(request, move |request| list_body(&context, request, &query)).await
+    respond(request, move |request| {
+        list_body(&context, request, &query).map(Reply::from)
+    })
+    .await
 }
 
 /// Which fields a read returns when the client sends no `fields` parameter.

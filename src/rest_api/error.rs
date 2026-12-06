@@ -121,10 +121,6 @@ pub(super) fn not_found(content_type: &'static str, head: bool) -> Response {
 /// Return the 404 for an entity path that names no routable entity type.
 ///
 /// The reference echoes the path segment exactly as the client sent it.
-#[allow(
-    dead_code,
-    reason = "REST entity routes resolve their paths in the read mapping"
-)]
 pub(super) fn unknown_entity_type(segment: &str) -> RestError {
     RestError {
         status: StatusCode::NOT_FOUND,
