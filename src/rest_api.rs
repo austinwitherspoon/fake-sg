@@ -215,6 +215,43 @@ fn validate_entity_write_body(
             .render(content_type, false),
         );
     }
+    if headers.get(header::CONTENT_TYPE).is_some() {
+        let text = String::from_utf8_lossy(body);
+        let text = text.trim_start();
+        let kind = match text.as_bytes().first() {
+            Some(b'{') => return None,
+            Some(b'[') => "Array",
+            Some(b'"') => "String",
+            Some(b't') => "TrueClass",
+            Some(b'f') => "FalseClass",
+            Some(b'n') if !text.starts_with("nan") => "NilClass",
+            Some(b'N' | b'I') => "Float",
+            Some(b'n') => "Float",
+            Some(b'-') if text.starts_with("-Infinity") => "Float",
+            Some(b'-' | b'0'..=b'9') => {
+                if text.contains(['.', 'e', 'E']) {
+                    "Float"
+                } else {
+                    "Integer"
+                }
+            }
+            _ => {
+                eprintln!("REST JSON body parser accepted an unknown top-level value");
+                return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            }
+        };
+        return Some(
+            error::RestError {
+                status: StatusCode::BAD_REQUEST,
+                code: 103,
+                title: format!("Invalid JSON body. Expected Hash but received {kind}."),
+                source: json!({}),
+                detail: serde_json::Value::Null,
+                id: None,
+            }
+            .render(content_type, false),
+        );
+    }
     None
 }
 
@@ -572,6 +609,55 @@ mod tests {
                     true,
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
                     "Unsupported Content-Type 'application/json; charset=utf-8'",
+                ),
+                (
+                    "application/json",
+                    "[]",
+                    false,
+                    StatusCode::UNAUTHORIZED,
+                    "Unauthorized",
+                ),
+                (
+                    "application/json",
+                    "[]",
+                    true,
+                    StatusCode::BAD_REQUEST,
+                    "Invalid JSON body. Expected Hash but received Array.",
+                ),
+                (
+                    "application/json",
+                    "null",
+                    true,
+                    StatusCode::BAD_REQUEST,
+                    "Invalid JSON body. Expected Hash but received NilClass.",
+                ),
+                (
+                    "application/json",
+                    "false",
+                    true,
+                    StatusCode::BAD_REQUEST,
+                    "Invalid JSON body. Expected Hash but received FalseClass.",
+                ),
+                (
+                    "application/json",
+                    "NaN",
+                    true,
+                    StatusCode::BAD_REQUEST,
+                    "Invalid JSON body. Expected Hash but received Float.",
+                ),
+                (
+                    "application/json",
+                    "-",
+                    true,
+                    StatusCode::BAD_REQUEST,
+                    "Invalid JSON body. Expected Hash but received Integer.",
+                ),
+                (
+                    "application/json",
+                    "1e2",
+                    true,
+                    StatusCode::BAD_REQUEST,
+                    "Invalid JSON body. Expected Hash but received Float.",
                 ),
             ] {
                 let mut request = Request::builder()

@@ -94,8 +94,8 @@ planned features as already implemented.
   JWT signing keys and single-use refresh-token digests. Malformed
   `application/json` bodies are checked before routing and authentication.
   Many recognized REST routes check bearer tokens before parameter validation;
-  entity create, update, and batch routes also check empty bodies and explicit
-  Content-Type values. Most
+  entity create, update, and batch routes also check empty bodies, explicit
+  Content-Type values, and the top-level type for `application/json`. Most
   REST data endpoints and per-caller permissions are not implemented; see
   `TODO.md` and `REST_API_PLAN.md`.
 - `src/shotgun_api.rs` and `src/shotgun_api/`: Shotgun HTTP endpoints. `activity.rs` records and reads activity streams,
