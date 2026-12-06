@@ -111,7 +111,12 @@ version has no webhook endpoints. They return the generic 404 (§2.6).
   406. The same negotiation applies to `/api/v2`.
 - A trailing slash is accepted (`GET /entity/assets/` lists records).
 - `HEAD` works like `GET` with an empty body. `OPTIONS` returns 200 with an
-  empty body and no content type. **To verify:** CORS response headers.
+  empty body and no content type. With an `Origin` and
+  `Access-Control-Request-Method`, the reference echoes the origin and returns
+  `Access-Control-Allow-Credentials: true`,
+  `Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE`,
+  `Access-Control-Max-Age: 3600`, and
+  `Vary: Origin,Access-Control-Request-Method`.
 - Responses are `application/json; charset=utf-8`. The content type follows
   the request's `Accept` header: `Accept: text/html` gets `text/html;
   charset=utf-8` with the same JSON body.
