@@ -8168,7 +8168,6 @@ def main() -> None:
         help="Temporarily enable unused custom entities to capture REST path forms",
     )
     args = parser.parse_args()
-    write_query_matrix(query_file=DEFAULT_QUERY_FILE)
     if args.section and args.thumbnail_fixtures:
         parser.error("--section and --thumbnail-fixtures cannot be combined")
     if args.api == "both" and args.output:
@@ -8185,6 +8184,8 @@ def main() -> None:
             parser.error(f"Sections are JSON-RPC-only: {', '.join(sorted(unsupported))}")
     if args.api == "rpc" and args.section and set(args.section) & REST_ONLY_SECTIONS.keys():
         parser.error("REST-only sections require --api rest or both")
+    if args.api in ("rpc", "both"):
+        write_query_matrix(query_file=DEFAULT_QUERY_FILE)
     server, settings = shotgun_settings(args)
     private_values = private_connection_values(server, settings)
     if args.api in ("rpc", "both"):

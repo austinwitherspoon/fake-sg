@@ -87,7 +87,8 @@ def test_capture_api_selection(
     for section in sections:
         argv.extend(["--section", section])
     monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setattr(capture_shotgun_queries, "write_query_matrix", MagicMock())
+    write_matrix = MagicMock()
+    monkeypatch.setattr(capture_shotgun_queries, "write_query_matrix", write_matrix)
     monkeypatch.setattr(capture_shotgun_queries, "shotgun_settings", lambda args: ("https://example.invalid", {}))
     rpc, rest = MagicMock(), MagicMock()
     monkeypatch.setattr(capture_shotgun_queries, "run_rpc_capture", rpc)
@@ -95,6 +96,7 @@ def test_capture_api_selection(
     capture_shotgun_queries.main()
     assert rpc.called is expected_rpc
     assert rest.called is expected_rest
+    assert write_matrix.called is (api != "rest")
     if expected_rpc:
         assert rpc.call_args.args[0].output == DEFAULT_QUERY_FILE
     if expected_rest:
