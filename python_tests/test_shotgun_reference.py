@@ -610,6 +610,14 @@ def test_private_details_never_enter_query_results() -> None:
     check_public_data({"result": {"type": "Project", "id": 1}}, private)
 
 
+def test_rest_privacy_check_rejects_unredacted_tokens() -> None:
+    """Prevent nested JWTs from being saved even if they are not configured credentials."""
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature"
+    with pytest.raises(ValueError, match="unredacted token"):
+        capture_shotgun_queries.check_rest_public_data({"body": [{"message": f"Bearer {jwt}"}]}, [])
+    capture_shotgun_queries.check_rest_public_data({"body": [{"message": "Bearer <token>"}]}, [])
+
+
 def test_print_query_results_shows_counts_filters_and_faults(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

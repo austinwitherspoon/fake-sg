@@ -1533,6 +1533,26 @@ def check_public_data(value: Any, private_values: list[str | None]) -> None:
             check_public_data(item, private_values)
 
 
+def check_rest_public_data(value: Any, private_values: list[str | None]) -> None:
+    """Reject connection secrets and unredacted JWTs before writing REST fixtures."""
+    check_public_data(value, private_values)
+
+    def check_tokens(item: Any) -> None:
+        """Check nested keys and values without printing a potentially sensitive token."""
+        if isinstance(item, str):
+            if re.search(r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b", item):
+                raise ValueError("REST reference data contains an unredacted token")
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                check_tokens(key)
+                check_tokens(child)
+        elif isinstance(item, (list, tuple)):
+            for child in item:
+                check_tokens(child)
+
+    check_tokens(value)
+
+
 def private_connection_values(
     server: str, settings: dict[str, Any]
 ) -> list[str | None]:
@@ -8141,7 +8161,7 @@ def run_rest_sections(
         results["_rest_exchange_metadata"] = exchange_metadata
     else:
         results.pop("_rest_exchange_metadata", None)
-    check_public_data(results, private_values)
+    check_rest_public_data(results, private_values)
     save_query_results(output, results)
 
 
@@ -8198,7 +8218,7 @@ def run_rest_capture(
                 results["_request_metadata"] = copy.deepcopy(CAPTURED_REQUEST_METADATA)
             if CAPTURED_EXCHANGE_METADATA:
                 results["_rest_exchange_metadata"] = copy.deepcopy(CAPTURED_EXCHANGE_METADATA)
-            check_public_data(results, rest_private_values)
+            check_rest_public_data(results, rest_private_values)
             save_query_results(args.output, results)
             print(f"Saved REST capture to {args.output.name}")
         finally:
