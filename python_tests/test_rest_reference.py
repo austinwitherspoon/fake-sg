@@ -912,6 +912,27 @@ def test_paired_field_types_match_with_documented_exceptions(rest_snapshot, snap
         assert actual["outcome"] == expected["outcome"], label
         if expected["outcome"] == "error":
             assert actual.get("fault_type") != "RestUntranslatable", label
+            rpc_message = expected["message"]
+            if label == "password_batch":
+                prefix = "API batch() request with index 0 failed.  All requests rolled back.\n"
+                assert rpc_message.startswith(prefix)
+                rpc_message = rpc_message.removeprefix(prefix)
+            if " CRUD ERROR #" in rpc_message:
+                rest_message, count = re.subn(r"^API (?:create|update)\(\) CRUD ERROR #\d+: ", "", rpc_message)
+                assert count == 1, label
+            elif " data type(s) but got " in rpc_message:
+                rest_message = rpc_message.replace(":\n", ": ", 1)
+                if label in {"jsonb_create_10", "jsonb_create_11", "jsonb_create_12"}:
+                    assert ",\n String,\n NilClass]" in rest_message
+                    rest_message = rest_message.replace(",\n String,\n NilClass]", ",\n NilClass]")
+            elif " color value:\n" in rpc_message:
+                rest_message = rpc_message.replace(" color value:\n", " color value: ", 1)
+                rest_message = rest_message.replace("\nCorrect format", " Correct format", 1)
+            else:
+                prefix, separator, _ = rpc_message.partition(":\n")
+                assert separator, label
+                rest_message = prefix if " doesn't support " in prefix else prefix + "."
+            assert actual["message"] == rest_message, label
             continue
         assert expected["outcome"] == "result", label
         result = copy.deepcopy(expected["result"])
