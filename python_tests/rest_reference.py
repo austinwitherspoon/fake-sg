@@ -229,6 +229,56 @@ def relationship_observation_checker(
     return check
 
 
+def work_schedule_cases(
+    observations: dict[str, Any], exchange_metadata: dict[str, list[dict[str, Any]]],
+    stages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Arrange work-schedule reads, derived observations, faults, and cleanup in capture order."""
+    names = ("update_payloads", "after_updates_read", "after_dur_off", "after_dur_on", "after_due_off")
+    if set(exchange_metadata) != set(names):
+        raise ValueError("Work-schedule observations have incomplete exchange metadata")
+    stage_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for stage in stages:
+        if not isinstance(stage, dict) or not isinstance(stage.get("actions"), list):
+            raise ValueError("Invalid work-schedule stage")
+        before, after = stage.get("before"), stage.get("after")
+        if (before is None) == (after is None) or set(stage) - {"before", "after", "actions"}:
+            raise ValueError("Work-schedule stage requires exactly one boundary")
+        key = ("before", before) if before is not None else ("after", after)
+        if key in stage_map or key not in {
+            ("before", "update_payloads"), ("before", "after_dur_off"), ("after", "error_cases"),
+        }:
+            raise ValueError("Unexpected work-schedule stage")
+        stage_map[key] = stage["actions"]
+    if set(stage_map) != {
+        ("before", "update_payloads"), ("before", "after_dur_off"), ("after", "error_cases"),
+    }:
+        raise ValueError("Missing work-schedule stage")
+    reads = observations.get("read_cases")
+    errors = observations.get("error_cases")
+    if not isinstance(reads, list) or not reads or not isinstance(errors, list) or not errors:
+        raise ValueError("Work-schedule cases are missing")
+    cases = copy.deepcopy(reads)
+    for name in names:
+        recorded = exchange_metadata[name]
+        if not isinstance(recorded, list) or not recorded or name not in observations:
+            raise ValueError("Work-schedule observation has no recorded exchanges")
+        cases.append({
+            "label": name, "setup": copy.deepcopy(stage_map.get(("before", name), [])),
+            "rest_exchanges": copy.deepcopy(recorded),
+        })
+    for error in copy.deepcopy(errors):
+        if not isinstance(error, dict):
+            raise ValueError("Invalid work-schedule error case")
+        if not error.get("rest_exchanges") and error.get("type") == "RestUntranslatable":
+            error["outcome"] = "error"
+            error["fault_type"] = error["type"]
+            error["message"] = error["error"]
+        cases.append(error)
+    cases[-1].setdefault("teardown", []).extend(copy.deepcopy(stage_map[("after", "error_cases")]))
+    return cases
+
+
 def spec_coverage(snapshot: dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
     """Return covered and missing spec path-method pairs from captured exchanges.
 
@@ -888,7 +938,8 @@ def replay_rest_cases(
         def action_step(action: dict[str, Any]) -> None:
             """Execute a supported setup or cleanup action in its recorded order."""
             method = action["method"]
-            if method not in {"rest_exchanges", "rest_create", "rest_upload_bytes", "activity_stream_snapshot"} and action.get("rest_exchanges"):
+            if method not in {"rest_exchanges", "rest_create", "rest_update", "rest_delete",
+                              "rest_upload_bytes", "activity_stream_snapshot"} and action.get("rest_exchanges"):
                 raise ValueError(f"Embedded exchanges for {method} are not yet supported")
             if method == "wait_for_timestamp_boundary":
                 if action.get("kwargs") != {}:
@@ -1033,6 +1084,57 @@ def replay_rest_cases(
                 ):
                     raise ValueError("Calendar cleanup requires a replay-owned Project or user")
                 retire_workday_rules(owner_field, owner)
+                return
+            if method == "find":
+                kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
+                reject_unresolved_replay_input(kwargs)
+                filters = kwargs.get("filters")
+                if (
+                    kwargs.get("entity_type") != "WorkDayRule" or kwargs.get("fields") != ["id"]
+                    or not isinstance(filters, list) or len(filters) != 1
+                    or not isinstance(filters[0], list) or len(filters[0]) != 3
+                    or filters[0][0] not in {"project", "user"} or filters[0][1] != "is"
+                ):
+                    raise ValueError("Calendar rule lookup requires a single owned scope")
+                field, _, owner = filters[0]
+                if (
+                    not isinstance(owner, dict) or owner.get("type") != {"project": "Project", "user": "HumanUser"}[field]
+                    or (owner["type"], owner.get("id")) not in owned
+                ):
+                    raise ValueError("Calendar rule lookup requires a replay-owned owner")
+                results = setup_client.find(**kwargs)
+                pending = dict(entities)
+                bind_entity_results(action["result"], results, pending)
+                expected = resolve_replay_input(action["result"], pending, substitutions)
+                if results != expected:
+                    raise AssertionError("Replay calendar rule lookup differs")
+                for result in results:
+                    record = ("WorkDayRule", result["id"])
+                    if record not in known_records:
+                        known_records.add(record)
+                        owned.add(record)
+                        cleanup.callback(retire_owned, *record)
+                entities.update(pending)
+                return
+            if method in {"rest_update", "rest_delete"}:
+                kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
+                reject_unresolved_replay_input(kwargs)
+                owner = (kwargs.get("entity_type"), kwargs.get("entity_id"))
+                recorded = action.get("rest_exchanges")
+                if owner not in owned or not isinstance(recorded, list) or len(recorded) != 1:
+                    raise ValueError("REST mutation setup requires one exchange for an owned record")
+                request = recorded[0]["request"]
+                path = resolve_replay_input(request["path"], entities, substitutions)
+                expected_method = "PUT" if method == "rest_update" else "DELETE"
+                if request["method"] != expected_method or not path.endswith(
+                    f"/entity/{_entity_path(owner[0])}/{owner[1]}"
+                ):
+                    raise ValueError("REST mutation setup has an invalid request")
+                response = replay_rest_exchange(
+                    client, recorded[0], entities, substitutions=substitutions, caller_values=caller_values,
+                )
+                if method == "rest_delete" and 200 <= response.status < 300:
+                    owned.discard(owner)
                 return
             if method == "ensure_asset_field":
                 kwargs = action["kwargs"]
@@ -1218,7 +1320,10 @@ def replay_rest_cases(
                     if (
                         case.get("outcome") != "error" or fault_type != "RestUntranslatable"
                         or not isinstance(request, dict)
-                        or request.get("method") not in {"update", "delete", "text_search", "_call_rpc", "raw_rpc"}
+                        or request.get("method") not in {
+                            "update", "delete", "text_search", "_call_rpc", "raw_rpc",
+                            "work_schedule_read", "work_schedule_update",
+                        }
                         or not isinstance(request.get("kwargs"), dict)
                     ):
                         raise ValueError("Replay case has no recorded exchange")

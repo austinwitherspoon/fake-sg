@@ -1102,6 +1102,9 @@ error-body differences. So:
   relationship observations' exchanges replay against the reference, and
   all 26 derived values, including timestamp and ID relationships, reverse
   links, cascades, and fault titles, are checked against replayed responses.
+  Work-schedule captures replay their reads, staged rule and Task setup,
+  observations, validation faults, and scoped cleanup in order; their
+  separately derived observation values still need replay checks.
   Site replay verifies redacted info/spec metadata and retires scoped workday
   rules on success or failure. Schema replay tracks its uniquely named
   synthetic field through retirement and revival and cleans it up on failure.

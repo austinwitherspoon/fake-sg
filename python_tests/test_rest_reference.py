@@ -16,7 +16,7 @@ from rest_reference import (
     bind_auth_response, bind_entity_results, bound_auth_request, compare_rest_response, exchanges, jwt_claim_shapes,
     ordered_observation_cases, paired_query_results, relationship_observation_checker,
     prepare_rest_request, reject_unresolved_replay_input, replay_rest_cases, replay_rest_exchange, replay_seeded_rest_cases,
-    resolve_entity_placeholders, resolve_replay_input, spec_coverage,
+    resolve_entity_placeholders, resolve_replay_input, spec_coverage, work_schedule_cases,
     validate_entity_dependencies,
 )
 from scripts.shotgun_rest_client import RestResponse, RestShotgun
@@ -71,6 +71,90 @@ def test_replay_waits_between_timestamp_sensitive_exchanges() -> None:
         action["kwargs"] = {"seconds": 50}
         with pytest.raises(ValueError, match="Invalid timestamp boundary"):
             replay_rest_cases(client, MagicMock(), [case])
+
+
+def test_replay_calendar_lookup_and_rest_mutations_are_owned() -> None:
+    """Bind scoped calendar rules and reject mutations outside the owned record."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    setup.create.return_value = {"type": "Project", "id": 9}
+    setup.find.return_value = [{"type": "WorkDayRule", "id": 11}]
+    setup.find_one.return_value = {"id": 1}
+    setup.delete.return_value = True
+    response = RestResponse(200, headers, b"{}")
+    client.raw.return_value = response
+    request = {"method": "PUT", "path": "/api/v1.1/entity/projects/<Project#1>", "query": [],
+               "content-type": None, "accept": None, "authorization_present": True,
+               "body_encoding": "none", "body": None}
+    exchange = {"request": request, "response": {"status": 200, "content-type": "application/json", "body": {}}}
+    find = {"method": "find", "kwargs": {"entity_type": "WorkDayRule",
+            "filters": [["project", "is", {"type": "Project", "id": "<Project#1>"}]], "fields": ["id"]},
+            "result": [{"type": "WorkDayRule", "id": "<WorkDayRule#2>"}]}
+    update = {"method": "rest_update", "kwargs": {"entity_type": "Project", "entity_id": "<Project#1>"},
+              "rest_exchanges": [exchange]}
+    case = {"label": "calendar", "setup": [
+        {"method": "create", "kwargs": {"entity_type": "Project", "data": {}},
+         "result": {"type": "Project", "id": "<Project#1>"}},
+        find, update,
+    ], "rest_exchanges": [exchange]}
+    replay_rest_cases(client, setup, [case])
+    assert [call.args for call in setup.delete.call_args_list] == [("WorkDayRule", 11), ("Project", 9)]
+    bad = copy.deepcopy(case)
+    bad["setup"][1]["kwargs"]["filters"][0][2]["id"] = 99
+    with pytest.raises(ValueError, match="replay-owned owner"):
+        replay_rest_cases(client, setup, [bad])
+    bad = copy.deepcopy(case)
+    bad["setup"][2]["rest_exchanges"][0]["request"]["path"] = "/api/v1.1/entity/projects/99"
+    with pytest.raises(ValueError, match="invalid request"):
+        replay_rest_cases(client, setup, [bad])
+    deleted = copy.deepcopy(case)
+    deleted["setup"][2]["rest_exchanges"][0] = copy.deepcopy(exchange)
+    deleted["setup"][2]["method"] = "rest_delete"
+    deleted["setup"][2]["rest_exchanges"][0]["request"]["method"] = "DELETE"
+    deleted["setup"][2]["rest_exchanges"][0]["response"] = {
+        "status": 204, "content-type": None, "body": "",
+    }
+    client.raw.side_effect = [RestResponse(204, Message(), b""), response]
+    setup.reset_mock()
+    replay_rest_cases(client, setup, [deleted])
+    setup.delete.assert_called_once_with("WorkDayRule", 11)
+
+
+def test_work_schedule_cases_interleave_stages_and_local_faults() -> None:
+    """Keep schedule setup and cleanup around their recorded observations."""
+    names = ("update_payloads", "after_updates_read", "after_dur_off", "after_dur_on", "after_due_off")
+    data = {"read_cases": [{"label": "read"}], "error_cases": [{
+        "label": "local", "type": "RestUntranslatable", "error": "invalid",
+        "request": {"method": "work_schedule_read", "kwargs": {}},
+    }], **{name: {} for name in names}}
+    metadata = {name: [{"name": name}] for name in names}
+    stages = [
+        {"before": "update_payloads", "actions": [{"method": "first"}]},
+        {"before": "after_dur_off", "actions": [{"method": "second"}]},
+        {"after": "error_cases", "actions": [{"method": "cleanup"}]},
+    ]
+    cases = work_schedule_cases(data, metadata, stages)
+    assert [case["label"] for case in cases] == ["read", *names, "local"]
+    assert cases[1]["setup"] == [{"method": "first"}]
+    assert cases[3]["setup"] == [{"method": "second"}]
+    assert cases[-1]["teardown"] == [{"method": "cleanup"}]
+    assert cases[-1]["outcome"] == "error" and cases[-1]["message"] == "invalid"
+    with pytest.raises(ValueError, match="Missing work-schedule stage"):
+        work_schedule_cases(data, metadata, stages[:-1])
+
+
+def test_replay_rejects_untranslatable_schedule_owner_without_http() -> None:
+    """Reproduce schedule owner translation faults without issuing a request."""
+    client = RestShotgun.__new__(RestShotgun)
+    case = {
+        "label": "invalid owner", "outcome": "error", "fault_type": "RestUntranslatable",
+        "message": "Invalid Project schedule owner has no REST translation",
+        "request": {"method": "work_schedule_read", "kwargs": {
+            "start_date": "2026-12-08", "end_date": "2026-12-08", "project": {"type": "Shot", "id": 1},
+        }},
+    }
+    replay_rest_cases(client, MagicMock(), [case])
 
 
 def test_relationship_observation_checker_compares_raw_timestamps_and_ids() -> None:
