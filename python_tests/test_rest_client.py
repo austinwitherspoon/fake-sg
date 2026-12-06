@@ -730,6 +730,36 @@ def test_rest_trace_normalizes_tokens_uuids_and_origins() -> None:
     }
 
 
+def test_rest_trace_normalizes_known_link_ids_and_response_timestamps() -> None:
+    """Keep dynamic IDs and server timestamps stable without changing request values."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.remember_entity({"type": "Asset", "id": 41}, "Asset")
+    trace.remember_entity({"type": "Project", "id": 9}, "Project")
+    trace.sequence = 1
+    trace.record_rest_exchange({
+        "request": {"path": "/api/v1.1/entity/assets/41", "body": {"created_at": "2020-01-02T03:04:05Z"}},
+        "response": {"body": {
+            "type": "Asset", "id": 41, "links": {"self": "https://example.invalid/api/v1.1/entity/asset_items/41"},
+            "created_at": "2026-01-02T03:04:05Z", "updated_at": "2026-01-02 03:04:05 +0000",
+            "timestamp": "2026-01-02T03:04:05.123+00:00",
+            "links_other": ["/entity/asset_items/41", "/entity/assets/99", "/projects/9/tasks"],
+        }},
+    })
+    exchange = trace.exchanges_since(0)[0]
+    assert exchange["request"] == {
+        "path": "/api/v1.1/entity/assets/<Asset#0>",
+        "body": {"created_at": "2020-01-02T03:04:05Z"},
+    }
+    body = exchange["response"]["body"]
+    assert body["links"]["self"] == "<origin>/api/v1.1/entity/asset_items/<Asset#0>"
+    assert body["links_other"] == [
+        "/entity/asset_items/<Asset#0>", "/entity/assets/99", "/projects/<Project#1>/tasks",
+    ]
+    assert body["created_at"] == "<datetime:iso>"
+    assert body["updated_at"] == "<datetime:ruby>"
+    assert body["timestamp"] == "<datetime:iso>"
+
+
 def test_seed_project_rejects_rest_client() -> None:
     """Keep setup independent of REST features and the operations under capture."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

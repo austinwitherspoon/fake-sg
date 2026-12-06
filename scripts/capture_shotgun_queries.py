@@ -49,12 +49,12 @@ from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunErr
 if __package__:
     from .shotgun_rest_client import (
         REST_EXCHANGE_RECORDER, RestShotgun, RestUntranslatable,
-        _capture_body, _redact_exchange, _redact_query,
+        _capture_body, _entity_path, _redact_exchange, _redact_query,
     )
 else:
     from shotgun_rest_client import (
         REST_EXCHANGE_RECORDER, RestShotgun, RestUntranslatable,
-        _capture_body, _redact_exchange, _redact_query,
+        _capture_body, _entity_path, _redact_exchange, _redact_query,
     )
 
 
@@ -98,6 +98,7 @@ class CaptureRequestTrace:
         self.root_frame: int | None = None
         self.root_request: dict[str, Any] | None = None
         self.dynamic_ids: dict[tuple[str, int], str] = {}
+        self.rest_entity_paths: dict[str, str] = {"projects": "Project"}
         self.entity_count = 0
         self.case_requests: dict[str, list[dict[str, Any]]] = {}
         self.rest_exchanges: list[tuple[int, dict[str, Any]]] = []
@@ -183,6 +184,9 @@ class CaptureRequestTrace:
         kind = entity.get("type", entity_type)
         entity_id = entity.get("id")
         if isinstance(kind, str) and isinstance(entity_id, int):
+            if self.rest:
+                self.rest_entity_paths[_entity_path(kind)] = kind
+                self.rest_entity_paths[kind] = kind
             key = (kind, entity_id)
             if key not in self.dynamic_ids:
                 self.dynamic_ids[key] = f"<{kind}#{self.entity_count}>"
@@ -196,6 +200,9 @@ class CaptureRequestTrace:
                 kind = value.get("type")
                 entity_id = value.get("id")
                 if isinstance(kind, str) and isinstance(entity_id, int):
+                    if self.rest:
+                        self.rest_entity_paths[_entity_path(kind)] = kind
+                        self.rest_entity_paths[kind] = kind
                     self.dynamic_ids.setdefault(
                         (kind, entity_id), f"<{kind}#seed:{label}>",
                     )
@@ -224,6 +231,46 @@ class CaptureRequestTrace:
 
     def record_rest_exchange(self, exchange: dict[str, Any]) -> None:
         """Associate a sanitized HTTP exchange with the active public call."""
+        def remember_paths(value: Any) -> None:
+            """Learn REST plural names from typed response records."""
+            if isinstance(value, dict):
+                kind = value.get("type")
+                links = value.get("links")
+                if isinstance(kind, str) and isinstance(links, dict):
+                    link = links.get("self")
+                    if isinstance(link, str):
+                        match = re.search(r"/entity/([^/]+)/\d+(?:[/?#]|$)", link)
+                        if match:
+                            self.rest_entity_paths[match.group(1)] = kind
+                            self.rest_entity_paths[kind] = kind
+                for item in value.values():
+                    remember_paths(item)
+            elif isinstance(value, list):
+                for item in value:
+                    remember_paths(item)
+
+        def normalize_timestamps(value: Any) -> Any:
+            """Hide server-generated response timestamps while preserving their formats."""
+            if isinstance(value, dict):
+                result = {}
+                for key, item in value.items():
+                    if key in {"created_at", "updated_at", "timestamp"} and isinstance(item, str):
+                        if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", item):
+                            result[key] = "<datetime:iso>"
+                            continue
+                        if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}", item):
+                            result[key] = "<datetime:ruby>"
+                            continue
+                    result[key] = normalize_timestamps(item)
+                return result
+            if isinstance(value, list):
+                return [normalize_timestamps(item) for item in value]
+            return value
+
+        remember_paths(exchange.get("response", {}).get("body"))
+        exchange = copy.deepcopy(exchange)
+        if "response" in exchange and "body" in exchange["response"]:
+            exchange["response"]["body"] = normalize_timestamps(exchange["response"]["body"])
         self.rest_exchanges.append((self.sequence, exchange))
 
     def exchanges_since(self, sequence: int) -> list[dict[str, Any]]:
@@ -317,6 +364,14 @@ class CaptureRequestTrace:
             return "<datetime>"
         if isinstance(value, str):
             if self.rest:
+                def normalize_link(match: re.Match[str]) -> str:
+                    """Replace known IDs in entity links without altering unknown IDs."""
+                    kind = self.rest_entity_paths.get(match.group(2))
+                    replacement = self.dynamic_ids.get((kind, int(match.group(3)))) if kind else None
+                    return match.group(1) + match.group(2) + "/" + (replacement or match.group(3))
+
+                value = re.sub(r"(/entity/)([^/?#]+)/(\d+)(?=[/?#]|$)", normalize_link, value)
+                value = re.sub(r"(/)(projects)/(\d+)(?=[/?#]|$)", normalize_link, value)
                 for caller_value in self.caller_values:
                     value = re.sub(
                         rf"(?<!\w){re.escape(caller_value)}(?!\w)", "<caller>", value,
