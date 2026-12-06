@@ -97,8 +97,7 @@ pub(super) fn scalar_class(
                 crate::shotgun_api::read::ruby_value(value)
             ),
             summary: Some(format!(
-                "{prefix} [{}] data type(s) but got {class}: {}",
-                expected.replace("\n ", " "),
+                "{prefix} [{expected}] data type(s) but got {class}: {}",
                 ruby::inspect(value)
             )),
             field: None,
@@ -1006,6 +1005,23 @@ mod tests {
             fault.summary.as_deref(),
             Some(
                 "API create() Asset.sg_fake_sg_text expected [String, NilClass] data type(s) but got Integer: 123"
+            )
+        );
+    }
+
+    /// Keep the reference's multiline class layout for serializable write faults.
+    #[test]
+    fn serializable_type_rest_title_keeps_class_layout() {
+        let kind = FieldType::new("serializable", Default::default()).unwrap();
+        let ReadError::Structured(fault) =
+            scalar_class("create", "Project", "tracking_settings", &kind, &json!(1)).unwrap_err()
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API create() Project.tracking_settings expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n Array,\n NilClass] data type(s) but got Integer: 1"
             )
         );
     }

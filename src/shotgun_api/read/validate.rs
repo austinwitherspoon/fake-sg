@@ -818,8 +818,8 @@ fn expected_classes(leaf: &Leaf<'_>, classes: &[&str], value: &Value) -> super::
             ruby_value(value)
         ),
         summary: Some(format!(
-            "{prefix} [{}] data type(s) but got {class}: {}",
-            classes.join(", "),
+            "{prefix} {} data type(s) but got {class}: {}",
+            ruby::pretty_names(classes),
             ruby::inspect(value)
         )),
         field: None,
@@ -1346,6 +1346,27 @@ mod tests {
         );
         assert!(fault.field.is_none());
         assert!(fault.detail.is_none());
+    }
+
+    /// Keep Ruby's multiline class layout in REST link-value faults.
+    #[test]
+    fn link_value_type_rest_title_keeps_class_layout() {
+        let leaf = Leaf {
+            entity: "Task",
+            name: "entity",
+            data_type: None,
+        };
+        let super::super::ReadError::Structured(fault) =
+            expected_classes(&leaf, &write::ENTITY_VALUE_CLASSES, &serde_json::json!("x"))
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API read() Task.entity expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n NilClass] data type(s) but got String: \"x\""
+            )
+        );
     }
 
     /// Convert offsets to UTC and roll hour 24 into the next day, rejecting bad fields.
