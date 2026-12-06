@@ -14,7 +14,7 @@ import pytest
 
 from rest_reference import (
     bind_auth_response, bind_entity_results, bound_auth_request, compare_rest_response, exchanges, jwt_claim_shapes,
-    ordered_observation_cases, paired_query_results,
+    ordered_observation_cases, paired_query_results, relationship_observation_checker,
     prepare_rest_request, reject_unresolved_replay_input, replay_rest_cases, replay_rest_exchange, replay_seeded_rest_cases,
     resolve_entity_placeholders, resolve_replay_input, spec_coverage,
     validate_entity_dependencies,
@@ -71,6 +71,67 @@ def test_replay_waits_between_timestamp_sensitive_exchanges() -> None:
         action["kwargs"] = {"seconds": 50}
         with pytest.raises(ValueError, match="Invalid timestamp boundary"):
             replay_rest_cases(client, MagicMock(), [case])
+
+
+def test_relationship_observation_checker_compares_raw_timestamps_and_ids() -> None:
+    """Catch incorrect timestamp or generated-ID relationships despite normalized exchanges."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+
+    def response(data: object) -> RestResponse:
+        """Return one synthetic JSON response for a relationship observation."""
+        return RestResponse(200, headers, json.dumps({"data": data}).encode())
+
+    check = relationship_observation_checker({
+        "timestamp_initial": True, "timestamp_unchanged": True, "timestamp_changed": True,
+        "generated_identifier": True, "failed_create_consumes_id": True,
+        "replacement_has_new_id": True,
+    })
+    record = {"id": 10, "attributes": {"created_at": "2026-01-01T00:00:00Z",
+                                      "updated_at": "2026-01-01T00:00:00Z", "code": "New Asset 10"}}
+    for label in ("timestamp_initial", "timestamp_unchanged", "generated_identifier"):
+        check({"label": label}, [response([record])])
+    with pytest.raises(AssertionError, match="timestamp_changed"):
+        check({"label": "timestamp_changed"}, [response([record])])
+    record["attributes"]["updated_at"] = "2026-01-01T00:00:01Z"
+    check({"label": "timestamp_changed"}, [response([record])])
+    check({"label": "failed_create_consumes_id"}, [response({"id": 12})])
+    with pytest.raises(AssertionError, match="failed_create_consumes_id"):
+        check({"label": "failed_create_consumes_id"}, [response({"id": 13})])
+    check({"label": "duplicate_connection_error", "rest_exchanges": [
+        {"request": {"method": "POST", "path": "/entity/asset_shot_connections"}},
+    ]}, [response({"id": 21})])
+    check({"label": "replacement_has_new_id"}, [response({"id": 22})])
+    with pytest.raises(AssertionError, match="replacement_has_new_id"):
+        check({"label": "replacement_has_new_id"}, [response({"id": 21})])
+
+
+def test_observation_callback_failure_still_cleans_owned_records() -> None:
+    """Run derived checks on live responses while retaining failure cleanup."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    setup.create.return_value = {"type": "Asset", "id": 9}
+    setup.find_one.return_value = {"id": 9}
+    setup.delete.return_value = True
+    response = RestResponse(200, headers, b"{}")
+    client.raw.return_value = response
+    case = {
+        "label": "derived", "setup": [
+            {"method": "create", "kwargs": {"entity_type": "Asset", "data": {}},
+             "result": {"type": "Asset", "id": "<Asset#1>"}},
+        ], "rest_exchanges": [{
+            "request": {"method": "GET", "path": "/api/v1.1/test", "query": [],
+                        "content-type": None, "accept": None, "authorization_present": True,
+                        "body_encoding": "none", "body": None},
+            "response": {"status": 200, "content-type": "application/json", "body": {}},
+        }],
+    }
+    check = MagicMock(side_effect=AssertionError("derived mismatch"))
+    with pytest.raises(AssertionError, match="derived mismatch"):
+        replay_rest_cases(client, setup, [case], on_case=check)
+    check.assert_called_once_with(case, [response])
+    setup.delete.assert_called_once_with("Asset", 9)
 
 
 def test_uppercase_synthetic_prefix_is_resolved_without_changing_case() -> None:

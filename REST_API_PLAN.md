@@ -1099,8 +1099,9 @@ error-body differences. So:
   fresh stream. All 108 activity cases have replayed against the reference.
   Dictionary observation stages can be converted into ordered exchange cases,
   including intervening RPC setup and timestamp-boundary waits. The 26
-  relationship observations' exchanges replay against the reference, but
-  their derived observation values still need separate replay checks.
+  relationship observations' exchanges replay against the reference, and
+  their timestamp, generated-ID, and connection-ID comparisons are checked
+  before normalization. Other derived observations still need replay checks.
   Site replay verifies redacted info/spec metadata and retires scoped workday
   rules on success or failure. Schema replay tracks its uniquely named
   synthetic field through retirement and revival and cleans it up on failure.

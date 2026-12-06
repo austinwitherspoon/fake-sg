@@ -101,6 +101,61 @@ def ordered_observation_cases(
     return cases
 
 
+def relationship_observation_checker(
+    observations: dict[str, Any],
+) -> Callable[[dict[str, Any], list[RestResponse]], None]:
+    """Check time and generated-ID relationships that exchange normalization removes."""
+    state: dict[str, Any] = {}
+
+    def check(case: dict[str, Any], responses: list[RestResponse]) -> None:
+        """Check each supported derived value against the unnormalized responses."""
+        label = case["label"]
+        if label not in {
+            "timestamp_initial", "timestamp_unchanged", "timestamp_changed", "generated_identifier",
+            "failed_create_consumes_id", "duplicate_connection_error", "replacement_has_new_id",
+        }:
+            return
+        if not responses:
+            raise ValueError(f"Missing relationship observation response: {label}")
+        if label == "duplicate_connection_error":
+            matches = [
+                response.json()["data"]["id"]
+                for exchange, response in zip(case["rest_exchanges"], responses)
+                if exchange["request"]["method"] == "POST"
+                and exchange["request"]["path"].endswith("/entity/asset_shot_connections")
+                and 200 <= response.status < 300
+            ]
+            if len(matches) != 1 or type(matches[0]) is not int:
+                raise ValueError("Missing original relationship connection")
+            state["connection_id"] = matches[0]
+            return
+        data = responses[-1].json()["data"]
+        if label.startswith("timestamp_"):
+            record = data[0]
+            created = record["attributes"].get("created_at")
+            updated = record["attributes"]["updated_at"]
+            if not isinstance(updated, str):
+                raise ValueError("Invalid relationship timestamp")
+            if label == "timestamp_initial":
+                actual = isinstance(created, str) and created == updated
+                state["initial_timestamp"] = updated
+            else:
+                initial = state["initial_timestamp"]
+                actual = updated == initial if label == "timestamp_unchanged" else updated > initial
+        elif label == "generated_identifier":
+            record = data[0]
+            state["generated_id"] = record["id"]
+            actual = record["attributes"]["code"] == f"New Asset {record['id']}"
+        elif label == "failed_create_consumes_id":
+            actual = data["id"] == state["generated_id"] + 2
+        else:
+            actual = data["id"] != state["connection_id"]
+        if type(observations.get(label)) is not bool or actual != observations[label]:
+            raise AssertionError(f"Relationship observation differs: {label}")
+
+    return check
+
+
 def spec_coverage(snapshot: dict[str, Any]) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
     """Return covered and missing spec path-method pairs from captured exchanges.
 
@@ -651,8 +706,9 @@ def replay_rest_cases(
     entities: dict[str, int] | None = None, auth_values: dict[str, str] | None = None,
     substitutions: dict[str, str] | None = None, caller_values: list[str] | None = None,
     allow_expiry_wait: bool = False,
+    on_case: Callable[[dict[str, Any], list[RestResponse]], None] | None = None,
 ) -> None:
-    """Replay ordered cases and clean up records; expiry waits require explicit opt-in."""
+    """Replay and clean up cases, optionally checking raw responses; expiry waits are opt-in."""
     entities = entities if entities is not None else {}
     owned: set[tuple[str, int]] = set()
     known_records: set[tuple[str, int]] = set()
@@ -1129,6 +1185,7 @@ def replay_rest_cases(
                     if type(index) is not int or index < previous or not 0 <= index <= len(case_exchanges):
                         raise ValueError("Invalid replay intervention index")
                     previous = index
+                responses: list[RestResponse] = []
                 for index in range(len(case_exchanges) + 1):
                     for entry in interventions:
                         if entry["before_exchange"] == index:
@@ -1263,6 +1320,7 @@ def replay_rest_cases(
                         on_response=record_schema_field,
                         response_transform=scope_navigation,
                     )
+                    responses.append(response)
                     if "scoped_search_matches" in case and request["path"].endswith("/_text_search"):
                         expected_matches = case["scoped_search_matches"]
                         if not isinstance(expected_matches, list) or not expected_matches:
@@ -1356,6 +1414,8 @@ def replay_rest_cases(
                         token_field = "access_token" if field == "access_changed" else "refresh_token"
                         if (response.json()[token_field] != auth_values[original]) != case[field]:
                             raise AssertionError(f"REST {field} observation differs")
+                if on_case is not None:
+                    on_case(case, responses)
                 for action in case.get("teardown", []):
                     action_step(action)
             except (AssertionError, ValueError) as error:
