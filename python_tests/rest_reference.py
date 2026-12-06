@@ -13,9 +13,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
+from urllib.request import HTTPSHandler, Request, build_opener
 
 from scripts.capture_shotgun_queries import CaptureRequestTrace
-from scripts.shotgun_rest_client import RestResponse, RestShotgun, _capture_body, _entity_path
+from scripts.shotgun_rest_client import RestResponse, RestShotgun, _NoRedirect, _capture_body, _entity_path
 from shotgun_api3 import Shotgun
 
 ENTITY_PLACEHOLDER = re.compile(r"<([A-Za-z][A-Za-z0-9_]*)#(?:seed:[A-Za-z0-9_]+|[0-9]+)>")
@@ -420,6 +421,7 @@ def replay_rest_cases(
     owned: set[tuple[str, int]] = set()
     owned_fields: set[tuple[str, str]] = set()
     known_fields: set[tuple[str, str]] = set()
+    changed_preferences: dict[str, str] = {}
     substitutions = dict(substitutions or {})
     upload_info: dict[str, Any] | None = None
 
@@ -448,6 +450,39 @@ def replay_rest_cases(
             """Retire only a schema field created by this replay."""
             if (entity_type, field_name) in owned_fields:
                 setup_client.schema_field_delete(entity_type, field_name)
+
+        def custom_preference(name: str, value: str | None = None) -> str:
+            """Read or update one synthetic custom-entity flag without following redirects."""
+            token = setup_client.get_session_token()
+            if not isinstance(token, str) or not token:
+                raise ValueError("Custom entity replay requires a session token")
+            headers = {"Cookie": f"_session_id={token}"}
+            opener = build_opener(HTTPSHandler(context=client._ssl_context), _NoRedirect())
+            base = client.base_url.rstrip("/")
+            if value is not None:
+                request = Request(
+                    base + "/preferences/update_prefs",
+                    data=urlencode({"pref_type": "site", name: value}).encode("utf-8"),
+                    headers=headers, method="POST",
+                )
+                with opener.open(request) as response:
+                    response.read()
+            request = Request(base + "/preferences/get_prefs", headers=headers)
+            with opener.open(request) as response:
+                preferences = json.load(response)["prefs"]
+            result = preferences.get(name, {}).get("value")
+            if result not in {"yes", "no"} or value is not None and result != value:
+                raise ValueError("Custom entity preference did not have the requested value")
+            return result
+
+        def restore_custom_preference(name: str) -> None:
+            """Restore an enabled custom-entity flag after success or failure."""
+            if name not in changed_preferences:
+                return
+            previous = changed_preferences[name]
+            if custom_preference(name) != previous:
+                custom_preference(name, previous)
+            del changed_preferences[name]
 
         def update_schema_state(request: dict[str, Any], response: RestResponse) -> None:
             """Track retirement and revival of a known synthetic schema field."""
@@ -487,6 +522,35 @@ def replay_rest_cases(
                 if not isinstance(token, str) or not token:
                     raise ValueError("Replay setup did not return a session token")
                 auth_values["<session_token>"] = token
+                return
+            if method == "set_site_preference":
+                kwargs = action["kwargs"]
+                name, value = kwargs.get("name"), kwargs.get("value")
+                if not isinstance(name, str) or not re.fullmatch(
+                    r"use_custom_(?:entity|non_project_entity)(?:0[1-9]|[1-9][0-9])s", name,
+                ) or value not in {"yes", "no"}:
+                    raise ValueError("Replay may only change synthetic custom-entity flags")
+                if value == "yes":
+                    if name in changed_preferences or custom_preference(name) != "no":
+                        raise ValueError("Custom entity replay requires a disabled type")
+                    changed_preferences[name] = "no"
+                    cleanup.callback(restore_custom_preference, name)
+                    custom_preference(name, "yes")
+                    match = re.fullmatch(r"use_custom_(entity|non_project_entity)([0-9]{2})s", name)
+                    assert match is not None
+                    kind = ("CustomEntity" if match.group(1) == "entity" else "CustomNonProjectEntity") + match.group(2)
+                    active = setup_client.find(kind, [], ["id"], limit=1)
+                    retired = setup_client.find(kind, [], ["code"], retired_only=True)
+                    if active or any(
+                        not isinstance(record.get("code"), str)
+                        or not record["code"].startswith("synthetic custom ")
+                        for record in retired
+                    ):
+                        raise ValueError("Custom entity replay requires an unused type")
+                else:
+                    if changed_preferences.get(name) != value:
+                        raise ValueError("Custom entity replay has no matching preference to restore")
+                    restore_custom_preference(name)
                 return
             if method == "retire_calendar_rules":
                 kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)

@@ -3,10 +3,12 @@
 import base64
 import copy
 import hashlib
+import io
 import json
 from email.message import Message
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs
 
 import pytest
 
@@ -547,6 +549,51 @@ def test_replay_schema_cleanup_tracks_creation_and_retirement() -> None:
     with pytest.raises(AssertionError, match="delete: REST status differs"):
         replay_rest_cases(client, setup, [case, deleted_case], substitutions={"<uuid>": suffix})
     setup.schema_field_delete.assert_not_called()
+
+
+@pytest.mark.parametrize("match", [True, False])
+def test_replay_restores_custom_entity_preference_on_exit(match: bool) -> None:
+    """Restore the disposable custom type's flag even when replay fails."""
+    flag = "use_custom_entity01s"
+    state = {flag: "no"}
+    changes = []
+
+    def open_request(request: object) -> io.BytesIO:
+        """Emulate preference reads and writes without contacting a site."""
+        data = request.data
+        if data is not None:
+            values = parse_qs(data.decode())
+            state[flag] = values[flag][0]
+            changes.append(state[flag])
+            return io.BytesIO(b"{}")
+        return io.BytesIO(json.dumps({"prefs": {flag: {"value": state[flag]}}}).encode())
+
+    request = {"method": "GET", "path": "/api/v1.1/schema/custom_entity01s", "query": [],
+               "content-type": None, "accept": None, "authorization_present": True,
+               "body_encoding": "none", "body": None}
+    cases = [{"label": "custom", "setup": [{
+        "method": "set_site_preference", "kwargs": {"name": flag, "value": "yes"},
+    }], "rest_exchanges": [{"request": request,
+                           "response": {"status": 200, "content-type": "application/json", "body": {}}}],
+        "teardown": [{"method": "set_site_preference", "kwargs": {"name": flag, "value": "no"}}]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    client.base_url = "https://example.invalid"
+    client._ssl_context = None
+    client.raw.return_value = RestResponse(200 if match else 400, headers, b"{}")
+    setup.get_session_token.return_value = "synthetic-session"
+    setup.find.return_value = []
+    opener = MagicMock()
+    opener.open.side_effect = open_request
+    with patch("rest_reference.build_opener", return_value=opener):
+        if match:
+            replay_rest_cases(client, setup, cases)
+        else:
+            with pytest.raises(AssertionError, match="custom: REST status differs"):
+                replay_rest_cases(client, setup, cases)
+    assert state[flag] == "no"
+    assert changes == ["yes", "no"]
 
 
 def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:

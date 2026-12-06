@@ -1062,9 +1062,9 @@ error-body differences. So:
   rules on success or failure. Schema replay tracks its uniquely named
   synthetic field through retirement and revival and cleans it up on failure.
   Redacted entity-link probes validate any available record's canonical plural
-  without persisting its contents. Other setup actions still need implementation. Custom
-  entity cases record preference changes and restoration; replay must restore
-  the flags even if a case fails.
+  without persisting its contents. Custom entity replay checks that each type
+  is unused and restores its preference even after failure. Other setup actions
+  still need implementation.
 - The capture runs as `--api rpc|rest|both` (default `both`). It writes the
   existing `shotgun_queries.pkl` (unchanged layout) and a new
   `python_tests/test_data/shotgun_rest_queries.pkl`. That file has the same

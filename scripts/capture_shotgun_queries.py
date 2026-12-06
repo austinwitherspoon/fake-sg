@@ -1108,6 +1108,7 @@ def capture_rest_custom_entity_paths(
         return cases
     finally:
         client.delete("Project", project["id"])
+        cases.finish_rest_teardown()
 
 
 class CaptureRequestTrace:
