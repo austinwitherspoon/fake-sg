@@ -788,6 +788,41 @@ def test_rest_protocol_capture_rejects_unscoped_records() -> None:
     assert delete.call_count == 3
 
 
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ([True], "true"),
+        ([None], ""),
+        ([[1, 2]], "1,2"),
+        ([datetime(2026, 1, 2, 3, 4, 5)], "2026-01-02T03:04:05"),
+        ([{"type": "Asset", "id": 2}], '{"id":2,"type":"Asset"}'),
+    ],
+)
+def test_simple_filter_value(values: list, expected: str) -> None:
+    """Translate scalar, list, null and link operands into REST query strings."""
+    assert capture_shotgun_queries.simple_filter_value(values) == expected
+
+
+def test_simple_filter_capture_rejects_unscoped_records() -> None:
+    """Reject an ID scope returning records outside the synthetic seed."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    seed = {"project": {"type": "Project", "id": 1}, "entities": {"asset": {"type": "Asset", "id": 2}}}
+    queries = [{
+        "query_id": "text/is/present/find", "method": "find", "field_type": "text", "operator": "is",
+        "kwargs": {"entity_type": "Asset", "filters": [["project", "is", seed["project"]], ["code", "is", "a"]]},
+    }]
+    response = RestResponse(200, Message(), b'{"data":[{"id":999}]}')
+    with (
+        patch.object(capture_shotgun_queries, "make_queries", return_value=queries),
+        patch.object(client, "raw", return_value=response) as raw,
+    ):
+        with pytest.raises(RuntimeError, match="escaped its synthetic Asset scope"):
+            capture_shotgun_queries.capture_rest_simple_filters(client, seed, [])
+    assert raw.call_count == 1
+
+
 def test_seed_project_rejects_rest_client() -> None:
     """Keep setup independent of REST features and the operations under capture."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

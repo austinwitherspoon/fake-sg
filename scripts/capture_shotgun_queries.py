@@ -115,7 +115,22 @@ def capture_rest_protocol(client: RestShotgun, private_values: list[str | None])
             ("search_wrong_content_type", "POST", "/entity/assets/_search", {"json_body": []}),
             ("summarize_wrong_content_type", "POST", "/entity/assets/_summarize", {"json_body": {}}),
             ("text_search_wrong_content_type", "POST", "/entity/_text_search", {"json_body": {}}),
+            ("search_text_content_type", "POST", "/entity/assets/_search", {
+                "headers": {"Content-Type": "text/plain"}, "body": b"{}",
+            }),
+            ("summarize_text_content_type", "POST", "/entity/assets/_summarize", {
+                "headers": {"Content-Type": "text/plain"}, "body": b"{}",
+            }),
+            ("text_search_text_content_type", "POST", "/entity/_text_search", {
+                "headers": {"Content-Type": "text/plain"}, "body": b"{}",
+            }),
             ("create_wrong_content_type", "POST", "/entity/assets", {
+                "headers": {"Content-Type": "text/plain"}, "body": b"{}",
+            }),
+            ("update_wrong_content_type", "PUT", path, {
+                "headers": {"Content-Type": "text/plain"}, "body": b"{}",
+            }),
+            ("batch_wrong_content_type", "POST", "/entity/_batch", {
                 "headers": {"Content-Type": "text/plain"}, "body": b"{}",
             }),
             ("token_wrong_content_type", "POST", "/auth/access_token", {
@@ -163,6 +178,91 @@ def capture_rest_protocol(client: RestShotgun, private_values: list[str | None])
         for asset in assets:
             client.delete("Asset", asset["id"])
         client.delete("Project", project["id"])
+
+
+def simple_filter_value(values: list[Any]) -> str:
+    """Encode an RPC is/in operand as the REST simple-filter string."""
+    if len(values) == 1 and isinstance(values[0], list):
+        values = values[0]
+
+    def encode(value: Any) -> str:
+        """Encode one filter operand without inventing an RPC null representation."""
+        if value is None:
+            return ""
+        if isinstance(value, bool):
+            return str(value).lower()
+        if isinstance(value, datetime):
+            return value.isoformat()
+        if isinstance(value, dict):
+            return json.dumps(value, separators=(",", ":"), sort_keys=True)
+        return str(value)
+
+    return ",".join(encode(value) for value in values)
+
+
+def capture_rest_simple_filters(
+    client: RestShotgun, seed: dict[str, Any], private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Reissue seeded scalar and dotted is/in filters through scoped REST GET requests."""
+    ids_by_type: dict[str, set[int]] = {}
+    for entity in [seed["project"], *seed["entities"].values()]:
+        if isinstance(entity, dict) and isinstance(entity.get("type"), str) and isinstance(entity.get("id"), int):
+            ids_by_type.setdefault(entity["type"], set()).add(entity["id"])
+
+    selected = []
+    link_types = {"entity", "multi_entity", "tag_list", "addressing"}
+    for query in make_queries(seed):
+        if query["method"] != "find":
+            continue
+        conditions = query["kwargs"]["filters"]
+        if len(conditions) != 2 or not isinstance(conditions[1], list):
+            continue
+        field, operator, *values = conditions[1]
+        if operator not in {"is", "in"} or field == "id":
+            continue
+        kind = query.get("field_type")
+        if kind is None and "." not in field:
+            continue
+        if kind == "image":
+            continue
+        entity_type = query["kwargs"]["entity_type"]
+        if entity_type not in ids_by_type:
+            raise RuntimeError(f"No synthetic IDs available for {entity_type} simple filters")
+        selected.append((query, field, values, kind in link_types))
+
+    def validate_response(response: Any, entity_type: str) -> None:
+        """Prevent unrelated records from being retained if the scope is ignored."""
+        if response.status != 200:
+            return
+        data = response.json().get("data")
+        if not isinstance(data, list) or any(row["id"] not in ids_by_type[entity_type] for row in data):
+            raise RuntimeError(f"REST simple filter escaped its synthetic {entity_type} scope")
+
+    for entity_type in {item[0]["kwargs"]["entity_type"] for item in selected}:
+        ids = ",".join(str(item) for item in sorted(ids_by_type[entity_type]))
+        response = client.raw("GET", f"/entity/{_entity_path(entity_type)}", query=[
+            ("filter[id]", ids), ("fields", "id"),
+        ])
+        if response.status != 200:
+            raise RuntimeError(f"Could not verify the synthetic {entity_type} filter scope")
+        validate_response(response, entity_type)
+
+    cases = CaptureCases()
+    for query, field, values, is_link in selected:
+        entity_type = query["kwargs"]["entity_type"]
+        ids = ",".join(str(item) for item in sorted(ids_by_type[entity_type]))
+        response = client.raw("GET", f"/entity/{_entity_path(entity_type)}", query=[
+            ("filter[id]", ids), (f"filter[{field}]", simple_filter_value(values)), ("fields", "id"),
+        ])
+        validate_response(response, entity_type)
+        cases.append({
+            "query_id": query["query_id"],
+            "field_type": query.get("field_type"),
+            "operator": query.get("operator") or query["kwargs"]["filters"][1][1],
+            "link_field": is_link,
+        })
+    check_public_data(cases, private_values)
+    return cases
 
 
 class CaptureRequestTrace:
@@ -7152,7 +7252,7 @@ REST_SECTIONS = (
     "summarize_queries", "text_search_queries", "page_settings_queries",
     "uploaded_attachment", "thumbnail_mutations", "web_url_attachments", "local_url_attachments",
     "activity_queries", "navigation_queries", "export_page_queries", "follow_queries",
-    "work_schedule_api", "rest_protocol",
+    "work_schedule_api", "rest_protocol", "rest_simple_filters",
 )
 
 
