@@ -694,6 +694,33 @@ def test_capture_records_exchanges_for_named_observations() -> None:
         capture_shotgun_queries.CAPTURED_EXCHANGE_METADATA.pop("named_observation", None)
 
 
+def test_capture_cases_preserve_explicit_exchange_boundary() -> None:
+    """Do not add setup exchanges to a case with its own captured request."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    marker = capture_shotgun_queries._ACTIVE_REQUEST_TRACE.set(trace)
+    try:
+        cases = capture_shotgun_queries.CaptureCases()
+        trace.record_request("setup", {})
+        trace.record_rest_exchange({"request": {"path": "/setup"}, "response": {}})
+        sequence = trace.sequence
+        trace.record_request("test", {})
+        trace.record_rest_exchange({"request": {"path": "/test"}, "response": {}})
+        cases.append(capture_shotgun_queries.attach_captured_request({"label": "case"}, sequence))
+    finally:
+        capture_shotgun_queries._ACTIVE_REQUEST_TRACE.reset(marker)
+    assert [exchange["request"]["path"] for exchange in cases[0]["rest_exchanges"]] == ["/test"]
+
+
+def test_navigation_scope_removes_unrelated_projects() -> None:
+    """Exclude other site projects from recorded root navigation responses."""
+    synthetic = {"ref": {"kind": "entity", "value": {"type": "Project", "id": 1}}}
+    unrelated = {"ref": {"kind": "entity", "value": {"type": "Project", "id": 2}}}
+    group = {"ref": {"kind": "group", "value": "test"}}
+    response = {"children": [synthetic, unrelated, group]}
+    capture_shotgun_queries.scope_navigation_children(response, {("Project", 1): "<Project#0>"})
+    assert response["children"] == [synthetic, group]
+
+
 def test_capture_token_grant_and_binary_body() -> None:
     """Capture token grants and binary uploads without storing secrets or file bytes."""
     token_response = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

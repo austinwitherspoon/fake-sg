@@ -1258,9 +1258,10 @@ class CaptureCases(list[Any]):
                 requests = trace.requests_since(self._request_sequence)
                 normalized = [trace.normalize(request) for request in requests]
                 item["request"] = normalized[0] if len(normalized) == 1 else normalized
-            exchanges = trace.exchanges_since(self._request_sequence)
-            if exchanges:
-                item["rest_exchanges"] = exchanges
+            if "rest_exchanges" not in item:
+                exchanges = trace.exchanges_since(self._request_sequence)
+                if exchanges:
+                    item["rest_exchanges"] = exchanges
         if trace:
             self._request_sequence = trace.sequence
         super().append(item)
@@ -7467,6 +7468,18 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
                 pass
 
 
+def scope_navigation_children(response: Any, tokens: dict[tuple[str, int], str]) -> Any:
+    """Keep only captured projects when the reference expands its global navigation root."""
+    if isinstance(response, dict) and isinstance(response.get("children"), list):
+        response["children"] = [
+            child for child in response["children"]
+            if not isinstance(child, dict)
+            or (child.get("ref") or {}).get("kind") != "entity"
+            or ("Project", child["ref"]["value"]["id"]) in tokens
+        ]
+    return response
+
+
 def capture_navigation_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
     """Capture nav_expand(), nav_search_string(), and nav_search_entity() responses.
 
@@ -7489,15 +7502,15 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
         return record
 
     def ours(response: Any) -> Any:
-        """Keep only this capture's projects among a root node's children."""
-        if isinstance(response, dict) and isinstance(response.get("children"), list):
-            response["children"] = [
-                child for child in response["children"]
-                if not isinstance(child, dict)
-                or (child.get("ref") or {}).get("kind") != "entity"
-                or ("Project", child["ref"]["value"]["id"]) in recorder.tokens
-            ]
-        return response
+        """Scope both the returned root and its recorded REST envelope."""
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace and trace.rest and trace.rest_exchanges:
+            exchange = trace.rest_exchanges[-1][1]
+            if exchange["request"]["path"].endswith("/hierarchy/_expand"):
+                body = exchange["response"].get("body")
+                if isinstance(body, dict):
+                    scope_navigation_children(body.get("data"), recorder.tokens)
+        return scope_navigation_children(response, recorder.tokens)
 
     try:
         alpha = project("alpha")
