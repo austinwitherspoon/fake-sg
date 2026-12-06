@@ -156,7 +156,7 @@ def capture_rest_protocol(client: RestShotgun, private_values: list[str | None])
                 "query": [("page[size]", "abc")], "authenticated": False,
             }),
             ("auth_before_content_type", "POST", "/entity/assets/_search", {
-                "json_body": [], "authenticated": False,
+                "json_body": search_body, "authenticated": False,
             }),
         ]
         for size in ("0", "1", "4999", "5000", "5001", "abc"):

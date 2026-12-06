@@ -873,6 +873,8 @@ def test_rest_protocol_content_type_probes_use_valid_payloads() -> None:
     assert any(call.kwargs.get("json_body") == {"filters": [["id", "is", 2]]} for call in requests)
     assert any(json.loads(call.kwargs.get("body", b"null")) == {"filters": [["id", "is", 2]]}
                for call in requests)
+    assert any(call.kwargs.get("json_body") == {"filters": [["id", "is", 2]]}
+               and call.kwargs.get("authenticated") is False for call in requests)
 
 
 def test_rest_records_capture_rejects_unscoped_list() -> None:
