@@ -153,8 +153,8 @@ reference sections replay green.
   for unparseable bodies with no charset, `1` for upload signature errors),
   and conversion from `Fault` and auth errors.
 - [ ] Preserve the observed `meta.crud_error_uuid` on applicable CRUD failures.
-  Duplicate Project creation and an empty HumanUser name create are classified;
-  other captured failures still need classification.
+  Duplicate Project creation and revival and an empty HumanUser name create are
+  classified; other captured failures still need classification.
 - [ ] Generic 404 code 103 for unknown paths, unknown methods, and
   non-numeric IDs; accept trailing slashes.
 - [ ] HEAD as GET with empty body; OPTIONS as 200 with empty body and no

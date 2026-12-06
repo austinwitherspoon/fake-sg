@@ -3649,12 +3649,20 @@ fn validate_unique_name(
                         "Update failed for [{kind}.name]: The value for the {kind} Name field is required to be unique. <br> "
                     ),
                 ),
-                ("Tag", "revive") => fault(format!(
-                    "API revive() CRUD ERROR #10: Revive failed for [Tag with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'Tag'"
-                )),
-                ("Project", "revive") => fault(format!(
-                    "API revive() CRUD ERROR #10: Revive failed for [Project with id={id}]: Can't revive the Project because the column 'Project Name' (name) has a non-unique value '{name}'."
-                )),
+                ("Tag", "revive") => super::fault::crud_failure(
+                    "revive",
+                    10,
+                    format!(
+                        "Revive failed for [Tag with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'Tag'"
+                    ),
+                ),
+                ("Project", "revive") => super::fault::crud_failure_with_uuid(
+                    "revive",
+                    10,
+                    format!(
+                        "Revive failed for [Project with id={id}]: Can't revive the Project because the column 'Project Name' (name) has a non-unique value '{name}'."
+                    ),
+                ),
                 _ => return Err(fault("Invalid unique-name operation")),
             });
         }
@@ -3959,6 +3967,11 @@ mod tests {
                 "API update() CRUD ERROR #51: ",
                 "Update failed for [Tag.name]: The value for the Tag Name field is required to be unique. <br> ",
             ),
+            (
+                "revive",
+                "API revive() CRUD ERROR #10: ",
+                "Revive failed for [Tag with id=2]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'Tag'",
+            ),
         ] {
             let Err(ReadError::Structured(fault)) =
                 validate_unique_name(&entity, &transaction, "Tag", 2, method)
@@ -3971,7 +3984,7 @@ mod tests {
         }
     }
 
-    /// Duplicate Project creation, unlike Tag creation, carries CRUD event metadata.
+    /// Duplicate Project creation and revival carry CRUD event metadata.
     #[test]
     fn duplicate_project_create_has_crud_uuid() {
         let mut connection = rusqlite::Connection::open_in_memory().unwrap();
@@ -3994,7 +4007,7 @@ mod tests {
                 storage: schema::FieldStorage::Scalar("name".into()),
             },
         );
-        for (method, with_uuid) in [("create", true), ("update", false)] {
+        for (method, with_uuid) in [("create", true), ("update", false), ("revive", true)] {
             let Err(ReadError::Structured(fault)) =
                 validate_unique_name(&entity, &transaction, "Project", 2, method)
             else {
@@ -4004,6 +4017,14 @@ mod tests {
                 matches!(fault.kind, super::super::fault::FaultKind::CrudWithUuid),
                 with_uuid
             );
+            if method == "revive" {
+                let title = "Revive failed for [Project with id=2]: Can't revive the Project because the column 'Project Name' (name) has a non-unique value 'Name'.";
+                assert_eq!(fault.summary.as_deref(), Some(title));
+                assert_eq!(
+                    fault.message,
+                    format!("API revive() CRUD ERROR #10: {title}")
+                );
+            }
         }
     }
 
