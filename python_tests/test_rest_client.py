@@ -6,6 +6,7 @@ import io
 import json
 from datetime import datetime
 from email.message import Message
+from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
 from unittest.mock import patch
@@ -13,7 +14,7 @@ from unittest.mock import patch
 import pytest
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun
 
-from scripts.shotgun_rest_client import RestResponse, RestShotgun, RestUntranslatable
+from scripts.shotgun_rest_client import RestResponse, RestShotgun, RestUntranslatable, _entity_path
 
 
 class TokenResponse(io.BytesIO):
@@ -184,3 +185,16 @@ def test_find_translates_rpc_filter_values() -> None:
     assert raw.call_args.kwargs["json_body"]["filters"]["conditions"] == [
         ["id", "in", [1, 2]], ["code", "is", "test"],
     ]
+
+
+def test_search_entity_paths_match_standard_schema() -> None:
+    """Use the recorded canonical plural for every available standard type."""
+    path = Path(__file__).parent / "test_data" / "standard_schema.json"
+    schema = json.loads(path.read_text(encoding="utf-8"))
+    for entity_type, entity in schema.items():
+        javascript = entity.get("javascript_schema") or {}
+        plural = javascript.get("name_pluralized_underscored")
+        if plural:
+            assert _entity_path(entity_type) == plural
+    assert _entity_path("Software") == "software"
+    assert _entity_path("CustomEntity10") == "custom_entity10s"

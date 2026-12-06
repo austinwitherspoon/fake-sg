@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import ssl
 from dataclasses import dataclass
 from email.message import Message
@@ -14,6 +15,23 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
 
 _SEARCH_PAGE_SIZE = 500
+
+
+def _entity_path(entity_type: str) -> str:
+    """Turn a Shotgun type into the underscored plural used in REST paths."""
+    name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", entity_type)
+    name = re.sub(r"([a-z\d])([A-Z])", r"\1_\2", name).lower()
+    word = name.rsplit("_", 1)[-1]
+    irregular = {"person": "people", "man": "men", "woman": "women", "child": "children"}
+    if word in irregular:
+        return name[:-len(word)] + irregular[word]
+    if word in {"software", "equipment", "information", "series", "species", "news"}:
+        return name
+    if re.search(r"[^aeiou]y$", name):
+        return name[:-1] + "ies"
+    if re.search(r"(s|x|z|ch|sh)$", name):
+        return name + "es"
+    return name + "s"
 
 
 class RestUntranslatable(Fault):
@@ -240,7 +258,7 @@ class RestShotgun(Shotgun):
         records: list[dict] = []
         while True:
             document = self._rest_json(
-                "POST", f"/entity/{quote(entity_type, safe='')}/_search",
+                "POST", f"/entity/{quote(_entity_path(entity_type), safe='')}/_search",
                 headers={"Content-Type": f"application/vnd+shotgun.api3_{kind}+json"},
                 json_body=self._transform_outbound(payload),
             )
