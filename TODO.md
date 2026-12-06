@@ -157,7 +157,7 @@ reference sections replay green.
   classified; other captured failures still need classification.
 - [x] Generic 404 code 103 for unknown paths, unknown methods, and
   non-numeric IDs; accept trailing slashes.
-- [ ] HEAD as GET with empty body; OPTIONS as 200 with empty body and no
+- [x] HEAD as GET with empty body; OPTIONS as 200 with empty body and no
   content type.
 - [ ] Response content type from `Accept` (`text/html` echoes the JSON body
   as `text/html; charset=utf-8`).

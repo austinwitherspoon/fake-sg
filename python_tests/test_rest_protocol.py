@@ -22,6 +22,8 @@ REPLAYED_CASES = [
     # Unknown versions, paths, and methods, and non-numeric record IDs.
     "version_2", "version_2_json", "unknown_path", "unknown_path_json",
     "unknown_method", "unknown_method_json", "nonnumeric_id", "nonnumeric_id_json",
+    # CORS preflight with an empty body and no content type.
+    "options",
 ]
 
 
