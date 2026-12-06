@@ -141,9 +141,11 @@ reference sections replay green.
   behavior change; the full pytest suite must pass.
 - [x] Add the structured `Fault` type (code, message, summary, field, detail,
   kind) (§3.3); keep JSON-RPC output byte-identical.
-- [ ] Convert fault sites to structured faults one family at a time, driven
+- [x] Convert fault sites to structured faults one family at a time, driven
   by paired captures: unknown fields, invalid relations, value types, missing
-  records, and invalid entity types first.
+  records, and invalid entity types first. Every paired engine fault the
+  pytest suite produces now renders the captured REST error, except the
+  navigation faults listed under phase 7.
 - [x] Add `src/rest_api.rs` and `src/rest_api/` with module docs (§3.1).
 - [x] Merge `rest_api::routes` in `src/lib.rs` and add `/api/v1` to
   `prefixed_route`'s prefix list.
@@ -336,7 +338,9 @@ reference sections replay green.
 - [ ] `GET /entity/{entity}/{id}/activity_stream` with `limit`, `min_id`,
   `max_id`, and `entity_fields[...]`.
 - [ ] `GET /entity/notes/{id}/thread_contents` with `entity_fields[...]`.
-- [ ] `POST /hierarchy/_expand` and `POST /hierarchy/_search`.
+- [ ] `POST /hierarchy/_expand` and `POST /hierarchy/_search`. Their code 107
+  faults need `source: null`, and `Uncaught exception!` messages drop that
+  prefix in the REST title.
 - [ ] `PUT /entity/projects/{id}/_update_last_accessed`.
 - [ ] `GET /preferences` with `prefs` filtering and `links.self` only when
   filtered.
