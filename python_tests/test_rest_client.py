@@ -1821,6 +1821,26 @@ def test_rest_text_search_capture_records_synthetic_scope() -> None:
     assert any(action["method"] == "delete" for action in actions)
 
 
+def test_rest_setup_preserves_requested_fields() -> None:
+    """Keep setup return fields available while recording a replayable entity identity."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    entity = {"type": "Note", "id": 4, "created_by": {"type": "ApiUser", "id": 8}}
+    setup.create.return_value = entity
+    recorder = capture_shotgun_queries.NoteMutationRecorder(client)
+    actions = []
+    result = recorder.create_setup(setup, actions, "Note", {"content": "body"}, ["created_by"], link_only=False)
+    assert result == entity
+    setup.create.assert_called_once_with("Note", {"content": "body"}, ["created_by"])
+    assert actions == [{
+        "method": "create",
+        "kwargs": {"entity_type": "Note", "data": {"content": "body"}, "return_fields": ["created_by"]},
+        "result": {"type": "Note", "id": 4},
+    }]
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [

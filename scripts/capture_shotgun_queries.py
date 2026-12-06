@@ -4597,17 +4597,26 @@ class NoteMutationRecorder:
 
     def create_setup(
         self, setup: Shotgun, actions: list[dict[str, Any]], entity_type: str, data: dict[str, Any],
+        return_fields: list[str] | None = None, *, link_only: bool = True,
     ) -> dict[str, Any]:
         """Create a setup entity through RPC for REST capture and record its replay action."""
         if not isinstance(self.client, RestShotgun):
-            return entity_link(self.create(entity_type, data))
-        entity = setup.create(entity_type, data)
+            entity = self.create(entity_type, data, return_fields) if return_fields is not None else self.create(
+                entity_type, data,
+            )
+            return entity_link(entity) if link_only else entity
+        entity = setup.create(entity_type, data, return_fields) if return_fields is not None else setup.create(
+            entity_type, data,
+        )
         self.remember(entity)
         trace = _ACTIVE_REQUEST_TRACE.get()
         if trace:
             trace.remember_entity(entity, entity_type)
-        actions.append(rest_create_setup(entity, data))
-        return entity_link(entity)
+        action = rest_create_setup(entity, data)
+        if return_fields is not None:
+            action["kwargs"]["return_fields"] = return_fields
+        actions.append(action)
+        return entity_link(entity) if link_only else entity
 
     def normalize(self, value: Any) -> Any:
         """Replace site-specific IDs, caller details, and times in one value."""
@@ -4678,7 +4687,9 @@ class NoteMutationRecorder:
         return result
 
 
-def capture_note_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_note_mutations(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture Note and Reply create, update, delete, revive, and batch behavior.
 
     The capture creates its own disposable projects so it can be replayed
@@ -4689,24 +4700,37 @@ def capture_note_mutations(client: Shotgun, private_values: list[str | None]) ->
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_note_mutations(client, private_values)
+        return _capture_note_mutations(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_note_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_note_mutations(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run the Note capture steps with client entity trimming already disabled."""
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
     recorder = NoteMutationRecorder(client)
     run = recorder.run
-    project = recorder.create("Project", {"name": f"fake-sg note capture {uuid4().hex}"})
-    retired_project = recorder.create("Project", {"name": f"fake-sg retired note capture {uuid4().hex}"})
+
+    def create_setup(
+        entity_type: str, data: dict[str, Any], return_fields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a setup record while keeping fields needed by the Note capture."""
+        return recorder.create_setup(setup, setup_actions, entity_type, data, return_fields, link_only=False)
+
+    project = create_setup("Project", {"name": f"fake-sg note capture {uuid4().hex}"})
+    retired_project = create_setup("Project", {"name": f"fake-sg retired note capture {uuid4().hex}"})
     retired = False
+    group = None
     try:
-        shot = recorder.create("Shot", {"project": project, "code": "b note shot"})
-        asset = recorder.create("Asset", {"project": project, "code": "a note asset"})
-        group = recorder.create("Group", {"code": f"note group {uuid4().hex}"})
-        task = recorder.create("Task", {"project": project, "content": "note task", "entity": shot})
-        note = recorder.create("Note", {
+        shot = create_setup("Shot", {"project": project, "code": "b note shot"})
+        asset = create_setup("Asset", {"project": project, "code": "a note asset"})
+        group = create_setup("Group", {"code": f"note group {uuid4().hex}"})
+        task = create_setup("Task", {"project": project, "content": "note task", "entity": shot})
+        note = create_setup("Note", {
             "project": project, "subject": "hello", "content": "body",
             "note_links": [shot], "addressings_cc": [group], "tasks": [task],
         }, ["created_by"])
@@ -4771,8 +4795,13 @@ def _capture_note_mutations(client: Shotgun, private_values: list[str | None]) -
             "cached_display_name", "user", "publish_status", "entity",
         ]))
         run("create_empty_reply", lambda: recorder.create("Reply", {"entity": note}, ["cached_display_name", "content"]))
-        reply = recorder.create("Reply", {"entity": note, "content": "aa reply"})
+        reply_setup = []
+        reply = recorder.create_setup(
+            setup, reply_setup, "Reply", {"entity": note, "content": "aa reply"}, link_only=False,
+        )
         run("find_replies", lambda: client.find_one("Note", [["id", "is", note["id"]]], ["replies", "read_by_current_user"]))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(reply_setup)
         run("update_reply_display", lambda: client.update("Reply", reply["id"], {"cached_display_name": "x"}))
         run("update_reply_content", lambda: client.update("Reply", reply["id"], {"content": "mm reply"}))
         run("find_reply_display", lambda: client.find_one("Reply", [["id", "is", reply["id"]]], ["cached_display_name"]))
@@ -4791,19 +4820,39 @@ def _capture_note_mutations(client: Shotgun, private_values: list[str | None]) -
         run("retired_replies", lambda: client.find("Reply", [["id", "is", reply["id"]]], ["content"]))
         run("revive_note", lambda: client.revive("Note", note["id"]))
         run("revived_replies", lambda: client.find_one("Note", [["id", "is", note["id"]]], ["replies"]))
-        retired = client.delete("Project", retired_project["id"])
+        retired = setup.delete("Project", retired_project["id"])
         run("retired_project_create", lambda: recorder.create(
             "Note", {"project": retired_project, "subject": "retired project"}, ["project"],
         ))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[0]["setup"] = trace.normalize(setup_actions)
+            recorder.steps[-1]["setup"] = trace.normalize([{
+                "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": retired_project["id"]},
+                "result": retired,
+            }])
         check_public_data(recorder.steps, private_values)
         return recorder.steps
     finally:
         try:
-            client.delete("Project", project["id"])
+            project_deleted = setup.delete("Project", project["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1]["teardown"] = trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": project["id"]},
+                    "result": project_deleted,
+                }])
         finally:
-            # The source refuses to retire an already retired Project again.
-            if not retired:
-                client.delete("Project", retired_project["id"])
+            try:
+                if group is not None:
+                    group_deleted = setup.delete("Group", group["id"])
+                    if isinstance(client, RestShotgun) and trace and recorder.steps:
+                        recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                            "method": "delete", "kwargs": {"entity_type": "Group", "entity_id": group["id"]},
+                            "result": group_deleted,
+                        }]))
+            finally:
+                # The source refuses to retire an already retired Project again.
+                if not retired:
+                    setup.delete("Project", retired_project["id"])
 
 
 # Smart cut writes, including mixed raw and smart fields in one request.
