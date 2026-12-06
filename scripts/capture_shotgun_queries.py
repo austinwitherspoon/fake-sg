@@ -1286,20 +1286,21 @@ class CaptureRequestTrace:
             for index, exchange in self.rest_exchanges if index > sequence
         ]
 
-    def retain_synthetic_upload(self, sequence: int, content: bytes) -> None:
-        """Retain known synthetic upload bytes for replay, verifying the recorded digest."""
+    def retain_synthetic_upload(self, sequence: int, content: bytes, *, expected_count: int = 1) -> None:
+        """Retain known synthetic upload bytes and reject missing or extra transfers."""
         digest = hashlib.sha256(content).hexdigest()
-        found = False
+        matching = []
         for index, exchange in self.rest_exchanges:
             request = exchange["request"]
             if (
                 index > sequence and request.get("method") == "PUT"
                 and request.get("body") == {"bytes_sha256": digest, "length": len(content)}
             ):
-                request["body_bytes"] = content
-                found = True
-        if not found:
-            raise RuntimeError("The synthetic upload transfer was not recorded")
+                matching.append(request)
+        if len(matching) != expected_count:
+            raise RuntimeError(f"Expected {expected_count} synthetic upload transfers, recorded {len(matching)}")
+        for request in matching:
+            request["body_bytes"] = content
 
     def record_case_requests(self, case_names: list[str], sequence: int) -> None:
         """Associate the calls since one marker with each derived observation."""
@@ -4259,20 +4260,32 @@ PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQU
 
 
 def capture_thumbnail_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> dict[str, Any]:
     """Capture thumbnail and filmstrip URL shapes and clearing behavior."""
+    setup = rpc_setup_client(client, setup_client)
     trace = _ACTIVE_REQUEST_TRACE.get()
     project = asset = None
     try:
-        project = client.create("Project", {"name": f"synthetic thumbnails {uuid4().hex}"})
-        asset = client.create("Asset", {"project": project, "code": "synthetic thumbnails"})
+        project_data = {"name": f"synthetic thumbnails {uuid4().hex}"}
+        project = setup.create("Project", project_data)
+        asset_data = {"project": entity_link(project), "code": "synthetic thumbnails"}
+        asset = setup.create("Asset", asset_data)
+        if isinstance(client, RestShotgun) and trace:
+            trace.remember_entity(project, "Project")
+            trace.remember_entity(asset, "Asset")
+            trace.section_setup = trace.normalize([
+                rest_create_setup(project, project_data), rest_create_setup(asset, asset_data),
+            ])
         with TemporaryDirectory() as directory:
             path = Path(directory) / "synthetic.png"
-            path.write_bytes(base64.b64decode(PIXEL_PNG))
+            content = base64.b64decode(PIXEL_PNG)
+            path.write_bytes(content)
             image_sequence = trace.sequence if trace else 0
             thumbnail_id = client.upload_thumbnail("Asset", asset["id"], str(path))
             client.upload_filmstrip_thumbnail("Asset", asset["id"], str(path))
+            if isinstance(client, RestShotgun) and trace:
+                trace.retain_synthetic_upload(image_sequence, content, expected_count=2)
         record = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
         record_case_requests(["image_path_matches", "filmstrip_path_matches"], image_sequence)
         result = {
@@ -4288,9 +4301,9 @@ def capture_thumbnail_mutations(
         return result
     finally:
         if asset is not None:
-            client.delete("Asset", asset["id"])
+            setup.delete("Asset", asset["id"])
         if project is not None:
-            client.delete("Project", project["id"])
+            setup.delete("Project", project["id"])
 
 
 def capture_thumbnail_fixtures(

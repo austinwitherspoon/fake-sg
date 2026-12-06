@@ -1985,5 +1985,7 @@ def test_synthetic_upload_bytes_are_kept_only_for_matching_transfers() -> None:
     })
     trace.retain_synthetic_upload(0, content)
     assert trace.exchanges_since(0)[0]["request"]["body_bytes"] == content
-    with pytest.raises(RuntimeError, match="transfer was not recorded"):
+    with pytest.raises(RuntimeError, match="recorded 0"):
         trace.retain_synthetic_upload(0, b"different contents")
+    with pytest.raises(RuntimeError, match="Expected 2"):
+        trace.retain_synthetic_upload(0, content, expected_count=2)
