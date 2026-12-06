@@ -180,10 +180,14 @@ pub(super) fn filter(
                 );
             }
             if name != "id" && !name.contains('.') && !entity.fields.contains_key(name) {
-                return Err(fault(format!(
-                    "API read() {entity_name}.{name} doesn't exist:\n{}",
-                    ruby_condition(name, relation.as_str(), values)
-                )));
+                return Err(validate::missing_field_fault(
+                    entity_name,
+                    &validate::Condition {
+                        path: name,
+                        relation: relation.as_str(),
+                        values,
+                    },
+                ));
             }
             if let Some(error) = unfilterable(schema, entity_name, name, relation, values) {
                 return Err(error);
@@ -398,10 +402,14 @@ fn tag_list_filter(
     prefs: &SitePreferences,
 ) -> ReadResult<SqlExpr> {
     if !prefs.enable_tag_list_translation() || !entity.fields.contains_key("tags") {
-        return Err(fault(format!(
-            "API read() {entity_name}.{name} doesn't exist:\n{}",
-            ruby_condition(name, relation.as_str(), values)
-        )));
+        return Err(validate::missing_field_fault(
+            entity_name,
+            &validate::Condition {
+                path: name,
+                relation: relation.as_str(),
+                values,
+            },
+        ));
     }
     let tags_field = field(entity, "tags")?;
     if let Some(rest) = name.strip_prefix("tag_list.") {

@@ -738,7 +738,10 @@ impl Condition<'_> {
 }
 
 /// Preserve the RPC text and REST source details for an unknown filter field.
-fn missing_field_fault(entity_name: &str, condition: &Condition<'_>) -> super::ReadError {
+pub(super) fn missing_field_fault(
+    entity_name: &str,
+    condition: &Condition<'_>,
+) -> super::ReadError {
     let field = format!("{entity_name}.{}", condition.path);
     let summary = format!("API read() {field} doesn't exist.");
     super::ReadError::Structured(Box::new(Fault {

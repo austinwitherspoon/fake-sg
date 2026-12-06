@@ -12,9 +12,7 @@
 //!   relation", so records without links match them.
 //! - Returned fields through a multi-entity link are left out of the result.
 
-use super::filter::{
-    LinkContext, entity_filter, multi_filter, null_type_relation, ruby_condition, scalar_filter,
-};
+use super::filter::{LinkContext, entity_filter, multi_filter, null_type_relation, scalar_filter};
 use super::{
     EntityRelation, MultiRoute, ParsedRelation, ReadResult, Relation, SqlExpr,
     connection_visibility, entity_columns, fault, field, multi_route, route_source, scalar_column,
@@ -364,10 +362,14 @@ pub(super) fn filter(
     let dotted = match DottedPath::resolve(schema, root, root_entity, path)? {
         Ok(dotted) => dotted,
         Err(PathError::Missing) => {
-            return Err(fault(format!(
-                "API read() {root}.{path} doesn't exist:\n{}",
-                ruby_condition(path, relation.as_str(), values)
-            )));
+            return Err(super::validate::missing_field_fault(
+                root,
+                &super::validate::Condition {
+                    path,
+                    relation: relation.as_str(),
+                    values,
+                },
+            ));
         }
         Err(PathError::Unreadable) => {
             return Err(fault(format!(

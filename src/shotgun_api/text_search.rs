@@ -505,6 +505,7 @@ fn collect_entity_matches(
                 Err(ReadError::Fault(msg)) if msg.contains("doesn't exist") => {
                     // Shotgun ignores unknown filter fields in query_display_name_cache.
                 }
+                Err(ReadError::Structured(fault)) if fault.message.contains("doesn't exist") => {}
                 Err(other) => return Err(other),
             }
         }
