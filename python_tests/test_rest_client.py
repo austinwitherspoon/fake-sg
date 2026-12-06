@@ -11,6 +11,7 @@ from email.message import Message
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
+from urllib.request import Request
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -19,7 +20,7 @@ from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunErr
 from scripts import capture_shotgun_queries
 from scripts.shotgun_rest_client import (
     REST_EXCHANGE_RECORDER, RestResponse, RestShotgun, RestUntranslatable, _entity_path,
-    _capture_body,
+    _capture_body, _record_exchange,
 )
 from scripts.capture_shotgun_queries import CaptureCases, attach_captured_request, trace_capture_requests
 
@@ -87,6 +88,22 @@ def test_text_json_exchange_body_is_structured_and_redacted() -> None:
         b"grant_type=client_credentials&client_id=private&client_secret=secret",
         "application/x-www-form-urlencoded",
     ) == [["grant_type", "client_credentials"], ["client_id", "<private>"], ["client_secret", "<private>"]]
+
+
+def test_record_exchange_redacts_html_documents_but_keeps_json() -> None:
+    """Keep site-specific error pages out of fixtures without hiding HTML-typed JSON."""
+    headers = Message()
+    headers["Content-Type"] = "text/html; charset=utf-8"
+    captured = []
+    token = REST_EXCHANGE_RECORDER.set(captured.append)
+    try:
+        request = Request("https://example.invalid/api/v1.1/example")
+        _record_exchange(request, RestResponse(500, headers, b"<!DOCTYPE html><html>private</html>"))
+        _record_exchange(request, RestResponse(400, headers, b'{"error":"synthetic"}'))
+    finally:
+        REST_EXCHANGE_RECORDER.reset(token)
+    assert captured[0]["response"]["body"] == "<site-data>"
+    assert captured[1]["response"]["body"] == {"error": "synthetic"}
 
 
 @pytest.mark.parametrize(("status", "fault_type"), [(302, Fault), (401, AuthenticationFault)])

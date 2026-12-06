@@ -92,6 +92,13 @@ def _record_exchange(request: Request, response: RestResponse) -> None:
     url = urlsplit(request.full_url)
     request_content_type = request.get_header("Content-type", "")
     response_content_type = response.headers.get("Content-Type", "")
+    response_body = _capture_body(response.body, response_content_type)
+    if (
+        response_content_type.partition(";")[0].strip().lower() == "text/html"
+        and isinstance(response_body, str)
+        and re.match(r"\s*(?:<!doctype\s+html\b|<html\b)", response_body, re.IGNORECASE)
+    ):
+        response_body = "<site-data>"
     recorder({
         "request": {
             "method": request.get_method(),
@@ -104,7 +111,7 @@ def _record_exchange(request: Request, response: RestResponse) -> None:
         "response": {
             "status": response.status,
             "content-type": response_content_type or None,
-            "body": _capture_body(response.body, response_content_type),
+            "body": response_body,
         },
     })
 

@@ -979,8 +979,9 @@ error-body differences. So:
   markers, so every case keeps both its canonical call and its exact HTTP
   traffic. Root navigation responses are an exception: their `children` are
   filtered to synthetic projects before recording, so replay must apply the
-  same filter. Site-wide schema and info probes replace response bodies with
-  `<site-data>` rather than saving unrelated site data.
+  same filter. Site-wide schema and info probes and HTML response documents
+  replace response bodies with `<site-data>` rather than saving unrelated site
+  data; JSON returned with a `text/html` content type is still captured.
 - The capture runs as `--api rpc|rest|both` (default `both`). It writes the
   existing `shotgun_queries.pkl` (unchanged layout) and a new
   `python_tests/test_data/shotgun_rest_queries.pkl`. That file has the same
