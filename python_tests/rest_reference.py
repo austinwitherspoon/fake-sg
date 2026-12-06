@@ -329,6 +329,19 @@ def bind_entity_results(expected: Any, actual: Any, entities: dict[str, int]) ->
     def visit(reference: Any, result: Any) -> None:
         """Walk matching response containers and collect their typed identities."""
         if isinstance(reference, dict) and isinstance(result, dict):
+            for key, kind in (
+                ("latest_update_id", "ActivityUpdate"), ("earliest_update_id", "ActivityUpdate"),
+                ("original_event_log_entry_id", "EventLogEntry"),
+            ):
+                token = reference.get(key)
+                match = ENTITY_PLACEHOLDER.fullmatch(token) if isinstance(token, str) else None
+                if match and match.group(1) == kind and key in result:
+                    result_id = result[key]
+                    if type(result_id) is not int:
+                        raise ValueError(f"Invalid response identity for {token}")
+                    if token in pending and pending[token] != result_id:
+                        raise ValueError(f"Conflicting response identity for {token}")
+                    pending[token] = result_id
             token = reference.get("id")
             match = ENTITY_PLACEHOLDER.fullmatch(token) if isinstance(token, str) else None
             activity_update = match and match.group(1) == "ActivityUpdate" and "update_type" in reference
@@ -395,6 +408,17 @@ def compare_rest_response(
         """Evaluate recorded ID arithmetic without replacing ordinary identity tokens."""
         if isinstance(value, str) and (value.startswith("<sum:") or value.startswith("<offset:")):
             return resolve_entity_placeholders(value, pending)
+        if isinstance(value, str):
+            def resolve_link_offset(match: re.Match[str]) -> str:
+                """Resolve an offset using the same identity normalization as the link."""
+                result = resolve_entity_placeholders(match.group(), pending)
+                return trace.dynamic_ids.get(("ActivityUpdate", result), str(result))
+
+            return re.sub(
+                r"<offset:<[A-Za-z][A-Za-z0-9_]*#\d+>[+-]\d+>",
+                resolve_link_offset,
+                value,
+            )
         if isinstance(value, list):
             return [resolve_arithmetic(item) for item in value]
         if isinstance(value, dict):
@@ -679,8 +703,83 @@ def replay_rest_cases(
         def action_step(action: dict[str, Any]) -> None:
             """Execute a supported setup or cleanup action in its recorded order."""
             method = action["method"]
-            if method not in {"rest_exchanges", "rest_create"} and action.get("rest_exchanges"):
+            if method not in {"rest_exchanges", "rest_create", "rest_upload_bytes", "activity_stream_snapshot"} and action.get("rest_exchanges"):
                 raise ValueError(f"Embedded exchanges for {method} are not yet supported")
+            if method == "activity_stream_snapshot":
+                kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
+                reject_unresolved_replay_input(kwargs)
+                owner = (kwargs.get("entity_type"), kwargs.get("entity_id"))
+                exchanges = action.get("rest_exchanges")
+                if owner not in known_records or not isinstance(exchanges, list) or len(exchanges) != 1:
+                    raise ValueError("Activity snapshot requires one exchange for a synthetic record")
+                request = exchanges[0]["request"]
+                path = resolve_replay_input(request["path"], entities, substitutions)
+                if request["method"] != "GET" or not path.endswith(
+                    f"/entity/{_entity_path(owner[0])}/{owner[1]}/activity_stream"
+                ):
+                    raise ValueError("Activity snapshot has an invalid request")
+                replay_rest_exchange(client, exchanges[0], entities, substitutions=substitutions, caller_values=caller_values)
+                return
+            if method == "rest_upload_bytes":
+                kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
+                reject_unresolved_replay_input(kwargs)
+                owner = (kwargs.get("entity_type"), kwargs.get("entity_id"))
+                if owner not in owned or not isinstance(kwargs.get("content"), bytes):
+                    raise ValueError("Synthetic upload requires an owned record and bytes")
+                exchanges = action.get("rest_exchanges")
+                if not isinstance(exchanges, list) or len(exchanges) != 5:
+                    raise ValueError("Synthetic upload requires five recorded exchanges")
+                paths = [exchange["request"]["path"] for exchange in exchanges]
+                methods = [exchange["request"]["method"] for exchange in exchanges]
+                if methods != ["POST", "GET", "PUT", "POST", "POST"] or not (
+                    paths[0].endswith("/entity/attachments/_search")
+                    and paths[1].endswith("/_upload") and paths[1] == paths[2] == paths[3]
+                    and paths[4].endswith("/entity/attachments/_search")
+                    and resolve_replay_input(paths[1], entities, substitutions).endswith(
+                        f"/entity/{_entity_path(owner[0])}/{owner[1]}/_upload"
+                    )
+                ):
+                    raise ValueError("Synthetic upload exchange sequence is invalid")
+                cleanup.callback(retire_uploaded_attachments, *owner)
+                upload_values = dict(substitutions)
+                replay_rest_exchange(client, exchanges[0], entities, substitutions=upload_values, caller_values=caller_values)
+                start = replay_rest_exchange(
+                    client, exchanges[1], entities, substitutions=upload_values, caller_values=caller_values,
+                ).json()
+                info, link = start.get("data"), start.get("links", {}).get("upload")
+                if not isinstance(info, dict) or not isinstance(link, str):
+                    raise ValueError("Synthetic upload initiation is missing upload information")
+                for key in ("signature", "expiration"):
+                    values = [value for name, value in parse_qsl(urlsplit(link).query, keep_blank_values=True)
+                              if name.lower() == key]
+                    if len(values) != 1:
+                        raise ValueError(f"Synthetic upload initiation is missing {key}")
+                    upload_values[f"<{key}>"] = values[0]
+                transfer = replay_rest_exchange(
+                    client, exchanges[2], entities, body_bytes=kwargs["content"],
+                    substitutions=upload_values, caller_values=caller_values,
+                ).json()
+                transferred = transfer.get("data")
+                if not isinstance(transferred, dict) or "upload_id" not in transferred:
+                    raise ValueError("Synthetic upload transfer is missing its ID")
+                info.update(transferred)
+                completion = copy.deepcopy(exchanges[3])
+                body = completion["request"].get("body")
+                if not isinstance(body, dict) or "upload_info" not in body:
+                    raise ValueError("Synthetic upload completion is missing upload information")
+                body["upload_info"] = info
+                replay_rest_exchange(client, completion, entities, substitutions=upload_values, caller_values=caller_values)
+                replay_rest_exchange(client, exchanges[4], entities, substitutions=upload_values, caller_values=caller_values)
+                expected = action.get("result")
+                if not isinstance(expected, dict) or expected.get("type") != "Attachment":
+                    raise ValueError("Synthetic upload result is invalid")
+                attachment_id = resolve_replay_input(expected.get("id"), entities, substitutions)
+                if type(attachment_id) is not int:
+                    raise ValueError("Synthetic upload attachment was not bound")
+                owned.add(("Attachment", attachment_id))
+                known_records.add(("Attachment", attachment_id))
+                cleanup.callback(retire_owned, "Attachment", attachment_id)
+                return
             if method == "rest_exchanges":
                 for exchange in action.get("rest_exchanges", []):
                     response = replay_rest_exchange(

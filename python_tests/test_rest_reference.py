@@ -116,6 +116,62 @@ def test_replay_uses_login_for_redacted_caller_lookup() -> None:
         replay_rest_exchange(client, exchange, {})
 
 
+def test_activity_boundaries_bind_even_without_matching_update() -> None:
+    """Bind stream boundaries and original event IDs while checking conflicts."""
+    expected = {"latest_update_id": "<ActivityUpdate#1>", "updates": [
+        {"meta": {"original_event_log_entry_id": "<EventLogEntry#2>"}},
+    ]}
+    actual = {"latest_update_id": 42, "updates": [{"meta": {"original_event_log_entry_id": 90}}]}
+    bindings = {}
+    bind_entity_results(expected, actual, bindings)
+    assert bindings == {"<ActivityUpdate#1>": 42, "<EventLogEntry#2>": 90}
+    with pytest.raises(ValueError, match="Conflicting response identity"):
+        bind_entity_results(expected, actual, {"<ActivityUpdate#1>": 43})
+
+
+def test_activity_offset_in_self_link_is_checked() -> None:
+    """Resolve paging arithmetic in links without accepting a different bound."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    exchange = {
+        "request": {"path": "/api/v1.1/entity/assets/1/activity_stream"},
+        "response": {"status": 200, "content-type": "application/json", "body": {
+            "links": {"self": "/api/v1.1/entity/assets/1/activity_stream?max_id=<offset:<ActivityUpdate#1>+1000>"},
+        }},
+    }
+    response = RestResponse(200, headers, b'{"links":{"self":"/api/v1.1/entity/assets/1/activity_stream?max_id=1042"}}')
+    compare_rest_response(exchange, response, {"<ActivityUpdate#1>": 42})
+    compare_rest_response(exchange, response, {"<ActivityUpdate#1>": 42, "<ActivityUpdate#2>": 1042})
+    with pytest.raises(AssertionError, match="body differs"):
+        compare_rest_response(exchange, response, {"<ActivityUpdate#1>": 43})
+
+
+def test_activity_snapshot_binds_ids_for_later_paging() -> None:
+    """Replay a scoped stream snapshot before using its update ID as a paging bound."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    setup.create.return_value = {"type": "Asset", "id": 9}
+    client.raw.return_value = RestResponse(200, headers, b'{"data":{"latest_update_id":42}}')
+    request = {"method": "GET", "path": "/api/v1.1/entity/assets/<Asset#1>/activity_stream", "query": [],
+               "content-type": None, "accept": None, "authorization_present": True, "body_encoding": "none", "body": None}
+    response = {"status": 200, "content-type": "application/json",
+                "body": {"data": {"latest_update_id": "<ActivityUpdate#2>"}}}
+    case = {"label": "stream", "setup": [
+        {"method": "create", "kwargs": {"entity_type": "Asset", "data": {}},
+         "result": {"type": "Asset", "id": "<Asset#1>"}},
+        {"method": "activity_stream_snapshot", "kwargs": {"entity_type": "Asset", "entity_id": "<Asset#1>"},
+         "rest_exchanges": [{"request": request, "response": response}]},
+    ], "rest_exchanges": [{"request": {**request, "query": [["min_id", "<ActivityUpdate#2>"]]},
+                           "response": response}]}
+    replay_rest_cases(client, setup, [case])
+    assert client.raw.call_args.kwargs["query"] == [["min_id", 42]]
+    bad = copy.deepcopy(case)
+    bad["setup"][1]["rest_exchanges"][0]["request"]["path"] = "/api/v1.1/entity/assets/100/activity_stream"
+    with pytest.raises(ValueError, match="invalid request"):
+        replay_rest_cases(client, setup, [bad])
+
+
 def test_replay_sudo_requires_owned_user_and_closes_client() -> None:
     """Run scoped exchanges as the synthetic user and reject unrelated sudo targets."""
     headers = Message()
@@ -657,6 +713,63 @@ def test_replay_cleans_up_url_attachments_before_owner(field: str, link_type: st
     with pytest.raises(AssertionError, match="body differs"):
         replay_rest_cases(client, setup, [case], substitutions={"<origin>": "https://example.invalid"})
     assert [call.args for call in setup.delete.call_args_list] == [("Attachment", 12), ("Asset", 9)]
+
+
+def test_replay_upload_bytes_uses_fresh_signature_and_cleans_attachment() -> None:
+    """Replay the recorded upload flow with fresh signed data and owned cleanup."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    setup.create.return_value = {"type": "Note", "id": 9}
+    setup.find_one.return_value = {"id": 9}
+    setup.find.return_value = []
+    setup.delete.return_value = True
+    upload_id = "12345678-1234-1234-1234-123456789abc"
+    url = "https://example.invalid/api/v1.1/entity/notes/9/_upload?signature=fresh&expiration=123"
+    responses = [{"data": []}, {"data": {"timestamp": "2026-01-02T03:04:05Z"}, "links": {"upload": url}},
+                 {"data": {"upload_id": upload_id}}, {}, {"data": [{"type": "Attachment", "id": 12}]}]
+    client.raw.side_effect = [RestResponse(200, headers, json.dumps(body).encode()) for body in responses]
+    upload_path = "/api/v1.1/entity/notes/<Note#1>/_upload"
+
+    def exchange(method: str, path: str, body: object, expected: object, query: list | None = None) -> dict:
+        """Create a recorded upload exchange with its expected response."""
+        encoding = "bytes" if isinstance(body, bytes) else "none" if body is None else "json"
+        payload = {"bytes_sha256": hashlib.sha256(body).hexdigest(), "length": len(body)} if isinstance(body, bytes) else body
+        return {"request": {"method": method, "path": path, "query": query or [], "content-type": None,
+                            "accept": None, "authorization_present": True, "body_encoding": encoding, "body": payload},
+                "response": {"status": 200, "content-type": "application/json", "body": expected}}
+
+    search = "/api/v1.1/entity/attachments/_search"
+    exchanges = [
+        exchange("POST", search, {}, {"data": []}),
+        exchange("GET", upload_path, None, {"data": {"timestamp": "<datetime:iso>"},
+                 "links": {"upload": "<origin>/api/v1.1/entity/notes/<Note#1>/_upload?signature=%3Csignature%3E&expiration=%3Cexpiration%3E"}}),
+        exchange("PUT", upload_path, b"content", {"data": {"upload_id": "<uuid>"}},
+                 [("signature", "<signature>"), ("expiration", "<expiration>")]),
+        exchange("POST", upload_path, {"upload_info": {}}, {}),
+        exchange("POST", search, {}, {"data": [{"type": "Attachment", "id": "<Attachment#2>"}]}),
+    ]
+    case = {"label": "upload", "setup": [
+        {"method": "create", "kwargs": {"entity_type": "Note", "data": {}},
+         "result": {"type": "Note", "id": "<Note#1>"}},
+        {"method": "rest_upload_bytes",
+         "kwargs": {"entity_type": "Note", "entity_id": "<Note#1>", "content": b"content"},
+         "result": {"type": "Attachment", "id": "<Attachment#2>"}, "rest_exchanges": exchanges},
+    ], "rest_exchanges": [exchange("POST", search, {}, {"data": [{"type": "Attachment", "id": "<Attachment#2>"}]})]}
+    client.raw.side_effect = [
+        *client.raw.side_effect, RestResponse(200, headers, json.dumps(responses[-1]).encode()),
+    ]
+    replay_rest_cases(client, setup, [case])
+    assert dict(client.raw.call_args_list[2].kwargs["query"]) == {"signature": "fresh", "expiration": "123"}
+    assert json.loads(client.raw.call_args_list[3].kwargs["body"])["upload_info"]["upload_id"] == upload_id
+    assert [call.args for call in setup.delete.call_args_list] == [("Attachment", 12), ("Note", 9)]
+    bad_case = copy.deepcopy(case)
+    bad_case["setup"][1]["kwargs"]["content"] = b"changed"
+    setup.reset_mock()
+    client.raw.side_effect = [RestResponse(200, headers, json.dumps(body).encode()) for body in responses]
+    with pytest.raises(ValueError, match="does not match replay bytes"):
+        replay_rest_cases(client, setup, [bad_case])
+    setup.delete.assert_called_once_with("Note", 9)
 
 
 @pytest.mark.parametrize("match", [True, False])

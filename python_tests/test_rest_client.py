@@ -1120,6 +1120,8 @@ def test_rest_trace_preserves_known_caller_link_for_request_replay() -> None:
     assert trace.normalize({"created_by": {"type": "HumanUser", "id": 17, "name": "Synthetic Caller"}}) == {
         "created_by": {"type": "HumanUser", "id": "<caller_id>", "name": "<caller>"},
     }
+    link = {"created_by": {"type": "HumanUser", "id": "<caller_id>", "name": "<caller>"}}
+    assert trace.normalize(link) == link
     assert trace.normalize({"created_by": {"type": "HumanUser", "id": 18, "name": "Other"}}) == {
         "created_by": "<caller>",
     }
@@ -1163,7 +1165,9 @@ def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:
         "response": {"body": {"data": {
             "entity_type": "Note", "entity_id": 31, "latest_update_id": 51,
             "earliest_update_id": 51, "updates": [{
-                "id": 51, "update_type": "note", "meta": {"type": "Other", "entity_type": "Note", "entity_id": 31},
+                "id": 51, "update_type": "note", "meta": {
+                    "type": "Other", "entity_type": "Note", "entity_id": 31, "original_event_log_entry_id": 70,
+                },
             }],
         }}},
     })
@@ -1171,10 +1175,15 @@ def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:
     assert data["entity_id"] == "<Note#0>"
     assert data["updates"][0]["meta"]["entity_id"] == "<Note#0>"
     assert data["updates"][0]["id"] == data["latest_update_id"] == data["earliest_update_id"]
+    assert data["updates"][0]["meta"]["original_event_log_entry_id"].startswith("<EventLogEntry#")
     assert trace.normalize({"query": [("min_id", "51"), ("max_id", "51")]})["query"] == [
         ("min_id", data["latest_update_id"]), ("max_id", data["latest_update_id"]),
     ]
     assert trace.normalize({"min_id": 51})["min_id"] == data["latest_update_id"]
+    assert trace.normalize("/api/v1.1/entity/assets/1/activity_stream?max_id=51&min_id=999") == (
+        f"/api/v1.1/entity/assets/1/activity_stream?max_id={data['latest_update_id']}&min_id=999"
+    )
+    assert trace.normalize("/other?max_id=51") == "/other?max_id=51"
     trace.record_request("activity_stream_read", {})
     trace.record_rest_exchange({
         "request": {"path": "/api/v1.1/entity/assets/1/activity_stream"},
@@ -1228,6 +1237,9 @@ def test_rest_trace_normalizes_navigation_paths_and_prefixes() -> None:
     trace.remember_entity({"type": "Task", "id": 13}, "Task")
     assert trace.normalize("Scheduling failed. Task: 13.") == "Scheduling failed. Task: <Task#3>."
     assert trace.normalize("Scheduling failed. Task: 99.") == "Scheduling failed. Task: 99."
+    trace.remember_entity({"type": "Note", "id": 14}, "Note")
+    assert trace.normalize("Note: 14 not found") == "Note: <Note#4> not found"
+    assert trace.normalize("Note: 99 not found") == "Note: 99 not found"
 
 
 def test_rest_trace_normalizes_structured_id_filter_operands() -> None:

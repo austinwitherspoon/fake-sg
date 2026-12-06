@@ -1347,6 +1347,12 @@ class CaptureRequestTrace:
                     for update in data["updates"]:
                         if isinstance(update, dict) and isinstance(update.get("id"), int):
                             self.remember_entity({"type": "ActivityUpdate", "id": update["id"]}, "ActivityUpdate")
+                            meta = update.get("meta")
+                            if isinstance(meta, dict) and type(meta.get("original_event_log_entry_id")) is int:
+                                self.remember_entity(
+                                    {"type": "EventLogEntry", "id": meta["original_event_log_entry_id"]},
+                                    "EventLogEntry",
+                                )
         exchange = copy.deepcopy(exchange)
         if "response" in exchange and "body" in exchange["response"]:
             exchange["response"]["body"] = normalize_timestamps(exchange["response"]["body"])
@@ -1423,7 +1429,10 @@ class CaptureRequestTrace:
                     and isinstance(item, dict)
                     and item.get("type") == "HumanUser"
                 ):
-                    if self.rest and self.dynamic_ids.get(("HumanUser", item.get("id"))) == "<caller_id>":
+                    if self.rest and (
+                        item.get("id") == "<caller_id>"
+                        or self.dynamic_ids.get(("HumanUser", item.get("id"))) == "<caller_id>"
+                    ):
                         normalized[key] = self.normalize(item)
                     else:
                         normalized[key] = "<caller>"
@@ -1433,6 +1442,8 @@ class CaptureRequestTrace:
                     normalized[key] = self.dynamic_ids.get(("ActivityUpdate", item), item)
                 elif self.rest and key in {"latest_update_id", "earliest_update_id", "min_id", "max_id"} and type(item) is int:
                     normalized[key] = self.dynamic_ids.get(("ActivityUpdate", item), item)
+                elif self.rest and key == "original_event_log_entry_id" and type(item) is int:
+                    normalized[key] = self.dynamic_ids.get(("EventLogEntry", item), item)
                 elif key == "entity_id" and type(item) is int and isinstance(value.get("entity_type"), str):
                     normalized[key] = self.dynamic_ids.get((value["entity_type"], item), item)
                 elif key == "id" and type(item) is int and isinstance(kind, str):
@@ -1550,6 +1561,13 @@ class CaptureRequestTrace:
 
                 value = re.sub(r"(/entity/)([^/?#]+)/(\d+)(?=[/?#]|$)", normalize_link, value)
                 value = re.sub(r"(/)(projects)/(\d+)(?=[/?#]|$)", normalize_link, value)
+                if "/activity_stream" in value:
+                    def normalize_stream_bound(match: re.Match[str]) -> str:
+                        """Replace known activity IDs in pagination links."""
+                        replacement = self.dynamic_ids.get(("ActivityUpdate", int(match.group(2))), match.group(2))
+                        return match.group(1) + replacement
+
+                    value = re.sub(r"([?&](?:min_id|max_id)=)(\d+)(?=[&#]|$)", normalize_stream_bound, value)
                 if re.match(r"^/Project/\d+(?:/|$)", value):
                     category = value.split("/")[3] if len(value.split("/")) > 3 else None
 
@@ -1600,6 +1618,13 @@ class CaptureRequestTrace:
                     return match.group(1) + replacement
 
                 value = re.sub(r"(Task: )(\d+)(?!\d)", normalize_task_fault, value)
+
+                def normalize_note_fault(match: re.Match[str]) -> str:
+                    """Normalize a synthetic Note ID in a thread lookup fault."""
+                    replacement = self.dynamic_ids.get(("Note", int(match.group(2))), match.group(2))
+                    return match.group(1) + replacement
+
+                value = re.sub(r"(Note: )(\d+)(?= not found\b)", normalize_note_fault, value)
 
                 def normalize_attachment_id(match: re.Match[str]) -> str:
                     """Normalize a known Attachment ID in a file-serving URL."""
@@ -8722,6 +8747,15 @@ def _capture_activity_queries(
                     exchange["request"]["query"] = [
                         (key, expression if key == field else value) for key, value in query
                     ]
+                    body = exchange.get("response", {}).get("body")
+                    links = body.get("links") if isinstance(body, dict) else None
+                    if isinstance(links, dict) and isinstance(links.get("self"), str):
+                        captured_bound = trace.dynamic_ids.get(("ActivityUpdate", base + offset), str(base + offset))
+                        links["self"] = re.sub(
+                            rf"([?&]{field}=){re.escape(captured_bound)}(?=[&#]|$)",
+                            lambda match: match.group(1) + expression,
+                            links["self"],
+                        )
 
         offset_bound("stream/max_minus_one", "max_id", everything[1], -1)
         offset_bound("stream/max_past_end", "max_id", everything[0], 1000)
