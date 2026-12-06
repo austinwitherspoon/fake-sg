@@ -3362,10 +3362,14 @@ def capture_project_calendar_mutations(
 ) -> list[dict[str, Any]]:
     """Capture schedules using a disposable project's dated workday exception."""
     rules_client = rpc_setup_client(client, setup_client)
-    project = client.create("Project", {"name": f"synthetic calendar {uuid4().hex}"})
+    project_data = {"name": f"synthetic calendar {uuid4().hex}"}
+    project = rules_client.create("Project", project_data)
     cases = CaptureCases()
     fields = ["start_date", "due_date", "duration", "splits", "split_durations"]
     try:
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(project, "Project")
         client.work_schedule_update(
             "2026-12-09", False, description="synthetic holiday",
             project=project, recalculate_field="due_date",
@@ -3396,9 +3400,11 @@ def capture_project_calendar_mutations(
                 cases.append(case)
             finally:
                 client.delete("Task", task["id"])
+        if isinstance(client, RestShotgun) and trace:
+            cases[0]["setup"] = trace.normalize([rest_create_setup(project, project_data)])
     finally:
         retire_calendar_rules(rules_client, "project", project)
-        client.delete("Project", project["id"])
+        rules_client.delete("Project", project["id"])
     return cases
 
 

@@ -993,6 +993,8 @@ error-body differences. So:
   Attachment placeholder; upload transfer cases keep synthetic `body_bytes`
   alongside their digests. The web and local URL attachment sections also
   record their RPC-created Project, Asset, and, for local URLs, LocalStorage.
+  The project-calendar section records its RPC-created Project before the
+  schedule and Task exchanges.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions

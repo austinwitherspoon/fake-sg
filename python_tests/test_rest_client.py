@@ -1599,6 +1599,29 @@ def test_rest_attachment_captures_record_rpc_setup(
     assert setup.delete.call_count == len(types)
 
 
+def test_rest_project_calendar_capture_records_project_setup() -> None:
+    """Keep the project available before replaying its calendar update."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    setup.create.return_value = {"type": "Project", "id": 1}
+    setup.find.return_value = []
+    task = {"type": "Task", "id": 2}
+    fields = {name: None for name in ("start_date", "due_date", "duration", "splits", "split_durations")}
+    with (
+        patch.object(client, "work_schedule_update"),
+        patch.object(client, "create", return_value=task),
+        patch.object(client, "update"),
+        patch.object(client, "find_one", return_value=fields),
+        patch.object(client, "delete"),
+    ):
+        cases = capture_shotgun_queries.capture_project_calendar_mutations(client, [], setup_client=setup)
+    assert cases[0]["setup"][0]["result"]["id"].startswith("<Project#")
+    assert cases[0]["setup"][0]["kwargs"]["entity_type"] == "Project"
+    setup.delete.assert_called_once_with("Project", 1)
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [
