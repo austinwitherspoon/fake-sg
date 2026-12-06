@@ -222,13 +222,19 @@ pub(super) fn varchar_length_fault(
     max: usize,
 ) -> ReadError {
     if creating {
-        fault(format!(
-            "API create() CRUD ERROR #6: Create failed for [{entity}]: PG::StringDataRightTruncation: ERROR:  value too long for type character varying({max})\n"
-        ))
+        super::super::fault::crud_failure(
+            "create",
+            6,
+            format!(
+                "Create failed for [{entity}]: PG::StringDataRightTruncation: ERROR:  value too long for type character varying({max})\n"
+            ),
+        )
     } else {
-        fault(format!(
-            "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: Value is too long."
-        ))
+        super::super::fault::crud_failure(
+            "update",
+            5,
+            format!("Update failed for [{entity}.{field}]: Value is too long."),
+        )
     }
 }
 
@@ -1048,6 +1054,41 @@ mod tests {
                 validate_text_length_limit(creating, "Asset", "code", &kind, &value)
             else {
                 panic!("expected structured length fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            let prefix = if creating {
+                "API create() CRUD ERROR #6: "
+            } else {
+                "API update() CRUD ERROR #5: "
+            };
+            assert_eq!(fault.message, format!("{prefix}{title}"));
+            assert!(matches!(
+                fault.kind,
+                crate::shotgun_api::fault::FaultKind::Crud
+            ));
+        }
+    }
+
+    /// Keep varchar storage errors' exact SQL and REST fault messages.
+    #[test]
+    fn varchar_length_fault_is_structured() {
+        for (creating, entity, field, title) in [
+            (
+                true,
+                "ApiUser",
+                "firstname",
+                "Create failed for [ApiUser]: PG::StringDataRightTruncation: ERROR:  value too long for type character varying(40)\n",
+            ),
+            (
+                false,
+                "HumanUser",
+                "firstname",
+                "Update failed for [HumanUser.firstname]: Value is too long.",
+            ),
+        ] {
+            let ReadError::Structured(fault) = varchar_length_fault(creating, entity, field, 40)
+            else {
+                panic!("expected structured varchar fault");
             };
             assert_eq!(fault.summary.as_deref(), Some(title));
             let prefix = if creating {
