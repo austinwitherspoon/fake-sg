@@ -54,14 +54,14 @@ reference sections replay green.
   bytes digest).
 - [x] Attach `"rest_exchanges"` next to `"request"` in
   `CaptureCases.append` and `attach_captured_request`.
-- [ ] Add `--api rpc|rest|both` (default `both`); keep `--section` working
+- [x] Add `--api rpc|rest|both` (default `both`); keep `--section` working
   per API.
 - [ ] Write `python_tests/test_data/shotgun_rest_queries.pkl` with the
   existing top-level layout plus `rest_api_version`,
   `rest_spec: {"sha256","paths"}`, and REST-only sections.
 - [ ] Seed a separate project for each REST run; pair cases with the RPC
   pickle by section and case ID.
-- [ ] Add `REST_SECTIONS` listing which standalone sections run through the
+- [x] Add `REST_SECTIONS` listing which standalone sections run through the
   adapter (all phase exit sections, not `authentication_queries`,
   `permission_queries`, or `subscription_queries`).
 
