@@ -268,7 +268,7 @@ reference sections replay green.
 - [x] Create-format renderer: non-null fields only without `options[fields]`
   (multi-entity always, as `[]`), Ruby `Time#to_s` datetimes, and empty
   `options[fields]=`; unit test the datetime renderer.
-- [ ] Translate write faults (invalid data, bad date_time, unknown create
+- [x] Translate write faults (invalid data, bad date_time, unknown create
   field).
 - [ ] `PUT /entity/{entity}/{id}`: write, re-read with `options[fields]` or
   all fields, add `links: {}` and `status: "successful"`; accept `{}`.

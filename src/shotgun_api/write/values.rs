@@ -21,8 +21,16 @@ pub(super) fn validate_scalar_input(
         && matches!(kind, FieldType::Date(_))
         && !crate::shotgun_api::read::valid_date(text)
     {
-        return Err(fault(format!(
-            "Invalid date format: {text}. Correct format is: 2011-01-21"
+        return Err(ReadError::Structured(Box::new(
+            crate::shotgun_api::fault::Fault {
+                code: 104,
+                omit_rpc_code: false,
+                message: format!("Invalid date format: {text}. Correct format is: 2011-01-21"),
+                summary: None,
+                field: None,
+                detail: None,
+                kind: crate::shotgun_api::fault::FaultKind::Validation,
+            },
         )));
     }
     Ok(())
@@ -83,6 +91,33 @@ pub(super) fn scalar_class(
         _ => None,
     };
     if let Some(expected) = expected {
+        if matches!(
+            kind,
+            FieldType::Number(_) | FieldType::Percent(_) | FieldType::Timecode(_)
+        ) {
+            let class = super::ruby_class(value);
+            let value_text = match value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            let kind_name = kind.as_str();
+            return Err(ReadError::Structured(Box::new(
+                crate::shotgun_api::fault::Fault {
+                    code: 104,
+                    omit_rpc_code: false,
+                    message: format!(
+                        "API {method}() {entity}.{field} expected [{expected}] data type(s) but got {class}:\n{}",
+                        crate::shotgun_api::read::ruby_value(value)
+                    ),
+                    summary: Some(format!("Invalid data for '{kind_name}' data type")),
+                    field: Some(field.to_owned()),
+                    detail: Some(format!(
+                        "Invalid data for '{kind_name}' data type. Value: {value_text}"
+                    )),
+                    kind: crate::shotgun_api::fault::FaultKind::Validation,
+                },
+            )));
+        }
         let rpc_classes = format!("[{expected}]");
         let rest_classes = match kind {
             FieldType::Jsonb(_) => format!("[{SERIALIZABLE_CLASSES}]"),

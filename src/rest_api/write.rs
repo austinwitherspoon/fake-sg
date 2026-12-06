@@ -407,6 +407,7 @@ mod tests {
                      id INTEGER PRIMARY KEY,
                      code TEXT,
                      description TEXT,
+                     sg_count INTEGER,
                      project_type TEXT,
                      project_id INTEGER,
                      created_at TEXT,
@@ -466,6 +467,10 @@ mod tests {
         asset.fields.insert(
             "description".into(),
             field("text", FieldStorage::Scalar("description".into())),
+        );
+        asset.fields.insert(
+            "sg_count".into(),
+            field("number", FieldStorage::Scalar("sg_count".into())),
         );
         asset.fields.insert(
             "project".into(),
@@ -784,5 +789,94 @@ mod tests {
             json!({"code": "ExplicitFields", "description": null})
         );
         assert_eq!(body["data"]["relationships"], json!({}));
+    }
+
+    /// Translate invalid numeric data, bad datetimes, and unknown create fields to REST errors.
+    #[tokio::test]
+    async fn create_translates_invalid_data_datetime_and_unknown_field_faults() {
+        let (app, bearer, _file) = test_app().await;
+
+        let invalid_number = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/entity/assets")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(json!({"sg_count": "bad"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid_number.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(invalid_number.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["errors"][0]["code"], 103);
+        assert_eq!(
+            body["errors"][0]["title"],
+            "Invalid data for 'number' data type"
+        );
+        assert_eq!(
+            body["errors"][0]["source"],
+            json!({"sg_count": "Invalid data for 'number' data type. Value: bad"})
+        );
+
+        let bad_datetime = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/entity/assets")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(
+                        json!({"project": {"type": "Project", "id": 1}, "created_at": "garbage"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_datetime.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(bad_datetime.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["errors"][0]["code"], 103);
+        assert_eq!(
+            body["errors"][0]["title"],
+            "Invalid date time format: garbage. Correct format is 2011-01-21T13:26:09Z (UTC), 2011-01-21T13:26:09-07:00 (UTC Offset) or any ISO8601 compatible string."
+        );
+        assert_eq!(body["errors"][0]["source"], json!({}));
+
+        let unknown_field = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/entity/assets")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(json!({"nope_field": "x"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_field.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(unknown_field.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["errors"][0]["code"], 103);
+        assert_eq!(
+            body["errors"][0]["title"],
+            "API create() Asset.nope_field doesn't exist."
+        );
+        assert_eq!(body["errors"][0]["source"], json!({}));
     }
 }
