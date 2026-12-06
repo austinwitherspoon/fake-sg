@@ -246,6 +246,17 @@ def test_compare_rest_response_normalizes_distinct_unique_bindings() -> None:
                               substitutions={"<uuid:0>": first, "<uuid:1>": second})
 
 
+def test_compare_rest_response_normalizes_replay_prefix() -> None:
+    """Keep generated record names comparable when replay uses a fresh prefix."""
+    exchange = {"request": {"method": "GET", "path": "/api/v1.1/entity/assets"},
+                "response": {"status": 200, "content-type": "application/json",
+                             "body": {"name": "<prefix>_asset"}}}
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    compare_rest_response(exchange, RestResponse(200, headers, b'{"name":"synthetic_asset"}'), {},
+                          substitutions={"<prefix>": "synthetic"})
+
+
 def test_replay_exchange_saves_tokens_only_after_matching_response() -> None:
     """Replay a grant and retain its token only after validating the result."""
     exchange = {
@@ -376,6 +387,32 @@ def test_replay_schema_requirement_update_and_lookup() -> None:
     with pytest.raises(ValueError, match="missing or has the wrong type"):
         replay_rest_cases(client, setup, cases)
     with pytest.raises(ValueError, match="update requires an owned record"):
+        replay_rest_cases(client, setup, [{**cases[0], "setup": [cases[0]["setup"][2]]}],
+                          entities={"<Asset#1>": 9})
+
+
+def test_replay_revive_restores_cleanup_for_owned_records() -> None:
+    """Track a revived setup record without allowing revival of unrelated records."""
+    request = {"method": "GET", "path": "/test", "query": [], "content-type": None, "accept": None,
+               "authorization_present": True, "body_encoding": "none", "body": None}
+    action = {"kwargs": {"entity_type": "Asset", "entity_id": "<Asset#1>"}, "result": True}
+    cases = [{"label": "revive", "setup": [
+        {"method": "create", "kwargs": {"entity_type": "Asset", "data": {}},
+         "result": {"type": "Asset", "id": "<Asset#1>"}},
+        {"method": "delete", **action}, {"method": "revive", **action},
+    ], "rest_exchanges": [{"request": request,
+                           "response": {"status": 200, "content-type": "application/json", "body": {}}}]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    client.raw.return_value = RestResponse(200, headers, b"{}")
+    setup.create.return_value = {"type": "Asset", "id": 9}
+    setup.delete.return_value = True
+    setup.revive.return_value = True
+    replay_rest_cases(client, setup, cases)
+    assert setup.delete.call_count == 2
+    setup.revive.assert_called_once_with(entity_type="Asset", entity_id=9)
+    with pytest.raises(ValueError, match="revive requires an owned record"):
         replay_rest_cases(client, setup, [{**cases[0], "setup": [cases[0]["setup"][2]]}],
                           entities={"<Asset#1>": 9})
 

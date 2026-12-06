@@ -1061,7 +1061,8 @@ error-body differences. So:
   REST setup creates replay their exchanges with failure cleanup, and
   synthetic file and thumbnail uploads use temporary files and owned records.
   RPC setup can validate the shared synthetic footage/timecode fields, update
-  owned records, and bind verified lookup results.
+  and revive owned records, and bind verified lookup results. Fresh synthetic
+  prefixes are normalized in replayed responses.
   Distinct generated user logins, email values, and Status codes receive
   independent synthetic bindings so their uniqueness survives replay.
   Successful single-record and batch REST creates are also registered for

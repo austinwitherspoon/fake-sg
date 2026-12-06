@@ -376,6 +376,8 @@ def compare_rest_response(
         value: token for token, value in (substitutions or {}).items()
         if re.fullmatch(r"<(?:uuid|code):\d+>", token)
     }
+    if substitutions and "<prefix>" in substitutions:
+        trace.synthetic_prefixes.add(substitutions["<prefix>"])
     for token, entity_id in pending.items():
         match = ENTITY_PLACEHOLDER.fullmatch(token)
         kind = match.group(1) if match else "HumanUser" if token == "<caller_id>" else None
@@ -438,6 +440,7 @@ def replay_rest_cases(
     """Replay ordered cases and clean up records; expiry waits require explicit opt-in."""
     entities = entities if entities is not None else {}
     owned: set[tuple[str, int]] = set()
+    known_records: set[tuple[str, int]] = set()
     owned_fields: set[tuple[str, str]] = set()
     known_fields: set[tuple[str, str]] = set()
     changed_preferences: dict[str, str] = {}
@@ -629,16 +632,20 @@ def replay_rest_cases(
                     raise AssertionError(f"Replay setup {method} result differs")
                 entities.update(pending)
                 return
-            if method == "delete":
+            if method in {"delete", "revive"}:
                 kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
                 reject_unresolved_replay_input(kwargs)
-                if (kwargs["entity_type"], kwargs["entity_id"]) not in owned:
-                    raise ValueError("Replay setup deletion requires an owned record")
-                result = setup_client.delete(**kwargs)
+                record = (kwargs["entity_type"], kwargs["entity_id"])
+                if record not in known_records:
+                    raise ValueError(f"Replay setup {method} requires an owned record")
+                result = getattr(setup_client, method)(**kwargs)
                 if result != action.get("result"):
-                    raise AssertionError("Replay setup deletion result differs")
+                    raise AssertionError(f"Replay setup {method} result differs")
                 if result:
-                    owned.discard((kwargs["entity_type"], kwargs["entity_id"]))
+                    if method == "delete":
+                        owned.discard(record)
+                    else:
+                        owned.add(record)
                 return
             if method in {"upload", "upload_thumbnail"}:
                 file = action.get("file")
@@ -664,6 +671,7 @@ def replay_rest_cases(
                 if type(entity_id) is not int:
                     raise ValueError("Replay upload returned an invalid Attachment ID")
                 owned.add(("Attachment", entity_id))
+                known_records.add(("Attachment", entity_id))
                 cleanup.callback(retire_owned, "Attachment", entity_id)
                 bind_entity_results(action["result"], {"type": "Attachment", "id": entity_id}, entities)
                 return
@@ -693,6 +701,7 @@ def replay_rest_cases(
                         raise ValueError("REST setup create returned an invalid entity")
                     entity_id = result["id"]
                     owned.add((kind, entity_id))
+                    known_records.add((kind, entity_id))
                     cleanup.callback(retire_owned, kind, entity_id)
                     bind_entity_results(action["result"], result, entities)
 
@@ -710,6 +719,7 @@ def replay_rest_cases(
             if not isinstance(result, dict) or not isinstance(result.get("type"), str) or type(result.get("id")) is not int:
                 raise ValueError("Replay setup create returned an invalid entity")
             owned.add((result["type"], result["id"]))
+            known_records.add((result["type"], result["id"]))
             cleanup.callback(retire_owned, result["type"], result["id"])
             bind_entity_results(action["result"], result, entities)
             login_binding = action.get("bindings", {}).get("login")
@@ -828,6 +838,7 @@ def replay_rest_cases(
                                 return
                             entity_id = created["id"]
                             owned.add((kind, entity_id))
+                            known_records.add((kind, entity_id))
                             cleanup.callback(retire_owned, kind, entity_id)
 
                         path = exchange["request"]["path"].rstrip("/")
