@@ -1179,6 +1179,33 @@ def test_rest_site_capture_rejects_unexpected_preferences() -> None:
     assert delete.call_count == 3
 
 
+def test_rest_site_capture_records_retired_page_setup() -> None:
+    """Recreate the synthetic site entities and retire the Page before replay."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    response = RestResponse(200, Message(), b'{"data":{}}')
+    info = RestResponse(200, Message(), b'{"data":{"api_version":"1.1"}}')
+    spec = RestResponse(200, Message(), b'{"paths":{}}')
+    setup = MagicMock(spec=Shotgun)
+    setup.find.return_value = []
+    with (
+        patch.object(client, "create", side_effect=[
+            {"type": "Project", "id": 1}, {"type": "HumanUser", "id": 2},
+            {"type": "Page", "id": 3},
+        ]),
+        patch.object(capture_shotgun_queries, "redacted_rest_raw", side_effect=[info, spec, response]),
+        patch.object(client, "raw", return_value=response),
+        patch.object(client, "delete", return_value=True),
+    ):
+        cases = capture_shotgun_queries.capture_rest_site(client, [], setup_client=setup)
+    steps = cases[0]["setup"]
+    assert [step["method"] for step in steps] == ["create", "create", "create", "delete"]
+    assert steps[2]["kwargs"]["data"]["project"] == steps[0]["result"]
+    assert steps[3]["kwargs"]["entity_id"] == steps[2]["result"]["id"]
+    assert steps[3]["result"] is True
+
+
 def test_entity_metadata_probe_discards_response_body() -> None:
     """Keep source records and schema values out of the persisted HTTP exchanges."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

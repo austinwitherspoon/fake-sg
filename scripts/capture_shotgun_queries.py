@@ -630,18 +630,21 @@ def capture_rest_site(
 ) -> list[dict[str, Any]]:
     """Capture site endpoint faults and synthetic project access without retaining site preferences."""
     setup = rpc_setup_client(client, setup_client)
-    project = client.create("Project", {"name": f"synthetic rest site {uuid4().hex}"})
+    project_data = {"name": f"synthetic rest site {uuid4().hex}"}
+    project = client.create("Project", project_data)
     user = page = None
     page_retired = False
     try:
-        user = client.create("HumanUser", {
+        user_data = {
             "login": f"fake_sg_rest_site_{uuid4().hex}", "firstname": "Synthetic",
             "lastname": "REST Site", "sg_status_list": "dis",
-        })
-        page = client.create("Page", {
-            "project": project, "name": f"synthetic rest page {uuid4().hex}", "entity_type": "Shot",
-        })
-        client.delete("Page", page["id"])
+        }
+        user = client.create("HumanUser", user_data)
+        page_data = {
+            "project": entity_link(project), "name": f"synthetic rest page {uuid4().hex}", "entity_type": "Shot",
+        }
+        page = client.create("Page", page_data)
+        retired = client.delete("Page", page["id"])
         page_retired = True
         cases = CaptureCases()
         info = redacted_rest_raw(client, "GET", "/")
@@ -695,6 +698,17 @@ def capture_rest_site(
             ("start_date", "2026-12-09"), ("end_date", "2026-12-09"), ("project_id", str(project["id"])),
         ])
         cases.append({"label": "schedule_read"})
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace is not None:
+            for entity in (project, user, page):
+                trace.remember_entity(entity, entity["type"])
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(project, project_data),
+                rest_create_setup(user, user_data),
+                rest_create_setup(page, page_data),
+                {"method": "delete", "kwargs": {"entity_type": "Page", "entity_id": page["id"]},
+                 "result": retired},
+            ])
         check_public_data(cases, private_values)
         return cases
     finally:
