@@ -129,6 +129,12 @@ def capture_rest_protocol(client: RestShotgun, private_values: list[str | None])
             ("accept_html", "GET", path, {"headers": {"Accept": "text/html"}}),
             ("accept_json", "GET", path, {"headers": {"Accept": "application/json"}}),
             ("accept_any", "GET", path, {"headers": {"Accept": "*/*"}}),
+            ("accept_api3_hash", "GET", path, {
+                "headers": {"Accept": "application/vnd+shotgun.api3_hash+json"},
+            }),
+            ("unknown_accept_api3_hash", "GET", "/unknown_fake_sg_route", {
+                "headers": {"Accept": "application/vnd+shotgun.api3_hash+json"},
+            }),
             ("search_wrong_content_type", "POST", "/entity/assets/_search", {"json_body": search_body}),
             ("summarize_wrong_content_type", "POST", "/entity/assets/_summarize", {"json_body": summarize_body}),
             ("text_search_wrong_content_type", "POST", "/entity/_text_search", {"json_body": text_search_body}),

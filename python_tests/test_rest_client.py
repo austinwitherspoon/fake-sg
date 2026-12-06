@@ -1111,7 +1111,7 @@ def test_rest_protocol_content_type_probes_use_valid_payloads() -> None:
         patch.object(client, "create", side_effect=[
             {"type": "Project", "id": 1}, {"type": "Asset", "id": 2}, {"type": "Asset", "id": 3},
         ]),
-        patch.object(client, "raw", side_effect=[scoped, *([failure] * 43)]) as raw,
+        patch.object(client, "raw", side_effect=[scoped, *([failure] * 45)]) as raw,
         patch.object(client, "delete"),
     ):
         cases = capture_shotgun_queries.capture_rest_protocol(client, [])
@@ -1121,6 +1121,9 @@ def test_rest_protocol_content_type_probes_use_valid_payloads() -> None:
                for call in requests)
     assert any(call.kwargs.get("json_body") == {"filters": [["id", "is", 2]]}
                and call.kwargs.get("authenticated") is False for call in requests)
+    assert {"accept_api3_hash", "unknown_accept_api3_hash"}.issubset(
+        {case["label"] for case in cases},
+    )
     setup = cases[0]["setup"]
     assert [step["kwargs"]["entity_type"] for step in setup] == ["Project", "Asset", "Asset"]
     project = setup[0]["result"]
