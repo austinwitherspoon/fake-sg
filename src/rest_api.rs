@@ -156,10 +156,14 @@ async fn dispatch(
     {
         return response;
     }
-    if is_query(&method, uri.path())
-        && let Some(response) = validate_query_body(&body, is_json, content_type(accept))
-    {
-        return response;
+    if is_query(&method, uri.path()) {
+        if let Some(response) = validate_query_body(&body, is_json, content_type(accept)) {
+            return response;
+        }
+        // The reference validates query parameters before this media check.
+        if let Some(response) = validate_query_media(&headers, content_type(accept)) {
+            return response;
+        }
     }
     if redirects_to_login(accept) {
         let response_type = if accept.is_some_and(|value| {
@@ -239,6 +243,34 @@ fn validate_query_body(
         return Some(response);
     }
     validate_json_hash_shape(body, content_type)
+}
+
+/// Require one of the api3 filter media types on query endpoints.
+///
+/// The type must match exactly: the reference rejects a `charset` parameter
+/// here. Requests without a Content-Type header are left to later handling,
+/// because the reference capture does not cover them.
+fn validate_query_media(headers: &HeaderMap, content_type: &'static str) -> Option<Response> {
+    let media_type = headers.get(header::CONTENT_TYPE)?;
+    if matches!(
+        media_type.as_bytes(),
+        b"application/vnd+shotgun.api3_array+json" | b"application/vnd+shotgun.api3_hash+json"
+    ) {
+        return None;
+    }
+    let media_type = String::from_utf8_lossy(media_type.as_bytes());
+    Some(
+        error::RestError {
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            code: 103,
+            title: format!("Unsupported Content-Type '{media_type}'"),
+            source: json!({"content_type": "Content-Type must be one of: 'application/vnd+shotgun.api3_array+json', 'application/vnd+shotgun.api3_hash+json'."}),
+            detail: serde_json::Value::Null,
+            id: None,
+            crud_error_uuid: false,
+        }
+        .render(content_type, false),
+    )
 }
 
 /// Return the common empty request body fault.
@@ -1247,6 +1279,40 @@ mod tests {
         let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(result["errors"][0]["title"], "Shotgun Server Error");
         assert_eq!(result["errors"][0]["code"], 100);
+    }
+
+    /// Accept only the exact api3 filter media types on query endpoints.
+    #[tokio::test]
+    async fn queries_require_api3_media_types() {
+        assert!(validate_query_media(&HeaderMap::new(), "application/json").is_none());
+        for (media, accepted) in [
+            ("application/vnd+shotgun.api3_array+json", true),
+            ("application/vnd+shotgun.api3_hash+json", true),
+            (
+                "application/vnd+shotgun.api3_array+json; charset=utf-8",
+                false,
+            ),
+            ("application/json", false),
+            ("text/plain", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(media));
+            let response = validate_query_media(&headers, "application/json; charset=utf-8");
+            assert_eq!(response.is_none(), accepted, "{media}");
+            let Some(response) = response else {
+                continue;
+            };
+            assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                body["errors"][0]["title"],
+                format!("Unsupported Content-Type '{media}'")
+            );
+            assert_eq!(body["errors"][0]["code"], 103);
+        }
     }
 
     /// Check malformed application/json is rejected before routing, auth, and negotiation.

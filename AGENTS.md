@@ -95,7 +95,9 @@ planned features as already implemented.
   `application/json` bodies are checked before routing and authentication.
   Many recognized REST routes check bearer tokens before parameter validation;
   entity create, update, and batch routes also check empty bodies, explicit
-  Content-Type values, and the top-level JSON type. Most
+  Content-Type values, and the top-level JSON type, and query routes
+  (`_search`, `_summarize`, `_text_search`) require the exact api3 media
+  types after checking their bodies. Most
   REST data endpoints and per-caller permissions are not implemented; see
   `TODO.md` and `REST_API_PLAN.md`. `python_tests/test_rest_protocol.py`
   replays the captured `rest_protocol` cases that do not need record reads.

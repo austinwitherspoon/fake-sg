@@ -29,6 +29,11 @@ REPLAYED_CASES = [
     # Empty, malformed, and non-hash JSON bodies, before and after authentication.
     "invalid_empty", "invalid_garbage", "invalid_array", "create_bad_json_before_auth",
     "search_bad_json", "search_auth_before_bad_json",
+    # Request media types for queries, writes, and token grants.
+    "search_wrong_content_type", "summarize_wrong_content_type", "text_search_wrong_content_type",
+    "search_text_content_type", "summarize_text_content_type", "text_search_text_content_type",
+    "search_api3_charset", "create_wrong_content_type", "update_wrong_content_type",
+    "batch_wrong_content_type", "token_wrong_content_type", "auth_before_content_type",
 ]
 
 

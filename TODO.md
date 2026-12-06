@@ -161,7 +161,7 @@ reference sections replay green.
   content type.
 - [x] Response content type from `Accept` (`text/html` echoes the JSON body
   as `text/html; charset=utf-8`).
-- [ ] 415 checks: api3 array/hash types for `_search`, `_summarize`, and
+- [x] 415 checks: api3 array/hash types for `_search`, `_summarize`, and
   `_text_search`; `application/json` elsewhere; form encoding for
   `/auth/access_token`.
 - [x] JSON body parser with Ruby-style parse messages (unexpected token at
