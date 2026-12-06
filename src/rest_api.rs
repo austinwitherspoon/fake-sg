@@ -297,6 +297,23 @@ async fn dispatch(
             };
             return entity::relationship(context, request, (*field).to_owned()).await;
         }
+        ["entity", segment, id, field]
+            if inflect::is_entity_segment(segment)
+                && is_record_id(id)
+                && !field.is_empty()
+                && !matches!(
+                    *field,
+                    "activity_stream" | "thread_contents" | "followers" | "following" | "_upload"
+                )
+                && (method == Method::GET || head) =>
+        {
+            let request = entity::RecordRequest {
+                read: read_request(segment),
+                id: (*id).to_owned(),
+                query,
+            };
+            return entity::file_field(context, request, (*field).to_owned()).await;
+        }
         ["entity", segment, "_search"]
             if inflect::is_entity_segment(segment) && method == Method::POST =>
         {

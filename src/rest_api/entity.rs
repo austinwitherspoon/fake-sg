@@ -415,6 +415,61 @@ fn relationship_body(
     Ok(json!({"data": data, "links": {"self": envelope::self_link(&path, &params.read)}}))
 }
 
+/// Answer `GET /entity/{entity}/{id}/{field}` for an image or url field.
+///
+/// Without `alt` the body is the field's value: an image URL, an attachment
+/// hash, or null. File bytes are not served yet, so `alt` answers with the
+/// reference's `File not found` 404. `options` are ignored, so retired
+/// records are not found.
+fn file_body(
+    context: &OpContext,
+    request: &RecordRequest,
+    field: &str,
+) -> Result<Value, ReadFailure> {
+    let entity_type = entity_type(context, &request.read.segment)?;
+    let mut params = validate_record(&parse_query(&request.query), &request.id, RecordRoute::File)?;
+    if !matches!(
+        field_type(context, &entity_type, field)?,
+        FieldType::Image(_) | FieldType::Url(_)
+    ) {
+        return Err(RestError {
+            status: StatusCode::BAD_REQUEST,
+            code: 103,
+            title: format!("Field {entity_type}.{field} is not an image or attachment."),
+            source: Value::Null,
+            detail: Value::Null,
+            id: None,
+            crud_error_uuid: false,
+        }
+        .into());
+    }
+    params.read.fields = Some(vec![field.to_owned()]);
+    let read = record_read(context, &entity_type, &params, DefaultFields::None);
+    let file_not_found = || -> ReadFailure {
+        RestError {
+            status: StatusCode::NOT_FOUND,
+            code: 104,
+            title: "Not Found".into(),
+            source: Value::Null,
+            detail: json!("File not found"),
+            id: None,
+            crud_error_uuid: false,
+        }
+        .into()
+    };
+    match params.alt {
+        None => {
+            let Some(mut row) = read_row(context, &read)? else {
+                return Err(record_not_found(&entity_type, params.id, 104));
+            };
+            let data = row.remove(field).unwrap_or(Value::Null);
+            let path = format!("{}/{field}", request.path());
+            Ok(json!({"data": data, "links": {"self": path}}))
+        }
+        Some(_) => Err(file_not_found()),
+    }
+}
+
 /// Handle `GET` and `HEAD` on `/entity/{entity}/{id}`.
 pub(super) async fn single(context: OpContext, request: RecordRequest) -> Response {
     let read = request.read.clone();
@@ -429,6 +484,16 @@ pub(super) async fn relationship(
 ) -> Response {
     let read = request.read.clone();
     respond(read, move |_| relationship_body(&context, &request, &field)).await
+}
+
+/// Handle `GET` and `HEAD` on `/entity/{entity}/{id}/{field}` for image and url fields.
+pub(super) async fn file_field(
+    context: OpContext,
+    request: RecordRequest,
+    field: String,
+) -> Response {
+    let read = request.read.clone();
+    respond(read, move |_| file_body(&context, &request, &field)).await
 }
 
 /// Handle `POST /entity/{entity}/_search`.
