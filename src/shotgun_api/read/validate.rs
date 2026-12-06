@@ -640,10 +640,9 @@ impl<'a> Validator<'a> {
                     Value::Null => Ok(()),
                     Value::Object(object) => self.entity_hash(object, value),
                     _ if kind == Kind::Entity => expected(&write::ENTITY_VALUE_CLASSES),
-                    _ => Err(fault(format!(
-                        "API read() invalid/missing entity hash:\n{}",
-                        ruby_value(value)
-                    ))),
+                    _ => Err(crate::shotgun_api::fault::invalid_entity_hash(
+                        "read", "", value,
+                    )),
                 },
                 _ => Ok(()),
             },
@@ -705,10 +704,11 @@ impl<'a> Validator<'a> {
             ));
         }
         if !object.get("id").is_some_and(write::json_integer) {
-            return Err(fault(format!(
-                "API read() invalid/missing entity hash integer 'id':\n{}",
-                ruby_value(value)
-            )));
+            return Err(crate::shotgun_api::fault::invalid_entity_hash(
+                "read",
+                " integer 'id'",
+                value,
+            ));
         }
         Ok(())
     }

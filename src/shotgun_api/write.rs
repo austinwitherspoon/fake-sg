@@ -165,10 +165,7 @@ pub(super) fn entity_hash<'a>(
     value: &'a Value,
 ) -> Result<(&'a str, i64), ReadError> {
     let Value::Object(object) = value else {
-        return Err(fault(format!(
-            "API {method}() invalid/missing entity hash:\n{}",
-            super::read::ruby_value(value)
-        )));
+        return Err(super::fault::invalid_entity_hash(method, "", value));
     };
     let kind = object
         .get("type")
@@ -181,12 +178,7 @@ pub(super) fn entity_hash<'a>(
         .get("id")
         .filter(|id| json_integer(id))
         .and_then(Value::as_i64)
-        .ok_or_else(|| {
-            fault(format!(
-                "API {method}() invalid/missing entity hash integer 'id':\n{}",
-                super::read::ruby_value(value)
-            ))
-        })?;
+        .ok_or_else(|| super::fault::invalid_entity_hash(method, " integer 'id'", value))?;
     Ok((kind, id))
 }
 

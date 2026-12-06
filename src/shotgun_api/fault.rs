@@ -6,6 +6,20 @@ use serde_json::Value;
 
 use super::read::ReadError;
 
+/// Preserve both transport messages for an invalid entity hash or hash ID.
+pub(crate) fn invalid_entity_hash(method: &str, part: &str, value: &Value) -> ReadError {
+    let prefix = format!("API {method}() invalid/missing entity hash{part}:");
+    ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("{prefix}\n{}", super::read::ruby_value(value)),
+        summary: Some(format!("{prefix} {}", super::ruby::inspect(value))),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
+}
+
 /// Describe an invalid entity hash type in both observed transport formats.
 pub(crate) fn invalid_entity_hash_type(method: &str, value: &Value, valid: &str) -> ReadError {
     let prefix = format!("API {method}() invalid/missing entity hash string 'type':");
@@ -160,6 +174,29 @@ impl std::error::Error for OpError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep reference punctuation for malformed link hashes and IDs.
+    #[test]
+    fn invalid_entity_hash_preserves_transport_formats() {
+        for (part, value, expected) in [
+            ("", serde_json::json!("x"), "\"x\""),
+            (
+                " integer 'id'",
+                serde_json::json!({"type": "Shot"}),
+                "{\"type\" => \"Shot\"}",
+            ),
+        ] {
+            let ReadError::Structured(fault) = invalid_entity_hash("read", part, &value) else {
+                panic!("expected a structured fault");
+            };
+            let prefix = format!("API read() invalid/missing entity hash{part}:");
+            assert_eq!(fault.message, format!("{prefix}\n{expected}"));
+            assert_eq!(
+                fault.summary.as_deref(),
+                Some(format!("{prefix} {expected}").as_str())
+            );
+        }
+    }
 
     /// Keep the REST-only String class in checkbox type errors.
     #[test]
