@@ -116,7 +116,7 @@ def capture_rest_protocol(client: RestShotgun, private_values: list[str | None])
     assets = []
     cases = None
     try:
-        code = f"synthetic_rest_protocol_{uuid4().hex}"
+        code = f"synthetic rest protocol {uuid4().hex}"
         asset_data = {"project": entity_link(project), "code": code}
         for _ in range(2):
             assets.append(client.create("Asset", asset_data))

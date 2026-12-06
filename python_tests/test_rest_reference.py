@@ -105,6 +105,7 @@ def test_rest_protocol_capture_covers_routing_and_negotiation(rest_snapshot) -> 
     assert cases["options"]["cors_headers"]["access-control-allow-origin"] == "https://example.invalid"
     link = cases["link_parameters"]["rest_exchanges"][0]["response"]["body"]["links"]["self"]
     assert "unknown" not in link and "fields=code%2Cdescription" in link
+    assert "synthetic+rest+protocol+" in link
 
 
 def test_rest_simple_filter_capture_includes_untyped_scalar_cases(rest_snapshot) -> None:
