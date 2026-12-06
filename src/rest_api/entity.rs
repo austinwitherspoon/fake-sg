@@ -7,7 +7,10 @@
 
 use serde_json::{Value, json};
 
-use super::params::{DEFAULT_PAGE_SIZE, ReadParams};
+use super::{
+    error::RestError,
+    params::{DEFAULT_PAGE_SIZE, ReadParams, simple_filters},
+};
 use crate::schema::Schema;
 
 /// Which fields a read returns when the client sends no `fields` parameter.
@@ -36,6 +39,22 @@ pub(super) fn all_fields<'a>(schema: &'a Schema, entity_type: &str) -> Vec<&'a s
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Return the engine filters for a list read's simple `filter[...]` parameters.
+///
+/// Values are passed as the strings the client sent, never pre-converted, so
+/// the engine coerces them exactly as the reference does and reports the
+/// same faults for values it cannot use: `abc` for a number field gives
+/// `Invalid data for 'number' data type`, an empty value gives `'is'
+/// 'relation' expects a 1-element array`, and a link field gets the
+/// reference's `expected [Hash, ...] but got String` text. Reads without
+/// filters match every record.
+pub(super) fn list_filters(params: &ReadParams) -> Result<Value, Box<RestError>> {
+    match &params.filter {
+        Some(filter) => simple_filters(filter),
+        None => Ok(json!([])),
+    }
 }
 
 /// Build the shared engine's `read` parameters for a REST read.
@@ -165,6 +184,26 @@ mod tests {
         assert_eq!(
             engine_read_params(&schema, "Asset", &params, filters, DefaultFields::All)["return_fields"],
             json!(["id", "code", "description", "project.Project.name"])
+        );
+    }
+
+    /// Keep simple filter values as strings for engine coercion.
+    #[test]
+    fn list_filters_keep_strings() {
+        assert_eq!(list_filters(&ReadParams::default()).unwrap(), json!([]));
+        let Value::Object(filter) = json!({"sg_fake_sg_number": "abc", "project": "1238"}) else {
+            unreachable!();
+        };
+        let params = ReadParams {
+            filter: Some(filter),
+            ..ReadParams::default()
+        };
+        assert_eq!(
+            list_filters(&params).unwrap(),
+            json!({"logical_operator": "and", "conditions": [
+                {"path": "sg_fake_sg_number", "relation": "is", "values": ["abc"]},
+                {"path": "project", "relation": "is", "values": ["1238"]},
+            ]})
         );
     }
 
