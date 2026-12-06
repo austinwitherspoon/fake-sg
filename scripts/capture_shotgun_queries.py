@@ -46,9 +46,13 @@ from dotenv import load_dotenv
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
 
 if __package__:
-    from .shotgun_rest_client import REST_EXCHANGE_RECORDER, RestShotgun, _SECRET_KEYS, _capture_body
+    from .shotgun_rest_client import (
+        REST_EXCHANGE_RECORDER, RestShotgun, _capture_body, _redact_exchange, _redact_query,
+    )
 else:
-    from shotgun_rest_client import REST_EXCHANGE_RECORDER, RestShotgun, _SECRET_KEYS, _capture_body
+    from shotgun_rest_client import (
+        REST_EXCHANGE_RECORDER, RestShotgun, _capture_body, _redact_exchange, _redact_query,
+    )
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -119,11 +123,6 @@ class CaptureRequestTrace:
                 continue
             kwargs[parameter.name] = copy.deepcopy(value)
         if method == "raw":
-            def redact_pairs(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
-                """Remove credential values from ordered query parameters."""
-                return [(key, "<private>" if key.lower() in _SECRET_KEYS else value)
-                        for key, value in pairs]
-
             if isinstance(kwargs.get("body"), bytes):
                 headers = kwargs.get("headers") or {}
                 content_type = next(
@@ -131,11 +130,13 @@ class CaptureRequestTrace:
                 )
                 kwargs["body"] = _capture_body(kwargs["body"], content_type)
             if kwargs.get("query"):
-                kwargs["query"] = redact_pairs(kwargs["query"])
+                kwargs["query"] = _redact_query(kwargs["query"])
+            if "json_body" in kwargs:
+                kwargs["json_body"] = _redact_exchange(kwargs["json_body"])
             if "path" in kwargs:
                 parts = urlsplit(kwargs["path"])
                 if parts.query:
-                    query = urlencode(redact_pairs(parse_qsl(parts.query, keep_blank_values=True)))
+                    query = urlencode(_redact_query(parse_qsl(parts.query, keep_blank_values=True)))
                     kwargs["path"] = urlunsplit(parts._replace(query=query))
         return {"method": method, "kwargs": kwargs}
 

@@ -607,6 +607,29 @@ def test_capture_token_grant_and_binary_body() -> None:
     assert trace.normalize(captured[1])["request"]["body"] == captured[1]["request"]["body"]
 
 
+def test_capture_redacts_signed_urls_in_exchanges() -> None:
+    """Avoid persisting usable signed upload URLs in either side of an exchange."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    response = HTTPError(
+        "https://example.invalid", 400, "failure", headers,
+        io.BytesIO(b'{"url":"https://example.invalid/upload?Signature=secret&Expires=123&x=1"}'),
+    )
+    captured = []
+    marker = REST_EXCHANGE_RECORDER.set(captured.append)
+    try:
+        with patch("scripts.shotgun_rest_client.build_opener") as build:
+            build.return_value.open.side_effect = response
+            client.raw("GET", "/upload?signature=secret&x=1")
+    finally:
+        REST_EXCHANGE_RECORDER.reset(marker)
+    assert captured[0]["request"]["query"] == [("signature", "<signature>"), ("x", "1")]
+    assert "secret" not in repr(captured) and "123" not in repr(captured)
+
+
 def test_seed_project_rejects_rest_client() -> None:
     """Keep setup independent of REST features and the operations under capture."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

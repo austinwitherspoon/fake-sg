@@ -15,7 +15,7 @@ from email.message import Message
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import HTTPError
-from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, urlopen
 
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
@@ -28,17 +28,33 @@ _SECRET_KEYS = {
     "password", "client_secret", "api_key", "session_token", "session_id",
     "access_token", "refresh_token", "auth_token",
 }
+_SIGNED_QUERY_KEYS = {"signature", "expiration", "expires", "accesskeyid"}
+
+
+def _redact_query(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Keep ordered query parameters while hiding credentials and signed URL values."""
+    return [
+        (key, "<private>" if key.lower() in _SECRET_KEYS else
+         f"<{key.lower()}>" if key.lower() in _SIGNED_QUERY_KEYS else value)
+        for key, value in pairs
+    ]
 
 
 def _redact_exchange(value: Any) -> Any:
     """Remove credentials from captured JSON and form fields before storing them."""
     if isinstance(value, dict):
         return {
-            key: "<private>" if key.lower() in _SECRET_KEYS else _redact_exchange(item)
+            key: "<private>" if key.lower() in _SECRET_KEYS else
+            f"<{key.lower()}>" if key.lower() in _SIGNED_QUERY_KEYS else _redact_exchange(item)
             for key, item in value.items()
         }
     if isinstance(value, list):
         return [_redact_exchange(item) for item in value]
+    if isinstance(value, str) and "?" in value:
+        parts = urlsplit(value)
+        if parts.query and (parts.scheme in {"http", "https"} or value.startswith("/")):
+            query = urlencode(_redact_query(parse_qsl(parts.query, keep_blank_values=True)))
+            return urlunsplit(parts._replace(query=query))
     return value
 
 
@@ -74,10 +90,7 @@ def _record_exchange(request: Request, response: RestResponse) -> None:
         "request": {
             "method": request.get_method(),
             "path": url.path,
-            "query": [
-                (key, "<private>" if key.lower() in _SECRET_KEYS else value)
-                for key, value in parse_qsl(url.query, keep_blank_values=True)
-            ],
+            "query": _redact_query(parse_qsl(url.query, keep_blank_values=True)),
             "content-type": request_content_type or None,
             "accept": request.get_header("Accept"),
             "body": _capture_body(request.data, request_content_type),
