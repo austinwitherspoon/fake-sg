@@ -813,10 +813,7 @@ pub(crate) fn op_export_page(
     params: Option<&Value>,
 ) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    operation_result(
-        export_page::export_page(&schema, &context.database, params, context.claim.as_ref()),
-        104,
-    )
+    export_page::export_page(&schema, &context.database, params, context.claim.as_ref())
 }
 
 /// Update the current caller's last-accessed Project state.
@@ -1311,7 +1308,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                     {
                         return (StatusCode::BAD_REQUEST, message).into_response();
                     }
-                    Json(body).into_response()
+                    if rpc_method == RpcMethod::ExportPage {
+                        Json(json!({"results": body})).into_response()
+                    } else {
+                        Json(body).into_response()
+                    }
                 }
                 Ok(Err(fault::OpError::Fault(fault))) => {
                     let mut body = json!({"exception": true, "message": fault.message});
@@ -1564,6 +1565,40 @@ mod tests {
                 .unwrap();
             assert_eq!(body.as_ref(), expected);
         }
+    }
+
+    /// Keep Page export failures structured without changing the RPC envelope.
+    #[tokio::test]
+    async fn export_page_fault_preserves_rpc_envelope() {
+        use std::{path::PathBuf, sync::Arc, sync::RwLock};
+
+        let context = || OpContext {
+            schema: Arc::new(RwLock::new(crate::schema::Schema::default())),
+            database: Database::file(PathBuf::from("unused.sqlite")),
+            claim: None,
+            origin: None,
+            options: ServerOptions::default(),
+        };
+        let error = op_export_page(&context(), Some(&json!({}))).unwrap_err();
+        let fault::OpError::Fault(fault) = error else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(fault.code, 103);
+        assert!(!fault.omit_rpc_code);
+        let response = dispatch(
+            RpcMethod::ExportPage,
+            json!({"method_name": "export_page", "params": [{}, {}]}),
+            context(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            br#"{"exception":true,"message":"API export_page() 'format' missing:\n{}","error_code":103}"#
+        );
     }
 
     /// Return HTTP 500 for internal database failures instead of a Shotgun API client fault.

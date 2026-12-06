@@ -15,6 +15,7 @@ use crate::{
 };
 
 use super::{
+    fault::OpError,
     identity::Claim,
     read::{self, ReadResult, VisibilityMode},
 };
@@ -26,26 +27,17 @@ struct CsvColumn {
     data_type: String,
 }
 
-/// Build a JSON-RPC fault body with an optional Shotgun error code.
-fn fault_body(message: impl Into<String>, code: Option<u8>) -> Value {
-    let mut body = json!({"exception": true, "message": message.into()});
-    if let Some(code) = code {
-        body["error_code"] = json!(code);
-    }
-    body
-}
-
-/// Handle `export_page` and return its complete response body.
+/// Export a Page or return a structured fault preserving the source's RPC code.
 pub(super) fn export_page(
     schema: &Schema,
     database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
-) -> ReadResult<Value> {
+) -> Result<Value, OpError> {
     let empty = Value::Object(Map::new());
     let params = params.unwrap_or(&empty);
     let Some(object) = params.as_object() else {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             format!(
                 "API export_page() invalid/missing hash method argument:\n{}",
                 read::ruby_value(params)
@@ -54,7 +46,7 @@ pub(super) fn export_page(
         ));
     };
     let Some(format_value) = object.get("format").and_then(Value::as_str) else {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             format!(
                 "API export_page() 'format' missing:\n{}",
                 read::ruby_value(params)
@@ -74,10 +66,10 @@ pub(super) fn export_page(
                 read::ruby_value(params)
             )
         };
-        return Ok(fault_body(message, Some(103)));
+        return Err(OpError::rpc_fault(message, Some(103)));
     };
     if page_id <= 0 {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             format!(
                 "API export_page() invalid 'page_id':\n{}",
                 read::ruby_value(params)
@@ -90,26 +82,26 @@ pub(super) fn export_page(
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     if !SitePreferences::load(&transaction)?.bool_pref("enable_export_csv_api", false) {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             "This functionality is currently not available",
             Some(103),
         ));
     }
     if !page_exists(&transaction, page_id)? {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             format!("Trying to perform export for retired Page id={page_id}"),
             Some(103),
         ));
     }
     let layout_name = object.get("layout_name").and_then(Value::as_str);
     let Some(csv_spec) = load_export_spec(&transaction, page_id, layout_name)? else {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             format!("Export for Page id={page_id} not available"),
             Some(103),
         ));
     };
     if format_value != "csv" {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             format!("Invalid format: {format_value} for page export, expected one of csv"),
             Some(103),
         ));
@@ -197,12 +189,12 @@ fn load_export_spec(
 }
 
 /// Build the BOM-prefixed CSV response from a stored Page specification.
-fn build_csv(schema: &Schema, connection: &Connection, spec: &Value) -> ReadResult<Value> {
+fn build_csv(schema: &Schema, connection: &Connection, spec: &Value) -> Result<Value, OpError> {
     let Some(object) = spec.as_object() else {
-        return Err(read::fault("Invalid export specification"));
+        return Err(read::fault("Invalid export specification").into());
     };
     let Some(entity_type) = object.get("type").and_then(Value::as_str) else {
-        return Err(read::fault("Invalid export specification"));
+        return Err(read::fault("Invalid export specification").into());
     };
     let columns = object
         .get("columns")
@@ -218,7 +210,7 @@ fn build_csv(schema: &Schema, connection: &Connection, spec: &Value) -> ReadResu
             continue;
         };
         if column_has_multi_entity_hop(schema, entity_type, path) {
-            return Ok(fault_body(
+            return Err(OpError::rpc_fault(
                 "Uncaught exception! undefined method 'display_column' for an instance of String",
                 None,
             ));
@@ -260,7 +252,7 @@ fn build_csv(schema: &Schema, connection: &Connection, spec: &Value) -> ReadResu
         for column in &resolved {
             let value = if column.path == "time_logs_sum" {
                 let Some(id) = row.get("id").and_then(Value::as_i64) else {
-                    return Err(read::fault("Exported record is missing its id"));
+                    return Err(read::fault("Exported record is missing its id").into());
                 };
                 json!(time_logs_sum(schema, connection, entity_type, id)?)
             } else {
@@ -273,7 +265,7 @@ fn build_csv(schema: &Schema, connection: &Connection, spec: &Value) -> ReadResu
         }
         csv.push('\n');
     }
-    Ok(json!({"results": csv}))
+    Ok(Value::String(csv))
 }
 
 /// Sum the TimeLog durations linked to one entity for its virtual CSV column.
