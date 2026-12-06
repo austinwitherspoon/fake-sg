@@ -111,6 +111,12 @@ version has no webhook endpoints. They return the generic 404 (§2.6).
   types alone yield 406, but a supported alternative can be selected. The same
   negotiation applies to `/api/v2`; a valid entity GET also returns 406 when
   those media types alone are requested.
+- For the probed response media, Rails orders alternatives by `q` (including
+  `q=0`) and ignores unregistered types. Parameters before `q`, such as
+  `application/json; charset=utf-8`, make that alternative unrecognized;
+  parameters after `q` are ignored. Info prefers JSON or XML over HTML, while
+  an unknown route may instead select HTML and redirect. Registered aliases
+  such as `text/xml` and `text/x-json` use their canonical response type.
 - A trailing slash is accepted (`GET /entity/assets/` lists records).
 - `HEAD` works like `GET` with an empty body. `OPTIONS` returns 200 with an
   empty body and no content type. With an `Origin` and

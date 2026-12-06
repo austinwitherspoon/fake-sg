@@ -72,20 +72,10 @@ async fn dispatch(
     let accept = headers
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok());
-    let supported_accept = accept.map(|value| {
-        value
-            .split(',')
-            .filter(|part| {
-                !matches!(
-                    part.split(';').next().unwrap_or("").trim(),
-                    "application/vnd+shotgun.api3_array+json"
-                        | "application/vnd+shotgun.api3_hash+json"
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",")
-    });
-    if accept.is_some_and(|value| !value.is_empty()) && supported_accept.as_deref() == Some("") {
+    let supported_accept = accept.map(normalize_accept);
+    if accept.is_some_and(|value| !value.trim().is_empty())
+        && supported_accept.as_deref() == Some("")
+    {
         return (
             StatusCode::NOT_ACCEPTABLE,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -100,7 +90,15 @@ async fn dispatch(
             "/api/v1/auth/access_token" | "/api/v1.1/auth/access_token"
         )
     {
-        return token::grant(schema, database, server_options, &headers, &body).await;
+        return token::grant(
+            schema,
+            database,
+            server_options,
+            &headers,
+            &body,
+            content_type(accept),
+        )
+        .await;
     }
     let info = matches!(
         uri.path(),
@@ -158,14 +156,21 @@ async fn dispatch(
     {
         return response;
     }
-    if accept
-        .is_none_or(|value| value.trim().is_empty() || value.trim_start().starts_with("text/html"))
-    {
+    if redirects_to_login(accept) {
+        let response_type = if accept.is_some_and(|value| {
+            value
+                .split(',')
+                .any(|media| matches!(media, "text/html" | "application/*" | "text/*"))
+        }) {
+            "text/html; charset=utf-8"
+        } else {
+            content_type(accept)
+        };
         return (
             StatusCode::FOUND,
             [
                 (header::LOCATION, "/user/login"),
-                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CONTENT_TYPE, response_type),
             ],
         )
             .into_response();
@@ -386,16 +391,133 @@ fn export_format(segment: &str) -> bool {
     })
 }
 
-/// Choose the reference's JSON or HTML response media type for common accepts.
-fn content_type(accept: Option<&str>) -> &'static str {
-    match accept {
-        None => "text/html; charset=utf-8",
-        Some(value) if value.contains("application/json") || value.contains("*/*") => {
-            "application/json; charset=utf-8"
+/// Normalize the media types and aliases observed in the reference site's registry.
+fn canonical_media(media: &str) -> Option<&'static str> {
+    Some(match media {
+        "application/xhtml+xml" | "text/html" => "text/html",
+        "text/xml" | "application/x-xml" | "application/xml" => "application/xml",
+        "text/x-json" | "application/jsonrequest" | "application/json" => "application/json",
+        "application/javascript" | "application/x-javascript" | "text/javascript" => {
+            "text/javascript"
         }
-        Some(value) if value.contains("application/xml") => "application/xml; charset=utf-8",
+        "text/yaml" | "application/x-yaml" => "application/x-yaml",
+        "text/plain" => "text/plain",
+        "text/css" => "text/css",
+        "text/calendar" => "text/calendar",
+        "text/csv" => "text/csv",
+        "image/png" => "image/png",
+        "image/jpeg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/bmp" => "image/bmp",
+        "image/tiff" => "image/tiff",
+        "video/mpeg" => "video/mpeg",
+        "application/rss+xml" => "application/rss+xml",
+        "application/atom+xml" => "application/atom+xml",
+        "multipart/form-data" => "multipart/form-data",
+        "application/x-www-form-urlencoded" => "application/x-www-form-urlencoded",
+        "application/pdf" => "application/pdf",
+        "application/zip" => "application/zip",
+        "application/*" => "application/*",
+        "text/*" => "text/*",
+        "*/*" => "*/*",
+        _ => return None,
+    })
+}
+
+/// Discard unregistered media and non-quality parameters, then order by quality.
+fn normalize_accept(accept: &str) -> String {
+    let mut parts = Vec::new();
+    for (index, part) in accept.split(',').enumerate() {
+        let mut segments = part.trim().split(';');
+        let Some(media) = canonical_media(segments.next().unwrap_or("").trim()) else {
+            continue;
+        };
+        let quality = match segments.next().map(str::trim) {
+            None => 1.0,
+            Some(parameter) => {
+                let Some(value) = parameter.strip_prefix("q=") else {
+                    continue;
+                };
+                value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|value| value.is_finite())
+                    .unwrap_or(0.0)
+            }
+        };
+        parts.push((media, quality, index));
+    }
+    parts.sort_by(|left, right| {
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.2.cmp(&right.2))
+    });
+    parts
+        .iter()
+        .map(|(media, _, _)| *media)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Decide whether an unmatched route chooses the reference's login redirect.
+fn redirects_to_login(accept: Option<&str>) -> bool {
+    if let Some(accept) = accept {
+        for media in accept.split(',').map(str::trim) {
+            match media {
+                "text/html" | "application/*" | "text/*" => return true,
+                "application/json" | "application/xml" | "*/*" => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Return the reference's content type for an observed canonical media type.
+fn media_content_type(media: &str) -> &'static str {
+    match media {
+        "application/json" | "*/*" => "application/json; charset=utf-8",
+        "application/xml" | "application/*" | "text/*" => "application/xml; charset=utf-8",
+        "text/plain" => "text/plain; charset=utf-8",
+        "text/javascript" => "text/javascript; charset=utf-8",
+        "text/css" => "text/css; charset=utf-8",
+        "text/calendar" => "text/calendar; charset=utf-8",
+        "text/csv" => "text/csv; charset=utf-8",
+        "image/png" => "image/png; charset=utf-8",
+        "image/jpeg" => "image/jpeg; charset=utf-8",
+        "image/gif" => "image/gif; charset=utf-8",
+        "image/bmp" => "image/bmp; charset=utf-8",
+        "image/tiff" => "image/tiff; charset=utf-8",
+        "video/mpeg" => "video/mpeg; charset=utf-8",
+        "application/rss+xml" => "application/rss+xml; charset=utf-8",
+        "application/atom+xml" => "application/atom+xml; charset=utf-8",
+        "application/x-yaml" => "application/x-yaml; charset=utf-8",
+        "multipart/form-data" => "multipart/form-data; charset=utf-8",
+        "application/x-www-form-urlencoded" => "application/x-www-form-urlencoded; charset=utf-8",
+        "application/pdf" => "application/pdf; charset=utf-8",
+        "application/zip" => "application/zip; charset=utf-8",
         _ => "text/html; charset=utf-8",
     }
+}
+
+/// Choose the reference's JSON or XML response media type before other alternatives.
+fn content_type(accept: Option<&str>) -> &'static str {
+    if let Some(accept) = accept {
+        for media in accept.split(',').map(str::trim) {
+            if matches!(
+                media,
+                "application/json" | "application/xml" | "application/*" | "text/*" | "*/*"
+            ) {
+                return media_content_type(media);
+            }
+        }
+    }
+    media_content_type(
+        accept
+            .and_then(|value| value.split(',').next())
+            .unwrap_or(""),
+    )
 }
 
 /// Return an empty preflight response and echo a valid CORS origin.
@@ -565,6 +687,154 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FOUND);
+    }
+
+    /// Honor observed Accept weights and reject media parameters before routing.
+    #[tokio::test]
+    async fn accept_weights_and_parameters_follow_reference() {
+        for (accept, info_status, info_type, missing_status, missing_type) in [
+            (
+                "application/xml,application/json",
+                200,
+                "application/xml; charset=utf-8",
+                404,
+                "application/xml; charset=utf-8",
+            ),
+            (
+                "application/json;q=0.1,application/xml;q=0.9",
+                200,
+                "application/xml; charset=utf-8",
+                404,
+                "application/xml; charset=utf-8",
+            ),
+            (
+                "text/html;q=0.9,application/json;q=0.1",
+                200,
+                "application/json; charset=utf-8",
+                302,
+                "text/html; charset=utf-8",
+            ),
+            (
+                "text/html;q=0.1,application/json;q=0.9",
+                200,
+                "application/json; charset=utf-8",
+                404,
+                "application/json; charset=utf-8",
+            ),
+            (
+                "application/json; charset=utf-8",
+                406,
+                "text/html; charset=utf-8",
+                406,
+                "text/html; charset=utf-8",
+            ),
+            (
+                "application/json; charset=utf-8, text/html",
+                200,
+                "text/html; charset=utf-8",
+                302,
+                "text/html; charset=utf-8",
+            ),
+            (
+                "application/json;q=0.5; charset=utf-8",
+                200,
+                "application/json; charset=utf-8",
+                404,
+                "application/json; charset=utf-8",
+            ),
+            (
+                "text/plain,application/json",
+                200,
+                "application/json; charset=utf-8",
+                404,
+                "application/json; charset=utf-8",
+            ),
+            (
+                "text/plain",
+                200,
+                "text/plain; charset=utf-8",
+                302,
+                "text/plain; charset=utf-8",
+            ),
+            (
+                "application/*",
+                200,
+                "application/xml; charset=utf-8",
+                302,
+                "text/html; charset=utf-8",
+            ),
+            (
+                "foo/bar",
+                406,
+                "text/html; charset=utf-8",
+                406,
+                "text/html; charset=utf-8",
+            ),
+            (
+                "foo/bar,text/x-json",
+                200,
+                "application/json; charset=utf-8",
+                404,
+                "application/json; charset=utf-8",
+            ),
+            (
+                "text/xml",
+                200,
+                "application/xml; charset=utf-8",
+                404,
+                "application/xml; charset=utf-8",
+            ),
+            (
+                "text/plain,text/html",
+                200,
+                "text/plain; charset=utf-8",
+                302,
+                "text/html; charset=utf-8",
+            ),
+            (
+                "text/csv,application/pdf",
+                200,
+                "text/csv; charset=utf-8",
+                302,
+                "text/csv; charset=utf-8",
+            ),
+            (
+                "application/json;q=wat,text/html;q=0.5",
+                200,
+                "application/json; charset=utf-8",
+                302,
+                "text/html; charset=utf-8",
+            ),
+            (
+                " ",
+                200,
+                "text/html; charset=utf-8",
+                302,
+                "text/html; charset=utf-8",
+            ),
+        ] {
+            for (path, status, response_type) in [
+                ("/api/v1.1", info_status, info_type),
+                ("/api/v1.1/missing", missing_status, missing_type),
+            ] {
+                let response = app()
+                    .oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .header(header::ACCEPT, accept)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status, "{path}: {accept}");
+                assert_eq!(
+                    response.headers()[header::CONTENT_TYPE],
+                    response_type,
+                    "{path}: {accept}"
+                );
+            }
+        }
     }
 
     /// Keep HEAD bodies empty and return the observed CORS preflight headers.

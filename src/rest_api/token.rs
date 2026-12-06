@@ -125,12 +125,8 @@ pub(super) async fn grant(
     options: ServerOptions,
     headers: &HeaderMap,
     body: &[u8],
+    response_type: &'static str,
 ) -> Response {
-    let response_type = super::content_type(
-        headers
-            .get(header::ACCEPT)
-            .and_then(|value| value.to_str().ok()),
-    );
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
