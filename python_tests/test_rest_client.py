@@ -1004,6 +1004,43 @@ def test_rest_trace_learns_implicit_entities_from_response_links() -> None:
     )
 
 
+def test_short_rest_text_search_excludes_unrelated_site_records() -> None:
+    """Keep global short-search matches and follow-up IDs out of recorded data."""
+    token_response = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token_response):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    exchanges = []
+
+    def search(text: str, entity_types: dict) -> dict:
+        """Return synthetic and unrelated matches while recording their exchanges."""
+        recorder = REST_EXCHANGE_RECORDER.get()
+        assert recorder is not None
+        recorder({
+            "request": {"path": "/api/v1.1/entity/_text_search", "body": {"text": text}},
+            "response": {"body": {"data": ["unrelated site record"]}},
+        })
+        recorder({
+            "request": {"path": "/api/v1.1/entity/shots/_search", "body": {"id": 99}},
+            "response": {"body": {"data": ["unrelated site record"]}},
+        })
+        return {"terms": [text], "matches": [
+            {"type": "Shot", "id": 1, "name": "synthetic"},
+            {"type": "Shot", "id": 99, "name": "unrelated site record"},
+        ]}
+
+    recording = REST_EXCHANGE_RECORDER.set(exchanges.append)
+    try:
+        with patch.object(client, "text_search", side_effect=search):
+            result = capture_shotgun_queries.scoped_short_rest_text_search(client, {("Shot", 1)})
+    finally:
+        REST_EXCHANGE_RECORDER.reset(recording)
+    assert result["matches"] == [{"type": "Shot", "id": 1, "name": "synthetic"}]
+    assert exchanges[0]["request"]["body"] == {"text": "ab"}
+    assert exchanges[1]["request"]["body"] == "<site-data>"
+    assert all(exchange["response"]["body"] == "<site-data>" for exchange in exchanges)
+    assert "unrelated site record" not in repr((result, exchanges))
+
+
 def test_rest_trace_normalizes_caller_and_project_ids_in_urls() -> None:
     """Hide the caller and synthetic project IDs in request bodies and signed links."""
     trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True, caller_id=17)

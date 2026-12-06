@@ -6260,6 +6260,35 @@ def _capture_summarize_queries(client: Shotgun, private_values: list[str | None]
         client.delete("Project", project["id"])
 
 
+def scoped_short_rest_text_search(
+    client: RestShotgun, synthetic_ids: set[tuple[str, int]],
+) -> dict[str, Any]:
+    """Keep the short-text probe's unrelated site records out of the capture."""
+    recorder = REST_EXCHANGE_RECORDER.get()
+
+    def redact(exchange: dict[str, Any]) -> None:
+        """Discard source search results and follow-up requests containing source IDs."""
+        exchange["response"]["body"] = "<site-data>"
+        if exchange["request"]["path"].endswith("/_search"):
+            exchange["request"]["body"] = "<site-data>"
+        if recorder is not None:
+            recorder(exchange)
+
+    token = REST_EXCHANGE_RECORDER.set(redact) if recorder is not None else None
+    try:
+        result = client.text_search("ab", {"Shot": []})
+    finally:
+        if token is not None:
+            REST_EXCHANGE_RECORDER.reset(token)
+    matches = [
+        match for match in result["matches"]
+        if (match["type"], match["id"]) in synthetic_ids
+    ]
+    if len(matches) != len(synthetic_ids):
+        raise RuntimeError("The short REST text search did not return its synthetic records")
+    return {**result, "matches": matches}
+
+
 def capture_text_search_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
     """Capture text_search() matching, links, filtering, project scoping, limits, and faults."""
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
@@ -6314,6 +6343,10 @@ def _capture_text_search_queries(client: Shotgun, private_values: list[str | Non
         })
         tag1 = create("Tag", {"name": f"{prefix}_TagOne"})
         created_extra.append(tag1)
+        short_match = (
+            create("Shot", {"project": proj1, "code": "ab"})
+            if isinstance(client, RestShotgun) else None
+        )
 
         all_types = {
             "Project": [], "Sequence": [], "Shot": [], "Asset": [],
@@ -6360,7 +6393,10 @@ def _capture_text_search_queries(client: Shotgun, private_values: list[str | Non
         })
         run("ts/html_escape", lambda: client.text_search(f'{prefix} "q"&<x>', {"Shot": []}))
         run("ts/fault_short_empty", lambda: client.text_search("", {"Shot": []}))
-        run("ts/fault_short_two", lambda: client.text_search("ab", {"Shot": []}))
+        run("ts/fault_short_two", lambda: (
+            scoped_short_rest_text_search(client, {("Shot", short_match["id"])})
+            if isinstance(client, RestShotgun) else client.text_search("ab", {"Shot": []})
+        ))
         run("ts/fault_unknown_entity", lambda: client.text_search(prefix, {"NoSuchEntity": []}))
         def missing_text() -> Any:
             """Call the raw display-name RPC with its required text omitted."""
