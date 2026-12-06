@@ -743,9 +743,28 @@ def replay_rest_cases(
                             raise ValueError("Schema replay requires a synthetic hexadecimal suffix")
 
                     def record_schema_field(response: RestResponse) -> None:
-                        """Track lifecycle changes only for the specifically created field."""
+                        """Track synthetic records and fields before comparing responses."""
                         if not 200 <= response.status < 300:
                             return
+                        expected_body = exchange["response"].get("body")
+                        expected_data = expected_body.get("data") if isinstance(expected_body, dict) else None
+                        if (
+                            exchange["request"]["method"] == "POST"
+                            and isinstance(expected_data, dict)
+                            and isinstance(expected_data.get("type"), str)
+                            and isinstance(expected_data.get("id"), str)
+                            and ENTITY_PLACEHOLDER.fullmatch(expected_data["id"])
+                            and exchange["request"]["path"].rstrip("/").endswith(
+                                f"/entity/{_entity_path(expected_data['type'])}"
+                            )
+                        ):
+                            created = response.json().get("data")
+                            kind = expected_data["type"]
+                            if not isinstance(created, dict) or created.get("type") != kind or type(created.get("id")) is not int:
+                                raise ValueError("REST case create returned an invalid entity")
+                            entity_id = created["id"]
+                            owned.add((kind, entity_id))
+                            cleanup.callback(retire_owned, client, kind, entity_id)
                         if schema_binding is not None:
                             link = response.json().get("links", {}).get("self")
                             if not isinstance(link, str):

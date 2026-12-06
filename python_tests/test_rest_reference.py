@@ -334,6 +334,30 @@ def test_replay_embedded_rest_create_cleans_up_on_response_mismatch(match: bool)
 
 
 @pytest.mark.parametrize("match", [True, False])
+def test_replay_case_create_is_retired_even_if_comparison_fails(match: bool) -> None:
+    """Track records created by observed cases before response comparison."""
+    request = {"method": "POST", "path": "/api/v1.1/entity/assets", "query": [],
+               "content-type": "application/json", "accept": None, "authorization_present": True,
+               "body_encoding": "json", "body": {"code": "synthetic"}}
+    cases = [{"label": "create", "rest_exchanges": [{"request": request, "response": {
+        "status": 201, "content-type": "application/json",
+        "body": {"data": {"type": "Asset", "id": "<Asset#1>", "attributes": {"code": "synthetic"}}},
+    }}]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client = MagicMock()
+    client.raw.return_value = RestResponse(201, headers, json.dumps({"data": {
+        "type": "Asset", "id": 9, "attributes": {"code": "synthetic" if match else "unexpected"},
+    }}).encode())
+    if match:
+        replay_rest_cases(client, MagicMock(), cases)
+    else:
+        with pytest.raises(AssertionError, match="REST response body differs"):
+            replay_rest_cases(client, MagicMock(), cases)
+    client.delete.assert_called_once_with("Asset", 9)
+
+
+@pytest.mark.parametrize("match", [True, False])
 def test_replay_cases_retires_owned_setup_even_on_failure(match: bool) -> None:
     """Always clean up replay-created records, including after a response mismatch."""
     request = {"method": "GET", "path": "/api/v1.1/entity/projects/<Project#1>", "query": [],
