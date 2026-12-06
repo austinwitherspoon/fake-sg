@@ -76,7 +76,7 @@ reference sections replay green.
 - [x] `rest_simple_filters`: reissue every scalar and dotted scalar `is`/`in`
   case from the filter matrix as `GET ?filter[...]=<string>`, plus link-field
   and empty-value faults.
-- [ ] `rest_auth`: every grant and fault in §2.3 (claim names and shapes,
+- [x] `rest_auth`: every grant and fault in §2.3 (claim names and shapes,
   not values); refresh rotation; sudo scope (valid, unknown, retired);
   session-token exchange; a script grant when `SHOTGUN_SCRIPT_NAME` and
   `SHOTGUN_API_KEY` are set; Bearer header variants; an optional `--slow`

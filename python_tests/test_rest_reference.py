@@ -71,6 +71,32 @@ def test_rest_snapshot_records_optional_expired_token(rest_snapshot) -> None:
     assert response["body"]["errors"][0]["detail"] == "Token Expired"
 
 
+def test_rest_auth_capture_covers_grants_and_faults(rest_snapshot) -> None:
+    """Keep the observed authentication grants, claim shapes, and failure cases."""
+    cases = {case["label"]: case for case in rest_snapshot["rest_auth"]}
+    successes = {"password", "refresh", "refresh_rotation", "session_token", "sudo_valid"}
+    faults = {
+        "sudo_retired", "sudo_unknown", "missing_grant", "unknown_grant", "missing_username",
+        "missing_password", "bad_password", "bad_script", "bad_session", "bad_refresh",
+        "bearer_missing", "bearer_invalid", "bearer_basic", "bearer_lowercase", "bearer_extra", "bearer_valid",
+    }
+    assert successes | faults <= cases.keys()
+    for label in successes:
+        case = cases[label]
+        assert case["rest_exchanges"][0]["response"]["status"] == 200
+        assert case["access_claims"]["shape"]["user"] == {"id": "int", "type": "str"}
+        assert case["refresh_claims"]["claims"].startswith("<claims:")
+    assert cases["refresh"]["refresh_changed"] and cases["refresh"]["access_changed"]
+    for label in faults - {"bearer_lowercase", "bearer_valid"}:
+        response = cases[label]["rest_exchanges"][0]["response"]
+        assert response["status"] in {400, 401}
+        assert response["body"]["errors"][0]["source"] == ({} if response["status"] == 400 else None)
+    for label in ("bearer_lowercase", "bearer_valid"):
+        assert cases[label]["rest_exchanges"][0]["response"]["status"] == 404
+    if "script" in cases:
+        assert cases["script"]["rest_exchanges"][0]["response"]["status"] == 200
+
+
 def test_rest_protocol_capture_covers_routing_and_negotiation(rest_snapshot) -> None:
     """Keep the reference cases needed to replay protocol and validation boundaries."""
     cases = {case["label"]: case for case in rest_snapshot["rest_protocol"]}

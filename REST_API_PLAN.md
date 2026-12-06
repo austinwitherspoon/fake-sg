@@ -177,10 +177,10 @@ These token faults use `"source": {}`. The 401 faults use `"source": null`.
 Other endpoints need `Authorization: Bearer <access_token>`. A missing,
 malformed, or non-Bearer header returns **401**
 `{"status":401,"code":102,"title":"Unauthorized","source":null,...}`.
-The reference also accepts the lowercase `bearer` scheme.
-**To verify:** the body for an expired token (needs a 600 s wait), for a
-retired user's token, and for the script and session grant claim sets
-(`auth_type`, `session_uuid`).
+The reference also accepts the lowercase `bearer` scheme. An expired token
+returns 401 with `detail: "Token Expired"`.
+**To verify:** the body for a retired user's token and the script and session
+grant claim values (`auth_type`, `session_uuid`).
 
 ### 2.4 Record envelope and value serialization (Observed)
 
