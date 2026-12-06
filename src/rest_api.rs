@@ -127,22 +127,14 @@ async fn dispatch(
         )
             .into_response();
     }
-    let path = uri.path().trim_end_matches('/');
-    let path = path
-        .strip_prefix("/api/v1.1/entity/")
-        .or_else(|| path.strip_prefix("/api/v1/entity/"));
-    if (method == Method::GET || method == Method::HEAD)
-        && path.is_some_and(|path| {
-            let parts: Vec<_> = path.split('/').collect();
-            matches!(parts.as_slice(), [name] if !name.is_empty())
-                || matches!(parts.as_slice(), [name, id] if !name.is_empty() && !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
-        })
+    if requires_authentication(&method, uri.path())
         && let Err(response) = bearer::authenticate(
             database,
             &headers,
             content_type(accept),
             method == Method::HEAD,
-        ).await
+        )
+        .await
     {
         return response;
     }
@@ -157,6 +149,92 @@ async fn dispatch(
             .into_response();
     }
     error::not_found(content_type(accept), method == Method::HEAD)
+}
+
+/// Match only reference routes that authenticate before validating their parameters.
+fn requires_authentication(method: &Method, path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    let Some(path) = path
+        .strip_prefix("/api/v1.1/")
+        .or_else(|| path.strip_prefix("/api/v1/"))
+    else {
+        return false;
+    };
+    let parts: Vec<_> = path.split('/').collect();
+    let read = *method == Method::GET || *method == Method::HEAD;
+    let post = *method == Method::POST;
+    let put = *method == Method::PUT;
+    let delete = *method == Method::DELETE;
+    let id = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    let name = |value: &str| !value.is_empty();
+    match parts.as_slice() {
+        ["entity", entity] if name(entity) => read || post,
+        ["entity", entity, "_search" | "_summarize"] if name(entity) => post,
+        ["entity", entity, record] if name(entity) && id(record) => read || post || put || delete,
+        ["entity", entity, record, field] if name(entity) && id(record) && name(field) => {
+            read || (post
+                && (*field == "_upload" || (*entity == "human_users" && *field == "follow")))
+                || (put
+                    && (matches!(*field, "unfollow" | "_upload")
+                        || (*entity == "projects" && *field == "_update_last_accessed")))
+        }
+        ["entity", entity, record, "relationships", field]
+            if name(entity) && id(record) && name(field) =>
+        {
+            read
+        }
+        ["entity", entity, record, "_upload", "multipart"] if name(entity) && id(record) => read,
+        ["entity", entity, record, "_upload", "multipart_abort"] if name(entity) && id(record) => {
+            post
+        }
+        ["entity", entity, record, field, "_upload"]
+            if name(entity) && id(record) && name(field) =>
+        {
+            read || post || put
+        }
+        ["entity", entity, record, field, "_upload", "multipart"]
+            if name(entity) && id(record) && name(field) =>
+        {
+            read
+        }
+        [
+            "entity",
+            entity,
+            record,
+            field,
+            "_upload",
+            "multipart_abort",
+        ] if name(entity) && id(record) && name(field) => post,
+        ["schema"] => read,
+        ["schema", entity] if name(entity) => read,
+        ["schema", entity, "fields"] if name(entity) => read || post,
+        ["schema", entity, "fields", field] if name(entity) && name(field) => {
+            read || post || put || delete
+        }
+        ["hierarchy", "_expand" | "_search"] => post,
+        ["preferences"] => read,
+        ["preferences", "update"] => put,
+        ["schedule", "work_day_rules"] => read || put,
+        ["license_info"] => read,
+        ["subscription_seat", "user_subscriptions"] => read || post,
+        ["transcode", "attachment_metadata", record] if id(record) => post,
+        ["exports", "page", page] if name(page) => read && export_format(page),
+        ["exports", "page", page, layout] if name(page) && name(layout) => {
+            read && export_format(layout)
+        }
+        _ => false,
+    }
+}
+
+/// Match export extensions observed to pass format negotiation before auth.
+fn export_format(segment: &str) -> bool {
+    segment.rsplit_once('.').is_some_and(|(stem, format)| {
+        !stem.is_empty()
+            && matches!(
+                format,
+                "csv" | "html" | "json" | "pdf" | "png" | "txt" | "xml"
+            )
+    })
 }
 
 /// Choose the reference's JSON or HTML response media type for common accepts.
@@ -439,6 +517,66 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{body}");
+        }
+    }
+
+    /// Authenticate recognized routes but leave unsupported methods and paths as 404s.
+    #[tokio::test]
+    async fn recognized_routes_authenticate_before_validation() {
+        for (method, path) in [
+            ("POST", "/api/v1/entity/assets"),
+            ("PUT", "/api/v1/entity/assets/1"),
+            ("POST", "/api/v1/entity/assets/_search"),
+            ("POST", "/api/v1/entity/_batch"),
+            ("GET", "/api/v1/entity/assets/1/relationships/project"),
+            ("GET", "/api/v1/entity/assets/1/image"),
+            ("POST", "/api/v1/entity/human_users/1/follow"),
+            ("GET", "/api/v1/entity/assets/1/image/_upload/multipart"),
+            ("GET", "/api/v1/schema"),
+            ("POST", "/api/v1/schema/assets/fields"),
+            ("PUT", "/api/v1/preferences/update"),
+            ("GET", "/api/v1/schedule/work_day_rules"),
+            ("POST", "/api/v1/hierarchy/_search"),
+            ("GET", "/api/v1/exports/page/1.csv"),
+        ] {
+            let response = app()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(header::ACCEPT, "application/json")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path}"
+            );
+        }
+        for (method, path) in [
+            ("PATCH", "/api/v1/entity/assets/1"),
+            ("POST", "/api/v1/entity/assets/nope"),
+            ("POST", "/api/v1/entity/assets/1/follow"),
+            ("PUT", "/api/v1/entity/assets/1/_update_last_accessed"),
+            ("GET", "/api/v1/entity/assets/1/image/unknown"),
+            ("GET", "/api/v1/schema/assets/unknown"),
+            ("GET", "/api/v1/unknown"),
+        ] {
+            let response = app()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header(header::ACCEPT, "application/json")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
         }
     }
 }

@@ -204,6 +204,22 @@ def test_rest_malformed_json_precedes_authentication(server_url: str) -> None:
     }]}
 
 
+@pytest.mark.parametrize(("method", "path"), [
+    ("POST", "entity/assets/_search"),
+    ("PUT", "entity/assets/1"),
+    ("GET", "schema/assets/fields"),
+    ("GET", "preferences"),
+])
+def test_rest_routes_require_bearer(server_url: str, method: str, path: str) -> None:
+    """Require a bearer token before validating requests to recognized routes."""
+    request = Request(f"{server_url}/api/v1.1/{path}", method=method, headers={"Accept": "application/json"})
+    with pytest.raises(HTTPError) as error:
+        urlopen(request, timeout=5)
+    assert error.value.code == 401
+    fault = json.load(error.value)["errors"][0]
+    assert fault["title"] == "Unauthorized" and fault["code"] == 102
+
+
 def test_server_starts(schema_database):
     """Check startup and exit cleanup so Python sessions do not leave servers running."""
     result = subprocess.run(
