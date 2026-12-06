@@ -274,7 +274,7 @@ reference sections replay green.
   all fields, add `links: {}` and `status: "successful"`; accept `{}`.
 - [x] Update and delete of missing records (`Entity of type [...] with id=N
   does not exist.`, 104).
-- [ ] `DELETE /entity/{entity}/{id}` returning 204; second delete uses code
+- [x] `DELETE /entity/{entity}/{id}` returning 204; second delete uses code
   103.
 - [ ] `POST /entity/{entity}/{id}?revive=true` with `meta.did_revive`,
   `revive is missing`, and `revive must be true`.

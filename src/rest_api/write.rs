@@ -485,12 +485,27 @@ pub(super) async fn delete(
         entity_type
     };
     let params = json!({"type": entity_type, "id": record_id});
-    if let Err(response) = run_op(context, content_type, false, move |ctx| {
+    let result = match run_op(context, content_type, false, move |ctx| {
         op_write(ctx, "delete", Some(&params), None)
     })
     .await
     {
-        return response;
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if result == Value::Bool(false) {
+        return RestError {
+            status: StatusCode::NOT_FOUND,
+            code: 103,
+            title: "Not Found".into(),
+            source: Value::Null,
+            detail: json!(format!(
+                "Entity of type [{entity_type}] with id={record_id} does not exist."
+            )),
+            id: None,
+            crud_error_uuid: false,
+        }
+        .render(content_type, false);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -1145,5 +1160,80 @@ mod tests {
                 "Entity of type [Asset] with id=999999 does not exist."
             );
         }
+    }
+
+    /// First delete returns 204 with an empty body; deleting a retired record returns 404 code 103.
+    #[tokio::test]
+    async fn delete_returns_204_then_404_code_103_on_second_delete() {
+        let (app, bearer, _file) = test_app().await;
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/entity/assets")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(
+                        json!({"code": "ToDelete", "project": {"type": "Project", "id": 1}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(created.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let id = serde_json::from_slice::<Value>(&bytes).unwrap()["data"]["id"]
+            .as_i64()
+            .unwrap();
+
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v1.1/entity/assets/{id}"))
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::NO_CONTENT);
+        assert!(
+            axum::body::to_bytes(first.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let second = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/v1.1/entity/assets/{id}"))
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(second.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["errors"][0]["code"], 103);
+        assert_eq!(body["errors"][0]["title"], "Not Found");
+        assert_eq!(body["errors"][0]["source"], Value::Null);
+        assert_eq!(
+            body["errors"][0]["detail"],
+            format!("Entity of type [Asset] with id={id} does not exist.")
+        );
     }
 }
