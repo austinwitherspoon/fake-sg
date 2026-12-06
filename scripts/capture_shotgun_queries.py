@@ -549,7 +549,7 @@ class CaptureRequestTrace:
                         if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", item):
                             result[key] = "<datetime:iso>"
                             continue
-                        if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4}", item):
+                        if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d (?:UTC|[+-]\d{4})", item):
                             result[key] = "<datetime:ruby>"
                             continue
                     result[key] = normalize_timestamps(item)
