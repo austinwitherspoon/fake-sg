@@ -5692,6 +5692,7 @@ def ensure_asset_field(client: Shotgun, name: str, kind: str) -> None:
 
 def capture_field_type_mutations(
     client: Shotgun, private_values: list[str | None], create_fields: bool = True,
+    setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture writes, reads, and filters for less common field types.
 
@@ -5702,22 +5703,27 @@ def capture_field_type_mutations(
     as it is for replays on servers without schema methods, it first creates the
     synthetic Asset footage and timecode fields if they are missing.
     """
+    setup = rpc_setup_client(client, setup_client)
+    schema_setup = []
     if create_fields:
-        ensure_asset_field(client, FOOTAGE_FIELD, "footage")
-        ensure_asset_field(client, TIMECODE_FIELD, "timecode")
+        for field, kind in ((FOOTAGE_FIELD, "footage"), (TIMECODE_FIELD, "timecode")):
+            ensure_asset_field(setup, field, kind)
+            if isinstance(client, RestShotgun):
+                schema_setup.append({"method": "ensure_asset_field", "kwargs": {"name": field, "kind": kind}})
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_field_type_mutations(client, private_values)
+        return _capture_field_type_mutations(client, private_values, setup, schema_setup)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
 def _capture_field_type_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup: Shotgun, setup_actions: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Run the field type capture steps with client entity trimming already disabled."""
     steps: list[dict[str, Any]] = CaptureCases()
+    trace = _ACTIVE_REQUEST_TRACE.get()
 
     def section(*records: dict[str, Any]) -> NoteMutationRecorder:
         """Start placeholders for one group of steps, sharing the step list.
@@ -5733,12 +5739,26 @@ def _capture_field_type_mutations(
         return part
 
     recorder = section()
-    run = recorder.run
+
+    def create_setup(
+        entity_type: str, data: dict[str, Any], return_fields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a setup record through RPC and keep the fields used later."""
+        return recorder.create_setup(setup, setup_actions, entity_type, data, return_fields, link_only=False)
+
+    def run(label: str, action: Callable[[], Any], **kwargs: Any) -> Any:
+        """Attach pending setup to the first case that needs it."""
+        result = recorder.run(label, action, **kwargs)
+        if setup_actions and trace:
+            steps[-1]["setup"] = trace.normalize(setup_actions)
+            setup_actions.clear()
+        return result
+
     site_records: list[dict[str, Any]] = []
-    project = recorder.create("Project", {"name": f"fake-sg field type capture {uuid4().hex}"})
+    project = create_setup("Project", {"name": f"fake-sg field type capture {uuid4().hex}"})
     try:
-        asset = recorder.create("Asset", {"project": project, "code": "field types"})
-        task = recorder.create("Task", {"project": project, "content": "field types", "entity": asset})
+        asset = create_setup("Asset", {"project": project, "code": "field types"})
+        task = create_setup("Task", {"project": project, "content": "field types", "entity": asset})
 
         def find_asset(filters: list[Any], fields: list[str]) -> Any:
             """Read the capture Asset with extra filters."""
@@ -5751,7 +5771,13 @@ def _capture_field_type_mutations(
             run(f"footage_create_{label}", lambda value=value: recorder.create(
                 "Asset", {"project": project, "code": "footage create", FOOTAGE_FIELD: value},
             ))
-        client.update("Asset", asset["id"], {FOOTAGE_FIELD: 165})
+        updated = setup.update("Asset", asset["id"], {FOOTAGE_FIELD: 165})
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "update", "kwargs": {
+                    "entity_type": "Asset", "entity_id": asset["id"], "data": {FOOTAGE_FIELD: 165},
+                }, "result": updated,
+            })
         for index, condition in enumerate(FOOTAGE_FILTERS):
             run(f"footage_filter_{index}", lambda condition=condition: find_asset(
                 [[FOOTAGE_FIELD, *condition]], [FOOTAGE_FIELD],
@@ -5779,9 +5805,17 @@ def _capture_field_type_mutations(
 
         # Status codes are unique, even among retired ones, and limited to six
         # characters, so each run uses a random code and records a placeholder.
-        icon = client.find_one("Icon", [["name", "is", "Active"]], ["name"])
+        icon = setup.find_one("Icon", [["name", "is", "Active"]], ["name"])
+        if icon is None:
+            raise RuntimeError("The reference site has no Active icon for the synthetic Status")
+        if isinstance(client, RestShotgun) and trace:
+            trace.remember_entity(icon, "Icon")
+            setup_actions.append({
+                "method": "find_one", "kwargs": {
+                    "entity_type": "Icon", "filters": [["name", "is", "Active"]], "fields": ["name"],
+                }, "result": icon,
+            })
         recorder = section(icon, project)
-        run = recorder.run
         status = None
 
         def create_status() -> dict[str, Any]:
@@ -5805,7 +5839,6 @@ def _capture_field_type_mutations(
             run(f"project_color_{value.strip()}", lambda value=value: client.update("Project", project["id"], {"color": value}))
 
         recorder = section()
-        run = recorder.run
         license = run("serializable_create", lambda: recorder.create("RvLicense", {"meta": {"a": 1}}, ["meta"]))
         if license:
             site_records.append(license)
@@ -5818,7 +5851,6 @@ def _capture_field_type_mutations(
         )
 
         recorder = section(project)
-        run = recorder.run
         note = None
         for index, value in enumerate(JSONB_CREATES):
             created = run(f"jsonb_create_{index}", lambda value=value: recorder.create(
@@ -5830,8 +5862,7 @@ def _capture_field_type_mutations(
             run("jsonb_update", lambda: client.update("Note", note["id"], {"meta": {"a": 1}}))
 
         recorder = section(project)
-        run = recorder.run
-        user = recorder.create("HumanUser", {
+        user = create_setup("HumanUser", {
             "login": f"fake-sg-{uuid4().hex}", "name": "Fake Password", "email": f"{uuid4().hex}@example.com",
             "password_proxy": "first-pass",
         }, ["password_proxy"])
@@ -5844,12 +5875,12 @@ def _capture_field_type_mutations(
                 "login": f"fake-sg-{uuid4().hex}", "name": "Fake Password", "email": f"{uuid4().hex}@example.com",
                 "password_proxy": value,
             }, ["password_proxy"])) or site_records[-1])
-        unset = recorder.create("HumanUser", {
+        unset = create_setup("HumanUser", {
             "login": f"fake-sg-{uuid4().hex}", "name": "Fake No Password", "email": f"{uuid4().hex}@example.com",
         }, ["password_proxy"])
         site_records.append(unset)
         run("password_unset", lambda: client.find_one("HumanUser", [["id", "is", unset["id"]]], ["password_proxy"]))
-        password_note = recorder.create("Note", {"project": project, "subject": "password", "user": user})
+        password_note = create_setup("Note", {"project": project, "subject": "password", "user": user})
         run("password_dotted", lambda: client.find_one(
             "Note", [["id", "is", password_note["id"]]], ["user.HumanUser.password_proxy"],
         ))
@@ -5873,10 +5904,20 @@ def _capture_field_type_mutations(
         return steps
     finally:
         try:
-            client.delete("Project", project["id"])
+            deleted = setup.delete("Project", project["id"])
+            if isinstance(client, RestShotgun) and trace and steps:
+                steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": project["id"]},
+                    "result": deleted,
+                }]))
         finally:
             for record in site_records:
-                client.delete(record["type"], record["id"])
+                deleted = setup.delete(record["type"], record["id"])
+                if isinstance(client, RestShotgun) and trace and steps:
+                    steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                        "method": "delete", "kwargs": {"entity_type": record["type"], "entity_id": record["id"]},
+                        "result": deleted,
+                    }]))
 
 
 def capture_mutation_defaults(

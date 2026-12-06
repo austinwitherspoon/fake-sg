@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
 from urllib.request import Request
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
@@ -1849,6 +1849,27 @@ def test_rest_setup_preserves_requested_fields() -> None:
         "kwargs": {"entity_type": "Note", "data": {"content": "body"}, "return_fields": ["created_by"]},
         "result": {"type": "Note", "id": 4},
     }]
+
+
+def test_field_type_capture_records_schema_setup() -> None:
+    """Make custom field prerequisites explicit and establish them through RPC."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    with (
+        patch.object(capture_shotgun_queries, "ensure_asset_field") as ensure,
+        patch.object(capture_shotgun_queries, "_capture_field_type_mutations", return_value=[]) as capture,
+    ):
+        capture_shotgun_queries.capture_field_type_mutations(client, [], setup_client=setup)
+    assert ensure.call_args_list == [
+        call(setup, capture_shotgun_queries.FOOTAGE_FIELD, "footage"),
+        call(setup, capture_shotgun_queries.TIMECODE_FIELD, "timecode"),
+    ]
+    assert capture.call_args.args[3] == [
+        {"method": "ensure_asset_field", "kwargs": {"name": capture_shotgun_queries.FOOTAGE_FIELD, "kind": "footage"}},
+        {"method": "ensure_asset_field", "kwargs": {"name": capture_shotgun_queries.TIMECODE_FIELD, "kind": "timecode"}},
+    ]
 
 
 @pytest.mark.parametrize(
