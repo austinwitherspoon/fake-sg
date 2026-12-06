@@ -585,9 +585,13 @@ fn validate_connection_links(
                 |row| row.get(0),
             )?;
             if !complete {
-                return Err(fault(format!(
-                    "API create() CRUD ERROR #10: Create failed for entity type [{name}]: Connection entity must have valid entities on both links."
-                )));
+                return Err(super::fault::crud_failure(
+                    "create",
+                    10,
+                    format!(
+                        "Create failed for entity type [{name}]: Connection entity must have valid entities on both links."
+                    ),
+                ));
             }
             return Ok(());
         }
@@ -1359,16 +1363,19 @@ fn mutate(
             matches!(error, rusqlite::Error::SqliteFailure(_, Some(message)) if message == "_fake_sg_duplicate_connection")
         }) => {
             let name = params.get("type").and_then(Value::as_str).unwrap_or("");
-            let message = match method {
-                "create" => format!("API create() CRUD ERROR #6: Create failed for [{name}]: Validation failed: There is already a connection between the entities."),
-                "revive" => format!(
+            match method {
+                "create" => Err(super::fault::crud_failure(
+                    "create",
+                    6,
+                    format!("Create failed for [{name}]: Validation failed: There is already a connection between the entities."),
+                )),
+                "revive" => Err(fault(format!(
                     "API revive() CRUD ERROR #10: Revive failed for [{name} with id={}]: Can't unretire the entity because a field has a non-unique value for a unique index: {}",
                     params.get("id").and_then(Value::as_i64).unwrap_or_default(),
                     connection_unique_index_name(name),
-                ),
-                _ => format!("API {method}() failed for [{name}]: There is already a connection between the entities."),
-            };
-            Err(fault(message))
+                ))),
+                _ => Err(fault(format!("API {method}() failed for [{name}]: There is already a connection between the entities."))),
+            }
         }
         other => other,
     }
@@ -2436,9 +2443,11 @@ fn update_with(
             if field_name == "locked" {
                 *locked = value.as_bool().unwrap_or(false);
             } else if *locked && super::user_state::kind(name, field_name).is_none() {
-                return Err(fault(format!(
-                    "API update() CRUD ERROR #105: The Playlist {code} is locked, so it can not be changed."
-                )));
+                return Err(super::fault::crud_failure(
+                    "update",
+                    105,
+                    format!("The Playlist {code} is locked, so it can not be changed."),
+                ));
             }
         }
         if name == "Task" && field_name == "splits" {
@@ -3842,6 +3851,68 @@ mod tests {
     //! Check mutation validation fault formats.
 
     use super::*;
+
+    /// Validate incomplete routed connection rows with the reference CRUD title.
+    #[test]
+    fn incomplete_connection_fault_is_structured() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE TaskDependency (id INTEGER, source_id INTEGER, target_id INTEGER); INSERT INTO TaskDependency VALUES (1, 2, NULL);").unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut schema = Schema::default();
+        let mut task = schema::Entity::default();
+        task.fields.insert(
+            "dependencies".into(),
+            schema::Field {
+                display_column_id: None,
+                data_type: FieldType::new(
+                    "multi_entity",
+                    schema::Metadata::new(
+                        None,
+                        None,
+                        Some(json!({
+                            "through_join_entity_type": "TaskDependency",
+                            "fake_sg_source_field": "source",
+                            "fake_sg_target_field": "target",
+                        })),
+                    ),
+                )
+                .unwrap(),
+                display_name: None,
+                description: None,
+                storage: schema::FieldStorage::None,
+            },
+        );
+        let mut join = schema::Entity::default();
+        for name in ["source", "target"] {
+            join.fields.insert(
+                name.into(),
+                schema::Field {
+                    display_column_id: None,
+                    data_type: FieldType::new("entity", schema::Metadata::default()).unwrap(),
+                    display_name: None,
+                    description: None,
+                    storage: schema::FieldStorage::EntityRef {
+                        type_column: format!("{name}_type"),
+                        id_column: format!("{name}_id"),
+                    },
+                },
+            );
+        }
+        schema.entities.insert("Task".into(), task);
+        schema.entities.insert("TaskDependency".into(), join);
+        let Err(ReadError::Structured(fault)) =
+            validate_connection_links(&schema, &transaction, "TaskDependency", 1)
+        else {
+            panic!("expected structured connection fault");
+        };
+        let title = "Create failed for entity type [TaskDependency]: Connection entity must have valid entities on both links.";
+        assert_eq!(fault.summary.as_deref(), Some(title));
+        assert_eq!(
+            fault.message,
+            format!("API create() CRUD ERROR #10: {title}")
+        );
+        assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
+    }
 
     /// Keep publish status transitions and invalid values in the CRUD envelope.
     #[test]
