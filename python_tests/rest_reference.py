@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Iterator
 from typing import Any
@@ -97,3 +98,54 @@ def paired_query_results(snapshot: dict[str, Any]) -> dict[str, tuple[str, Any]]
             raise ValueError(f"Unknown query outcome: {outcome}")
         results[query_id] = outcome, result
     return results
+
+
+def bound_auth_request(
+    request: dict[str, Any], bindings: dict[str, Any], values: dict[str, str],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Apply recorded authentication substitutions to a copied exchange request.
+
+    The returned headers are separate because captures deliberately omit
+    Authorization from their stored wire headers. Missing values or form fields
+    are errors rather than requests containing redacted credentials.
+    """
+    def resolve(template: str) -> str:
+        """Replace each named binding, rejecting an unresolved placeholder."""
+        def replace(match: re.Match[str]) -> str:
+            """Resolve one placeholder without exposing the missing value."""
+            name = match.group()
+            if name not in values:
+                raise ValueError(f"Missing authentication binding: {name}")
+            return values[name]
+
+        return re.sub(r"<[A-Za-z_][A-Za-z0-9_]*>", replace, template)
+
+    request = copy.deepcopy(request)
+    form_bindings = bindings.get("form", {})
+    if form_bindings:
+        body = request.get("body")
+        if not isinstance(body, list):
+            raise ValueError("Authentication form bindings require a recorded form body")
+        if any(not isinstance(pair, (list, tuple)) or len(pair) != 2 for pair in body):
+            raise ValueError("Authentication form body contains an invalid pair")
+        for field, template in form_bindings.items():
+            indexes = [index for index, pair in enumerate(body) if pair[0] == field]
+            if len(indexes) != 1:
+                raise ValueError(f"Authentication form field must occur once: {field}")
+            index = indexes[0]
+            body[index] = [field, resolve(template)]
+    headers = {name: resolve(template) for name, template in bindings.get("headers", {}).items()}
+    return request, headers
+
+
+def bind_auth_response(
+    response: dict[str, Any], bindings: dict[str, Any], values: dict[str, str],
+) -> None:
+    """Save named token fields from a real response for later dependent cases."""
+    pending = {}
+    for field, name in bindings.get("response", {}).items():
+        value = response.get(field)
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"Authentication response is missing token field: {field}")
+        pending[name] = value
+    values.update(pending)

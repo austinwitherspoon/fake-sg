@@ -2,7 +2,7 @@
 
 import pytest
 
-from rest_reference import exchanges, paired_query_results, spec_coverage
+from rest_reference import bind_auth_response, bound_auth_request, exchanges, paired_query_results, spec_coverage
 
 
 def test_spec_coverage_prefers_literal_routes() -> None:
@@ -58,3 +58,34 @@ def test_paired_queries_normalize_seeds_without_hiding_differences() -> None:
     duplicate["queries"].append(duplicate["queries"][0])
     with pytest.raises(ValueError, match="Duplicate query ID"):
         paired_query_results(duplicate)
+
+
+def test_auth_bindings_restore_redacted_form_and_rotated_bearer() -> None:
+    """Replay authentication using explicit credentials and freshly issued tokens."""
+    request = {"body": [["grant_type", "refresh_token"], ["refresh_token", "<private>"]]}
+    bindings = {
+        "form": {"refresh_token": "<initial>"},
+        "response": {"refresh_token": "<rotated>"},
+    }
+    values = {"<initial>": "first"}
+    resolved, headers = bound_auth_request(request, bindings, values)
+    assert resolved["body"] == [["grant_type", "refresh_token"], ["refresh_token", "first"]]
+    assert request["body"][1][1] == "<private>"
+    assert headers == {}
+    bind_auth_response({"refresh_token": "second"}, bindings, values)
+    _, headers = bound_auth_request(
+        {"body": None}, {"headers": {"Authorization": "Bearer <rotated>"}}, values,
+    )
+    assert headers == {"Authorization": "Bearer second"}
+
+
+def test_auth_bindings_fail_when_data_is_missing() -> None:
+    """Reject unresolved tokens, absent form fields, and malformed grant responses."""
+    with pytest.raises(ValueError, match="Missing authentication binding"):
+        bound_auth_request({"body": None}, {"headers": {"Authorization": "Bearer <missing>"}}, {})
+    with pytest.raises(ValueError, match="form field must occur once"):
+        bound_auth_request({"body": []}, {"form": {"password": "<password>"}}, {"<password>": "x"})
+    with pytest.raises(ValueError, match="invalid pair"):
+        bound_auth_request({"body": ["password"]}, {"form": {"password": "<password>"}}, {})
+    with pytest.raises(ValueError, match="missing token field"):
+        bind_auth_response({}, {"response": {"refresh_token": "<rotated>"}}, {})
