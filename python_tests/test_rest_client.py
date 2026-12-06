@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from email.message import Message
@@ -637,3 +638,18 @@ def test_seed_project_rejects_rest_client() -> None:
         client = RestShotgun("https://example.invalid", login="user", password="pw")
     with pytest.raises(ValueError, match="JSON-RPC client"):
         capture_shotgun_queries.seed_project(client, None)
+
+
+def test_capture_rest_spec_omits_private_spec_metadata() -> None:
+    """Persist only endpoint methods and the original spec's content digest."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    spec = b'{"servers":[{"url":"private"}],"paths":{"/test":{"get":{},"post":{},"parameters":[]}}}'
+    response = RestResponse(200, Message(), spec)
+    with patch.object(client, "raw", return_value=response) as raw:
+        result = capture_shotgun_queries.capture_rest_spec(client)
+    assert result["paths"] == {"/test": ["GET", "POST"]}
+    assert result["sha256"] == hashlib.sha256(spec).hexdigest()
+    assert "private" not in repr(result)
+    raw.assert_called_once_with("GET", "/spec.json", authenticated=False)

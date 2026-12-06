@@ -19,6 +19,7 @@ import argparse
 import base64
 import copy
 import functools
+import hashlib
 import html
 import inspect
 import json
@@ -57,7 +58,24 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_QUERY_FILE = ROOT / "python_tests" / "test_data" / "shotgun_queries.pkl"
+DEFAULT_REST_QUERY_FILE = ROOT / "python_tests" / "test_data" / "shotgun_rest_queries.pkl"
 _SHOTGUN_CLIENT_TYPE = Shotgun
+
+
+def capture_rest_spec(client: RestShotgun) -> dict[str, Any]:
+    """Keep the reference spec's digest and endpoint methods, not its site metadata."""
+    response = client.raw("GET", "/spec.json", authenticated=False)
+    if not 200 <= response.status < 300:
+        client._raise_rest_error(response)
+    paths = response.json()["paths"]
+    methods = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+    return {
+        "sha256": hashlib.sha256(response.body).hexdigest(),
+        "paths": {
+            path: sorted(key.upper() for key in definition if key.lower() in methods)
+            for path, definition in paths.items()
+        },
+    }
 
 
 class CaptureRequestTrace:
