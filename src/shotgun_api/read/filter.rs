@@ -1448,22 +1448,15 @@ fn unfilterable(
 
 /// Describe an invalid filter value using the source's Ruby type names.
 fn invalid_value(entity: &str, name: &str, expected: &str, value: &Value) -> ReadError {
-    let kind = match value {
-        Value::Null => "NilClass",
-        Value::Bool(true) => "TrueClass",
-        Value::Bool(false) => "FalseClass",
-        Value::Number(number) if number.is_i64() || number.is_u64() => "Integer",
-        Value::Number(_) => "Float",
-        Value::String(_) => "String",
-        Value::Array(_) => "Array",
-        Value::Object(_) => "Hash",
-    };
-    fault(format!(
-        "API read() {entity}.{} expected [{expected}] data type(s) but got {kind}:
-{}",
+    let classes = format!("[{expected}]");
+    crate::shotgun_api::fault::invalid_field_type(
+        "read",
+        entity,
         leaf_name(name),
-        ruby_value(value)
-    ))
+        &classes,
+        &classes,
+        value,
+    )
 }
 
 /// Return the final field of a possibly dotted filter path.
@@ -2655,6 +2648,30 @@ mod tests {
     //! Check faults produced by filter builders.
 
     use super::*;
+
+    /// Keep compiled scalar type faults usable by both transports.
+    #[test]
+    fn invalid_scalar_value_has_structured_title() {
+        let error = invalid_value(
+            "Asset",
+            "project.Project.name",
+            "String, NilClass",
+            &json!(123),
+        );
+        let ReadError::Structured(fault) = error else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() Asset.name expected [String, NilClass] data type(s) but got Integer:\n123"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API read() Asset.name expected [String, NilClass] data type(s) but got Integer: 123"
+            )
+        );
+    }
 
     /// Keep reference details when a single-link filter receives a string.
     #[test]
