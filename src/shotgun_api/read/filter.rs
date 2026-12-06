@@ -1434,12 +1434,16 @@ fn unfilterable(
     ) {
         return None;
     }
-    Some(fault(format!(
-        "API read() {owner}.{name}'s '{}' data type cannot be used in a filter:
-{}",
+    Some(validate::unfilterable_fault(
+        owner,
+        name,
         data_type.as_str(),
-        ruby_condition(path, relation.as_str(), values)
-    )))
+        &validate::Condition {
+            path,
+            relation: relation.as_str(),
+            values,
+        },
+    ))
 }
 
 /// Describe an invalid filter value using the source's Ruby type names.

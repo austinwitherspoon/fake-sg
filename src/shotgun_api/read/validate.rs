@@ -472,13 +472,12 @@ impl<'a> Validator<'a> {
         match kind {
             Kind::Unchecked => return Ok(()),
             Kind::Unfilterable => {
-                return Err(fault(format!(
-                    "API read() {}.{}'s '{}' data type cannot be used in a filter:\n{}",
+                return Err(unfilterable_fault(
                     leaf.entity,
                     leaf.name,
                     leaf.data_type(),
-                    condition.ruby()
-                )));
+                    &condition,
+                ));
             }
             _ => {}
         }
@@ -782,6 +781,29 @@ pub(super) fn invalid_relation_fault(
             condition.relation,
             condition.inspect(),
             ruby::inspect(&valid_values)
+        )),
+        kind: FaultKind::Validation,
+    }))
+}
+
+/// Preserve the source and title for a field type that cannot be filtered.
+pub(super) fn unfilterable_fault(
+    entity: &str,
+    name: &str,
+    data_type: &str,
+    condition: &Condition<'_>,
+) -> super::ReadError {
+    let field = format!("{entity}.{name}");
+    let prefix = format!("API read() {field}'s '{data_type}' data type cannot be used in a filter");
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("{prefix}:\n{}", condition.ruby()),
+        summary: Some(format!("{prefix}.")),
+        field: Some(field),
+        detail: Some(format!(
+            " data type cannot be used in a filter. Value: {}",
+            condition.inspect()
         )),
         kind: FaultKind::Validation,
     }))
@@ -1261,6 +1283,35 @@ mod tests {
             Some("Read failed for entity type [Task]")
         );
         assert!(matches!(fault.kind, FaultKind::Validation));
+    }
+
+    /// Keep a dotted filter path in the source while naming its leaf field.
+    #[test]
+    fn unfilterable_fault_retains_rest_source() {
+        let values = [Value::Null];
+        let condition = Condition {
+            path: "user.HumanUser.password_proxy",
+            relation: "is",
+            values: &values,
+        };
+        let super::super::ReadError::Structured(error) =
+            unfilterable_fault("HumanUser", "password_proxy", "password", &condition)
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            error.summary.as_deref(),
+            Some(
+                "API read() HumanUser.password_proxy's 'password' data type cannot be used in a filter."
+            )
+        );
+        assert_eq!(error.field.as_deref(), Some("HumanUser.password_proxy"));
+        assert_eq!(
+            error.detail.as_deref(),
+            Some(
+                " data type cannot be used in a filter. Value: {\"path\" => \"user.HumanUser.password_proxy\", \"relation\" => \"is\", \"values\" => [nil]}"
+            )
+        );
     }
 
     /// Keep the RPC message and REST source for an unknown filter path distinct.
