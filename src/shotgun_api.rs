@@ -354,7 +354,7 @@ async fn json_rpc(
         Ok(Ok((caller, None))) => caller,
         Ok(Err(identity::AuthError::Denied(message))) if rpc_method.validates_first() => {
             return argument_fault_or_denied(
-                rpc_method, schema, database, payload, origin, message,
+                rpc_method, schema, database, payload, origin, options, message,
             )
             .await;
         }
@@ -364,23 +364,16 @@ async fn json_rpc(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    let is_subscription = matches!(
-        rpc_method,
-        RpcMethod::UserSubscriptionsRead | RpcMethod::UserSubscriptionsCreate
-    );
-    if is_subscription && !options.user_subscriptions {
-        // Like the reference server, any valid credential gets this fault before
-        // the parameters are looked at.
-        let name = payload["method_name"].as_str().unwrap_or_default();
-        return Json(subscriptions::not_found(name)).into_response();
-    }
     dispatch(
         rpc_method,
-        schema,
-        database,
         payload,
-        Some(caller.claim),
-        origin,
+        OpContext {
+            schema,
+            database,
+            claim: Some(caller.claim),
+            origin,
+            options,
+        },
     )
     .await
 }
@@ -400,6 +393,7 @@ async fn argument_fault_or_denied(
     database: Database,
     payload: Value,
     origin: Option<String>,
+    options: ServerOptions,
     denied: String,
 ) -> Response {
     let copy = tokio::task::spawn_blocking(move || scratch_copy(&schema, &database)).await;
@@ -421,11 +415,14 @@ async fn argument_fault_or_denied(
         .to_owned();
     let response = dispatch(
         rpc_method,
-        scratch_schema,
-        scratch_database,
         payload,
-        None,
-        origin,
+        OpContext {
+            schema: scratch_schema,
+            database: scratch_database,
+            claim: None,
+            origin,
+            options,
+        },
     )
     .await;
     let (parts, body) = response.into_parts();
@@ -480,18 +477,35 @@ fn is_argument_fault(method: &str, message: &str) -> bool {
         && !message.contains("is not implemented")
 }
 
-/// Run an authenticated JSON-RPC method and build its response.
-///
-/// `claim` is the caller writes are attributed to and whose permissions
-/// apply; `None` runs the method without a caller, as the argument check does.
-async fn dispatch(
-    rpc_method: RpcMethod,
+/// Shared state needed to execute an API operation for one caller.
+struct OpContext {
     schema: SharedSchema,
     database: Database,
-    payload: Value,
     claim: Option<identity::Claim>,
     origin: Option<String>,
-) -> Response {
+    options: ServerOptions,
+}
+
+/// Run an authenticated JSON-RPC method and build its response.
+///
+/// The context's claim identifies the caller for writes and permissions;
+/// `None` runs without a caller, as the argument check does.
+async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> Response {
+    if matches!(
+        rpc_method,
+        RpcMethod::UserSubscriptionsRead | RpcMethod::UserSubscriptionsCreate
+    ) && !context.options.user_subscriptions
+    {
+        let name = payload["method_name"].as_str().unwrap_or_default();
+        return Json(subscriptions::not_found(name)).into_response();
+    }
+    let OpContext {
+        schema,
+        database,
+        claim,
+        origin,
+        ..
+    } = context;
     let method = Some(rpc_method);
     match method {
         Some(RpcMethod::PreferencesRead) => {
