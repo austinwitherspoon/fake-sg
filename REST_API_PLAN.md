@@ -840,6 +840,8 @@ and the calendar and work day rule sections.
      This item shape needs to be mapped from the engine's `text_search`
      output.
    - There are no pagination links.
+   - REST accepts the captured two-character query `ab`, while RPC rejects
+     text shorter than three characters.
    - **To verify:** how `sort` and `page` apply, since they looked ignored
      in one probe.
 3. Schema reads with `project_id`, field create, update, and delete, and the

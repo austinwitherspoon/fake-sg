@@ -115,6 +115,36 @@ def test_paired_summarize_queries_match_with_documented_exceptions(rest_snapshot
     assert differences == accepted_by_rest
 
 
+def test_paired_text_search_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare text searches, including REST's shorter minimum query length."""
+    rpc = {case["label"]: case for case in snapshot["text_search_queries"]}
+    rest = {case["label"]: case for case in rest_snapshot["text_search_queries"]}
+    assert rpc.keys() == rest.keys()
+    scoped = {"ts/proj1_only", "ts/proj2_only", "ts/proj_arch_explicit"}
+    for label, expected in rpc.items():
+        actual = rest[label]
+        if label in scoped | {"ts/fault_missing_text"}:
+            assert actual["outcome"] == "error" and actual["fault_type"] == "RestUntranslatable", label
+            assert expected["outcome"] == ("error" if label == "ts/fault_missing_text" else "result"), label
+        elif label == "ts/fault_short_two":
+            assert expected["outcome"] == "error" and "too short" in expected["message"]
+            assert actual["outcome"] == "result"
+            assert actual["result"] == {
+                "terms": ["ab"],
+                "matches": [{
+                    "id": "<Shot#17>", "type": "Shot", "status": "wtg", "name": "ab",
+                    "links": ["", ""], "project_id": "<Project#0>", "image": None,
+                }],
+            }
+        else:
+            assert actual["outcome"] == expected["outcome"], label
+            if expected["outcome"] == "result":
+                assert actual["result"] == expected["result"], label
+            else:
+                assert expected["outcome"] == "error", label
+                assert actual.get("fault_type") != "RestUntranslatable", label
+
+
 def test_paired_task_dependencies_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare dependency captures without hiding REST's write-order effects."""
     rpc = {case["label"]: case for case in snapshot["task_dependency_mutations"]}
