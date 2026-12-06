@@ -83,6 +83,35 @@ fn readonly_field_fault(
     }))
 }
 
+/// Keep the RPC field list and REST data hash in missing-project faults.
+fn missing_project_fault(rendered: &str, fields: &[Value]) -> ReadError {
+    let data = fields
+        .iter()
+        .map(|entry| {
+            (
+                entry["field_name"]
+                    .as_str()
+                    .expect("validated mutation field name")
+                    .to_owned(),
+                entry["value"].clone(),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let prefix = "API create() missing 'project' attribute:";
+    ReadError::Structured(Box::new(super::fault::Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("{prefix}\n{rendered}"),
+        summary: Some(format!(
+            "{prefix} {}",
+            super::ruby::inspect(&Value::Object(data))
+        )),
+        field: None,
+        detail: None,
+        kind: super::fault::FaultKind::Validation,
+    }))
+}
+
 /// Report a missing mutation target with its RPC message and REST detail.
 fn missing_record_fault(method: &str, name: &str, id: i64) -> ReadError {
     let detail = format!("Entity of type [{name}] with id={id} does not exist.");
@@ -1507,9 +1536,7 @@ fn create_with_schedule_mode(
                 rendered
             }
         };
-        return Err(fault(format!(
-            "API create() missing 'project' attribute:\n{rendered}"
-        )));
+        return Err(missing_project_fault(&rendered, fields));
     }
     if check_permissions
         && let Some(permissions) = super::permissions::ReadPermissions::load(schema, transaction)?
@@ -3794,6 +3821,26 @@ mod tests {
     //! Check mutation validation fault formats.
 
     use super::*;
+
+    /// Preserve the source's different missing-project input shapes.
+    #[test]
+    fn missing_project_has_transport_specific_input() {
+        let fields = [json!({"field_name": "subject", "value": "no project"})];
+        let ReadError::Structured(fault) = missing_project_fault(
+            "[{\"field_name\" => \"subject\", \"value\" => \"no project\"}]",
+            &fields,
+        ) else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API create() missing 'project' attribute:\n[{\"field_name\" => \"subject\", \"value\" => \"no project\"}]"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("API create() missing 'project' attribute: {\"subject\" => \"no project\"}")
+        );
+    }
 
     /// Keep create and update multi-link type faults distinct in REST.
     #[test]
