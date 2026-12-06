@@ -676,11 +676,14 @@ pub(super) fn entity_type_value(
         return Ok(SqlValue::Null);
     }
     let name = value.as_str().ok_or_else(|| {
-        fault(format!(
-            "API {method}() {entity}.{field} expected [String, NilClass] data type(s) but got {}:\n{}",
-            ruby_class(value),
-            crate::shotgun_api::read::ruby_value(value)
-        ))
+        crate::shotgun_api::fault::invalid_field_type(
+            method,
+            entity,
+            field,
+            "[String, NilClass]",
+            "[String, NilClass]",
+            value,
+        )
     })?;
     if name.is_empty() {
         return Ok(SqlValue::Null);
@@ -1021,6 +1024,31 @@ mod tests {
             fault.summary.as_deref(),
             Some(
                 "API create() Asset.sg_fake_sg_text expected [String, NilClass] data type(s) but got Integer: 123"
+            )
+        );
+    }
+
+    /// Keep the REST title for an invalid entity-type field class.
+    #[test]
+    fn entity_type_class_fault_has_reference_title() {
+        let ReadError::Structured(fault) = entity_type_value(
+            &Schema::default(),
+            "create",
+            "ActionMenuItem",
+            "entity_type",
+            &json!(1),
+        )
+        .unwrap_err() else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API create() ActionMenuItem.entity_type expected [String, NilClass] data type(s) but got Integer:\n1"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API create() ActionMenuItem.entity_type expected [String, NilClass] data type(s) but got Integer: 1"
             )
         );
     }
