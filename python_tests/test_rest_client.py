@@ -1112,6 +1112,18 @@ def test_rest_trace_normalizes_generated_entity_names() -> None:
     assert trace.normalize("PageSetting_45") == "PageSetting_45"
 
 
+def test_rest_trace_keeps_distinct_synthetic_unique_values() -> None:
+    """Keep distinct generated logins and status codes independently replayable."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.remember_synthetic_value("a" * 32, "uuid")
+    trace.remember_synthetic_value("b" * 32, "uuid")
+    trace.remember_synthetic_value("123abc", "code")
+    assert trace.normalize({
+        "login": f"fake-sg-{'a' * 32}", "email": f"{'b' * 32}@example.com", "code": "123abc",
+    }) == {"login": "fake-sg-<uuid:0>", "email": "<uuid:1>@example.com", "code": "<code:0>"}
+    assert trace.normalize("123abcd") == "123abcd"
+
+
 def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:
     """Keep generated stream IDs and typed metadata replayable across captures."""
     trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)

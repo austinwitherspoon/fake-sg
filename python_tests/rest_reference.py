@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 from urllib.request import HTTPSHandler, Request, build_opener
+from uuid import uuid4
 
 from scripts.capture_shotgun_queries import CaptureRequestTrace
 from scripts.shotgun_rest_client import RestResponse, RestShotgun, RestUntranslatable, _NoRedirect, _capture_body, _entity_path
@@ -188,7 +189,7 @@ def resolve_replay_input(value: Any, entities: dict[str, int], substitutions: di
 def reject_unresolved_replay_input(value: Any) -> None:
     """Reject redactions that need an explicit replay binding."""
     if isinstance(value, str) and re.search(
-        r"<(?:private|token|caller|uuid|origin|prefix|signature|expiration|site-data|datetime(?::[a-z]+)?)>", value,
+        r"<(?:private|token|caller|uuid(?::\d+)?|code(?::\d+)?|origin|prefix|signature|expiration|site-data|datetime(?::[a-z]+)?)>", value,
     ):
         raise ValueError("Captured request contains an unresolved replay placeholder")
     if isinstance(value, dict):
@@ -354,7 +355,7 @@ def bind_entity_results(expected: Any, actual: Any, entities: dict[str, int]) ->
 
 def compare_rest_response(
     exchange: dict[str, Any], response: RestResponse, entities: dict[str, int], *,
-    caller_values: list[str] | None = None,
+    caller_values: list[str] | None = None, substitutions: dict[str, str] | None = None,
 ) -> None:
     """Compare a response and atomically bind identities after a complete match."""
     expected = exchange["response"]
@@ -371,6 +372,10 @@ def compare_rest_response(
     if 200 <= response.status < 300:
         bind_entity_results(expected_body, actual_body, pending)
     trace = CaptureRequestTrace([], rest=True, caller_values=caller_values)
+    trace.synthetic_values = {
+        value: token for token, value in (substitutions or {}).items()
+        if re.fullmatch(r"<(?:uuid|code):\d+>", token)
+    }
     for token, entity_id in pending.items():
         match = ENTITY_PLACEHOLDER.fullmatch(token)
         kind = match.group(1) if match else "HumanUser" if token == "<caller_id>" else None
@@ -417,7 +422,7 @@ def replay_rest_exchange(
     response = client.raw(**prepared)
     if on_response is not None:
         on_response(response)
-    compare_rest_response(exchange, response, entities, caller_values=caller_values)
+    compare_rest_response(exchange, response, entities, caller_values=caller_values, substitutions=substitutions)
     if bindings and bindings.get("response"):
         assert auth_values is not None
         bind_auth_response(response.json(), bindings, auth_values)
@@ -437,6 +442,23 @@ def replay_rest_cases(
     known_fields: set[tuple[str, str]] = set()
     changed_preferences: dict[str, str] = {}
     substitutions = dict(substitutions or {})
+    def bind_unique_values(value: Any) -> None:
+        """Allocate one distinct value for each recorded synthetic uniqueness token."""
+        if isinstance(value, str):
+            for token in re.findall(r"<(?:uuid|code):\d+>", value):
+                if token not in substitutions:
+                    replacement = uuid4().hex[:6] if token.startswith("<code:") else uuid4().hex
+                    while replacement in substitutions.values():
+                        replacement = uuid4().hex[:6] if token.startswith("<code:") else uuid4().hex
+                    substitutions[token] = replacement
+        elif isinstance(value, dict):
+            for item in value.values():
+                bind_unique_values(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                bind_unique_values(item)
+
+    bind_unique_values(cases)
     upload_info: dict[str, Any] | None = None
     expiry_deadlines: dict[str, float] = {}
 
@@ -869,7 +891,10 @@ def replay_rest_cases(
                         scoped_response = RestResponse(
                             response.status, response.headers, json.dumps({"data": matches}).encode(),
                         )
-                        compare_rest_response(scoped_exchange, scoped_response, entities, caller_values=caller_values)
+                        compare_rest_response(
+                            scoped_exchange, scoped_response, entities,
+                            caller_values=caller_values, substitutions=substitutions,
+                        )
                     capture = upload_binding.get("capture")
                     if capture == "start":
                         document = response.json()

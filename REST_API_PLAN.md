@@ -1062,6 +1062,8 @@ error-body differences. So:
   synthetic file and thumbnail uploads use temporary files and owned records.
   RPC setup can validate the shared synthetic footage/timecode fields, update
   owned records, and bind verified lookup results.
+  Distinct generated user logins, email values, and Status codes receive
+  independent synthetic bindings so their uniqueness survives replay.
   Successful single-record and batch REST creates are also registered for
   cleanup before their responses are compared.
   PageSettings cannot be retired on the reference server, so replay only

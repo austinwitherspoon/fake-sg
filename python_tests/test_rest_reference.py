@@ -229,6 +229,23 @@ def test_compare_rest_response_resolves_sums_and_preserves_entity_tokens() -> No
         compare_rest_response(exchange, RestResponse(200, headers, json.dumps(actual).encode()), entities)
 
 
+def test_compare_rest_response_normalizes_distinct_unique_bindings() -> None:
+    """Compare separately bound generated values without collapsing their identities."""
+    exchange = {"request": {"method": "POST", "path": "/api/v1.1/entity/human_users"},
+                "response": {"status": 200, "content-type": "application/json",
+                             "body": {"login": "fake-sg-<uuid:0>", "email": "<uuid:1>@example.com"}}}
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    first, second = "a" * 32, "b" * 32
+    actual = {"login": f"fake-sg-{first}", "email": f"{second}@example.com"}
+    compare_rest_response(exchange, RestResponse(200, headers, json.dumps(actual).encode()), {},
+                          substitutions={"<uuid:0>": first, "<uuid:1>": second})
+    actual["email"] = f"{first}@example.com"
+    with pytest.raises(AssertionError, match="body differs"):
+        compare_rest_response(exchange, RestResponse(200, headers, json.dumps(actual).encode()), {},
+                              substitutions={"<uuid:0>": first, "<uuid:1>": second})
+
+
 def test_replay_exchange_saves_tokens_only_after_matching_response() -> None:
     """Replay a grant and retain its token only after validating the result."""
     exchange = {

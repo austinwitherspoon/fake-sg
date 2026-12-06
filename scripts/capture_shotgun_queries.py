@@ -1129,6 +1129,7 @@ class CaptureRequestTrace:
         self.root_frame: int | None = None
         self.root_request: dict[str, Any] | None = None
         self.dynamic_ids: dict[tuple[str, int], str] = {}
+        self.synthetic_values: dict[str, str] = {}
         self.rest_entity_paths: dict[str, str] = {"projects": "Project"}
         if rest and caller_id is not None:
             self.dynamic_ids[("HumanUser", caller_id)] = "<caller_id>"
@@ -1230,6 +1231,16 @@ class CaptureRequestTrace:
             if key not in self.dynamic_ids:
                 self.dynamic_ids[key] = f"<{kind}#{self.entity_count}>"
                 self.entity_count += 1
+
+    def remember_synthetic_value(self, value: str, kind: str) -> None:
+        """Assign a distinct portable placeholder to a synthetic unique value."""
+        if kind not in {"uuid", "code"} or not re.fullmatch(
+            r"[0-9a-f]{32}" if kind == "uuid" else r"[0-9a-f]{6}", value,
+        ):
+            raise ValueError("Invalid synthetic unique value")
+        if value not in self.synthetic_values:
+            index = sum(token.startswith(f"<{kind}:") for token in self.synthetic_values.values())
+            self.synthetic_values[value] = f"<{kind}:{index}>"
 
     def remember_seed_entities(self, seed: dict[str, Any]) -> None:
         """Replace source-site IDs in requests with stable seed-entity placeholders."""
@@ -1412,7 +1423,7 @@ class CaptureRequestTrace:
                     else:
                         normalized[key] = "<caller>"
                 elif key == "code" and isinstance(item, str) and re.fullmatch(r"[0-9a-f]{6}", item):
-                    normalized[key] = "<code>"
+                    normalized[key] = self.synthetic_values.get(item, "<code>")
                 elif self.rest and key == "id" and type(item) is int and "update_type" in value:
                     normalized[key] = self.dynamic_ids.get(("ActivityUpdate", item), item)
                 elif self.rest and key in {"latest_update_id", "earliest_update_id", "min_id", "max_id"} and type(item) is int:
@@ -1499,6 +1510,12 @@ class CaptureRequestTrace:
         if isinstance(value, datetime):
             return "<datetime>"
         if isinstance(value, str):
+            if self.rest:
+                for original, token in self.synthetic_values.items():
+                    value = re.sub(
+                        rf"(?<![0-9a-f]){re.escape(original)}(?![0-9a-f])", token, value,
+                        flags=re.IGNORECASE,
+                    )
             if self.rest:
                 if value in self.upload_timestamps:
                     return "<datetime:iso>"
@@ -6062,6 +6079,13 @@ def _capture_field_type_mutations(
     steps: list[dict[str, Any]] = CaptureCases()
     trace = _ACTIVE_REQUEST_TRACE.get()
 
+    def unique_value(kind: str) -> str:
+        """Create a distinct synthetic code or UUID and retain its replay identity."""
+        value = uuid4().hex[:6] if kind == "code" else uuid4().hex
+        if isinstance(client, RestShotgun) and trace:
+            trace.remember_synthetic_value(value, kind)
+        return value
+
     def section(*records: dict[str, Any]) -> NoteMutationRecorder:
         """Start placeholders for one group of steps, sharing the step list.
 
@@ -6159,7 +6183,7 @@ def _capture_field_type_mutations(
             """Create the capture Status and hide its random code in the result."""
             nonlocal status
             status = recorder.create("Status", {
-                "code": uuid4().hex[:6], "name": "fake-sg color", "icon": icon, "bg_color": "1,2,3",
+                "code": unique_value("code"), "name": "fake-sg color", "icon": icon, "bg_color": "1,2,3",
             }, ["bg_color"])
             return dict(status, code="<code>")
 
@@ -6170,7 +6194,7 @@ def _capture_field_type_mutations(
                 run(f"status_color_{index}", lambda value=value: client.update("Status", status["id"], {"bg_color": value}))
             run("status_color_read", lambda: client.find_one("Status", [["id", "is", status["id"]]], ["bg_color"]))
         run("status_create_invalid", lambda: recorder.create(
-            "Status", {"code": uuid4().hex[:6], "name": "fake-sg bad color", "icon": icon, "bg_color": "red"},
+            "Status", {"code": unique_value("code"), "name": "fake-sg bad color", "icon": icon, "bg_color": "red"},
         ))
         for value in ("001,002,003", " 1,2,3 "):
             run(f"project_color_{value.strip()}", lambda value=value: client.update("Project", project["id"], {"color": value}))
@@ -6200,7 +6224,8 @@ def _capture_field_type_mutations(
 
         recorder = section(project)
         user = create_setup("HumanUser", {
-            "login": f"fake-sg-{uuid4().hex}", "name": "Fake Password", "email": f"{uuid4().hex}@example.com",
+            "login": f"fake-sg-{unique_value('uuid')}", "name": "Fake Password",
+            "email": f"{unique_value('uuid')}@example.com",
             "password_proxy": "first-pass",
         }, ["password_proxy"])
         site_records.append(user)
@@ -6209,11 +6234,13 @@ def _capture_field_type_mutations(
             run(f"password_{index}", lambda value=value: client.update("HumanUser", user["id"], {"password_proxy": value}))
         for index, value in enumerate(PASSWORD_CREATES):
             run(f"password_create_{index}", lambda value=value: site_records.append(recorder.create("HumanUser", {
-                "login": f"fake-sg-{uuid4().hex}", "name": "Fake Password", "email": f"{uuid4().hex}@example.com",
+                "login": f"fake-sg-{unique_value('uuid')}", "name": "Fake Password",
+                "email": f"{unique_value('uuid')}@example.com",
                 "password_proxy": value,
             }, ["password_proxy"])) or site_records[-1])
         unset = create_setup("HumanUser", {
-            "login": f"fake-sg-{uuid4().hex}", "name": "Fake No Password", "email": f"{uuid4().hex}@example.com",
+            "login": f"fake-sg-{unique_value('uuid')}", "name": "Fake No Password",
+            "email": f"{unique_value('uuid')}@example.com",
         }, ["password_proxy"])
         site_records.append(unset)
         run("password_unset", lambda: client.find_one("HumanUser", [["id", "is", unset["id"]]], ["password_proxy"]))
