@@ -372,9 +372,7 @@ pub(super) fn filter(
             ));
         }
         Err(PathError::Unreadable) => {
-            return Err(fault(format!(
-                "API read() CRUD ERROR #10: Read failed for entity type [{root}]"
-            )));
+            return Err(super::validate::crud_error(root));
         }
     };
     let owner = dotted.owner;

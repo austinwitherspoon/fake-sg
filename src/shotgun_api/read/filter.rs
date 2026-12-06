@@ -977,9 +977,13 @@ fn uuid_filter(
                 ));
             }
             let normalized = parse_pg_uuid(text).ok_or_else(|| {
-                fault(format!(
-                    "API read() CRUD ERROR #10: Please check your filters for possible invalid value, invalid input syntax for type uuid: \"{text}\". -- Read failed for entity type [{root_entity}]"
-                ))
+                crate::shotgun_api::fault::crud_failure(
+                    "read",
+                    10,
+                    format!(
+                        "Please check your filters for possible invalid value, invalid input syntax for type uuid: \"{text}\". -- Read failed for entity type [{root_entity}]"
+                    ),
+                )
             })?;
             let mut expr = SqlExpr::raw("(");
             if known == Relation::IsNot {
@@ -1000,9 +1004,13 @@ fn uuid_filter(
             let mut normalized = Vec::with_capacity(texts.len());
             for text in texts {
                 let uuid = parse_pg_uuid(text).ok_or_else(|| {
-                    fault(format!(
-                        "API read() CRUD ERROR #10: Please check your filters for possible invalid value, invalid input syntax for type uuid: \"{text}\". -- Read failed for entity type [{root_entity}]"
-                    ))
+                    crate::shotgun_api::fault::crud_failure(
+                        "read",
+                        10,
+                        format!(
+                            "Please check your filters for possible invalid value, invalid input syntax for type uuid: \"{text}\". -- Read failed for entity type [{root_entity}]"
+                        ),
+                    )
                 })?;
                 normalized.push(uuid);
             }
@@ -1121,10 +1129,7 @@ pub(super) struct LinkContext<'a> {
 impl LinkContext<'_> {
     /// Shotgun's generic fault for filter values its query builder cannot handle.
     fn read_failed(&self) -> ReadError {
-        fault(format!(
-            "API read() CRUD ERROR #10: Read failed for entity type [{}]",
-            self.root
-        ))
+        super::validate::crud_error(self.root)
     }
 }
 
@@ -2389,9 +2394,7 @@ fn number_filter(
                 }
                 Some(crate::shotgun_api::footage::Frames::Overflow)
                 | Some(crate::shotgun_api::footage::Frames::Blank) => {
-                    return Err(fault(format!(
-                        "API read() CRUD ERROR #10: Read failed for entity type [{entity_name}]"
-                    )));
+                    return Err(super::validate::crud_error(entity_name));
                 }
                 None => {
                     return Err(invalid_value(
@@ -2648,6 +2651,50 @@ mod tests {
     //! Check faults produced by filter builders.
 
     use super::*;
+
+    /// Keep compiled UUID and link SQL failures in the CRUD REST envelope.
+    #[test]
+    fn compiled_query_failures_are_structured() {
+        for relation in [Relation::Is, Relation::In] {
+            let Err(ReadError::Structured(error)) = uuid_filter(
+                "EventLogEntry",
+                "EventLogEntry",
+                "session_uuid",
+                ParsedRelation::Known(relation),
+                &[Value::String("not-a-uuid".into())],
+                SqlExpr::raw("session_uuid"),
+            ) else {
+                panic!("expected structured UUID fault");
+            };
+            assert_eq!(
+                error.summary.as_deref(),
+                Some(
+                    "Please check your filters for possible invalid value, invalid input syntax for type uuid: \"not-a-uuid\". -- Read failed for entity type [EventLogEntry]"
+                )
+            );
+            assert!(matches!(
+                error.kind,
+                crate::shotgun_api::fault::FaultKind::Crud
+            ));
+        }
+        let link = LinkContext {
+            root: "Asset",
+            owner: "Asset",
+            alias: "a",
+            path: "project",
+        };
+        let ReadError::Structured(error) = link.read_failed() else {
+            panic!("expected structured link fault");
+        };
+        assert_eq!(
+            error.summary.as_deref(),
+            Some("Read failed for entity type [Asset]")
+        );
+        assert!(matches!(
+            error.kind,
+            crate::shotgun_api::fault::FaultKind::Crud
+        ));
+    }
 
     /// Keep compiled scalar type faults usable by both transports.
     #[test]
