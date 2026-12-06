@@ -1313,6 +1313,7 @@ def test_rest_auth_capture_keeps_only_claim_shapes_and_retires_once() -> None:
     setup = MagicMock(spec=Shotgun)
     setup.create.return_value = {"type": "HumanUser", "id": 2}
     setup.get_session_token.return_value = "session-secret"
+    setup.delete.return_value = True
     jwt = "header.eyJ1c2VyIjp7ImlkIjoyLCJ0eXBlIjoiSHVtYW5Vc2VyIn0sImlhdCI6MX0.signature"
     response = RestResponse(200, Message(), json.dumps({
         "access_token": jwt, "refresh_token": jwt,
@@ -1324,6 +1325,14 @@ def test_rest_auth_capture_keeps_only_claim_shapes_and_retires_once() -> None:
     }
     assert jwt not in repr(cases)
     assert "session-secret" not in repr(cases)
+    user, session = cases[0]["setup"]
+    assert user["result"]["id"].startswith("<HumanUser#")
+    assert session == {"method": "get_session_token", "kwargs": {}, "result": "<session_token>"}
+    retired = next(case for case in cases if case["label"] == "sudo_retired")
+    assert retired["setup"][0]["kwargs"]["entity_id"] == user["result"]["id"]
+    assert next(case for case in cases if case["label"] == "session_token")["bindings"] == {
+        "session_token": "<session_token>",
+    }
     setup.delete.assert_called_once_with("HumanUser", 2)
 
 
@@ -1335,6 +1344,7 @@ def test_rest_auth_slow_capture_waits_and_checks_expired_token() -> None:
     setup = MagicMock(spec=Shotgun)
     setup.create.return_value = {"type": "HumanUser", "id": 2}
     setup.get_session_token.return_value = "session-secret"
+    setup.delete.return_value = True
     jwt = "header.eyJpYXQiOjF9.signature"
     grant = RestResponse(200, Message(), json.dumps({
         "access_token": jwt, "refresh_token": jwt, "expires_in": 600,

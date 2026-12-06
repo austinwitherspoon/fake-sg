@@ -988,7 +988,9 @@ error-body differences. So:
   Page. The first file case in `rest_records` also records the upload bytes and
   Attachment placeholder; upload transfer cases keep synthetic `body_bytes`
   alongside their digests. Other standalone sections still need equivalent
-  replayable setup metadata.
+  replayable setup metadata. `rest_auth` records the synthetic sudo user,
+  session-token setup, and the intervening retirement, but token and credential
+  bindings for all grants and bearer cases still need replay handling.
 - The capture runs as `--api rpc|rest|both` (default `both`). It writes the
   existing `shotgun_queries.pkl` (unchanged layout) and a new
   `python_tests/test_data/shotgun_rest_queries.pkl`. That file has the same

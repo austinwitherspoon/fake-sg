@@ -301,9 +301,10 @@ def capture_rest_auth(
         raise ValueError("REST authentication capture requires login and password credentials")
     suffix = uuid4().hex
     user_login = f"fake_sg_rest_sudo_{suffix}"
-    user = setup.create("HumanUser", {
+    user_data = {
         "login": user_login, "firstname": "Synthetic", "lastname": "REST Sudo", "sg_status_list": "act",
-    })
+    }
+    user = setup.create("HumanUser", user_data)
     retired = False
     try:
         session_token = setup.get_session_token()
@@ -355,7 +356,7 @@ def capture_rest_auth(
         }, expect_success=True)
         grant("session_token", {"grant_type": "session_token", "session_token": session_token}, expect_success=True)
         grant("sudo_valid", {**password_grant, "scope": f"sudo_as_login:{user_login}"}, expect_success=True)
-        setup.delete("HumanUser", user["id"])
+        retirement_result = setup.delete("HumanUser", user["id"])
         retired = True
         trace = _ACTIVE_REQUEST_TRACE.get()
         if trace is not None:
@@ -404,6 +405,19 @@ def capture_rest_auth(
             if response.status != 401:
                 raise RuntimeError(f"Expired bearer token returned HTTP {response.status}, not 401")
             cases.append({"label": "bearer_expired"})
+        if trace is not None:
+            trace.remember_entity(user, "HumanUser")
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(user, user_data),
+                {"method": "get_session_token", "kwargs": {}, "result": "<session_token>"},
+            ])
+            retired_case = next(case for case in cases if case["label"] == "sudo_retired")
+            retired_case["setup"] = trace.normalize([{
+                "method": "delete", "kwargs": {"entity_type": "HumanUser", "entity_id": user["id"]},
+                "result": retirement_result,
+            }])
+            session_case = next(case for case in cases if case["label"] == "session_token")
+            session_case["bindings"] = {"session_token": "<session_token>"}
         check_public_data(cases, [*private_values, session_token, user_login, api_key, script_name])
         return cases
     finally:
