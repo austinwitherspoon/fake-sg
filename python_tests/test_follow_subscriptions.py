@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import pickle
 import sqlite3
+import subprocess
+import sys
 import threading
 import urllib.request
 from pathlib import Path
@@ -260,12 +262,29 @@ def test_follow_retirement_and_revival_side_effects(sg_env):
     assert sg.following(u1, project=proj_ret) == [{"type": "Shot", "id": shot_cascade["id"]}]
 
 
+# Child-process script that takes the SQLite write lock, reports it, and rolls
+# back once the parent writes a line to its standard input.
+LOCK_HOLDER = """
+import sqlite3, sys
+lock = sqlite3.connect(sys.argv[1], isolation_level=None)
+lock.execute("BEGIN IMMEDIATE")
+print("locked", flush=True)
+sys.stdin.readline()
+lock.execute("ROLLBACK")
+lock.close()
+"""
+
+
 def run_while_write_locked(db_path: Path, operation):
     """Run ``operation`` in a thread while another connection holds the SQLite write lock.
 
     The lock is held long enough for the request to reach the server and wait on it,
     then released by rolling back. Returns the operation's result, or re-raises its
     exception, so tests can check that the request waited instead of failing.
+
+    The lock is held from a child process. On POSIX systems SQLite file locks
+    belong to the whole process, so Python's own SQLite library holding the lock
+    in this process would not block the server's separate bundled SQLite copy.
     """
     outcome: dict = {}
 
@@ -276,18 +295,26 @@ def run_while_write_locked(db_path: Path, operation):
         except Exception as error:  # noqa: BLE001 - re-raised below
             outcome["error"] = error
 
-    lock = sqlite3.connect(db_path, isolation_level=None)
+    lock = subprocess.Popen(
+        [sys.executable, "-c", LOCK_HOLDER, str(db_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
     try:
-        lock.execute("BEGIN IMMEDIATE")
+        assert lock.stdout.readline().strip() == "locked"
         worker = threading.Thread(target=target)
         worker.start()
         worker.join(timeout=1.0)
         assert worker.is_alive(), f"operation finished while the database was locked: {outcome}"
-        lock.execute("ROLLBACK")
+        lock.communicate("release\n", timeout=10.0)
+        assert lock.returncode == 0
         worker.join(timeout=10.0)
         assert not worker.is_alive()
     finally:
-        lock.close()
+        if lock.poll() is None:
+            lock.kill()
+            lock.wait()
     if "error" in outcome:
         raise outcome["error"]
     return outcome["result"]

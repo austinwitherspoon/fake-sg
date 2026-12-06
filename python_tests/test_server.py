@@ -196,8 +196,13 @@ print(port)
     assert not result.stderr, result.stderr
     port = int(result.stdout.strip())
     assert 0 < port <= 65535
-    # Normal interpreter exit must release the server's listening port.
+    # Normal interpreter exit must release the server's listening port. POSIX
+    # systems refuse the bind while the closed request connection is in
+    # TIME_WAIT unless SO_REUSEADDR is set; it still fails if anything listens.
+    # Windows' SO_REUSEADDR would allow binding over a live listener, so skip it.
     with socket.socket() as listener:
+        if sys.platform != "win32":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("0.0.0.0", port))
 
 
