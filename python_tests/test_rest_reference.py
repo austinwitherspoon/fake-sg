@@ -856,6 +856,22 @@ def test_paired_entity_mutations_match_with_documented_exceptions(rest_snapshot,
         assert actual["outcome"] == expected["outcome"], label
         if expected["outcome"] == "error":
             assert actual.get("fault_type") != "RestUntranslatable", label
+            rpc_message = expected["message"]
+            if label in {"saved_filter_blank", "saved_filter_delete_again", "saved_filter_update_retired"}:
+                assert rpc_message.startswith("API ")
+                assert actual["message"] == "Action not allowed"
+            elif label == "favorite_none":
+                assert rpc_message == (
+                    "API update() Project.current_user_favorite expected [FalseClass, TrueClass] "
+                    "data type(s) but got NilClass:\nnil"
+                )
+                assert actual["message"] == (
+                    "API update() Project.current_user_favorite expected [String, FalseClass, TrueClass] "
+                    "data type(s) but got NilClass: nil"
+                )
+            else:
+                rest_message, count = re.subn(r"^API \w+\(\) CRUD ERROR #\d+: ", "", rpc_message)
+                assert count == 1 and actual["message"] == rest_message, label
             continue
         assert expected["outcome"] == "result", label
         result = copy.deepcopy(expected["result"])
