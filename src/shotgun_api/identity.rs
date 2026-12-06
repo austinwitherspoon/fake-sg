@@ -147,6 +147,77 @@ struct Account {
     disabled: bool,
 }
 
+/// Whether a caller's account record is active, disabled, or missing/retired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccountStatus {
+    Active,
+    Inactive,
+    RetiredOrMissing,
+}
+
+/// Check whether the account identified by a claim is active, inactive, or retired/missing.
+pub(crate) fn account_status(
+    schema: &Schema,
+    database: &Database,
+    claim: &Claim,
+) -> Result<AccountStatus, AuthError> {
+    let connection = database.open_read_only()?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    Ok(match find_account(schema, &connection, claim)? {
+        None => AccountStatus::RetiredOrMissing,
+        Some(account) if account.disabled => AccountStatus::Inactive,
+        Some(_) => AccountStatus::Active,
+    })
+}
+
+/// Check whether the account identified by entity type and ID is active, inactive, or retired/missing.
+pub(crate) fn account_status_by_id(
+    schema: &Schema,
+    database: &Database,
+    kind: &str,
+    id: i64,
+) -> Result<AccountStatus, AuthError> {
+    if !matches!(kind, "HumanUser" | "ApiUser") {
+        return Ok(AccountStatus::RetiredOrMissing);
+    }
+    let Some(entity_schema) = schema.entities.get(kind) else {
+        return Ok(AccountStatus::RetiredOrMissing);
+    };
+    let connection = database.open_read_only()?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    if !table_exists(&connection, kind)? {
+        return Ok(AccountStatus::RetiredOrMissing);
+    }
+    let status = if kind == "HumanUser" {
+        entity_schema
+            .fields
+            .get("sg_status_list")
+            .and_then(|field| field.storage.scalar_column())
+            .map(schema::quote)
+            .unwrap_or_else(|| "'act'".to_owned())
+    } else {
+        "'act'".to_owned()
+    };
+    let active = active_condition(&connection, kind)?;
+    let row: Option<Option<String>> = connection
+        .query_row(
+            &format!(
+                "SELECT {status} FROM {} u WHERE u.id = ?1 AND {active} LIMIT 1",
+                schema::quote(kind)
+            ),
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match row {
+        None => AccountStatus::RetiredOrMissing,
+        Some(status) if kind == "HumanUser" && status.as_deref() != Some("act") => {
+            AccountStatus::Inactive
+        }
+        Some(_) => AccountStatus::Active,
+    })
+}
+
 /// Find the first active (non-retired) record for a claim.
 ///
 /// Logins match case-insensitively and script names exactly, as on the source.

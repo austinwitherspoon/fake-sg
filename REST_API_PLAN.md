@@ -208,8 +208,13 @@ Other endpoints need `Authorization: Bearer <access_token>`. A missing,
 malformed, or non-Bearer header returns **401**
 `{"status":401,"code":102,"title":"Unauthorized","source":null,...}`.
 The reference also accepts the lowercase `bearer` scheme. An expired token
-returns 401 with `detail: "Token Expired"`.
-**To verify:** the body for a retired user's token.
+returns 401 with `detail: "Token Expired"`, and a tampered 3-part JWT returns
+401 with `detail: "Token invalid"`. When authentication is active, a direct
+token for an inactive or retired user returns 401 with
+`detail: "User is inactive"` or `"User is retired"`, and a sudo token whose
+target is inactive or retired returns 401 with
+`detail: "Cannot 'sudo' - inactive user account: '<login>'"` or
+`"Cannot 'sudo' - unknown or retired user: '<login>'"`.
 
 ### 2.4 Record envelope and value serialization (Observed)
 

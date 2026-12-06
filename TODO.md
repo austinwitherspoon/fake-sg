@@ -189,7 +189,7 @@ reference sections replay green.
   `source: null` (401).
 - [x] Respect `ServerOptions.authentication`: any password works when off,
   but session and refresh tokens are always checked.
-- [ ] Bearer middleware producing `identity::Claim`; 401 `Unauthorized` for
+- [x] Bearer middleware producing `identity::Claim`; 401 `Unauthorized` for
   missing, malformed, non-Bearer, expired, or tampered tokens.
 - [ ] Route REST calls through the same per-caller permission checks as
   JSON-RPC.

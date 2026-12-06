@@ -8,7 +8,11 @@ use axum::{
 };
 use serde_json::{Value, json};
 
-use crate::{database::Database, shotgun_api::identity::Claim};
+use crate::{
+    SharedSchema,
+    database::Database,
+    shotgun_api::identity::{self, AccountStatus, Claim},
+};
 
 use super::{error::RestError, jwt, secrets};
 
@@ -28,7 +32,9 @@ fn unauthorized(content_type: &'static str, detail: Option<&str>, head: bool) ->
 
 /// Verify a bearer token without creating secrets or blocking an async worker.
 pub(super) async fn authenticate(
+    schema: SharedSchema,
     database: Database,
+    authentication: bool,
     headers: &HeaderMap,
     content_type: &'static str,
     head: bool,
@@ -47,10 +53,14 @@ pub(super) async fn authenticate(
         return Err(unauthorized(content_type, Some("Token invalid"), head));
     }
     let token = token.to_owned();
-    let result = tokio::task::spawn_blocking(move || verify(&database, &token)).await;
+    let result =
+        tokio::task::spawn_blocking(move || verify(&schema, &database, authentication, &token))
+            .await;
     match result {
         Ok(Ok(claim)) => Ok(claim),
-        Ok(Err(BearerError::Invalid(detail))) => Err(unauthorized(content_type, detail, head)),
+        Ok(Err(BearerError::Invalid(detail))) => {
+            Err(unauthorized(content_type, detail.as_deref(), head))
+        }
         Ok(Err(BearerError::Internal(error))) => {
             eprintln!("REST bearer validation failed: {error}");
             Err(StatusCode::INTERNAL_SERVER_ERROR.into_response())
@@ -64,14 +74,20 @@ pub(super) async fn authenticate(
 
 /// Separate invalid tokens from failures to read the signing key or system clock.
 enum BearerError {
-    Invalid(Option<&'static str>),
+    Invalid(Option<String>),
     Internal(Box<dyn std::error::Error + Send + Sync>),
 }
 
-/// Validate signature, audience, issuer, expiration, and private caller claims.
-fn verify(database: &Database, token: &str) -> Result<Claim, BearerError> {
-    let invalid =
-        || BearerError::Invalid((token.matches('.').count() == 2).then_some("Token invalid"));
+/// Validate signature, audience, issuer, expiration, account status, and caller claims.
+fn verify(
+    schema: &SharedSchema,
+    database: &Database,
+    authentication: bool,
+    token: &str,
+) -> Result<Claim, BearerError> {
+    let invalid = || {
+        BearerError::Invalid((token.matches('.').count() == 2).then(|| "Token invalid".to_owned()))
+    };
     let key = secrets::existing(database, secrets::JWT_KEY)
         .map_err(BearerError::Internal)?
         .ok_or_else(invalid)?;
@@ -81,7 +97,7 @@ fn verify(database: &Database, token: &str) -> Result<Claim, BearerError> {
     let now =
         i64::try_from(now.as_secs()).map_err(|error| BearerError::Internal(Box::new(error)))?;
     let claims = jwt::verify(&key, token, now).map_err(|error| match error {
-        jwt::TokenError::Expired => BearerError::Invalid(Some("Token Expired")),
+        jwt::TokenError::Expired => BearerError::Invalid(Some("Token Expired".to_owned())),
         jwt::TokenError::Invalid => invalid(),
     })?;
     let issuer = claims
@@ -99,13 +115,50 @@ fn verify(database: &Database, token: &str) -> Result<Claim, BearerError> {
         .pointer("/user/type")
         .and_then(Value::as_str)
         .ok_or_else(invalid)?;
-    match (kind, claims.get("sudo_as_login").and_then(Value::as_str)) {
-        ("HumanUser" | "ApiUser", Some(_)) | ("HumanUser", None) => {
-            Ok(Claim::Human(name.to_owned()))
+    let sudo_login = claims.get("sudo_as_login").and_then(Value::as_str);
+    let claim = match (kind, sudo_login) {
+        ("HumanUser" | "ApiUser", Some(_)) | ("HumanUser", None) => Claim::Human(name.to_owned()),
+        ("ApiUser", None) => Claim::Script(name.to_owned()),
+        _ => return Err(invalid()),
+    };
+    if authentication {
+        let schema = schema
+            .read()
+            .map_err(|error| BearerError::Internal(error.to_string().into()))?;
+        let caller_status = match claims.pointer("/user/id").and_then(Value::as_i64) {
+            Some(id) => identity::account_status_by_id(&schema, database, kind, id),
+            None => identity::account_status(&schema, database, &claim),
         }
-        ("ApiUser", None) => Ok(Claim::Script(name.to_owned())),
-        _ => Err(invalid()),
+        .map_err(|error| BearerError::Internal(format!("{error:?}").into()))?;
+        match caller_status {
+            AccountStatus::Active => {}
+            AccountStatus::Inactive => {
+                return Err(BearerError::Invalid(Some("User is inactive".to_owned())));
+            }
+            AccountStatus::RetiredOrMissing => {
+                return Err(BearerError::Invalid(Some("User is retired".to_owned())));
+            }
+        }
+        if let Some(login) = sudo_login {
+            let target_status =
+                identity::account_status(&schema, database, &Claim::Human(login.to_owned()))
+                    .map_err(|error| BearerError::Internal(format!("{error:?}").into()))?;
+            match target_status {
+                AccountStatus::Active => {}
+                AccountStatus::Inactive => {
+                    return Err(BearerError::Invalid(Some(format!(
+                        "Cannot 'sudo' - inactive user account: '{login}'"
+                    ))));
+                }
+                AccountStatus::RetiredOrMissing => {
+                    return Err(BearerError::Invalid(Some(format!(
+                        "Cannot 'sudo' - unknown or retired user: '{login}'"
+                    ))));
+                }
+            }
+        }
     }
+    Ok(claim)
 }
 
 #[cfg(test)]
@@ -220,5 +273,147 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Reject tampered JWTs and recover HumanUser, ApiUser, and sudo claims.
+    #[test]
+    fn verify_rejects_tampering_and_recovers_caller_claims() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        rusqlite::Connection::open(file.path()).unwrap();
+        let database = Database::file(file.path().to_owned());
+        let schema = std::sync::Arc::new(std::sync::RwLock::new(crate::schema::Schema::default()));
+        let key = secrets::secret(&database, secrets::JWT_KEY).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let human = jwt::sign(
+            &key,
+            &json!({
+                "iss": "http://example.test", "aud": "http://example.test", "exp": now + 60,
+                "fake_sg_name": "alice", "user": {"type": "HumanUser", "id": 1}, "sudo_as_login": null,
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify(&schema, &database, false, &human),
+            Ok(Claim::Human(name)) if name == "alice"
+        ));
+        let script = jwt::sign(
+            &key,
+            &json!({
+                "iss": "http://example.test", "aud": "http://example.test", "exp": now + 60,
+                "fake_sg_name": "bot", "user": {"type": "ApiUser", "id": 2}, "sudo_as_login": null,
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify(&schema, &database, false, &script),
+            Ok(Claim::Script(name)) if name == "bot"
+        ));
+        let sudo = jwt::sign(
+            &key,
+            &json!({
+                "iss": "http://example.test", "aud": "http://example.test", "exp": now + 60,
+                "fake_sg_name": "bob", "user": {"type": "ApiUser", "id": 2}, "sudo_as_login": "bob",
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            verify(&schema, &database, false, &sudo),
+            Ok(Claim::Human(name)) if name == "bob"
+        ));
+        let parts: Vec<_> = human.split('.').collect();
+        let tampered = format!("{}.{}.{}", parts[0], parts[1], "A".repeat(parts[2].len()));
+        assert!(matches!(
+            verify(&schema, &database, false, &tampered),
+            Err(BearerError::Invalid(Some(detail))) if detail == "Token invalid"
+        ));
+    }
+
+    /// Reject disabled or retired direct and sudo accounts when authentication is enabled.
+    #[test]
+    fn verify_checks_account_status_when_authentication_is_enabled() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let connection = rusqlite::Connection::open(file.path()).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE \"HumanUser\" (id INTEGER PRIMARY KEY, login TEXT, sg_status_list TEXT);
+                 CREATE TABLE _fake_sg_retired_entities (entity_type TEXT, entity_id INTEGER);
+                 INSERT INTO \"HumanUser\" VALUES (1, 'admin', 'act');
+                 INSERT INTO \"HumanUser\" VALUES (2, 'disabled_user', 'dis');
+                 INSERT INTO \"HumanUser\" VALUES (3, 'retired_user', 'act');
+                 INSERT INTO _fake_sg_retired_entities VALUES ('HumanUser', 3);",
+            )
+            .unwrap();
+        drop(connection);
+        let mut schema = crate::schema::Schema::default();
+        let mut entity = crate::schema::Entity::default();
+        for field in ["login", "sg_status_list"] {
+            entity.fields.insert(
+                field.to_owned(),
+                crate::schema::Field {
+                    display_column_id: None,
+                    data_type: crate::schema::FieldType::new(
+                        "text",
+                        crate::schema::Metadata::default(),
+                    )
+                    .unwrap(),
+                    display_name: None,
+                    description: None,
+                    storage: crate::schema::FieldStorage::Scalar(field.to_owned()),
+                },
+            );
+        }
+        schema.entities.insert("HumanUser".to_owned(), entity);
+        let schema = std::sync::Arc::new(std::sync::RwLock::new(schema));
+        let database = Database::file(file.path().to_owned());
+        let key = secrets::secret(&database, secrets::JWT_KEY).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let sign = |name: &str, id: i64, sudo: Option<&str>| {
+            jwt::sign(
+                &key,
+                &json!({
+                    "iss": "http://example.test", "aud": "http://example.test", "exp": now + 60,
+                    "fake_sg_name": name, "user": {"type": "HumanUser", "id": id}, "sudo_as_login": sudo,
+                }),
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            verify(&schema, &database, true, &sign("admin", 1, None)),
+            Ok(Claim::Human(name)) if name == "admin"
+        ));
+        assert!(matches!(
+            verify(&schema, &database, true, &sign("disabled_user", 2, None)),
+            Err(BearerError::Invalid(Some(detail))) if detail == "User is inactive"
+        ));
+        assert!(matches!(
+            verify(&schema, &database, true, &sign("retired_user", 3, None)),
+            Err(BearerError::Invalid(Some(detail))) if detail == "User is retired"
+        ));
+        assert!(matches!(
+            verify(
+                &schema,
+                &database,
+                true,
+                &sign("disabled_user", 1, Some("disabled_user"))
+            ),
+            Err(BearerError::Invalid(Some(detail)))
+                if detail == "Cannot 'sudo' - inactive user account: 'disabled_user'"
+        ));
+        assert!(matches!(
+            verify(
+                &schema,
+                &database,
+                true,
+                &sign("retired_user", 1, Some("retired_user"))
+            ),
+            Err(BearerError::Invalid(Some(detail)))
+                if detail == "Cannot 'sudo' - unknown or retired user: 'retired_user'"
+        ));
     }
 }

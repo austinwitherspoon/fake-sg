@@ -134,17 +134,23 @@ async fn dispatch(
             .into_response();
     }
     let route = route.unwrap_or_default();
-    if requires_authentication(&method, route)
-        && let Err(response) = bearer::authenticate(
-            database,
+    let _claim = if requires_authentication(&method, route) {
+        match bearer::authenticate(
+            schema.clone(),
+            database.clone(),
+            server_options.authentication,
             &headers,
             content_type(accept),
             method == Method::HEAD,
         )
         .await
-    {
-        return response;
-    }
+        {
+            Ok(claim) => Some(claim),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
     if is_entity_write(&method, route)
         && let Some(response) = validate_entity_write_body(&headers, &body, content_type(accept))
     {
