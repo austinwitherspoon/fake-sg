@@ -1,0 +1,396 @@
+# REST API TODO
+
+Tasks for implementing the Shotgun REST API, broken out from
+[REST_API_PLAN.md](REST_API_PLAN.md). Section numbers (§) refer to that plan,
+which holds the observed reference behavior each task must match. Record
+faults explicitly, reuse the shared engine instead of duplicating it, and keep
+server details and credentials out of fixtures and docs.
+
+Phases 1–2 can overlap with phase 0. Every other phase ends when its listed
+reference sections replay green.
+
+## Phase 0: Capture infrastructure and REST fixture (§5)
+
+### `RestShotgun` client adapter (§5.2)
+
+- [ ] Add `scripts/shotgun_rest_client.py` with `class RestShotgun(Shotgun)`,
+  constructed with `connect=False` plus a token grant.
+- [ ] Add a `raw(method, path, …)` method for REST-only capture sections.
+- [ ] Translate `find` / `find_one` to `POST /entity/{plural}/_search`:
+  array filters, `filter_operator="any"` as a hash with `or`, `fields`, `sort`
+  from `order`, `page` from `limit`/`page`, `limit=0` following pages until a
+  short page, `find_one` with `page[size]=1`, `retired_only` →
+  `options.return_only=retired`, and `include_archived_projects`.
+- [ ] Translate `summarize` and `text_search` (`limit` → `page.size`).
+- [ ] Translate `create`, `update`, `delete`, `revive`, and `batch`
+  (CamelCase `entity`).
+- [ ] Translate `schema_read`, `schema_entity_read`, `schema_field_read`
+  (with `project_id`), and `schema_field_create` / `_update` / `_delete`.
+- [ ] Translate `upload`, `upload_thumbnail`, and
+  `upload_filmstrip_thumbnail` through the three-step upload flow, and
+  `download_attachment` through `alt=original`.
+- [ ] Translate `follow`, `unfollow`, `followers`, `following`,
+  `activity_stream_read`, and `note_thread_read`.
+- [ ] Translate `nav_expand`, `nav_search_string`, `nav_search_entity`,
+  `work_schedule_read`, `work_schedule_update`, `preferences_read`,
+  `update_project_last_accessed`, `export_page`, `user_subscriptions_read`,
+  and `user_subscriptions_create`.
+- [ ] Raise `RestUntranslatable(Fault)` for `additional_filter_presets`,
+  `text_search` `project_ids`, `share_thumbnail`, `get_session_token`,
+  `authenticate_human_user`, `_call_rpc`, and RPC-shaped `info`.
+- [ ] Translate results back to `shotgun_api3` shapes: merge `attributes`
+  and `relationships[*].data` into flat dicts and parse datetimes like
+  `convert_datetimes_to_utc=False`.
+- [ ] Raise `Fault(title)` for REST errors with the full error on
+  `fault.rest_error`; raise `AuthenticationFault` for 401s.
+- [ ] Keep setup helpers such as `seed_project` on a plain JSON-RPC client.
+
+### Exchange recording (§5.3)
+
+- [ ] Append every HTTP exchange to the active `CaptureRequestTrace`: method,
+  prefixed path, ordered query pairs, `content-type` and `accept`, and body
+  (JSON, form fields with secrets replaced, or `{"bytes_sha256","length"}`).
+- [ ] Record response `status`, `content-type`, and body (JSON, text, or
+  bytes digest).
+- [ ] Attach `"rest_exchanges"` next to `"request"` in
+  `CaptureCases.append` and `attach_captured_request`.
+- [ ] Add `--api rpc|rest|both` (default `both`); keep `--section` working
+  per API.
+- [ ] Write `python_tests/test_data/shotgun_rest_queries.pkl` with the
+  existing top-level layout plus `rest_api_version`,
+  `rest_spec: {"sha256","paths"}`, and REST-only sections.
+- [ ] Seed a separate project for each REST run; pair cases with the RPC
+  pickle by section and case ID.
+- [ ] Add `REST_SECTIONS` listing which standalone sections run through the
+  adapter (all phase exit sections, not `authentication_queries`,
+  `permission_queries`, or `subscription_queries`).
+
+### REST-only capture sections (§5.4)
+
+- [ ] `rest_protocol`: version prefixes; 404s for unknown routes, methods,
+  and IDs; trailing slash, HEAD, OPTIONS (with CORS headers), and `Accept`
+  variants; every 415 case; invalid JSON (empty, garbage, array-for-hash);
+  paging boundaries (0, 1, 4999, 5000, 5001, `abc`, past the end); link
+  canonicalization (unknown parameters, spaces, commas, `*`); `sort=` empty;
+  default ordering; auth-versus-validation ordering.
+- [ ] `rest_simple_filters`: reissue every scalar and dotted scalar `is`/`in`
+  case from the filter matrix as `GET ?filter[...]=<string>`, plus link-field
+  and empty-value faults.
+- [ ] `rest_auth`: every grant and fault in §2.3 (claim names and shapes,
+  not values); refresh rotation; sudo scope (valid, unknown, retired);
+  session-token exchange; a script grant when `SHOTGUN_SCRIPT_NAME` and
+  `SHOTGUN_API_KEY` are set; Bearer header variants; an optional `--slow`
+  expired-token case.
+- [ ] `rest_records`: list versus single default fields; `fields=*`; the
+  attribute/relationship split per data type; dotted link fields; `related`
+  links; the relationships endpoint and faults; file-field GETs with `alt`;
+  create, update, and batch shapes (create-format datetimes,
+  `options[fields]=` empty, second-delete code, batch rollback).
+- [ ] `rest_uploads`: record attachment, image, and filmstrip flows;
+  signature and expiry faults; multipart rejection; missing completion keys.
+- [ ] `rest_site`: info, spec (hash and paths only), preferences GET and
+  update, license, subscriptions, transcode, export 422, work day rules,
+  `_update_last_accessed`, hierarchy faults, and social-route validation
+  faults.
+
+### Entity name checks (§5.5)
+
+- [ ] Output agreement: for every `/schema` type with a record, check that
+  the record `self` link equals `name_pluralized_underscored`; store
+  mismatches (expected none).
+- [ ] Input resolution: build `rest_entity_path_forms` from every routable
+  type (exact, `name_underscored`, `name_pluralized_underscored`, upper case,
+  lower camel case, spaced, dashed), the §2.5 hand-picked edge cases, and some
+  non-routable internal and disabled types, using `GET /schema/{form}`.
+- [ ] Add opt-in `--custom-entities` that enables one unused custom entity of
+  each kind, creates and retires a record, runs the path forms, and restores
+  `use_<plural>` in a `finally` block.
+
+### Normalization (§5.6)
+
+- [ ] Replace JWTs with `<token>` and decoded claims with
+  `<claims:{sorted names}>`.
+- [ ] Replace dashed UUIDs (`upload_id`, batch delete `uuid`, `jti`) with
+  `<uuid>`.
+- [ ] Replace absolute URL origins with `<origin>`.
+- [ ] Replace `signature`, `expiration`, `Expires`, `Signature`, and
+  `AccessKeyId` query values with placeholders, keeping names and order.
+- [ ] Route IDs in link paths (`/entity/<plural>/<id>`, `/entity/<Type>/<id>`,
+  `…/projects/<id>/…`) through `dynamic_ids`, learning plurals from response
+  records and request paths.
+- [ ] Replace server timestamps with `<datetime:iso>` or `<datetime:ruby>`.
+- [ ] Replace the caller's login and display name with `<caller>`.
+
+### Capture and fixture tests
+
+- [ ] Capture `shotgun_rest_queries.pkl` from the reference site.
+- [ ] Run `check_public_data` on the REST pickle.
+- [ ] Extend `write_query_matrix` with the REST part of `TEST_QUERIES.md`
+  (§5.7) and extend the "every capture is listed" test to the REST pickle.
+- [ ] Add `python_tests/test_rest_reference.py` (no server): spec path and
+  method coverage, no private values, placeholders resolve,
+  `RestUntranslatable` only where listed, and paired RPC/REST equality with a
+  documented list of differences.
+- [ ] Load the REST snapshot in `conftest.py` next to `snapshot`.
+
+## Phase 1: Engine refactor and REST skeleton
+
+- [ ] Add `OpContext` (schema, database, caller claim, origin,
+  `ServerOptions`) and extract each `shotgun_api::dispatch` arm into an
+  `op_*` operation returning `Result<Value, Fault>` (§3.2). Ship alone with no
+  behavior change; the full pytest suite must pass.
+- [ ] Add the structured `Fault` type (code, message, summary, field, detail,
+  kind) (§3.3); keep JSON-RPC output byte-identical.
+- [ ] Convert fault sites to structured faults one family at a time, driven
+  by paired captures: unknown fields, invalid relations, value types, missing
+  records, and invalid entity types first.
+- [ ] Add `src/rest_api.rs` and `src/rest_api/` with module docs (§3.1).
+- [ ] Merge `rest_api::routes` in `src/lib.rs` and add `/api/v1` to
+  `prefixed_route`'s prefix list.
+- [ ] Route under `/api/v1` and `/api/v1.1` with links using the called
+  prefix; `/api/v2` returns 404.
+- [ ] `rest_api/error.rs`: `RestError` and rendering (`id` as 32-hex, `null`
+  for unparseable bodies with no charset, `1` for upload signature errors),
+  and conversion from `Fault` and auth errors.
+- [ ] Generic 404 code 103 for unknown paths, unknown methods, and
+  non-numeric IDs; accept trailing slashes.
+- [ ] HEAD as GET with empty body; OPTIONS as 200 with empty body and no
+  content type.
+- [ ] Response content type from `Accept` (`text/html` echoes the JSON body
+  as `text/html; charset=utf-8`).
+- [ ] 415 checks: api3 array/hash types for `_search`, `_summarize`, and
+  `_text_search`; `application/json` elsewhere; form encoding for
+  `/auth/access_token`.
+- [ ] JSON body parser with Ruby-style parse messages (unexpected token at
+  column N, empty input) and `Expected Hash but received Array.`
+- [ ] `GET /` info with the §2.2 keys, values describing fake-sg like
+  JSON-RPC `info()`.
+
+## Phase 2: Authentication (§2.3, §3.4)
+
+- [ ] Add `_fake_sg_secrets(name, value)`, created on demand, holding the JWT
+  key and upload signature key; confirm `in_memory` copies it.
+- [ ] HS256 JWT sign and verify (keep dependencies small; update
+  `Cargo.lock`).
+- [ ] Access and refresh token claims per §2.3, plus the private
+  `fake_sg_name` claim; `iss`/`aud` from the request host; 600 s and
+  86,400 s lifetimes.
+- [ ] `password` grant through the human-user check.
+- [ ] `client_credentials` grant through the script check.
+- [ ] `session_token` grant through `authenticate_session`.
+- [ ] `refresh_token` grant with rotation of both tokens.
+- [ ] `scope=sudo_as_login:<login>` through `identity::sudo`.
+- [ ] Token endpoint faults from the §2.3 table, with `source: {}` (400) and
+  `source: null` (401).
+- [ ] Respect `ServerOptions.authentication`: any password works when off,
+  but session and refresh tokens are always checked.
+- [ ] Bearer middleware producing `identity::Claim`; 401 `Unauthorized` for
+  missing, malformed, non-Bearer, expired, or tampered tokens.
+- [ ] Route REST calls through the same per-caller permission checks as
+  JSON-RPC.
+- [ ] Rust unit tests for the JWT round trip, expiry, and tampering.
+
+## Phase 3: Reads
+
+### Entity names (§2.5)
+
+- [ ] Add `schema::Entity` accessors for `name_underscored` and
+  `name_pluralized_underscored` from `javascript_schema`.
+- [ ] `rest_api/inflect.rs`: port ActiveSupport `underscore`, `camelize`, and
+  `singularize` with the default English rules (singulars, irregulars,
+  uncountables).
+- [ ] Resolve paths by comparing `camelize(singularize(underscore(path)))`
+  with `camelize(underscore(Type))` over types `GET /schema` lists; 404 with
+  `Entity type '<x>' does not exist.` otherwise.
+- [ ] Unit tests with the §2.5 accept/reject matrix.
+
+### Parameters (§2.5, §2.6)
+
+- [ ] `rest_api/params.rs`: bracket query parsing (`filter[a.b]`,
+  `page[size]`, `options[x]`, `entity_fields[T]`) keeping raw strings.
+- [ ] Dry-validation-style checks building the `source` tree, listing all
+  failures together, with string array index keys and the §2.6 messages.
+- [ ] `fields` (`*` for all), `sort` with `-` and `sort must be filled`.
+- [ ] `page[size]` and `page[number]` limits (default 500; settle the 5000
+  boundary).
+- [ ] `options[return_only]` and `options[include_archived_projects]` (strict
+  boolean text).
+- [ ] Simple `filter[...]`: comma split to `in`, AND combination,
+  `filter must be a hash`.
+
+### Read mapping and `_search` (§2.7)
+
+- [ ] Map `fields`, `sort`, `page`, and `return_only` to `read::read`; list
+  default no fields, single-record default all fields.
+- [ ] Send simple filters as string values so the engine produces the
+  observed coercion faults.
+- [ ] `GET /entity/{entity}` list.
+- [ ] `POST /entity/{entity}/_search` with array and nested hash filters,
+  `Query is not an Array/Hash`, `Invalid condition`, `filters is missing`, and
+  `fields`/`sort`/`page`/`options` in the body.
+- [ ] Translate engine read faults to REST titles and `source` (unknown
+  fields, unsupported operators, simple-filter link values via `ruby.rs`).
+
+### Envelope (§2.4, §2.5)
+
+- [ ] `rest_api/envelope.rs`: record envelope key order; split attributes and
+  relationships by data type (dotted paths always in attributes).
+- [ ] Relationship `self` links and `related` links for non-null single
+  links only; keep extra link-item keys.
+- [ ] Record `self` links with `name_pluralized_underscored`.
+- [ ] Canonical collection links: sorted form-encoded query, unknown params
+  dropped, `page` only when sent, always-present `next`, `prev` when
+  `page[number] > 1`, `_search` links from URL query only.
+- [ ] Emit attributes and relationships in schema field order.
+- [ ] Unit tests for envelope splitting and query canonicalization.
+
+### Single records and field endpoints (§2.6, §2.7)
+
+- [ ] `GET /entity/{entity}/{id}` with `Asset: N not found` (404, 104).
+- [ ] `GET /entity/{entity}/{id}/relationships/{field}` with non-link (400,
+  103) and unknown-field (404) faults.
+- [ ] `GET /entity/{entity}/{id}/{field}` for `image`, `filmstrip_image`, and
+  url/attachment fields, returning the URL, hash, or null.
+- [ ] `alt=original` streaming (images as `image/jpeg`, attachments with
+  stored content type) through existing `upload` download code.
+- [ ] `alt=thumbnail` 404 code 104 with `text/html` content type; bad `alt`
+  and non-file field faults.
+
+## Phase 4: Writes (§2.4, §2.8)
+
+- [ ] `POST /entity/{entity}` create through `write::write`, returning 201
+  with no top-level links.
+- [ ] Create-format renderer: non-null fields only without `options[fields]`
+  (multi-entity always, as `[]`), Ruby `Time#to_s` datetimes, and empty
+  `options[fields]=`; unit test the datetime renderer.
+- [ ] Translate write faults (invalid data, bad date_time, unknown create
+  field).
+- [ ] `PUT /entity/{entity}/{id}`: write, re-read with `options[fields]` or
+  all fields, add `links: {}` and `status: "successful"`; accept `{}`.
+- [ ] Update and delete of missing records (`Entity of type [...] with id=N
+  does not exist.`, 104).
+- [ ] `DELETE /entity/{entity}/{id}` returning 204; second delete uses code
+  103.
+- [ ] `POST /entity/{entity}/{id}?revive=true` with `meta.did_revive`,
+  `revive is missing`, and `revive must be true`.
+- [ ] `POST /entity/_batch`: exact CamelCase `entity` (code 104 otherwise),
+  `request_type` and `data` checks, batch-specific field fault text.
+- [ ] Batch: one transaction, positional results, delete results with dashed
+  event UUID and `did_delete`, `id=0` without `record_id`, empty list
+  `{"data":[]}`.
+- [ ] Batch: roll back and return the failing request's single error.
+- [ ] Settle `multi_entity_update_modes` support in `PUT`.
+
+## Phase 5: Summaries, text search, schema
+
+- [ ] `POST /entity/{entity}/_summarize`: `filters`, `summary_fields`,
+  `grouping`, `options`; enum validation tree; `{"data":{summaries, groups}}`.
+- [ ] `POST /entity/_text_search`: `text`, `entity_types`, `sort`, `page`;
+  map engine output to `{"id","type","attributes":{"name","links","status"},
+  "links":{"self"}}`; no pagination links.
+- [ ] Settle how `_text_search` applies `sort` and `page`.
+- [ ] `GET /schema` and `GET /schema/{entity}` (path kept as given) with
+  `project_id`.
+- [ ] `GET /schema/{entity}/fields[/{field}]` field records with `project_id`
+  affecting `visible` and `valid_values`.
+- [ ] `POST /schema/{entity}/fields` (201, `name_underscored` self link,
+  `data_type is not valid`, missing `name` fault).
+- [ ] `PUT /schema/{entity}/fields/{field}` (200, invalid property fault).
+- [ ] `DELETE /schema/{entity}/fields/{field}` (204, then 404).
+- [ ] New field revive in `schema_ops` and
+  `POST /schema/{entity}/fields/{field}?revive=true` (204).
+
+## Phase 6: Files (§2.9 uploads)
+
+- [ ] `GET …/_upload?filename=x`: `timestamp`, `upload_type` by field,
+  signed absolute `upload` link, `complete_upload` link.
+- [ ] Faults: `filename is missing`, non-file field, and multipart rejection
+  with the `sg` storage source text.
+- [ ] Reject `GET …/_upload/multipart` and `POST …/multipart_abort` on `sg`
+  storage.
+- [ ] Signed `PUT`: check signature and expiry (`id: 1`, `Signature did not
+  match`), store bytes through `file_storage` with the 64 MiB SQLite limit,
+  return a v1 `upload_id`.
+- [ ] Add `_fake_sg_pending_uploads` and clean it up on completion or expiry.
+- [ ] `POST …/_upload` completion: validate `upload_info` and `upload_data`
+  (listing every missing key), call existing `write::upload` /
+  `upload_thumbnail`, return 201 with body `" "`.
+- [ ] `filmstrip_image` uploads (settle their `upload_type`).
+- [ ] `POST /transcode/attachment_metadata/{id}` with the
+  `{"error": "Attachment N not found"}` 404 (settle the success body).
+- [ ] Unit test the upload signature round trip.
+
+## Phase 7: Social, navigation, site endpoints (§2.9)
+
+- [ ] `POST /entity/human_users/{id}/follow` (`entity`/`record_id` items,
+  204).
+- [ ] `PUT /entity/{entity}/{id}/unfollow` (`user_id`, 204).
+- [ ] `GET /entity/{entity}/{id}/followers` with CamelCase type links and no
+  top-level links.
+- [ ] `GET /entity/human_users/{id}/following` with `entity` and
+  `project_id` filters.
+- [ ] `GET /entity/{entity}/{id}/activity_stream` with `limit`, `min_id`,
+  `max_id`, and `entity_fields[...]`.
+- [ ] `GET /entity/notes/{id}/thread_contents` with `entity_fields[...]`.
+- [ ] `POST /hierarchy/_expand` and `POST /hierarchy/_search`.
+- [ ] `PUT /entity/projects/{id}/_update_last_accessed`.
+- [ ] `GET /preferences` with `prefs` filtering and `links.self` only when
+  filtered.
+- [ ] `PUT /preferences/update` returning 400 code 111.
+- [ ] `GET` and `PUT /schedule/work_day_rules` (`recalculate_field`, date
+  range self link).
+- [ ] `GET /license_info` returning 401 code 110.
+- [ ] Subscription routes returning 404 code -1 by default; serve the local
+  store when `user_subscriptions=True` (207 on partial failure, to verify).
+- [ ] `GET /exports/page/{id}[/{layout}].{format}` CSV and the 422
+  `text/csv` retired-page fault.
+
+### Spec from the clone (§4.10)
+
+- [ ] `clone_schema` fetches `spec.json`, `spec.yaml`, and `/api/v1.1/`
+  into `_fake_sg_rest_metadata`, with warnings on failure.
+- [ ] `GET /spec.{json,yaml}` serves the stored document with server URLs
+  rewritten to the request origin, and the reference 404 when absent.
+
+## Tests (§6)
+
+- [ ] `python_tests/test_rest_api.py`: start fake-sg from `build_database`,
+  run each `REST_SECTIONS` capture function through `RestShotgun`, and compare
+  with the REST pickle.
+- [ ] Replay REST-only sections literally (placeholders, normalized body,
+  status, content type).
+- [ ] HTTP checks: auth on/off, token tampering and expiry, token acceptance
+  across two servers sharing a database, `in_memory`, and the REST upload
+  size limit.
+- [ ] Rust unit tests for bracket parsing and dry-validation message trees.
+- [ ] Keep REST test helpers in a plain helper module.
+
+## Documentation (§7)
+
+- [ ] `COMPATIBILITY.md`: REST API section with a per-endpoint status table
+  and the §2.10 differences.
+- [ ] `README.md`: REST served under `/api/v1.1` on the same port, with a
+  short token-and-query example.
+- [ ] `AGENTS.md`: REST layout, shared operations, structured `Fault`,
+  secrets table, REST fixtures, and capture flags, as each part ships.
+- [ ] `PYTHON_MODULE_DOC`: one paragraph on REST access.
+- [ ] Regenerate `TEST_QUERIES.md`.
+
+## Open questions to settle on the reference site (§8)
+
+- [ ] Expired-token and retired-user 401 bodies; script and session grant
+  claim sets; whether `scope` works with refresh.
+- [ ] Order of auth, content-type, JSON, and parameter checks.
+- [ ] Exact `page[size]` upper bound.
+- [ ] Default list ordering with no `sort`.
+- [ ] Whether `_text_search` honors `sort` and `page`.
+- [ ] `multi_entity_update_modes` in `PUT`.
+- [ ] Filmstrip upload type, transcode success body, and upload URL
+  `expiration` window.
+- [ ] CORS headers on `OPTIONS` and normal responses.
+- [ ] `PUT /preferences/update` on a site that allows it.
+- [ ] Unexported routes: other `spec` formats, `/entity/{e}/{id}/`, and
+  `GET /entity/_batch`.
+- [ ] Whether REST writes the same EventLogEntry and activity records as
+  JSON-RPC.
+- [ ] Whether JSON-RPC image URLs also use the configured host.
