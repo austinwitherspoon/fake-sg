@@ -721,6 +721,41 @@ def test_navigation_scope_removes_unrelated_projects() -> None:
     assert response["children"] == [synthetic, group]
 
 
+def test_web_attachment_capture_normalizes_implicit_attachment_ids() -> None:
+    """Replace IDs of Attachments created implicitly by URL writes."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    client = MagicMock(spec=Shotgun)
+    project = {"type": "Project", "id": 1}
+    asset = {"type": "Asset", "id": 2}
+    attachment = {"type": "Attachment", "id": 3, "url": "https://example.invalid/a.txt",
+                  "name": "a.txt", "content_type": "text/plain", "link_type": "web"}
+    client.create.side_effect = [project, asset]
+
+    def update(*args: object, **kwargs: object) -> dict:
+        """Record a write response containing an implicitly created Attachment."""
+        trace.record_request("update", {})
+        trace.record_rest_exchange({"request": {"path": "/entity/assets/2"},
+                                    "response": {"body": {"data": attachment}}})
+        return {"sg_creative_brief": attachment}
+
+    def find(*args: object, **kwargs: object) -> list:
+        """Return the Attachment found in the synthetic Project."""
+        trace.record_request("find", {})
+        trace.record_rest_exchange({"request": {"path": "/entity/attachments"},
+                                    "response": {"body": {"data": [attachment]}}})
+        return [{"type": "Attachment", "id": 3, "this_file": attachment, "attachment_links": [asset]}]
+
+    client.update.side_effect = update
+    client.find.side_effect = find
+    marker = capture_shotgun_queries._ACTIVE_REQUEST_TRACE.set(trace)
+    try:
+        cases = capture_shotgun_queries.capture_web_url_attachments(client, [])
+    finally:
+        capture_shotgun_queries._ACTIVE_REQUEST_TRACE.reset(marker)
+    assert len(cases[0]["rest_exchanges"]) == 2
+    assert cases[0]["rest_exchanges"][0]["response"]["body"]["data"]["id"].startswith("<Attachment#")
+
+
 def test_capture_token_grant_and_binary_body() -> None:
     """Capture token grants and binary uploads without storing secrets or file bytes."""
     token_response = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

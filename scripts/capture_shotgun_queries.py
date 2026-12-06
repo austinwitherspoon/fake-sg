@@ -3692,6 +3692,9 @@ def capture_web_url_attachments(
     cases = CaptureCases()
     try:
         asset = client.create("Asset", {"project": project, "code": "synthetic web attachments"})
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            cases._request_sequence = trace.sequence
         for value in (
             {"url": "https://example.invalid/a.txt"},
             {"url": "https://example.invalid/a.txt"},
@@ -3705,6 +3708,9 @@ def capture_web_url_attachments(
                 "Attachment", [["project", "is", project]],
                 ["this_file", "attachment_links"], order=[{"field_name": "id", "direction": "asc"}],
             )
+            if trace:
+                for attachment in attachments:
+                    trace.remember_entity(attachment, "Attachment")
             case = {
                 "value": value,
                 "result": result["sg_creative_brief"],
@@ -3747,6 +3753,9 @@ def capture_local_url_attachments(
         })
         project = client.create("Project", {"name": f"synthetic local attachments {suffix}"})
         asset = client.create("Asset", {"project": project, "code": "synthetic local attachments"})
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            cases._request_sequence = trace.sequence
 
         def clean(value: dict[str, Any]) -> dict[str, Any]:
             """Replace disposable storage identities and roots with replay placeholders."""
@@ -3780,6 +3789,9 @@ def capture_local_url_attachments(
                 "Attachment", [["project", "is", project]],
                 ["this_file", "attachment_links"], order=[{"field_name": "id", "direction": "asc"}],
             )
+            if trace:
+                for attachment in attachments:
+                    trace.remember_entity(attachment, "Attachment")
             input_value = dict(value)
             for platform, root in roots.items():
                 input_value["local_path"] = input_value["local_path"].replace(root, f"<{platform}>")
