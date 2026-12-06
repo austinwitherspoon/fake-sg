@@ -1056,6 +1056,27 @@ def test_entity_metadata_probe_discards_response_body() -> None:
     assert captured == [{"request": {"method": "GET"}, "response": {"status": 200, "body": "<site-data>"}}]
 
 
+def test_internal_create_schema_lookup_discards_recorded_body() -> None:
+    """Keep source schema details out of implicit create metadata exchanges."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    response = HTTPError("https://example.invalid", 200, "ok", headers,
+                         io.BytesIO(b'{"data":{"private_field":{"description":"site data"}}}'))
+    captured = []
+    marker = REST_EXCHANGE_RECORDER.set(captured.append)
+    try:
+        with patch("scripts.shotgun_rest_client.build_opener") as build:
+            build.return_value.open.side_effect = response
+            assert "private_field" in client._fields_for_type("Asset")
+    finally:
+        REST_EXCHANGE_RECORDER.reset(marker)
+    assert captured[0]["response"]["body"] == "<site-data>"
+    assert "private_field" not in repr(captured)
+
+
 def test_custom_entity_capture_restores_preference_on_failure() -> None:
     """Restore the original site flag even when a custom-entity lookup fails."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

@@ -363,7 +363,20 @@ class RestShotgun(Shotgun):
     def _fields_for_type(self, entity_type: str) -> dict:
         """Read and cache field metadata needed to reconstruct create results."""
         if entity_type not in self._field_schemas:
-            response = self._rest_json("GET", f"/schema/{quote(_entity_path(entity_type), safe='')}/fields")
+            recorder = REST_EXCHANGE_RECORDER.get()
+
+            def redact(exchange: dict) -> None:
+                """Keep setup request metadata without persisting the site's schema."""
+                exchange["response"]["body"] = "<site-data>"
+                if recorder is not None:
+                    recorder(exchange)
+
+            token = REST_EXCHANGE_RECORDER.set(redact) if recorder is not None else None
+            try:
+                response = self._rest_json("GET", f"/schema/{quote(_entity_path(entity_type), safe='')}/fields")
+            finally:
+                if token is not None:
+                    REST_EXCHANGE_RECORDER.reset(token)
             self._field_schemas[entity_type] = response["data"]
         return self._field_schemas[entity_type]
 
