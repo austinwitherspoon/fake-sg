@@ -54,14 +54,15 @@ fn empty_identifier_fault(creating: bool, name: &str, field: &str) -> ReadError 
     } else {
         ("update", 5, format!("{name}.{field}"))
     };
-    super::fault::crud_failure(
-        method,
-        code,
-        format!(
-            "{} failed for [{target}]: Cannot set identifier field to empty. ({name})",
-            if creating { "Create" } else { "Update" }
-        ),
-    )
+    let title = format!(
+        "{} failed for [{target}]: Cannot set identifier field to empty. ({name})",
+        if creating { "Create" } else { "Update" }
+    );
+    if creating && name == "Department" {
+        super::fault::crud_failure_with_uuid(method, code, title)
+    } else {
+        super::fault::crud_failure(method, code, title)
+    }
 }
 
 /// Report a project-scoped record whose project is being cleared.
@@ -4160,7 +4161,11 @@ mod tests {
             };
             assert_eq!(fault.message, format!("{prefix}{title}"));
             assert_eq!(fault.summary.as_deref(), Some(title));
-            assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
+            assert!(matches!(
+                (creating, fault.kind),
+                (true, super::super::fault::FaultKind::CrudWithUuid)
+                    | (false, super::super::fault::FaultKind::Crud)
+            ));
         }
     }
 
