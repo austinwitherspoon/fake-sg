@@ -1512,12 +1512,29 @@ def test_rest_auth_capture_keeps_only_claim_shapes_and_retires_once() -> None:
     assert "session-secret" not in repr(cases)
     user, session = cases[0]["setup"]
     assert user["result"]["id"].startswith("<HumanUser#")
+    assert user["bindings"] == {"login": "<sudo_login>"}
     assert session == {"method": "get_session_token", "kwargs": {}, "result": "<session_token>"}
     retired = next(case for case in cases if case["label"] == "sudo_retired")
     assert retired["setup"][0]["kwargs"]["entity_id"] == user["result"]["id"]
     assert next(case for case in cases if case["label"] == "session_token")["bindings"] == {
-        "session_token": "<session_token>",
+        "form": {"session_token": "<session_token>"},
     }
+    by_label = {case["label"]: case for case in cases}
+    assert by_label["password"]["bindings"]["form"] == {"username": "<login>", "password": "<password>"}
+    assert by_label["refresh"]["bindings"] == {
+        "form": {"refresh_token": "<client_refresh_token>"},
+        "response": {"refresh_token": "<rotated_refresh_token>"},
+    }
+    assert by_label["refresh_rotation"]["bindings"]["form"] == {"refresh_token": "<rotated_refresh_token>"}
+    assert by_label["sudo_valid"]["bindings"]["form"]["scope"] == "sudo_as_login:<sudo_login>"
+    assert by_label["bad_script"]["bindings"]["form"] == {
+        "client_id": "fake_sg_missing", "client_secret": "synthetic",
+    }
+    assert by_label["bad_refresh"]["bindings"]["form"] == {"refresh_token": "fake_sg_invalid"}
+    assert by_label["bearer_lowercase"]["bindings"]["headers"] == {
+        "Authorization": "bearer <client_access_token>",
+    }
+    assert by_label["bearer_missing"].get("bindings") is None
     setup.delete.assert_called_once_with("HumanUser", 2)
 
 
@@ -1543,6 +1560,10 @@ def test_rest_auth_slow_capture_waits_and_checks_expired_token() -> None:
         cases = capture_shotgun_queries.capture_rest_auth(client, ["pw"], setup_client=setup, slow=True)
     wait.assert_called_once_with(601)
     assert cases[-1]["label"] == "bearer_expired"
+    assert cases[-1]["bindings"] == {
+        "headers": {"Authorization": "Bearer <expired_access_token>"},
+        "wait_for_expiry": "expired_token_grant",
+    }
     assert jwt not in repr(cases)
 
 

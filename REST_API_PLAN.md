@@ -993,8 +993,9 @@ error-body differences. So:
   Attachment placeholder; upload transfer cases keep synthetic `body_bytes`
   alongside their digests. Other standalone sections still need equivalent
   replayable setup metadata. `rest_auth` records the synthetic sudo user,
-  session-token setup, and the intervening retirement, but token and credential
-  bindings for all grants and bearer cases still need replay handling. Custom
+  session-token setup, the intervening retirement, and binding instructions
+  for credentials, refresh rotation, bearer variants, and optional expiry.
+  The literal exchange replayer still needs to apply these bindings. Custom
   entity cases record preference changes and restoration; replay must restore
   the flags even if a case fails.
 - The capture runs as `--api rpc|rest|both` (default `both`). It writes the

@@ -333,7 +333,11 @@ def capture_rest_auth(
 
             return {"claims": f"<claims:{','.join(sorted(claims))}>", "shape": shape(claims)}
 
-        def grant(label: str, values: dict[str, str], *, expect_success: bool = False) -> dict[str, Any]:
+        def grant(
+            label: str, values: dict[str, str], *, expect_success: bool = False,
+            form_bindings: dict[str, str] | None = None,
+            response_bindings: dict[str, str] | None = None,
+        ) -> dict[str, Any]:
             """Record a token grant and return its decoded response for dependent grants."""
             response = client.raw(
                 "POST", "/auth/access_token", authenticated=False,
@@ -347,28 +351,41 @@ def capture_rest_auth(
                     client._raise_rest_error(response)
                 case["access_claims"] = claim_shapes(body["access_token"])
                 case["refresh_claims"] = claim_shapes(body["refresh_token"])
+            if form_bindings or response_bindings:
+                case["bindings"] = {}
+                if form_bindings:
+                    case["bindings"]["form"] = form_bindings
+                if response_bindings:
+                    case["bindings"]["response"] = response_bindings
             cases.append(case)
             return body
 
         password_grant = {"grant_type": "password", "username": login, "password": password}
-        grant("password", password_grant, expect_success=True)
+        password_bindings = {"username": "<login>", "password": "<password>"}
+        grant("password", password_grant, expect_success=True, form_bindings=password_bindings)
         refreshed = grant("refresh", {
             "grant_type": "refresh_token", "refresh_token": client.refresh_token,
-        }, expect_success=True)
+        }, expect_success=True, form_bindings={"refresh_token": "<client_refresh_token>"},
+            response_bindings={"refresh_token": "<rotated_refresh_token>"})
         cases[-1]["refresh_changed"] = refreshed["refresh_token"] != client.refresh_token
         cases[-1]["access_changed"] = refreshed["access_token"] != client.access_token
         grant("refresh_rotation", {
             "grant_type": "refresh_token", "refresh_token": refreshed["refresh_token"],
-        }, expect_success=True)
-        grant("session_token", {"grant_type": "session_token", "session_token": session_token}, expect_success=True)
-        grant("sudo_valid", {**password_grant, "scope": f"sudo_as_login:{user_login}"}, expect_success=True)
+        }, expect_success=True, form_bindings={"refresh_token": "<rotated_refresh_token>"})
+        grant("session_token", {"grant_type": "session_token", "session_token": session_token},
+              expect_success=True, form_bindings={"session_token": "<session_token>"})
+        sudo_bindings = {**password_bindings, "scope": "sudo_as_login:<sudo_login>"}
+        grant("sudo_valid", {**password_grant, "scope": f"sudo_as_login:{user_login}"},
+              expect_success=True, form_bindings=sudo_bindings)
         retirement_result = setup.delete("HumanUser", user["id"])
         retired = True
         trace = _ACTIVE_REQUEST_TRACE.get()
         if trace is not None:
             cases._request_sequence = trace.sequence
-        grant("sudo_retired", {**password_grant, "scope": f"sudo_as_login:{user_login}"})
-        grant("sudo_unknown", {**password_grant, "scope": f"sudo_as_login:fake_sg_missing_{suffix}"})
+        grant("sudo_retired", {**password_grant, "scope": f"sudo_as_login:{user_login}"},
+              form_bindings=sudo_bindings)
+        grant("sudo_unknown", {**password_grant, "scope": f"sudo_as_login:fake_sg_missing_{suffix}"},
+              form_bindings=password_bindings)
         for label, values in (
             ("missing_grant", {}),
             ("unknown_grant", {"grant_type": "fake_sg_unknown"}),
@@ -379,13 +396,17 @@ def capture_rest_auth(
             ("bad_session", {"grant_type": "session_token", "session_token": "fake_sg_invalid"}),
             ("bad_refresh", {"grant_type": "refresh_token", "refresh_token": "fake_sg_invalid"}),
         ):
-            grant(label, values)
+            form_bindings = {
+                key: value for key, value in values.items()
+                if key in {"password", "client_id", "client_secret", "session_token", "refresh_token"}
+            }
+            grant(label, values, form_bindings=form_bindings)
         script_name = os.environ.get("SHOTGUN_SCRIPT_NAME")
         api_key = os.environ.get("SHOTGUN_API_KEY")
         if script_name and api_key:
             grant("script", {
                 "grant_type": "client_credentials", "client_id": script_name, "client_secret": api_key,
-            }, expect_success=True)
+            }, expect_success=True, form_bindings={"client_id": "<script_name>", "client_secret": "<api_key>"})
         for label, authorization in (
             ("bearer_missing", None),
             ("bearer_invalid", "Bearer fake_sg_invalid"),
@@ -396,9 +417,22 @@ def capture_rest_auth(
         ):
             headers = {"Authorization": authorization} if authorization is not None else {}
             client.raw("GET", "/entity/assets/999999999", headers=headers, authenticated=False)
-            cases.append({"label": label})
+            case = {"label": label}
+            if authorization is not None:
+                replay_authorization = {
+                    "bearer_invalid": "Bearer fake_sg_invalid",
+                    "bearer_basic": "Basic fake_sg_invalid",
+                    "bearer_lowercase": "bearer <client_access_token>",
+                    "bearer_extra": "Bearer <client_access_token> extra",
+                    "bearer_valid": "Bearer <client_access_token>",
+                }[label]
+                case["bindings"] = {"headers": {"Authorization": replay_authorization}}
+            cases.append(case)
         if slow:
-            expiring = grant("expired_token_grant", password_grant, expect_success=True)
+            expiring = grant(
+                "expired_token_grant", password_grant, expect_success=True, form_bindings=password_bindings,
+                response_bindings={"access_token": "<expired_access_token>"},
+            )
             lifetime = expiring["expires_in"]
             if not isinstance(lifetime, int) or isinstance(lifetime, bool) or lifetime < 1:
                 raise ValueError("Reference token grant returned an invalid expires_in")
@@ -410,20 +444,22 @@ def capture_rest_auth(
             )
             if response.status != 401:
                 raise RuntimeError(f"Expired bearer token returned HTTP {response.status}, not 401")
-            cases.append({"label": "bearer_expired"})
+            cases.append({"label": "bearer_expired", "bindings": {
+                "headers": {"Authorization": "Bearer <expired_access_token>"},
+                "wait_for_expiry": "expired_token_grant",
+            }})
         if trace is not None:
             trace.remember_entity(user, "HumanUser")
             cases[0]["setup"] = trace.normalize([
                 rest_create_setup(user, user_data),
                 {"method": "get_session_token", "kwargs": {}, "result": "<session_token>"},
             ])
+            cases[0]["setup"][0]["bindings"] = {"login": "<sudo_login>"}
             retired_case = next(case for case in cases if case["label"] == "sudo_retired")
             retired_case["setup"] = trace.normalize([{
                 "method": "delete", "kwargs": {"entity_type": "HumanUser", "entity_id": user["id"]},
                 "result": retirement_result,
             }])
-            session_case = next(case for case in cases if case["label"] == "session_token")
-            session_case["bindings"] = {"session_token": "<session_token>"}
         check_public_data(cases, [*private_values, session_token, user_login, api_key, script_name])
         return cases
     finally:
