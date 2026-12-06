@@ -794,6 +794,46 @@ def test_raw_navigation_capture_translates_optional_nulls() -> None:
     )
 
 
+def test_raw_activity_capture_translates_paths_without_coercing_ids() -> None:
+    """Translate valid thread and stream calls while rejecting unrepresentable IDs."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    recorder = capture_shotgun_queries.RawRpcRecorder(client, "synthetic")
+    with patch.object(client, "note_thread_read", return_value=[]) as thread:
+        assert recorder.rpc("note_thread_contents", {"note_id": 5, "entity_fields": {}}) == []
+        with pytest.raises(RestUntranslatable):
+            recorder.rpc("note_thread_contents", {"note_id": "5"})
+    thread.assert_called_once_with(5, {})
+    with patch.object(client, "activity_stream_read", return_value={"updates": []}) as stream:
+        assert recorder.rpc("activity_stream", {"type": "Shot", "id": 3, "limit": 1}) == {"updates": []}
+    stream.assert_called_once_with("Shot", 3, None, None, None, 1)
+
+
+def test_raw_activity_capture_uses_matching_sudo_client() -> None:
+    """Route a sudo operation through its separately authenticated REST client."""
+    tokens = [
+        TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}'),
+        TokenResponse(b'{"access_token":"sudo","refresh_token":"refresh"}'),
+    ]
+    with patch("scripts.shotgun_rest_client.urlopen", side_effect=tokens):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+        sudo = RestShotgun("https://example.invalid", login="user", password="pw", sudo_as_login="target")
+    recorder = capture_shotgun_queries.RawRpcRecorder(client, "synthetic")
+    recorder.sudo_client = sudo
+    with patch.object(sudo, "update_project_last_accessed") as update:
+        recorder.rpc(
+            "update_project_last_accessed_by_current_user",
+            {"project_id": 7}, {"sudo_as_login": "target"},
+        )
+        with pytest.raises(RestUntranslatable):
+            recorder.rpc(
+                "update_project_last_accessed_by_current_user",
+                {"project_id": 7}, {"sudo_as_login": "someone_else"},
+            )
+    update.assert_called_once_with({"type": "Project", "id": 7}, None)
+
+
 def test_rest_section_capture_is_isolated_and_atomic(tmp_path: Path) -> None:
     """Create and refresh a REST-only fixture without writing partial failures."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

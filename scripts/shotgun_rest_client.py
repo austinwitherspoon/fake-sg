@@ -244,6 +244,7 @@ class RestShotgun(Shotgun):
             grant = {"grant_type": "session_token", "session_token": session_token}
         else:
             raise ValueError("A complete credential is required for a REST token grant")
+        self._ca_certs = ca_certs
         if sudo_as_login is not None:
             grant["scope"] = f"sudo_as_login:{sudo_as_login}"
         self._ssl_context = ssl.create_default_context(cafile=ca_certs)

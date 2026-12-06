@@ -48,11 +48,13 @@ from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunErr
 
 if __package__:
     from .shotgun_rest_client import (
-        REST_EXCHANGE_RECORDER, RestShotgun, _capture_body, _redact_exchange, _redact_query,
+        REST_EXCHANGE_RECORDER, RestShotgun, RestUntranslatable,
+        _capture_body, _redact_exchange, _redact_query,
     )
 else:
     from shotgun_rest_client import (
-        REST_EXCHANGE_RECORDER, RestShotgun, _capture_body, _redact_exchange, _redact_query,
+        REST_EXCHANGE_RECORDER, RestShotgun, RestUntranslatable,
+        _capture_body, _redact_exchange, _redact_query,
     )
 
 
@@ -5882,6 +5884,17 @@ def admin_role(client: Shotgun) -> dict[str, Any]:
     return {"permission_rule_set": role} if role else {}
 
 
+def rest_entity_fields_supported(fields: Any) -> bool:
+    """Check that RPC entity fields can be encoded as REST query parameters."""
+    return fields is None or (
+        isinstance(fields, dict)
+        and all(
+            isinstance(value, list) and all(isinstance(item, str) for item in value)
+            for value in fields.values()
+        )
+    )
+
+
 class RawRpcRecorder:
     """Record raw JSON-RPC responses for the activity, navigation, and export captures.
 
@@ -5901,6 +5914,7 @@ class RawRpcRecorder:
         self.updates: dict[int, str] = {}
         self.caller: dict[str, Any] | None = None
         self.steps: list[dict[str, Any]] = CaptureCases()
+        self.sudo_client: RestShotgun | None = None
         # Keys whose string values only get name replacement, such as CSV text with dates.
         self.verbatim_keys: set[str] = set()
 
@@ -5917,16 +5931,58 @@ class RawRpcRecorder:
     def rpc(self, method: str, params: Any = None, auth: dict[str, Any] | None = None) -> Any:
         """Send an RPC call, or translate supported social and navigation calls."""
         if isinstance(self.client, RestShotgun):
+            target = self.client
+            if auth is not None:
+                sudo_login = auth.get("sudo_as_login")
+                if self.sudo_client is None or sudo_login != self.sudo_client.config.sudo_as_login:
+                    raise RestUntranslatable("REST capture cannot translate these per-call credentials")
+                target = self.sudo_client
             if method in {"follow", "unfollow", "followers", "following"} and auth is None:
-                return getattr(self.client, method)(**params)
+                return getattr(target, method)(**params)
             if method in {"nav_expand", "nav_search"} and auth is None:
                 path = "/hierarchy/_expand" if method == "nav_expand" else "/hierarchy/_search"
                 payload = (
                     {key: value for key, value in params.items() if value is not None}
                     if isinstance(params, dict) else params
                 )
-                result = self.client._rest_json("POST", path, json_body=payload)
-                return self.client._transform_inbound(result["data"])
+                result = target._rest_json("POST", path, json_body=payload)
+                return target._transform_inbound(result["data"])
+            if method == "update_project_last_accessed_by_current_user":
+                if not isinstance(params, dict) or type(params.get("project_id")) is not int:
+                    raise RestUntranslatable("REST requires a numeric Project ID in its path")
+                if set(params) - {"project_id", "user_id"}:
+                    raise RestUntranslatable("REST cannot represent extra RPC parameters")
+                user_id = params.get("user_id")
+                if "user_id" in params and type(user_id) is not int:
+                    raise RestUntranslatable("REST cannot preserve the type of this user ID")
+                project = {"type": "Project", "id": params["project_id"]}
+                user = {"type": "HumanUser", "id": user_id} if user_id is not None else None
+                return target.update_project_last_accessed(project, user)
+            if method == "note_thread_contents":
+                if not isinstance(params, dict) or type(params.get("note_id")) is not int:
+                    raise RestUntranslatable("REST requires a numeric Note ID in its path")
+                if set(params) - {"note_id", "entity_fields"}:
+                    raise RestUntranslatable("REST cannot represent extra RPC parameters")
+                fields = params.get("entity_fields")
+                if not rest_entity_fields_supported(fields):
+                    raise RestUntranslatable("REST cannot represent these entity fields")
+                return target.note_thread_read(params["note_id"], fields)
+            if method == "activity_stream":
+                if (
+                    not isinstance(params, dict)
+                    or not isinstance(params.get("type"), str)
+                    or type(params.get("id")) is not int
+                ):
+                    raise RestUntranslatable("REST requires an entity type and numeric ID in its path")
+                if set(params) - {"type", "id", "entity_fields", "min_id", "max_id", "limit"}:
+                    raise RestUntranslatable("REST cannot represent extra RPC parameters")
+                fields = params.get("entity_fields")
+                if not rest_entity_fields_supported(fields):
+                    raise RestUntranslatable("REST cannot represent these entity fields")
+                return target.activity_stream_read(
+                    params["type"], params["id"], fields,
+                    params.get("min_id"), params.get("max_id"), params.get("limit"),
+                )
             raise RuntimeError("Raw JSON-RPC captures cannot run through a REST client")
         auth_params = auth or self.client._auth_params()
         trace = _ACTIVE_REQUEST_TRACE.get()
@@ -6080,10 +6136,17 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         "login": f"{prefix}_user", "firstname": "Activity", "lastname": "Probe",
         **admin_role(client),
     })
-    sudo = Shotgun(
-        client.base_url, login=login, password=client.config.user_password,
-        sudo_as_login=f"{prefix}_user", convert_datetimes_to_utc=False,
-    )
+    sudo_options: dict[str, Any] = {
+        "login": login, "password": client.config.user_password,
+        "sudo_as_login": f"{prefix}_user", "convert_datetimes_to_utc": False,
+    }
+    if isinstance(client, RestShotgun):
+        sudo_options["ca_certs"] = client._ca_certs
+        sudo = RestShotgun(client.base_url, **sudo_options)
+        sudo._capture_caller_values = getattr(client, "_capture_caller_values", [])
+        recorder.sudo_client = sudo
+    else:
+        sudo = Shotgun(client.base_url, **sudo_options)
     try:
         def accessed(shotgun: Shotgun, target: dict[str, Any]) -> Any:
             """Read whether a Project has a last-accessed time for the calling user."""
