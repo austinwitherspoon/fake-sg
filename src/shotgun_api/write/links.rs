@@ -3,7 +3,6 @@
 use rusqlite::Transaction;
 use serde_json::Value;
 
-use super::values::ruby_class;
 use super::{
     entity_hash, fault, illegal_link, initialize_id_sequence, is_api_entity, link_type_error,
     next_id, playlist_lock_state, touch_updated_at, validate_cross_project_link,
@@ -100,11 +99,9 @@ pub(super) fn update_multi(
         .get("value")
         .ok_or_else(|| fault("Mutation field value is missing"))?;
     let links = value.as_array().ok_or_else(|| {
-        fault(format!(
-            "API {method}() {owner}.{field_name} expected [Array] data type(s) but got {}:\n{}",
-            ruby_class(value),
-            crate::shotgun_api::read::ruby_value(value)
-        ))
+        crate::shotgun_api::fault::invalid_field_type(
+            method, owner, field_name, "[Array]", "[Array]", value,
+        )
     })?;
     let has_retirement: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",

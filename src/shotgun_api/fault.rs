@@ -26,6 +26,34 @@ pub(crate) fn invalid_entity_hash_type(method: &str, value: &Value, valid: &str)
     }))
 }
 
+/// Describe an invalid field value with each transport's accepted class list.
+pub(crate) fn invalid_field_type(
+    method: &str,
+    entity: &str,
+    field: &str,
+    rpc_classes: &str,
+    rest_classes: &str,
+    value: &Value,
+) -> ReadError {
+    let prefix = format!("API {method}() {entity}.{field} expected");
+    let class = super::write::ruby_class(value);
+    ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!(
+            "{prefix} {rpc_classes} data type(s) but got {class}:\n{}",
+            super::read::ruby_value(value)
+        ),
+        summary: Some(format!(
+            "{prefix} {rest_classes} data type(s) but got {class}: {}",
+            super::ruby::inspect(value)
+        )),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
+}
+
 /// A client-facing fault with its original RPC message and optional REST details.
 #[derive(Debug)]
 #[allow(
@@ -132,6 +160,31 @@ impl std::error::Error for OpError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep the REST-only String class in checkbox type errors.
+    #[test]
+    fn checkbox_value_type_has_transport_specific_classes() {
+        let ReadError::Structured(fault) = invalid_field_type(
+            "create",
+            "Asset",
+            "sg_fake_sg_checkbox",
+            "[FalseClass, TrueClass]",
+            "[String, FalseClass, TrueClass]",
+            &Value::Null,
+        ) else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API create() Asset.sg_fake_sg_checkbox expected [FalseClass, TrueClass] data type(s) but got NilClass:\nnil"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API create() Asset.sg_fake_sg_checkbox expected [String, FalseClass, TrueClass] data type(s) but got NilClass: nil"
+            )
+        );
+    }
 
     /// Keep reference entity-type lists intact while changing only the transport separators.
     #[test]

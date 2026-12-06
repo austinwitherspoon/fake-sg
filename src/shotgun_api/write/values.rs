@@ -6,11 +6,7 @@ use serde_json::{Value, json};
 
 use super::fault;
 use crate::schema::{self, FieldType, Schema};
-use crate::shotgun_api::{
-    fault::{Fault, FaultKind},
-    read::ReadError,
-    ruby,
-};
+use crate::shotgun_api::read::ReadError;
 
 /// Match source scalar input classes and date-format errors before writing any values.
 pub(super) fn validate_scalar_input(
@@ -87,23 +83,20 @@ pub(super) fn scalar_class(
         _ => None,
     };
     if let Some(expected) = expected {
-        let prefix = format!("API {method}() {entity}.{field} expected");
-        let class = ruby_class(value);
-        return Err(ReadError::Structured(Box::new(Fault {
-            code: 104,
-            omit_rpc_code: false,
-            message: format!(
-                "{prefix} [{expected}] data type(s) but got {class}:\n{}",
-                crate::shotgun_api::read::ruby_value(value)
-            ),
-            summary: Some(format!(
-                "{prefix} [{expected}] data type(s) but got {class}: {}",
-                ruby::inspect(value)
-            )),
-            field: None,
-            detail: None,
-            kind: FaultKind::Validation,
-        })));
+        let rpc_classes = format!("[{expected}]");
+        let rest_classes = if matches!(kind, FieldType::Jsonb(_)) {
+            format!("[{SERIALIZABLE_CLASSES}]")
+        } else {
+            rpc_classes.clone()
+        };
+        return Err(crate::shotgun_api::fault::invalid_field_type(
+            method,
+            entity,
+            field,
+            &rpc_classes,
+            &rest_classes,
+            value,
+        ));
     }
     Ok(())
 }
@@ -1024,5 +1017,23 @@ mod tests {
                 "API create() Project.tracking_settings expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n Array,\n NilClass] data type(s) but got Integer: 1"
             )
         );
+    }
+
+    /// Keep the REST JSONB class list separate from RPC's accepted strings.
+    #[test]
+    fn jsonb_type_rest_title_excludes_string() {
+        let kind = FieldType::new("jsonb", Default::default()).unwrap();
+        let ReadError::Structured(fault) =
+            scalar_class("create", "Note", "meta", &kind, &json!(5)).unwrap_err()
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API create() Note.meta expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n Array,\n NilClass] data type(s) but got Integer: 5"
+            )
+        );
+        assert!(fault.message.contains("\n String,\n NilClass]"));
     }
 }

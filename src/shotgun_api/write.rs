@@ -263,11 +263,9 @@ fn validate_fields(
         match &field.data_type {
             FieldType::MultiEntity(_) => {
                 let links = value.as_array().ok_or_else(|| {
-                    fault(format!(
-                        "API {method}() {name}.{field_name} expected [Array] data type(s) but got {}:\n{}",
-                        ruby_class(value),
-                        super::read::ruby_value(value)
-                    ))
+                    super::fault::invalid_field_type(
+                        method, name, field_name, "[Array]", "[Array]", value,
+                    )
                 })?;
                 for link in links {
                     entity_hash(schema, method, link)?;
@@ -275,23 +273,19 @@ fn validate_fields(
             }
             FieldType::Entity(_) if !value.is_null() => {
                 if !value.is_object() {
-                    return Err(fault(format!(
-                        "API {method}() {name}.{field_name} expected {} data type(s) but got {}:\n{}",
-                        super::ruby::pretty_names(&ENTITY_VALUE_CLASSES),
-                        ruby_class(value),
-                        super::read::ruby_value(value)
-                    )));
+                    let classes = super::ruby::pretty_names(&ENTITY_VALUE_CLASSES);
+                    return Err(super::fault::invalid_field_type(
+                        method, name, field_name, &classes, &classes, value,
+                    ));
                 }
                 entity_hash(schema, method, value)?;
             }
             FieldType::Image(_) if !value.is_null() => {
                 if !value.is_object() {
-                    return Err(fault(format!(
-                        "API {method}() {name}.{field_name} expected {} data type(s) but got {}:\n{}",
-                        super::ruby::pretty_names(&ENTITY_VALUE_CLASSES),
-                        ruby_class(value),
-                        super::read::ruby_value(value)
-                    )));
+                    let classes = super::ruby::pretty_names(&ENTITY_VALUE_CLASSES);
+                    return Err(super::fault::invalid_field_type(
+                        method, name, field_name, &classes, &classes, value,
+                    ));
                 }
                 entity_hash(schema, method, value)?;
                 return Err(fault(format!(
@@ -299,11 +293,14 @@ fn validate_fields(
                 )));
             }
             FieldType::Checkbox(_) if !value.is_boolean() => {
-                return Err(fault(format!(
-                    "API {method}() {name}.{field_name} expected [FalseClass, TrueClass] data type(s) but got {}:\n{}",
-                    ruby_class(value),
-                    super::read::ruby_value(value)
-                )));
+                return Err(super::fault::invalid_field_type(
+                    method,
+                    name,
+                    field_name,
+                    "[FalseClass, TrueClass]",
+                    "[String, FalseClass, TrueClass]",
+                    value,
+                ));
             }
             kind => scalar_class(method, name, field_name, kind, value)?,
         }

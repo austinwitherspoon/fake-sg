@@ -807,25 +807,15 @@ fn arity(relation: &str, size: &str, values: &[Value]) -> super::ReadError {
 
 /// Describe a value whose Ruby class is not among those a field accepts.
 fn expected_classes(leaf: &Leaf<'_>, classes: &[&str], value: &Value) -> super::ReadError {
-    let prefix = format!("API read() {}.{} expected", leaf.entity, leaf.name);
-    let class = write::ruby_class(value);
-    super::ReadError::Structured(Box::new(Fault {
-        code: 104,
-        omit_rpc_code: false,
-        message: format!(
-            "{prefix} {} data type(s) but got {class}:\n{}",
-            ruby::pretty_names(classes),
-            ruby_value(value)
-        ),
-        summary: Some(format!(
-            "{prefix} {} data type(s) but got {class}: {}",
-            ruby::pretty_names(classes),
-            ruby::inspect(value)
-        )),
-        field: None,
-        detail: None,
-        kind: FaultKind::Validation,
-    }))
+    let classes = ruby::pretty_names(classes);
+    crate::shotgun_api::fault::invalid_field_type(
+        "read",
+        leaf.entity,
+        leaf.name,
+        &classes,
+        &classes,
+        value,
+    )
 }
 
 /// Describe a relative or calendar date operand that is not the expected class.
