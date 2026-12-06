@@ -103,7 +103,7 @@ pub(crate) fn crud_failure(method: &str, number: u32, detail: String) -> ReadErr
         summary: Some(detail),
         field: None,
         detail: None,
-        kind: FaultKind::Validation,
+        kind: FaultKind::Crud,
     }))
 }
 
@@ -135,6 +135,8 @@ pub(crate) enum FaultKind {
     Unclassified,
     /// The request failed a validation check.
     Validation,
+    /// The shared operation failed with a source CRUD error.
+    Crud,
     /// The requested resource does not exist.
     NotFound,
     /// The caller could not authenticate.

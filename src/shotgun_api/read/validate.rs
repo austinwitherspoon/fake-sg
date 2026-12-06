@@ -832,7 +832,7 @@ pub(super) fn crud_error(entity_name: &str) -> super::ReadError {
         summary: Some(summary),
         field: None,
         detail: None,
-        kind: FaultKind::Validation,
+        kind: FaultKind::Crud,
     }))
 }
 
@@ -1295,7 +1295,7 @@ mod tests {
             fault.summary.as_deref(),
             Some("Read failed for entity type [Task]")
         );
-        assert!(matches!(fault.kind, FaultKind::Validation));
+        assert!(matches!(fault.kind, FaultKind::Crud));
     }
 
     /// Keep a dotted filter path in the source while naming its leaf field.

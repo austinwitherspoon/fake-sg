@@ -57,16 +57,20 @@ impl From<Fault> for RestError {
         let status = match fault.kind {
             FaultKind::NotFound => StatusCode::NOT_FOUND,
             FaultKind::Auth => StatusCode::UNAUTHORIZED,
-            FaultKind::Validation | FaultKind::Unclassified => StatusCode::BAD_REQUEST,
+            FaultKind::Validation | FaultKind::Crud | FaultKind::Unclassified => {
+                StatusCode::BAD_REQUEST
+            }
         };
         let (source, detail) = match fault.field {
             Some(field) => (json!({field: fault.detail}), Value::Null),
             None if matches!(fault.kind, FaultKind::NotFound) => (Value::Null, json!(fault.detail)),
             None if matches!(fault.kind, FaultKind::Auth) => (Value::Null, json!(fault.detail)),
+            None if matches!(fault.kind, FaultKind::Crud) => (Value::Null, json!(fault.detail)),
             None => (json!({}), json!(fault.detail)),
         };
         let code = match fault.kind {
             FaultKind::Validation => 103,
+            FaultKind::Crud => 104,
             FaultKind::NotFound => fault.code,
             FaultKind::Auth => 102,
             FaultKind::Unclassified => fault.code,
@@ -117,6 +121,25 @@ mod tests {
         assert_eq!(error.code, 103);
         assert_eq!(error.title, "REST title");
         assert_eq!(error.source, json!({"Asset.code": "invalid"}));
+        assert_eq!(error.detail, Value::Null);
+    }
+
+    /// CRUD failures use code 104 and a null source even if the RPC code differs.
+    #[test]
+    fn crud_fault_uses_reference_envelope() {
+        let error = RestError::from(Fault {
+            code: 103,
+            omit_rpc_code: false,
+            message: "API read() CRUD ERROR #10: Read failed for entity type [Task]".into(),
+            summary: Some("Read failed for entity type [Task]".into()),
+            field: None,
+            detail: None,
+            kind: FaultKind::Crud,
+        });
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.code, 104);
+        assert_eq!(error.title, "Read failed for entity type [Task]");
+        assert_eq!(error.source, Value::Null);
         assert_eq!(error.detail, Value::Null);
     }
 
