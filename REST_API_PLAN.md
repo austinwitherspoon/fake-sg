@@ -390,6 +390,10 @@ parser, for example
 `not a number or other value (after ) at line 1, column 1 in 'not json`.
 A JSON array where a hash is expected gives
 `Invalid JSON body. Expected Hash but received Array.`
+The parser and ordering depend on the content type: malformed
+`application/json` is rejected before authentication, with a null ID and no
+charset, while malformed api3 search bodies are authenticated first and use a
+normal error ID and charset. An empty body is authenticated first in both.
 
 **Not found:**
 
