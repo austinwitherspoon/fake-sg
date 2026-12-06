@@ -101,12 +101,27 @@ planned features as already implemented.
   entity create, update, and batch routes also check empty bodies, explicit
   Content-Type values, and the top-level JSON type, and query routes
   (`_search`, `_summarize`, `_text_search`) require the exact api3 media
-  types after checking their bodies. Entity write endpoints (`POST /entity/{e}`,
+  types after checking their bodies. Reads are implemented over the shared
+  `read` engine: `GET /entity/{entity}` lists with simple `filter[...]`,
+  `POST /entity/{entity}/_search` with array or nested hash filters, single
+  records, relationship fields, and image/url file fields (`alt=original`
+  and `alt=thumbnail` stream stored bytes; images keep only their rendered
+  JPEG, which the reference serves only as the thumbnail). `inflect.rs`
+  resolves entity paths like ActiveSupport, `params.rs` parses Rack queries
+  and builds dry-validation fault trees, `search.rs` checks `_search` filter
+  shapes, `envelope.rs` builds record envelopes and Rails `to_query` links in
+  the source's field order (recorded by clones), and `entity.rs` runs the
+  routes. REST reads use `read::ReadStyle::Rest`, which converts string
+  filter values for number, float, currency, duration, and checkbox fields as
+  the reference does and reports dotted fields that could not follow their
+  links in `statuses` (`no_bubble_source`, or `blocked_entity` for a retired
+  first link target). Entity write endpoints (`POST /entity/{e}`,
   `PUT /entity/{e}/{id}`, `DELETE /entity/{e}/{id}`, revive, and
   `POST /entity/_batch`) are implemented in `src/rest_api/write.rs`. Other
-  REST data endpoints are not yet implemented; see
-  `TODO.md` and `REST_API_PLAN.md`. `python_tests/test_rest_protocol.py`
-  replays the captured `rest_protocol` cases that do not need record reads.
+  REST data endpoints are not yet implemented; see `TODO.md` and
+  `REST_API_PLAN.md`. `python_tests/test_rest_protocol.py` replays the
+  captured `rest_protocol` cases that do not need record reads, and
+  `python_tests/test_rest_reads.py` replays the captured read cases.
 - `src/shotgun_api.rs` and `src/shotgun_api/`: Shotgun HTTP endpoints. `activity.rs` records and reads activity streams,
   `note_thread.rs` reads Note conversations, `nav.rs` implements project
   navigation, and `export_page.rs` exports configured Page layouts.
