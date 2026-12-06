@@ -5897,7 +5897,11 @@ class RawRpcRecorder:
                 return getattr(self.client, method)(**params)
             if method in {"nav_expand", "nav_search"} and auth is None:
                 path = "/hierarchy/_expand" if method == "nav_expand" else "/hierarchy/_search"
-                result = self.client._rest_json("POST", path, json_body=params)
+                payload = (
+                    {key: value for key, value in params.items() if value is not None}
+                    if isinstance(params, dict) else params
+                )
+                result = self.client._rest_json("POST", path, json_body=payload)
                 return self.client._transform_inbound(result["data"])
             raise RuntimeError("Raw JSON-RPC captures cannot run through a REST client")
         auth_params = auth or self.client._auth_params()

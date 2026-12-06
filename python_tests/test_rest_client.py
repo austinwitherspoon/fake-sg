@@ -680,13 +680,16 @@ def test_raw_social_capture_uses_rest_methods() -> None:
     follow.assert_called_once_with(user=user, entity=entity)
 
 
-def test_raw_navigation_capture_sends_original_body() -> None:
-    """Keep raw navigation parameters, including invalid ones, in REST captures."""
+def test_raw_navigation_capture_translates_optional_nulls() -> None:
+    """Omit optional null parameters while preserving invalid search criteria."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
     with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
         client = RestShotgun("https://example.invalid", login="user", password="pw")
     recorder = capture_shotgun_queries.RawRpcRecorder(client, "synthetic")
-    params = {"root_path": "/", "search_criteria": {"nothing": 1}}
+    params = {"root_path": "/", "search_criteria": {"nothing": 1}, "seed_entity_field": None}
     with patch.object(client, "_rest_json", return_value={"data": []}) as send:
         assert recorder.rpc("nav_search", params) == []
-    send.assert_called_once_with("POST", "/hierarchy/_search", json_body=params)
+    send.assert_called_once_with(
+        "POST", "/hierarchy/_search",
+        json_body={"root_path": "/", "search_criteria": {"nothing": 1}},
+    )
