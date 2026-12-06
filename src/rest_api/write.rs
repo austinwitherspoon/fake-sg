@@ -1922,4 +1922,82 @@ mod tests {
             "Entity of type [Asset] with id=0 does not exist."
         );
     }
+
+    /// Roll back all earlier batch operations and return the failing subrequest's single error.
+    #[tokio::test]
+    async fn batch_rolls_back_and_returns_failing_request_single_error() {
+        let (app, bearer, file) = test_app().await;
+
+        let post = |payload: Value| {
+            let app = app.clone();
+            let bearer = bearer.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/api/v1.1/entity/_batch")
+                            .header(header::ACCEPT, "application/json")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::AUTHORIZATION, &bearer)
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        // Create followed by missing-record update rolls back and returns 404 code 104 directly.
+        let (status, body) = post(json!({
+            "requests": [
+                {"request_type": "create", "entity": "Asset", "data": {"code": "ShouldRollback", "project": {"type": "Project", "id": 1}}},
+                {"request_type": "update", "entity": "Asset", "record_id": 999_999, "data": {"code": "Nope"}},
+            ]
+        }))
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(body["errors"][0]["code"], 104);
+        assert_eq!(body["errors"][0]["title"], "Not Found");
+        assert_eq!(
+            body["errors"][0]["detail"],
+            "Entity of type [Asset] with id=999999 does not exist."
+        );
+
+        // Create followed by invalid-data create rolls back and returns the single validation error.
+        let (status, body) = post(json!({
+            "requests": [
+                {"request_type": "create", "entity": "Asset", "data": {"code": "ShouldRollback2", "project": {"type": "Project", "id": 1}}},
+                {"request_type": "create", "entity": "Asset", "data": {"sg_count": "bad", "project": {"type": "Project", "id": 1}}},
+            ]
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(body["errors"][0]["code"], 103);
+        assert_eq!(
+            body["errors"][0]["title"],
+            "Invalid data for 'number' data type"
+        );
+        assert_eq!(
+            body["errors"][0]["source"],
+            json!({"sg_count": "Invalid data for 'number' data type. Value: bad"})
+        );
+
+        let connection = rusqlite::Connection::open(file.path()).unwrap();
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM \"Asset\" WHERE code IN ('ShouldRollback', 'ShouldRollback2')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 }

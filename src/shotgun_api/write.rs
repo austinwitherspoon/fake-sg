@@ -1464,8 +1464,19 @@ fn batch_fault(index: usize, error: ReadError) -> ReadError {
         )
     };
     match error {
-        ReadError::Fault(message) => fault(wrap(&message)),
+        ReadError::Fault(message) => ReadError::Structured(Box::new(super::fault::Fault {
+            code: 104,
+            omit_rpc_code: false,
+            message: wrap(&message),
+            summary: Some(message),
+            field: None,
+            detail: None,
+            kind: super::fault::FaultKind::Unclassified,
+        })),
         ReadError::Structured(mut error) => {
+            if error.summary.is_none() {
+                error.summary = Some(error.message.clone());
+            }
             error.message = wrap(&error.message);
             ReadError::Structured(error)
         }

@@ -283,7 +283,7 @@ reference sections replay green.
 - [x] Batch: one transaction, positional results, delete results with dashed
   event UUID and `did_delete`, `id=0` without `record_id`, empty list
   `{"data":[]}`.
-- [ ] Batch: roll back and return the failing request's single error.
+- [x] Batch: roll back and return the failing request's single error.
 - [x] Settle `multi_entity_update_modes` support in `PUT` (§2.8).
 
 ## Phase 5: Summaries, text search, schema

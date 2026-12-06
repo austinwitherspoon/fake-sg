@@ -101,7 +101,9 @@ planned features as already implemented.
   entity create, update, and batch routes also check empty bodies, explicit
   Content-Type values, and the top-level JSON type, and query routes
   (`_search`, `_summarize`, `_text_search`) require the exact api3 media
-  types after checking their bodies. Most
+  types after checking their bodies. Entity write endpoints (`POST /entity/{e}`,
+  `PUT /entity/{e}/{id}`, `DELETE /entity/{e}/{id}`, revive, and
+  `POST /entity/_batch`) are implemented in `src/rest_api/write.rs`. Other
   REST data endpoints are not yet implemented; see
   `TODO.md` and `REST_API_PLAN.md`. `python_tests/test_rest_protocol.py`
   replays the captured `rest_protocol` cases that do not need record reads.
