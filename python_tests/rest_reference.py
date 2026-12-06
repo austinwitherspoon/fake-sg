@@ -67,7 +67,7 @@ def ordered_observation_cases(
         if not isinstance(name, str) or name not in observations:
             raise ValueError("Observation stage references an unknown observation")
         if before is not None:
-            if name in seen or not isinstance(exchange_metadata.get(name), list):
+            if name in seen or not isinstance(exchange_metadata.get(name), list) or not exchange_metadata[name]:
                 raise ValueError("Observation stage has duplicate or missing exchanges")
             seen.add(name)
             previous = name
@@ -90,6 +90,8 @@ def ordered_observation_cases(
         if recorded:
             cases.append({"label": name if before is not None else f"{name}/cleanup",
                           "rest_exchanges": recorded, "interventions": interventions})
+            if before is not None:
+                cases[-1]["observation_exchange_count"] = len(exchange_metadata[name])
         elif interventions:
             if before is not None or not cases:
                 raise ValueError("Observation stage has actions but no exchanges")
@@ -104,7 +106,7 @@ def ordered_observation_cases(
 def relationship_observation_checker(
     observations: dict[str, Any],
 ) -> Callable[[dict[str, Any], list[RestResponse]], None]:
-    """Check time and generated-ID relationships that exchange normalization removes."""
+    """Check relationship observations against the original, unnormalized responses."""
     state: dict[str, Any] = {}
 
     def check(case: dict[str, Any], responses: list[RestResponse]) -> None:
@@ -113,6 +115,9 @@ def relationship_observation_checker(
         if label not in {
             "timestamp_initial", "timestamp_unchanged", "timestamp_changed", "generated_identifier",
             "failed_create_consumes_id", "duplicate_connection_error", "replacement_has_new_id",
+            "reverse_assigned", "retired_target_is_null", "retired_owner_reverse_visible", "reverse_cleared",
+            "original_connection_revived", "task_colors", "action_type", "tracking_settings",
+            "project_retired", "project_revived", "dependent_retired", "dependent_revived",
         }:
             return
         if not responses:
@@ -139,6 +144,7 @@ def relationship_observation_checker(
             if label == "timestamp_initial":
                 actual = isinstance(created, str) and created == updated
                 state["initial_timestamp"] = updated
+                state["parent_id"] = record["id"]
             else:
                 initial = state["initial_timestamp"]
                 actual = updated == initial if label == "timestamp_unchanged" else updated > initial
@@ -148,9 +154,30 @@ def relationship_observation_checker(
             actual = record["attributes"]["code"] == f"New Asset {record['id']}"
         elif label == "failed_create_consumes_id":
             actual = data["id"] == state["generated_id"] + 2
-        else:
+        elif label == "replacement_has_new_id":
             actual = data["id"] != state["connection_id"]
-        if type(observations.get(label)) is not bool or actual != observations[label]:
+        elif label == "reverse_assigned":
+            record = data[0]
+            state["child_id"] = record["id"]
+            link = record["relationships"]["sg_fake_sg_entity"]["data"]
+            actual = link is not None and link["id"] == state["parent_id"]
+        elif label in {"retired_target_is_null", "reverse_cleared"}:
+            actual = data[0]["relationships"]["sg_fake_sg_entity"]["data"] is None
+        elif label == "retired_owner_reverse_visible":
+            links = data[0]["relationships"]["sg_assets"]["data"]
+            actual = any(link["id"] == state["child_id"] for link in links)
+        elif label == "original_connection_revived":
+            actual = 200 <= responses[-1].status < 300
+        elif label in {"project_retired", "project_revived", "dependent_retired", "dependent_revived"}:
+            count = 6 if label.startswith("project_") else 3
+            actual = [bool(response.json()["data"]) for response in responses[-count:]]
+        elif label == "task_colors":
+            count = case["observation_exchange_count"]
+            actual = [response.json()["data"]["attributes"]["color"] for response in responses[-count:]]
+        else:
+            field = "entity_type" if label == "action_type" else "tracking_settings"
+            actual = data["attributes"][field]
+        if label not in observations or type(actual) is not type(observations[label]) or actual != observations[label]:
             raise AssertionError(f"Relationship observation differs: {label}")
 
     return check

@@ -37,7 +37,7 @@ def test_ordered_observation_cases_preserves_interventions_and_cleanup() -> None
     cases = ordered_observation_cases({"one": True}, {"one": [observed]}, stages)
     assert cases == [
         {"label": "one", "rest_exchanges": [first, second, observed],
-         "interventions": [{"before_exchange": 1, "action": create}]},
+         "interventions": [{"before_exchange": 1, "action": create}], "observation_exchange_count": 1},
         {"label": "one/cleanup", "rest_exchanges": [cleanup], "interventions": []},
     ]
     with pytest.raises(ValueError, match="every exchange"):
@@ -104,6 +104,35 @@ def test_relationship_observation_checker_compares_raw_timestamps_and_ids() -> N
     check({"label": "replacement_has_new_id"}, [response({"id": 22})])
     with pytest.raises(AssertionError, match="replacement_has_new_id"):
         check({"label": "replacement_has_new_id"}, [response({"id": 21})])
+
+
+def test_relationship_observation_checker_checks_links_and_cascades() -> None:
+    """Recompute reverse-link and retirement observations from the live results."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+
+    def response(data: object) -> RestResponse:
+        """Return one synthetic JSON response with the requested data."""
+        return RestResponse(200, headers, json.dumps({"data": data}).encode())
+
+    check = relationship_observation_checker({
+        "timestamp_initial": True, "reverse_assigned": True, "retired_owner_reverse_visible": True,
+        "project_revived": [True, False, True, False, True, True],
+    })
+    check({"label": "timestamp_initial"}, [response([{
+        "id": 1, "attributes": {"created_at": "t", "updated_at": "t"},
+    }])])
+    check({"label": "reverse_assigned"}, [response([{
+        "id": 2, "relationships": {"sg_fake_sg_entity": {"data": {"id": 1}}},
+    }])])
+    check({"label": "retired_owner_reverse_visible"}, [response([{
+        "relationships": {"sg_assets": {"data": [{"id": 2}]}},
+    }])])
+    cascade = [response([{}] if active else []) for active in (True, False, True, False, True, True)]
+    check({"label": "project_revived"}, cascade)
+    cascade[1] = response([{}])
+    with pytest.raises(AssertionError, match="project_revived"):
+        check({"label": "project_revived"}, cascade)
 
 
 def test_observation_callback_failure_still_cleans_owned_records() -> None:
