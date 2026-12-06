@@ -781,6 +781,17 @@ def test_paired_task_dependencies_match_with_documented_exceptions(rest_snapshot
         assert actual["outcome"] == expected["outcome"], label
         if expected["outcome"] == "error":
             assert (actual.get("fault_type") == "RestUntranslatable") == (label == "loop_add_mode"), label
+            if label == "loop_add_mode":
+                assert actual["message"] == "REST update does not expose multi_entity_update_modes"
+            else:
+                rpc_message = expected["message"]
+                if label == "loop_batch":
+                    prefix = "API batch() request with index 0 failed.  All requests rolled back.\n"
+                    assert rpc_message.startswith(prefix)
+                    rpc_message = rpc_message.removeprefix(prefix)
+                stripped, count = re.subn(r"^API (?:create|update|revive)\(\) CRUD ERROR #\d+: ", "", rpc_message)
+                assert count == 1, label
+                assert actual["message"] == stripped, label
             continue
         assert expected["outcome"] == "result", label
         result = copy.deepcopy(expected["result"])
