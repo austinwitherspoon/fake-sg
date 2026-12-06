@@ -252,13 +252,21 @@ pub(super) fn validate_text_length_limit(
     match limit {
         TextLengthLimit::Validation { max, label } if text.chars().count() > max => {
             if creating {
-                Err(fault(format!(
-                    "API create() CRUD ERROR #6: Create failed for [{entity}]: Validation failed: {label} is too long (maximum is {max} characters)"
-                )))
+                Err(super::super::fault::crud_failure(
+                    "create",
+                    6,
+                    format!(
+                        "Create failed for [{entity}]: Validation failed: {label} is too long (maximum is {max} characters)"
+                    ),
+                ))
             } else {
-                Err(fault(format!(
-                    "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: {label} is too long (maximum is {max} characters)"
-                )))
+                Err(super::super::fault::crud_failure(
+                    "update",
+                    5,
+                    format!(
+                        "Update failed for [{entity}.{field}]: {label} is too long (maximum is {max} characters)"
+                    ),
+                ))
             }
         }
         TextLengthLimit::Varchar(max) if text.chars().count() > max => {
@@ -1020,6 +1028,40 @@ mod tests {
     //! Check structured scalar validation faults.
 
     use super::*;
+
+    /// Keep model text-length failures in the CRUD envelope for both writes.
+    #[test]
+    fn text_validation_length_fault_is_structured() {
+        let kind = FieldType::new("text", schema::Metadata::default()).unwrap();
+        let value = Value::String("x".repeat(101));
+        for (creating, title) in [
+            (
+                true,
+                "Create failed for [Asset]: Validation failed: Code is too long (maximum is 100 characters)",
+            ),
+            (
+                false,
+                "Update failed for [Asset.code]: Code is too long (maximum is 100 characters)",
+            ),
+        ] {
+            let Err(ReadError::Structured(fault)) =
+                validate_text_length_limit(creating, "Asset", "code", &kind, &value)
+            else {
+                panic!("expected structured length fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            let prefix = if creating {
+                "API create() CRUD ERROR #6: "
+            } else {
+                "API update() CRUD ERROR #5: "
+            };
+            assert_eq!(fault.message, format!("{prefix}{title}"));
+            assert!(matches!(
+                fault.kind,
+                crate::shotgun_api::fault::FaultKind::Crud
+            ));
+        }
+    }
 
     /// Preserve the reference color type fault in both transport formats.
     #[test]
