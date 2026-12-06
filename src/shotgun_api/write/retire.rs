@@ -63,9 +63,14 @@ pub(super) fn retire(
         if method == "revive" {
             return Ok(json!(false));
         }
-        return Err(fault(format!(
-            "API delete() CRUD ERROR #10: Delete failed for [{name} with id={id}]: Entity type {name} doesn't respond to retirement"
-        )));
+        let detail = format!(
+            "Delete failed for [{name} with id={id}]: Entity type {name} doesn't respond to retirement"
+        );
+        return Err(if name == "PageSetting" {
+            crate::shotgun_api::fault::crud_failure("delete", 10, detail)
+        } else {
+            fault(format!("API delete() CRUD ERROR #10: {detail}"))
+        });
     }
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS _fake_sg_retired_entities (
@@ -1503,6 +1508,42 @@ mod tests {
             );
             assert!(matches!(fault.kind, FaultKind::Crud));
         }
+    }
+
+    /// PageSetting delete failures retain the reference CRUD envelope.
+    #[test]
+    fn page_setting_retirement_denial_is_structured() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE PageSetting (id INTEGER); INSERT INTO PageSetting VALUES (1);",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut schema = Schema::default();
+        schema.entities.insert(
+            "PageSetting".into(),
+            schema::Entity {
+                official_schema: Some(json!({})),
+                javascript_schema: Some(json!({"retireable": false})),
+                ..Default::default()
+            },
+        );
+        let Err(ReadError::Structured(fault)) = retire(
+            &schema,
+            &transaction,
+            "delete",
+            &json!({"type": "PageSetting", "id": 1}),
+        ) else {
+            panic!("expected a structured PageSetting retirement fault");
+        };
+        let title = "Delete failed for [PageSetting with id=1]: Entity type PageSetting doesn't respond to retirement";
+        assert_eq!(fault.summary.as_deref(), Some(title));
+        assert_eq!(
+            fault.message,
+            format!("API delete() CRUD ERROR #10: {title}")
+        );
+        assert!(matches!(fault.kind, FaultKind::Crud));
     }
 
     /// Loop detection preserves the reference revival message and CRUD metadata.
