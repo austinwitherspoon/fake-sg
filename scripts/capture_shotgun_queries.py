@@ -501,6 +501,7 @@ def capture_rest_records(client: RestShotgun, private_values: list[str | None]) 
     project = client.create("Project", project_data)
     active_assets: list[int] = []
     attachment_id = None
+    cases = None
     try:
         asset_data = {"project": entity_link(project), "code": f"synthetic records {uuid4().hex}"}
         asset = client.create("Asset", asset_data)
@@ -632,6 +633,8 @@ def capture_rest_records(client: RestShotgun, private_values: list[str | None]) 
         for entity_id in active_assets:
             client.delete("Asset", entity_id)
         client.delete("Project", project["id"])
+        if cases is not None:
+            cases.finish_rest_teardown()
 
 
 def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
@@ -782,6 +785,7 @@ def capture_rest_schema(client: RestShotgun, private_values: list[str | None]) -
     finally:
         if field_name is not None and not retired:
             client.schema_field_delete("Asset", field_name)
+        cases.finish_rest_teardown()
 
 
 def capture_rest_site(
@@ -793,6 +797,7 @@ def capture_rest_site(
     project = client.create("Project", project_data)
     user = page = None
     page_retired = False
+    cases = None
     try:
         user_data = {
             "login": f"fake_sg_rest_site_{uuid4().hex}", "firstname": "Synthetic",
@@ -879,8 +884,18 @@ def capture_rest_site(
             client.delete("Page", page["id"])
         if user is not None:
             client.delete("HumanUser", user["id"])
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if cases is not None:
+            cases.finish_rest_teardown()
         retire_calendar_rules(setup, "project", entity_link(project))
+        if cases and trace is not None and trace.rest:
+            cases[-1].setdefault("teardown", []).append(trace.normalize({
+                "method": "retire_calendar_rules",
+                "kwargs": {"owner_field": "project", "owner": entity_link(project)},
+            }))
         client.delete("Project", project["id"])
+        if cases is not None:
+            cases.finish_rest_teardown()
 
 
 def rest_entity_metadata(client: RestShotgun, setup_client: Shotgun | None) -> tuple[dict, dict]:

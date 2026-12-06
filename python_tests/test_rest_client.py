@@ -1488,6 +1488,9 @@ def test_rest_site_capture_records_retired_page_setup() -> None:
     assert steps[2]["kwargs"]["data"]["project"] == steps[0]["result"]
     assert steps[3]["kwargs"]["entity_id"] == steps[2]["result"]["id"]
     assert steps[3]["result"] is True
+    rule_cleanup = cases[-1]["teardown"][0]
+    assert rule_cleanup["method"] == "retire_calendar_rules"
+    assert rule_cleanup["kwargs"]["owner"] == steps[0]["result"]
 
 
 def test_entity_metadata_probe_discards_response_body() -> None:

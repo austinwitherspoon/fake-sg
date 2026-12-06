@@ -1035,6 +1035,8 @@ error-body differences. So:
   Exchanges record whether an Authorization header was present without storing
   its value. Protocol captures retain their synthetic CORS request headers and
   final cleanup.
+  Record, schema, and site captures retain their final REST cleanup, with
+  site calendar-rule cleanup recorded between the surrounding REST calls.
   Export capture records its seeded records, structured web forms, preference
   save/restore, interleaved retirements, and cleanup. Task setup uses REST to
   preserve the source's observed scheduling behavior.
