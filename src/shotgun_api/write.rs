@@ -1367,6 +1367,19 @@ fn connection_unique_index_name(name: &str) -> String {
     format!("sgcu_{snake}_conn")
 }
 
+/// Preserve duplicate-connection revival faults in the observed transport formats.
+fn duplicate_connection_revive_fault(name: &str, id: i64) -> ReadError {
+    let detail = format!(
+        "Revive failed for [{name} with id={id}]: Can't unretire the entity because a field has a non-unique value for a unique index: {}",
+        connection_unique_index_name(name),
+    );
+    if matches!(name, "AssetShotConnection" | "TaskDependency") {
+        super::fault::crud_failure_with_uuid("revive", 10, detail)
+    } else {
+        fault(format!("API revive() CRUD ERROR #10: {detail}"))
+    }
+}
+
 /// Apply a single mutation within its caller's transaction.
 fn mutate(
     schema: &Schema,
@@ -1399,11 +1412,10 @@ fn mutate(
                         super::fault::crud_failure("create", 6, title)
                     })
                 }
-                "revive" => Err(fault(format!(
-                    "API revive() CRUD ERROR #10: Revive failed for [{name} with id={}]: Can't unretire the entity because a field has a non-unique value for a unique index: {}",
+                "revive" => Err(duplicate_connection_revive_fault(
+                    name,
                     params.get("id").and_then(Value::as_i64).unwrap_or_default(),
-                    connection_unique_index_name(name),
-                ))),
+                )),
                 _ => Err(fault(format!("API {method}() failed for [{name}]: There is already a connection between the entities."))),
             }
         }
@@ -4078,6 +4090,31 @@ mod tests {
                 (creating, fault.kind),
                 (true, super::super::fault::FaultKind::CrudWithUuid)
                     | (false, super::super::fault::FaultKind::Crud)
+            ));
+        }
+    }
+
+    /// Keep reference duplicate-connection revival titles and event metadata.
+    #[test]
+    fn duplicate_connection_revive_faults_are_structured() {
+        for (name, index) in [
+            ("AssetShotConnection", "sgcu_asset_shot_conn"),
+            ("TaskDependency", "sgcu_task_dependencies"),
+        ] {
+            let ReadError::Structured(fault) = duplicate_connection_revive_fault(name, 123) else {
+                panic!("expected structured duplicate connection fault");
+            };
+            let title = format!(
+                "Revive failed for [{name} with id=123]: Can't unretire the entity because a field has a non-unique value for a unique index: {index}"
+            );
+            assert_eq!(fault.summary.as_deref(), Some(title.as_str()));
+            assert_eq!(
+                fault.message,
+                format!("API revive() CRUD ERROR #10: {title}")
+            );
+            assert!(matches!(
+                fault.kind,
+                super::super::fault::FaultKind::CrudWithUuid
             ));
         }
     }
