@@ -10,6 +10,7 @@ from typing import Any
 from scripts.capture_shotgun_queries import CaptureRequestTrace
 
 ENTITY_PLACEHOLDER = re.compile(r"<([A-Za-z][A-Za-z0-9_]*)#(?:seed:[A-Za-z0-9_]+|[0-9]+)>")
+REPLAY_ID_PLACEHOLDER = re.compile(r"(?:<caller_id>|" + ENTITY_PLACEHOLDER.pattern + r")")
 
 
 def exchanges(value: Any) -> Iterator[dict[str, Any]]:
@@ -183,10 +184,10 @@ def resolve_entity_placeholders(value: Any, entities: dict[str, int]) -> Any:
                 raise ValueError(f"Missing entity binding: {token}")
             return entities[token]
 
-        match = ENTITY_PLACEHOLDER.fullmatch(value)
+        match = REPLAY_ID_PLACEHOLDER.fullmatch(value)
         if match:
             return find_id(match)
-        return ENTITY_PLACEHOLDER.sub(lambda item: str(find_id(item)), value)
+        return REPLAY_ID_PLACEHOLDER.sub(lambda item: str(find_id(item)), value)
     if isinstance(value, list):
         return [resolve_entity_placeholders(item, entities) for item in value]
     if isinstance(value, tuple):
