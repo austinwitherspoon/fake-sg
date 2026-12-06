@@ -5,7 +5,10 @@
 //! strings. This module rebuilds that structure without interpreting values,
 //! so later validation sees the same raw strings the reference coerces.
 
+use axum::http::StatusCode;
 use serde_json::{Map, Value};
+
+use super::error::RestError;
 
 /// Parse a URL query string into nested hashes and arrays the way Rack does.
 ///
@@ -102,6 +105,74 @@ fn split_key(name: &str) -> (&str, &str) {
     (&rest[..end], rest[end..].trim_start_matches(']'))
 }
 
+/// Parameter failures collected in the reference's dry-validation shape.
+///
+/// The reference validates every parameter before failing, then reports them
+/// together under `source`, nested like the parameters themselves:
+/// `{"page": {"size": ["size must be an integer"]}}`. Array items use their
+/// index as a string key. Failures keep the order they were added in, which
+/// callers make match the reference's schema order.
+#[derive(Debug, Default)]
+pub(super) struct Failures {
+    tree: Map<String, Value>,
+}
+
+impl Failures {
+    /// Record `<leaf> <predicate>` for the parameter at `path`, such as `size must be filled`.
+    pub(super) fn add(&mut self, path: &[&str], predicate: &str) {
+        let leaf = path.last().copied().unwrap_or_default();
+        self.add_message(path, format!("{leaf} {predicate}"));
+    }
+
+    /// Record a complete message for the parameter at `path`.
+    ///
+    /// Most messages start with the parameter name (see [`Failures::add`]);
+    /// a few, such as the batch `data` message, do not.
+    pub(super) fn add_message(&mut self, path: &[&str], message: String) {
+        let Some((leaf, parents)) = path.split_last() else {
+            return;
+        };
+        let mut node = &mut self.tree;
+        for parent in parents {
+            let child = node
+                .entry((*parent).to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !child.is_object() {
+                // A parent that already failed as a whole hides its children.
+                return;
+            }
+            let Value::Object(child) = child else {
+                return;
+            };
+            node = child;
+        }
+        let messages = node
+            .entry((*leaf).to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Value::Array(messages) = messages {
+            messages.push(Value::String(message));
+        }
+    }
+
+    /// Return whether no parameter failed.
+    pub(super) fn is_empty(&self) -> bool {
+        self.tree.is_empty()
+    }
+
+    /// Turn the collected failures into the reference's 400 parameter fault.
+    pub(super) fn into_error(self) -> RestError {
+        RestError {
+            status: StatusCode::BAD_REQUEST,
+            code: 103,
+            title: "Request Parameters invalid.".into(),
+            source: Value::Object(self.tree),
+            detail: Value::Null,
+            id: None,
+            crud_error_uuid: false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Check query parsing against Rack's documented nesting rules.
@@ -149,6 +220,39 @@ mod tests {
         assert_eq!(
             Value::Object(parse_query("=1&[]=2&plain")),
             json!({"plain": ""})
+        );
+    }
+
+    /// Nest failures by parameter path, keep their order, and use string array indexes.
+    #[test]
+    fn failures_build_the_reference_source_tree() {
+        let mut failures = Failures::default();
+        assert!(failures.is_empty());
+        failures.add(&["fields"], "must be filled");
+        failures.add(&["page", "size"], "must be greater than 0");
+        failures.add(&["page", "number"], "must be an integer");
+        failures.add(&["requests", "0", "request_type"], "is missing");
+        failures.add_message(
+            &["data"],
+            "data hash containing field/value pairs is required for the given request".into(),
+        );
+        failures.add(&["page", "size"], "must be less than 5000");
+        let error = failures.into_error();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.code, 103);
+        assert_eq!(error.title, "Request Parameters invalid.");
+        assert_eq!(
+            serde_json::to_string(&error.source).unwrap(),
+            json!({
+                "fields": ["fields must be filled"],
+                "page": {
+                    "size": ["size must be greater than 0", "size must be less than 5000"],
+                    "number": ["number must be an integer"],
+                },
+                "requests": {"0": {"request_type": ["request_type is missing"]}},
+                "data": ["data hash containing field/value pairs is required for the given request"],
+            })
+            .to_string()
         );
     }
 
