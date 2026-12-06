@@ -764,7 +764,7 @@ def replay_rest_cases(
                 if record not in known_records:
                     raise ValueError(f"Replay setup {method} requires an owned record")
                 result = getattr(setup_client, method)(**kwargs)
-                if result != action.get("result"):
+                if result != action.get("result", True):
                     raise AssertionError(f"Replay setup {method} result differs")
                 if result:
                     if method == "delete":

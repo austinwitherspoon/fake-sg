@@ -2007,7 +2007,7 @@ def test_rest_workday_capture_records_rpc_interventions() -> None:
         {"type": "Project", "id": 1},
         {"type": "WorkDayRule", "id": 20}, {"type": "WorkDayRule", "id": 21},
     ]
-    setup.delete.return_value = True
+    setup.delete.side_effect = [True, False, True, False, True]
     fields = {name: None for name in ("start_date", "due_date", "duration", "milestone", "splits", "split_durations")}
     next_task = iter(range(3, 8))
 
@@ -2037,6 +2037,7 @@ def test_rest_workday_capture_records_rpc_interventions() -> None:
         rule = case["interventions"][0]["action"]["result"]
         assert case["interventions"][1]["action"]["kwargs"]["entity_id"] == rule["id"]
         assert case["teardown"][0]["kwargs"]["entity_id"] == rule["id"]
+        assert case["teardown"][0]["result"] is False
 
 
 def test_rest_dotted_capture_records_setup_graph() -> None:

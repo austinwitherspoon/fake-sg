@@ -4010,6 +4010,7 @@ def capture_workday_rule_mutations(
                         interventions.append({
                             "before_exchange": before_exchange, "action": rest_create_setup(rule, data),
                         })
+                recorded_case = None
                 try:
                     deleted, _ = observe(lambda: client.delete("WorkDayRule", rule["id"]))
                     deleted["state"] = capture()
@@ -4037,8 +4038,11 @@ def capture_workday_rule_mutations(
                             "method": "delete",
                             "kwargs": {"entity_type": "WorkDayRule", "entity_id": rule["id"]},
                         }])
+                        recorded_case = case
                 finally:
-                    rules_client.delete("WorkDayRule", rule["id"])
+                    deleted_result = rules_client.delete("WorkDayRule", rule["id"])
+                    if recorded_case is not None:
+                        recorded_case["teardown"][0]["result"] = deleted_result
                 continue
             rule = client.create("WorkDayRule", data)
             try:

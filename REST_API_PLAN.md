@@ -1060,6 +1060,8 @@ error-body differences. So:
   supported interventions run at their recorded exchange boundaries, embedded
   REST setup creates replay their exchanges with failure cleanup, and
   synthetic file and thumbnail uploads use temporary files and owned records.
+  Calendar rule teardown checks the captured deletion result, including
+  already-retired rules; omitted cleanup results require a successful deletion.
   RPC setup can validate the shared synthetic footage/timecode fields, update
   and revive owned records, and bind verified lookup results. Fresh synthetic
   prefixes are normalized in replayed responses, including uppercase search

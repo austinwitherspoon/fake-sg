@@ -511,6 +511,12 @@ def test_replay_revive_restores_cleanup_for_owned_records() -> None:
     replay_rest_cases(client, setup, cases)
     assert setup.delete.call_count == 2
     setup.revive.assert_called_once_with(entity_type="Asset", entity_id=9)
+    no_result = copy.deepcopy(cases)
+    del no_result[0]["setup"][1]["result"]
+    replay_rest_cases(client, setup, no_result)
+    setup.delete.return_value = False
+    with pytest.raises(AssertionError, match="delete result differs"):
+        replay_rest_cases(client, setup, no_result)
     with pytest.raises(ValueError, match="revive requires an owned record"):
         replay_rest_cases(client, setup, [{**cases[0], "setup": [cases[0]["setup"][2]]}],
                           entities={"<Asset#1>": 9})
