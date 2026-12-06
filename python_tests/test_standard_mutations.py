@@ -5,9 +5,10 @@ standard (non-custom) fields for common entity types made with
 ``scripts/export_test_schema.py``. The expected results come from
 ``capture_note_mutations``, ``capture_entity_mutations``,
 ``capture_task_dependency_mutations``, ``capture_dotted_queries``, and
-``capture_field_type_mutations`` in the trusted reference snapshot. The last
-one also needs the synthetic Asset footage and timecode fields, which are added
-here because the fixture leaves out custom fields.
+``capture_field_type_mutations`` in the trusted reference snapshot, along with
+summarize, text_search, and Page and PageSetting captures. The field type
+capture also needs the synthetic Asset footage and timecode fields, which are
+added here because the fixture leaves out custom fields.
 """
 
 import json
@@ -20,7 +21,7 @@ from shotgun_api3 import Shotgun, ShotgunError
 from scripts.capture_shotgun_queries import (
     FOOTAGE_FIELD, TIMECODE_FIELD, NoteMutationRecorder, capture_dotted_queries,
     capture_entity_mutations, capture_field_type_mutations, capture_note_mutations,
-    capture_summarize_queries, capture_task_dependency_mutations,
+    capture_page_settings_queries, capture_summarize_queries, capture_task_dependency_mutations,
     capture_text_search_queries,
 )
 
@@ -66,9 +67,14 @@ def custom_field(name: str, kind: str) -> dict:
     }
 
 
-def build_database(path: Path) -> None:
-    """Create an empty schema database from the exported standard-field subset."""
+def build_database(path: Path, skip: frozenset[str] = frozenset()) -> None:
+    """Create an empty schema database from the exported standard-field subset.
+
+    ``skip`` leaves out entity types a test defines itself, such as a
+    hand-built ``EventLogEntry``.
+    """
     schema = json.loads((TEST_DATA / "standard_schema.json").read_text(encoding="utf-8"))
+    schema = {name: entity for name, entity in schema.items() if name not in skip}
     schema["Asset"]["fields"] += [
         custom_field(FOOTAGE_FIELD, "footage"), custom_field(TIMECODE_FIELD, "timecode"),
     ]
@@ -288,6 +294,77 @@ def test_text_search_reference_cases(client, snapshot):
     assert [step["label"] for step in actual] == [step["label"] for step in expected]
     for observed, reference in zip(actual, expected):
         assert observed == reference, reference["label"]
+
+
+def test_page_settings_reference_cases(client, snapshot):
+    """Match captured Page creation defaults and template PageSettings, settings_json
+    typing and Oj parse faults, ignored settings_json filters, and Page search links."""
+    expected = without_requests(snapshot["page_settings_queries"])
+    actual = without_requests(capture_page_settings_queries(client, []))
+    assert [step["label"] for step in actual] == [step["label"] for step in expected]
+    for observed, reference in zip(actual, expected):
+        assert observed == reference, reference["label"]
+
+
+def test_page_search_categories_and_default_templates(tmp_path) -> None:
+    """Search only browsable Page categories, and copy a "Default Layouts" List
+    page's global tree into new Pages of its entity type.
+
+    The reference site's searches never returned ``defaults``, ``app``,
+    ``trash``, or ``admin`` Pages. Those Pages can't be created through the
+    API, so they are inserted directly.
+    """
+    from fake_sg import start_server
+
+    path = tmp_path / "pages.sqlite"
+    build_database(path)
+    template = {"type": "SG.Widget.Canvas.Page", "settings": {}, "children": {"body": {
+        "type": "SG.Widget.EntityQuery.EntityQueryPage",
+        "settings": {"entity_type": "Shot", "mode": "list", "filters": {"logical_operator": "and", "conditions": [
+            {"logical_operator": "and", "top_level_project_filter": True, "conditions": [
+                {"path": "project", "relation": "is", "values": [None], "active": "false",
+                 "top_level_project_filter": True}]},
+            {"logical_operator": "and", "conditions": []}]}},
+        "children": {"list_content": {"type": "SG.Widget.NewGrid", "settings": {"columns": ["code"]}, "children": {}}},
+    }}}
+    with sqlite3.connect(path) as database:
+        for page_id, category, default_type in [
+            (1, "defaults", "canvas"), (2, "app", None), (3, "trash", None), (4, "admin", None),
+            (5, "reports", None), (6, "project", None), (7, "global_report", None),
+        ]:
+            database.execute(
+                "INSERT INTO Page (id, name, cached_display_name, ui_category, default_type, entity_type) "
+                "VALUES (?, 'Searchable Shot', 'Searchable Shot', ?, ?, 'Shot')",
+                (page_id, category, default_type),
+            )
+        database.execute(
+            "INSERT INTO PageSetting (id, page__type, page__id, settings_json) VALUES (1, 'Page', 1, ?)",
+            (json.dumps(template),),
+        )
+    shotgun = Shotgun(f"http://127.0.0.1:{start_server(str(path))}", login=CALLER_LOGIN, password="x")
+    try:
+        found = shotgun.text_search("searchable global", {"Page": []})["matches"]
+        assert sorted(match["id"] for match in found) == [5, 6, 7]
+        assert {tuple(match["links"]) for match in found} == {("Page", "Global")}
+
+        project = shotgun.create("Project", {"name": "Template Project"})
+        page = shotgun.create("Page", {"entity_type": "Shot", "project": project})
+        settings = shotgun.find("PageSetting", [["page", "is", page]], ["settings_json", "user"])
+        assert len(settings) == 1 and settings[0]["user"] is None
+        tree = settings[0]["settings_json"]
+        groups = tree["children"]["body"]["settings"]["filters"]["conditions"]
+        assert groups[0]["top_level_project_filter"] is True
+        condition = groups[0]["conditions"][0]
+        assert list(condition) == ["path", "relation", "values", "active"]
+        assert condition["active"] == "true"
+        assert {key: condition["values"][0][key] for key in ("type", "id", "name", "valid")} == {
+            "type": "Project", "id": project["id"], "name": "Template Project", "valid": "valid",
+        }
+        groups[0]["conditions"][0] = template["children"]["body"]["settings"]["filters"]["conditions"][0][
+            "conditions"][0]
+        assert tree == template
+    finally:
+        shotgun.close()
 
 
 def test_create_result_key_order(client, snapshot):

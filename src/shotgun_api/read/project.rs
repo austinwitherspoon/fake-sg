@@ -277,6 +277,12 @@ pub(in crate::shotgun_api) fn decode_scalar_value(
         (Some(FieldType::Serializable(_)), SqlValue::Real(value)) if value.is_finite() => {
             Ok(json!(value))
         }
+        (Some(FieldType::Text(_)), SqlValue::Text(value))
+            if crate::shotgun_api::json_text::is_json_text_leaf(field_name) =>
+        {
+            crate::shotgun_api::json_text::decode(&value)
+                .ok_or_else(|| fault(format!("Invalid stored JSON for {field_name:?}")))
+        }
         (
             Some(
                 FieldType::Text(_)

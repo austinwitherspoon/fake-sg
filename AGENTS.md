@@ -44,6 +44,14 @@ create-only `Note.meta` JSONB field), single-entity, routed multi-entity,
 symmetric, and unambiguous single-entity reverse create/update are implemented, as are delete/revive
 retirement and Shotgun's retirement cascades.
 Batch create/update/delete uses one transaction and supports the same mutation fields.
+`PageSetting.settings_json` is text holding a JSON document: writes take JSON
+strings with the source's Oj parse faults, reads decode it, `update` returns
+compact JSON text, and filters on it are ignored (`src/shotgun_api/json_text.rs`).
+Creating a Page applies the source's defaults and copies the type's "Default
+Layouts" List tree (or the generic `write/page_template.json`) into a global
+PageSetting, scoped to the Page's Project (`write/page.rs`). `text_search`
+links Pages to their Project or `Global` plus folder and searches only
+`reports`, `project`, and `global_report` Pages.
 TaskDependency loop checks and live dependency rescheduling, including pinning
 and `dependency_violation`, follow the real server (`src/shotgun_api/dependency.rs`).
 Clones record the source's JavaScript entity order (`javascript_position`),
@@ -107,6 +115,9 @@ planned features as already implemented.
   resizing, and JPEG encoding.
 - `src/shotgun_api/footage.rs`: Ruby-compatible footage parsing and formatting
   shared by writes, filters, and cloning.
+- `src/shotgun_api/json_text.rs`: text fields stored as JSON documents
+  (`PageSetting.settings_json`), Oj-compatible parse faults and output, shared
+  by writes, reads, filters, and cloning. `write/page.rs` finishes Page creation.
 - `src/credentials.rs`: password and script key hashing, and clone-time
   account password replacement.
 - `src/permissions.rs`: stored permission roles, rule types, and rules, and the
@@ -159,7 +170,8 @@ planned features as already implemented.
 - `python_tests/test_data/standard_schema.json`: standard-field schema subset for
   common entity types, used by `python_tests/test_standard_mutations.py` to replay
   the snapshot's `note_mutations`, `entity_mutations`, `task_dependency_mutations`,
-  `dotted_queries`, `field_type_mutations`, `summarize_queries`, and `text_search_queries`;
+  `dotted_queries`, `field_type_mutations`, `summarize_queries`, `text_search_queries`,
+  and `page_settings_queries`;
   `python_tests/test_authentication.py` replays `authentication_queries`,
   `python_tests/test_follow_subscriptions.py` replays `subscription_queries`, and
   `python_tests/test_permission_queries.py` replays `permission_queries`. Recapture these standalone

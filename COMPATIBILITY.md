@@ -22,7 +22,7 @@ differences.
 | --- | --- | --- |
 | `find`, `find_one` | Supported | Supports all known field types and their Shotgun filter variants, dotted paths, sorting, pagination, and fault text. Cloned read permissions are enforced; see [Finding and filtering records](#finding-and-filtering-records). |
 | `summarize` | Supported | Supports all summary types (`record_count`, `count`, `sum`, `minimum`, `maximum`, `average`, `earliest`, `latest`, `checked`, `unchecked`, `status_list`, `status_percentage`, `status_percentage_as_float`, `percentage`), nested grouping, multi-entity and dotted-field grouping/summaries, archived-project toggle, permissions, and Shotgun fault text. |
-| `text_search` | Supported | Searches display names and linked entity names (and `HumanUser` logins), applies per-entity filters, `project_ids`, archived-project exclusion, retired/draft filtering, ranking, `limit`, HTML term escaping, permissions, and Shotgun fault text. |
+| `text_search` | Supported | Searches display names and linked entity names (and `HumanUser` logins, and Page project or `Global` context plus folder, for `reports`, `project`, and `global_report` Pages only), applies per-entity filters, `project_ids`, archived-project exclusion, retired/draft filtering, ranking, `limit`, HTML term escaping, permissions, and Shotgun fault text. |
 | `note_thread_read` | Supported | Reads Notes, Replies, and active attachments with the observed ordering and defaults. |
 | `activity_stream_read` | Supported | Records activity from eligible EventLogEntry writes and supports entity/project/user streams and paging. |
 
@@ -229,8 +229,30 @@ column length limits, writable schema-read-only fields (such as
 `HumanUser.oxygen_user_id`, `permission_rule_set`, and `TaskTemplate.entity_type`),
 Booking and Contract date rules, and `url` writes that create linked Attachments.
 
+`PageSetting.settings_json` is a `text` field that holds a JSON document, as on
+Shotgun: writes take only a JSON string or `None` (blank text stores `None`),
+malformed text faults with the Oj parser messages observed on the source,
+reads return the decoded document, `update` returns it as compact JSON text,
+and filters on it are ignored (every record matches). PageSettings are named
+`PageSetting_{id}`. Creating a Page requires `entity_type` (create-only), makes
+a `reports` canvas Page named `New Report` by default and always shared when it
+has a Project, and gives it a global PageSetting copied from the type's
+"Default Layouts" List page, or Shotgun's generic tree when there is none. In a
+project Page's copy, every query over a project-scoped type is limited to that
+Project.
+
 ### Differences
 
+- **Pages and PageSettings:** Oj parse faults were captured for the common
+  malformed inputs (truncated, unterminated, missing separators or keys,
+  extra closes, trailing text, bad literals and numbers); other malformed
+  text gets the same message layout with the closest matching reason. Oj's
+  lenient forms (`NaN`, `Infinity`, a bare `-`, unknown string escapes, raw
+  control characters) are rejected instead of stored. Creating a Page records
+  the usual create events, not the source's extra PageSetting change events,
+  and creating a Project does not create its project Pages. Project UUIDs in
+  copied PageSetting conditions are generated, because Shotgun keeps its own
+  internal.
 - **Site permission rules:** When cloned catalogs are available, standalone and
   batch creates check the claimed caller's entity visibility and create-entity
   rules. An allowing `create_toolkit_events` rule also lets the caller create an

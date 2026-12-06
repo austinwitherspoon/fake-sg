@@ -256,16 +256,25 @@ pub(super) fn filter(
                     values,
                     None,
                 ),
-                FieldType::Text(_) => text_filter(
-                    entity_name,
-                    entity,
-                    name,
-                    target_field.data_type.as_str(),
-                    false,
-                    relation,
-                    values,
-                    None,
-                ),
+                FieldType::Text(_) => {
+                    let expression = text_filter(
+                        entity_name,
+                        entity,
+                        name,
+                        target_field.data_type.as_str(),
+                        false,
+                        relation,
+                        values,
+                        None,
+                    )?;
+                    // The source ignores conditions on JSON text fields: every
+                    // record matches, whatever the relation or value.
+                    if crate::shotgun_api::json_text::is_json_text_field(entity_name, name) {
+                        Ok(SqlExpr::raw("1"))
+                    } else {
+                        Ok(expression)
+                    }
+                }
                 FieldType::List(_) | FieldType::StatusList(_) => text_filter(
                     entity_name,
                     entity,

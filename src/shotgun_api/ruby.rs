@@ -329,7 +329,7 @@ pub(super) fn pretty_strings<'a>(values: impl IntoIterator<Item = &'a str>) -> S
 }
 
 /// Check whether the JSON text of a number decodes to a Ruby Integer.
-fn is_integer(number: &serde_json::Number) -> bool {
+pub(super) fn is_integer(number: &serde_json::Number) -> bool {
     !number.to_string().contains(['.', 'e', 'E'])
 }
 
@@ -348,7 +348,7 @@ fn inspect_scalar(value: &Value) -> String {
 }
 
 /// Format a float like Ruby's `Float#to_s`, using its scientific thresholds.
-fn inspect_float(value: f64) -> String {
+pub(super) fn inspect_float(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_owned();
     }

@@ -1185,6 +1185,10 @@ fn insert_record(
                     FieldType::Jsonb(_) | FieldType::Serializable(_) => {
                         SqlValue::Text(serde_json::to_string(value)?)
                     }
+                    // The API returns these text fields as decoded JSON documents.
+                    _ if crate::shotgun_api::json_text::is_json_text_field(entity_name, name) => {
+                        SqlValue::Text(serde_json::to_string(value)?)
+                    }
                     // The API only returns a mask, so cloned users and scripts have no password.
                     data_type
                         if crate::credentials::is_credential_field(

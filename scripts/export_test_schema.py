@@ -12,7 +12,7 @@ Usage::
     python scripts/export_test_schema.py db.sqlite python_tests/test_data/standard_schema.json \
         Project Shot Asset Task Note Reply Group HumanUser Tag Version Playlist Attachment \
         Booking TimeLog SavedFilter PublishedFileType TaskDependency Sequence WorkDayRule Status Icon RvLicense \
-        ApiUser
+        ApiUser Page PageSetting PageHit EventLogEntry
 """
 
 from __future__ import annotations

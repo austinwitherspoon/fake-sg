@@ -4962,6 +4962,177 @@ def _capture_text_search_queries(client: Shotgun, private_values: list[str | Non
         client.delete("Project", proj1["id"])
 
 
+PAGE_FIELDS = [
+    "name", "cached_display_name", "page_type", "ui_category", "default_type", "folder", "shared",
+    "admin", "system_owned", "project", "entity_type", "description",
+]
+
+
+def capture_page_settings_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture Page creation, PageSetting.settings_json typing, and Page text_search links.
+
+    Pages are created for ``PageHit``, which has no "Default Layouts" List page,
+    so the server copies its built-in generic tree and the steps replay on any
+    site. Created Pages are deleted afterwards; PageSettings can't be retired
+    through the API, so they stay behind with their Page links cleared.
+    Project UUIDs become ``<uuid>``. Creating a Project also creates project
+    Pages on the reference site, so searches name only this capture's Pages.
+    """
+    previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
+    shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
+    try:
+        return _capture_page_settings_queries(client, private_values)
+    finally:
+        shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
+
+
+def _capture_page_settings_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Run the Page and PageSetting capture steps with client entity trimming disabled."""
+    recorder = NoteMutationRecorder(client)
+    run = recorder.run
+    prefix = f"fsgpg{uuid4().hex}"
+    project = entity_link(recorder.create("Project", {"name": f"{prefix}_Proj"}))
+    pages: list[dict[str, Any]] = []
+
+    def create_page(label: str, data: dict[str, Any], fields: list[str] | None = None) -> Any:
+        """Create a Page in one step and remember it for cleanup."""
+        page = run(label, lambda: client.create("Page", data, fields or PAGE_FIELDS), creates=True)
+        if page:
+            pages.append(entity_link(page))
+        return page
+
+    def settings_of(page: dict[str, Any]) -> list[dict[str, Any]]:
+        """Read a Page's PageSettings, checking each display name against its ID."""
+        rows = client.find(
+            "PageSetting", [["page", "is", page]], ["settings_json", "user", "page", "cached_display_name"],
+            order=[{"field_name": "id", "direction": "asc"}],
+        )
+        recorder.remember(rows)
+        for row in rows:
+            row["cached_display_name"] = row["cached_display_name"] == f"PageSetting_{row['id']}"
+        return rows
+
+    try:
+        for label, data in [
+            ("page/create_missing_entity_type", {"name": f"{prefix}_none"}),
+            ("page/create_null_entity_type", {"entity_type": None}),
+            ("page/create_empty_entity_type", {"entity_type": ""}),
+            ("page/create_integer_entity_type", {"entity_type": 5}),
+            ("page/create_invalid_entity_type", {"entity_type": "NoSuchType"}),
+            ("page/create_page_type", {"entity_type": "PageHit", "page_type": "canvas"}),
+            ("page/create_ui_category", {"entity_type": "PageHit", "ui_category": "reports"}),
+            ("page/create_default_type", {"entity_type": "PageHit", "default_type": "canvas"}),
+            ("page/create_admin", {"entity_type": "PageHit", "admin": True}),
+        ]:
+            create_page(label, data)
+        global_page = create_page("page/create_global", {"entity_type": "PageHit"})
+        project_page = create_page("page/create_project", {
+            "entity_type": "PageHit", "name": f"{prefix} Hits", "project": project, "shared": False,
+        })
+        named_page = create_page("page/create_named_global", {
+            "entity_type": "PageHit", "name": f"{prefix} Hits", "folder": "synthetic",
+        })
+        create_page("page/create_null_name", {"entity_type": "PageHit", "name": None})
+        run("page/update_entity_type", lambda: client.update("Page", global_page["id"], {"entity_type": "Version"}))
+        run("page/update_page_type", lambda: client.update("Page", global_page["id"], {"page_type": "detail"}))
+        run("page/global_settings", lambda: settings_of(global_page))
+        run("page/project_settings", lambda: settings_of(project_page))
+
+        def create_setting(label: str, value: Any) -> Any:
+            """Create a PageSetting on the named Page with one settings_json value."""
+            return run(label, lambda: client.create(
+                "PageSetting", {"page": named_page, "settings_json": value},
+                ["settings_json", "user"],
+            ), creates=True)
+
+        for label, value in [
+            ("settings/create_hash", {"a": 1}),
+            ("settings/create_integer", 5),
+            ("settings/create_not_json", "not json"),
+            ("settings/create_truncated", '{"a": '),
+            ("settings/create_trailing", "[1, 2] x"),
+            ("settings/create_blank", "  "),
+            ("settings/create_document", '{"b": [1, 2.50, "x"], "a": null}'),
+            ("settings/create_scalar", "5"),
+        ]:
+            create_setting(label, value)
+        setting = create_setting("settings/create_list", "[]")
+        for label, value in [
+            ("settings/update_document", '{"n": "\u00e9\\u00e9", "f": 1.0, "e": 1e3, "k": [true, false]}'),
+            ("settings/find_document", None),
+            ("settings/update_string", '"hi"'),
+            ("settings/update_blank", " "),
+            ("settings/find_blank", None),
+            ("settings/update_null", None),
+            ("settings/update_true", True),
+            ("settings/update_array", [1]),
+            ("settings/update_nested_error", '{"a": {"b": [1, {"c": x}]}}'),
+            ("settings/update_missing_comma", "[1 2]"),
+            ("settings/update_unterminated", '["abc'),
+            ("settings/update_close", '{"a":1,"b"}'),
+        ]:
+            if label.startswith("settings/find"):
+                run(label, lambda: client.find_one(
+                    "PageSetting", [["id", "is", setting["id"]]], ["settings_json"],
+                ))
+            else:
+                run(label, lambda value=value: client.update(
+                    "PageSetting", setting["id"], {"settings_json": value},
+                ))
+        run("settings/batch", lambda: client.batch([
+            {"request_type": "update", "entity_type": "PageSetting", "entity_id": setting["id"],
+             "data": {"settings_json": '{"z": 1}'}},
+            {"request_type": "create", "entity_type": "PageSetting",
+             "data": {"page": named_page, "settings_json": '{"y": [2]}'}},
+        ]), creates=True)
+        for label, condition in [
+            ("settings/filter_contains", ["settings_json", "contains", "no such text"]),
+            ("settings/filter_is_null", ["settings_json", "is", None]),
+            ("settings/filter_is_not_null", ["settings_json", "is_not", None]),
+        ]:
+            run(label, lambda condition=condition: client.find(
+                "PageSetting", [["page", "is", named_page], condition], ["id"],
+                order=[{"field_name": "id", "direction": "asc"}],
+            ), creates=True)
+
+        def search(text: str) -> dict[str, Any]:
+            """Search Pages by display name and sort the matches for comparison."""
+            result = client.text_search(text, {"Page": []})
+            return {"terms": result["terms"], "matches": sorted(result["matches"], key=lambda m: m["id"])}
+
+        run("search/global", lambda: search(f"{prefix} Global"))
+        run("search/project", lambda: search(f"hits {prefix}_Proj"))
+        run("search/both", lambda: search(f"{prefix} hits"))
+    finally:
+        for page in pages:
+            try:
+                client.delete("Page", page["id"])
+            except Fault:
+                pass
+        client.delete("Project", project["id"])
+
+    def scrub(value: Any) -> Any:
+        """Replace Project UUIDs, which the reference server keeps internally, with placeholders."""
+        if isinstance(value, dict):
+            return {key: scrub(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [scrub(item) for item in value]
+        if isinstance(value, str):
+            return re.sub(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", "<uuid>", value)
+        return value
+
+    steps = recorder.steps
+    for index, step in enumerate(steps):
+        steps[index] = scrub(step)
+        message = steps[index].get("message")
+        if isinstance(message, str):
+            steps[index]["message"] = re.sub(
+                r"Valid entity types: .*\Z", "Valid entity types: <entity types>", message, flags=re.S,
+            )
+    check_public_data(steps, private_values)
+    return steps
+
+
 def capture_authentication_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
     """Capture info(), credential checks, fault order, sudo_as_login, sessions, and stored secrets.
 
@@ -6543,6 +6714,7 @@ STANDALONE_SECTIONS = {
     "field_type_mutations": capture_field_type_mutations,
     "summarize_queries": capture_summarize_queries,
     "text_search_queries": capture_text_search_queries,
+    "page_settings_queries": capture_page_settings_queries,
 }
 
 
@@ -6652,6 +6824,7 @@ def main() -> None:
         query_results["field_type_mutations"] = capture_field_type_mutations(client, private_values)
         query_results["summarize_queries"] = capture_summarize_queries(client, private_values)
         query_results["text_search_queries"] = capture_text_search_queries(client, private_values)
+        query_results["page_settings_queries"] = capture_page_settings_queries(client, private_values)
         query_results["actor_mutations"] = capture_actor_mutations(
             client, query_results["seed"], settings, private_values,
         )

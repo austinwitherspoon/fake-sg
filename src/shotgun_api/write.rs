@@ -18,6 +18,7 @@ use crate::{
 
 mod booking;
 mod links;
+mod page;
 mod retire;
 mod upload;
 mod values;
@@ -1476,6 +1477,7 @@ fn create_with_schedule_mode(
             && !(name == "HumanUser" && field_name == "name")
             && !(name == "Note" && field_name == "subject")
             && !(name == "Reply" && field_name == "content")
+            && !(name == "Page" && field_name == "name")
         {
             return Err(fault(format!(
                 "Required field {name}.{field_name} is missing"
@@ -1582,6 +1584,15 @@ fn create_with_schedule_mode(
         && !defaults.iter().any(|(existing, _)| *existing == column)
     {
         defaults.push((column, SqlValue::Text(format!("Booking {id}"))));
+    }
+    if name == "PageSetting"
+        && let Some(column) = entity
+            .fields
+            .get("cached_display_name")
+            .and_then(|field| field.storage.scalar_column())
+        && !defaults.iter().any(|(existing, _)| *existing == column)
+    {
+        defaults.push((column, SqlValue::Text(format!("PageSetting_{id}"))));
     }
     if name == "ApiUser"
         && !supplied.contains("generate_event_log_entries")
@@ -1769,6 +1780,9 @@ fn create_with_schedule_mode(
         && let Some(event_id) = new_entity_event
     {
         super::event_log::record_deferred_entity_activity(schema, transaction, event_id)?;
+    }
+    if name == "Page" {
+        page::finish_create(schema, transaction, entity, id, &supplied)?;
     }
     super::activity::record_entity_links_after_create(schema, transaction, name, id)?;
     // The source records the caller as the updater even when a create supplies one.
@@ -2662,6 +2676,8 @@ fn update_with(
                     continue;
                 };
                 password
+            } else if super::json_text::is_json_text_field(name, field_name) {
+                super::json_text::stored_value(creating, name, field_name, value)?
             } else if crate::credentials::is_script_key(name, field_name) {
                 let Some((key, digest)) = script_key_value(creating, value)? else {
                     return_fields.push(field_name.to_owned());
@@ -2724,7 +2740,7 @@ fn update_with(
                 values.push(SqlValue::Null);
             }
             let display_source = match name {
-                "Tag" | "Department" => Some("name"),
+                "Tag" | "Department" | "Page" => Some("name"),
                 "Reply" => Some("content"),
                 "TimeLog" => Some("description"),
                 "Attachment" => Some("display_name"),
@@ -2969,7 +2985,13 @@ fn update_with(
                     _ => Value::Null,
                 };
             }
-            if let Some(value) = result.get_mut(field_name) {
+            // JSON text fields return the stored document as compact JSON text.
+            if super::json_text::is_json_text_field(name, field_name) {
+                if let (Some(value), Some(input)) = (result.get_mut(field_name), entry.get("value"))
+                {
+                    *value = super::json_text::update_result(input, value);
+                }
+            } else if let Some(value) = result.get_mut(field_name) {
                 reorder_update_links(value);
             }
             // Cut fields echo the value each write set, before later writes moved it.

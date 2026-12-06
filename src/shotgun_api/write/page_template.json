@@ -1,0 +1,360 @@
+{
+  "type": "SG.Widget.Canvas.Page",
+  "settings": {},
+  "children": {
+    "body": {
+      "type": "SG.Widget.EntityQuery.EntityQueryPage",
+      "settings": {
+        "entity_type": "",
+        "pivot_grouping": [
+          {
+            "method": "exact",
+            "column": "entity",
+            "direction": "asc"
+          }
+        ],
+        "mode": "browser",
+        "filters": {
+          "conditions": [
+            {
+              "conditions": [
+                {
+                  "relation": "is",
+                  "values": [
+                    null
+                  ],
+                  "path": "project",
+                  "active": "false"
+                }
+              ],
+              "logical_operator": "and"
+            },
+            {
+              "conditions": [
+                {
+                  "conditions": [],
+                  "logical_operator": "and"
+                }
+              ],
+              "logical_operator": "and"
+            }
+          ],
+          "logical_operator": "and"
+        }
+      },
+      "children": {
+        "card_content": {
+          "type": "SG.Widget.EntityCardList",
+          "settings": {},
+          "children": {
+            "entity_card_notes": {
+              "type": "SG.Widget.EntityCard",
+              "settings": {
+                "column_widths": [
+                  270,
+                  270
+                ],
+                "enable_selection_handle": true
+              },
+              "children": {
+                "title": {
+                  "type": "SG.Widget.EntityCardTitle",
+                  "settings": {},
+                  "children": {}
+                },
+                "column1": {
+                  "type": "SG.Widget.Thumbnail",
+                  "settings": {},
+                  "children": {}
+                },
+                "column2": {
+                  "type": "SG.Widget.Fields",
+                  "settings": {},
+                  "children": {}
+                },
+                "column3": {
+                  "type": "SG.Widget.Notes",
+                  "settings": {},
+                  "children": {}
+                }
+              }
+            },
+            "entity_card_tabs": {
+              "type": "SG.Widget.EntityCard",
+              "settings": {
+                "column_widths": [
+                  270
+                ],
+                "enable_selection_handle": true,
+                "enable_height_drag": true
+              },
+              "children": {
+                "title": {
+                  "type": "SG.Widget.EntityCardTitle",
+                  "settings": {},
+                  "children": {}
+                },
+                "column1": {
+                  "type": "SG.Widget.Thumbnail",
+                  "settings": {},
+                  "children": {}
+                },
+                "column2": {
+                  "type": "SG.Widget.Tabs",
+                  "settings": {
+                    "tab_order": [
+                      {
+                        "name": "all_fields",
+                        "display_name": "All Fields"
+                      },
+                      {
+                        "name": "embedded_event_query",
+                        "display_name": "History"
+                      }
+                    ]
+                  },
+                  "children": {
+                    "all_fields": {
+                      "type": "SG.Widget.Fields",
+                      "settings": {
+                        "field_name_column_width": 170,
+                        "all_fields": true,
+                        "in_tabs": true
+                      },
+                      "children": {}
+                    },
+                    "embedded_event_query": {
+                      "type": "SG.Widget.EntityQuery.EntityQueryPage",
+                      "settings": {
+                        "pivot_grouping": [
+                          {
+                            "method": "exact",
+                            "column": "entity",
+                            "direction": "asc"
+                          }
+                        ],
+                        "entity_type": "EventLogEntry",
+                        "mode": "list",
+                        "filters": {
+                          "conditions": [
+                            {
+                              "conditions": [
+                                {
+                                  "relation": "is",
+                                  "values": [
+                                    null
+                                  ],
+                                  "path": "project",
+                                  "active": "false"
+                                }
+                              ],
+                              "logical_operator": "and"
+                            },
+                            {
+                              "conditions": [
+                                {
+                                  "conditions": [],
+                                  "logical_operator": "and"
+                                }
+                              ],
+                              "logical_operator": "and"
+                            }
+                          ],
+                          "logical_operator": "and"
+                        },
+                        "embedded": true
+                      },
+                      "children": {
+                        "card_content": {
+                          "type": "SG.Widget.EntityCardList",
+                          "settings": {
+                            "card_mode": "notes"
+                          },
+                          "children": {
+                            "entity_card_notes": {
+                              "type": "SG.Widget.EntityCard",
+                              "settings": {
+                                "column_widths": [
+                                  270,
+                                  270
+                                ],
+                                "enable_selection_handle": true
+                              },
+                              "children": {
+                                "title": {
+                                  "type": "SG.Widget.EntityCardTitle",
+                                  "settings": {},
+                                  "children": {}
+                                },
+                                "column1": {
+                                  "type": "SG.Widget.Thumbnail",
+                                  "settings": {},
+                                  "children": {}
+                                },
+                                "column2": {
+                                  "type": "SG.Widget.Fields",
+                                  "settings": {},
+                                  "children": {}
+                                },
+                                "column3": {
+                                  "type": "SG.Widget.Notes",
+                                  "settings": {},
+                                  "children": {}
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "calendar_content": {
+                          "type": "SG.Widget.Calendar",
+                          "settings": {},
+                          "children": {
+                            "proj_event_info": {
+                              "type": "SG.Widget.Fields",
+                              "settings": {},
+                              "children": {}
+                            },
+                            "task_event_info": {
+                              "type": "SG.Widget.Fields",
+                              "settings": {},
+                              "children": {}
+                            },
+                            "event_info": {
+                              "type": "SG.Widget.Fields",
+                              "settings": {},
+                              "children": {}
+                            }
+                          }
+                        },
+                        "list_content": {
+                          "type": "SG.Widget.NewGrid",
+                          "settings": {},
+                          "children": {}
+                        },
+                        "thumb_content": {
+                          "type": "SG.Widget.ThumbnailGrid",
+                          "settings": {},
+                          "children": {}
+                        },
+                        "sched_content": {
+                          "type": "SG.Widget.EntityQuery.GanttWrapper",
+                          "settings": {},
+                          "children": {
+                            "gantt": {
+                              "type": "SG.Widget.EntityQuery.NewGantt",
+                              "settings": {},
+                              "children": {}
+                            },
+                            "grid": {
+                              "type": "SG.Widget.NewGrid",
+                              "settings": {
+                                "columns": [
+                                  "entity"
+                                ]
+                              },
+                              "children": {}
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "calendar_content": {
+          "type": "SG.Widget.Calendar",
+          "settings": {},
+          "children": {
+            "proj_event_info": {
+              "type": "SG.Widget.Fields",
+              "settings": {},
+              "children": {}
+            },
+            "task_event_info": {
+              "type": "SG.Widget.Fields",
+              "settings": {},
+              "children": {}
+            },
+            "event_info": {
+              "type": "SG.Widget.Fields",
+              "settings": {},
+              "children": {}
+            }
+          }
+        },
+        "list_content": {
+          "type": "SG.Widget.NewGrid",
+          "settings": {
+            "column_widths": {
+              "sg_status_list": 60,
+              "image": 60,
+              "version_number": 45
+            },
+            "wrapped_columns": {
+              "sg_status_list": false,
+              "image": false,
+              "tank_type": false,
+              "entity": false,
+              "version_number": false
+            },
+            "columns": [
+              "code",
+              "image",
+              "sg_status_list",
+              "tank_type",
+              "entity",
+              "version_number"
+            ]
+          },
+          "children": {}
+        },
+        "thumb_content": {
+          "type": "SG.Widget.ThumbnailGrid",
+          "settings": {},
+          "children": {}
+        },
+        "sched_content": {
+          "type": "SG.Widget.EntityQuery.GanttWrapper",
+          "settings": {},
+          "children": {
+            "gantt": {
+              "type": "SG.Widget.EntityQuery.NewGantt",
+              "settings": {},
+              "children": {}
+            },
+            "grid": {
+              "type": "SG.Widget.NewGrid",
+              "settings": {
+                "columns": []
+              },
+              "children": {}
+            }
+          }
+        },
+        "pane": {
+          "type": "SG.Widget.EntityPane.Wrapper",
+          "settings": {},
+          "children": {}
+        },
+        "browser_content": {
+          "type": "SG.Widget.MasterDetail",
+          "settings": {},
+          "children": {}
+        }
+      }
+    },
+    "title": {
+      "type": "SG.Widget.PageTitle",
+      "settings": {},
+      "children": {}
+    },
+    "detail_pane": {
+      "type": "SG.Widget.EntityPane.Wrapper",
+      "settings": {},
+      "children": {}
+    }
+  }
+}
