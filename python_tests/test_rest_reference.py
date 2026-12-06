@@ -376,6 +376,33 @@ def test_replay_case_create_is_retired_even_if_comparison_fails(match: bool) -> 
     client.delete.assert_called_once_with("Asset", 9)
 
 
+def test_replay_batch_cleans_up_only_new_records_even_on_mismatch() -> None:
+    """Track batch creates without treating updated existing records as owned."""
+    request = {"method": "POST", "path": "/api/v1.1/entity/_batch", "query": [],
+               "content-type": "application/json", "accept": None, "authorization_present": True,
+               "body_encoding": "json", "body": {"requests": [
+                   {"request_type": "update", "entity": "Asset", "record_id": "<Asset#1>", "data": {}},
+                   {"request_type": "create", "entity": "Note", "data": {"subject": "synthetic"}},
+               ]}}
+    expected = {"data": [
+        {"data": {"type": "Asset", "id": "<Asset#1>"}},
+        {"data": {"type": "Note", "id": "<Note#2>", "attributes": {"subject": "synthetic"}}},
+    ]}
+    cases = [{"label": "batch", "rest_exchanges": [{"request": request, "response": {
+        "status": 200, "content-type": "application/json", "body": expected}}]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    actual = {"data": [
+        {"data": {"type": "Asset", "id": 9}},
+        {"data": {"type": "Note", "id": 12, "attributes": {"subject": "unexpected"}}},
+    ]}
+    client = MagicMock()
+    client.raw.return_value = RestResponse(200, headers, json.dumps(actual).encode())
+    with pytest.raises(AssertionError, match="REST response body differs"):
+        replay_rest_cases(client, MagicMock(), cases, entities={"<Asset#1>": 9})
+    client.delete.assert_called_once_with("Note", 12)
+
+
 @pytest.mark.parametrize("match", [True, False])
 def test_replay_cases_retires_owned_setup_even_on_failure(match: bool) -> None:
     """Always clean up replay-created records, including after a response mismatch."""

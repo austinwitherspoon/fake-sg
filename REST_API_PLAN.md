@@ -1059,8 +1059,8 @@ error-body differences. So:
   supported interventions run at their recorded exchange boundaries, embedded
   REST setup creates replay their exchanges with failure cleanup, and
   synthetic file and thumbnail uploads use temporary files and owned records.
-  Successful single-record REST creates are also registered for cleanup before
-  their responses are compared.
+  Successful single-record and batch REST creates are also registered for
+  cleanup before their responses are compared.
   Known typed record IDs in echoed Ruby fault hashes are normalized for replay.
   Summary comparisons evaluate recorded sums of freshly bound record IDs.
   Request-only update/delete translation faults are checked locally with HTTP

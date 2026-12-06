@@ -768,6 +768,14 @@ def replay_rest_cases(
                             return
                         expected_body = exchange["response"].get("body")
                         expected_data = expected_body.get("data") if isinstance(expected_body, dict) else None
+                        def register_record(kind: str, created: Any) -> None:
+                            """Retire a successful create even if its response does not match."""
+                            if not isinstance(created, dict) or created.get("type") != kind or type(created.get("id")) is not int:
+                                raise ValueError("REST case create returned an invalid entity")
+                            entity_id = created["id"]
+                            owned.add((kind, entity_id))
+                            cleanup.callback(retire_owned, client, kind, entity_id)
+
                         if (
                             exchange["request"]["method"] == "POST"
                             and isinstance(expected_data, dict)
@@ -778,13 +786,23 @@ def replay_rest_cases(
                                 f"/entity/{_entity_path(expected_data['type'])}"
                             )
                         ):
-                            created = response.json().get("data")
-                            kind = expected_data["type"]
-                            if not isinstance(created, dict) or created.get("type") != kind or type(created.get("id")) is not int:
-                                raise ValueError("REST case create returned an invalid entity")
-                            entity_id = created["id"]
-                            owned.add((kind, entity_id))
-                            cleanup.callback(retire_owned, client, kind, entity_id)
+                            register_record(expected_data["type"], response.json().get("data"))
+                        elif (
+                            exchange["request"]["method"] == "POST"
+                            and exchange["request"]["path"].rstrip("/").endswith("/entity/_batch")
+                            and isinstance(expected_data, list)
+                        ):
+                            body = exchange["request"].get("body")
+                            requests = body.get("requests") if isinstance(body, dict) else None
+                            results = response.json().get("data")
+                            if not isinstance(requests, list) or not isinstance(results, list):
+                                raise ValueError("REST batch create returned invalid results")
+                            for operation, result in zip(requests, results):
+                                if isinstance(operation, dict) and operation.get("request_type") == "create":
+                                    kind = operation.get("entity")
+                                    if not isinstance(kind, str) or not isinstance(result, dict):
+                                        raise ValueError("REST batch create returned an invalid entity")
+                                    register_record(kind, result.get("data"))
                         if schema_binding is not None:
                             link = response.json().get("links", {}).get("self")
                             if not isinstance(link, str):
