@@ -789,10 +789,7 @@ pub(crate) fn op_nav_expand(
     params: Option<&Value>,
 ) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    operation_result(
-        nav::nav_expand(&schema, &context.database, params, context.claim.as_ref()),
-        104,
-    )
+    nav::nav_expand(&schema, &context.database, params, context.claim.as_ref())
 }
 
 /// Search project navigation for the current caller.
@@ -801,10 +798,7 @@ pub(crate) fn op_nav_search(
     params: Option<&Value>,
 ) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    operation_result(
-        nav::nav_search(&schema, &context.database, params, context.claim.as_ref()),
-        104,
-    )
+    nav::nav_search(&schema, &context.database, params, context.claim.as_ref())
 }
 
 /// Export a Page layout for the current caller.
@@ -1633,6 +1627,49 @@ mod tests {
             body.as_ref(),
             br#"{"exception":true,"message":"API update_project_last_accessed_by_current_user() invalid/missing integer entity 'project_id':\n{}","error_code":103}"#
         );
+    }
+
+    /// Keep navigation faults structured while preserving RPC's optional codes.
+    #[tokio::test]
+    async fn navigation_faults_preserve_rpc_envelopes() {
+        use std::{path::PathBuf, sync::Arc, sync::RwLock};
+
+        let context = || OpContext {
+            schema: Arc::new(RwLock::new(crate::schema::Schema::default())),
+            database: Database::file(PathBuf::from("unused.sqlite")),
+            claim: None,
+            origin: None,
+            options: ServerOptions::default(),
+        };
+        let error = op_nav_expand(&context(), Some(&json!({}))).unwrap_err();
+        let fault::OpError::Fault(fault) = error else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(fault.code, 107);
+        for (method, params, expected) in [
+            (
+                RpcMethod::NavExpand,
+                json!("invalid"),
+                br#"{"exception":true,"message":"Uncaught exception! no implicit conversion of String into Integer"}"#.as_slice(),
+            ),
+            (
+                RpcMethod::NavExpand,
+                json!({}),
+                br#"{"exception":true,"message":"Invalid seed entity type field provided.","error_code":107}"#.as_slice(),
+            ),
+            (
+                RpcMethod::NavSearch,
+                json!({"root_path": "/", "search_criteria": {"search_string": "test"}}),
+                br#"{"exception":true,"message":"Invalid seed entity type field provided.","error_code":107}"#.as_slice(),
+            ),
+        ] {
+            let response = dispatch(method, json!({"params": [{}, params]}), context()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), expected);
+        }
     }
 
     /// Return HTTP 500 for internal database failures instead of a Shotgun API client fault.

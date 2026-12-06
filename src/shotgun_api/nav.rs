@@ -15,6 +15,7 @@ use crate::{
 };
 
 use super::{
+    fault::OpError,
     identity::Claim,
     read::{self, ReadResult, VisibilityMode},
 };
@@ -136,26 +137,17 @@ fn parse_entity_fields(
     Ok(fields)
 }
 
-/// Build a fault body with the source error code when one is known.
-fn fault_body(message: impl Into<String>, code: Option<u8>) -> Value {
-    let mut body = json!({"exception": true, "message": message.into()});
-    if let Some(code) = code {
-        body["error_code"] = json!(code);
-    }
-    body
-}
-
-/// Handle `nav_expand` and return the complete navigation node response.
+/// Expand a navigation node or return a structured fault.
 pub(super) fn nav_expand(
     schema: &Schema,
     database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
-) -> ReadResult<Value> {
+) -> Result<Value, OpError> {
     let empty = Value::Object(Map::new());
     let params = params.unwrap_or(&empty);
     let Some(object) = params.as_object() else {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             "Uncaught exception! no implicit conversion of String into Integer",
             None,
         ));
@@ -163,7 +155,7 @@ pub(super) fn nav_expand(
     let seed = match parse_seed(schema, object.get("seed_entity_field")) {
         Ok(seed) => seed,
         Err(message) => {
-            return Ok(fault_body(
+            return Err(OpError::rpc_fault(
                 message,
                 if message.starts_with("Uncaught") {
                     None
@@ -175,11 +167,13 @@ pub(super) fn nav_expand(
     };
     let fields = match parse_entity_fields(object.get("entity_fields")) {
         Ok(fields) => fields,
-        Err(message) => return Ok(fault_body(message, None)),
+        Err(message) => return Err(OpError::rpc_fault(message, None)),
     };
     let path_value = object.get("path").and_then(Value::as_str);
     if path_value.is_none_or(|value| value.is_empty() || value.ends_with('/')) {
-        return open_and_build_root(schema, database, claim, &seed, &fields);
+        return Ok(open_and_build_root(
+            schema, database, claim, &seed, &fields,
+        )?);
     }
     let path_value = path_value.unwrap_or_default();
     let parts: Vec<&str> = path_value
@@ -187,13 +181,13 @@ pub(super) fn nav_expand(
         .filter(|part| !part.is_empty())
         .collect();
     if parts.first() != Some(&"Project") {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             format!("Only 'Project' nav paths are currently supported: {path_value}"),
             Some(107),
         ));
     }
     let Some(project_id) = parts.get(1).and_then(|value| value.parse::<i64>().ok()) else {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             format!("No project code in path: {path_value}"),
             Some(107),
         ));
@@ -202,7 +196,7 @@ pub(super) fn nav_expand(
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     let Some(project) = load_project(schema, &transaction, project_id, false)? else {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             format!("Unexpected result looking for project: {project_id}: 0 found."),
             Some(107),
         ));
@@ -418,13 +412,13 @@ fn expand_project_path(
     seed: &Seed,
     fields: &BTreeMap<String, Vec<String>>,
     parts: &[&str],
-) -> ReadResult<Value> {
+) -> Result<Value, OpError> {
     let project_path = project_path(project.id);
     let Some((entity_type, chain)) = category_types(schema, project, seed)
         .into_iter()
         .find(|(kind, _)| kind == parts.first().unwrap_or(&""))
     else {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             format!(
                 "Entity type provided is not part of the tree: {}",
                 parts.first().copied().unwrap_or_default()
@@ -435,7 +429,7 @@ fn expand_project_path(
     let category_path = format!("{project_path}/{entity_type}");
     let rest = &parts[1..];
     if rest.is_empty() {
-        return category_expanded(
+        return Ok(category_expanded(
             schema,
             connection,
             project,
@@ -443,12 +437,12 @@ fn expand_project_path(
             fields,
             &entity_type,
             &chain,
-        );
+        )?);
     }
     let chain_field = chain.split('.').nth(1).unwrap_or_default();
     if chain == "__flat__" {
         if rest.first() != Some(&"id") {
-            return Ok(fault_body(
+            return Err(OpError::rpc_fault(
                 format!(
                     "Unexpected field name in path: {} (expecting id)",
                     rest.first().copied().unwrap_or_default()
@@ -456,7 +450,7 @@ fn expand_project_path(
                 Some(107),
             ));
         }
-        return leaf_or_empty(
+        return Ok(leaf_or_empty(
             schema,
             connection,
             project,
@@ -465,10 +459,10 @@ fn expand_project_path(
             &entity_type,
             rest.get(1).and_then(|value| value.parse().ok()),
             &category_path,
-        );
+        )?);
     }
     if rest.first().copied() != Some(chain_field) {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             format!(
                 "Unexpected field name in path: {} (expecting {})",
                 rest.first().copied().unwrap_or_default(),
@@ -483,7 +477,7 @@ fn expand_project_path(
         .and_then(|entity| entity.fields.get(chain_field))
         .map(|field| field.data_type.clone());
     match (field_type, rest.get(1).copied()) {
-        (Some(FieldType::List(_)), Some(value)) => list_group_expanded(
+        (Some(FieldType::List(_)), Some(value)) => Ok(list_group_expanded(
             schema,
             connection,
             project,
@@ -492,9 +486,9 @@ fn expand_project_path(
             &entity_type,
             chain_field,
             value,
-        ),
+        )?),
         (Some(FieldType::Entity(_)), Some(target_type)) if rest.len() == 2 => {
-            entity_group_expanded(
+            Ok(entity_group_expanded(
                 schema,
                 connection,
                 project,
@@ -504,11 +498,11 @@ fn expand_project_path(
                 chain_field,
                 target_type,
                 None,
-            )
+            )?)
         }
         (Some(FieldType::Entity(_)), Some(target_type)) if rest.len() >= 3 => {
             if rest.get(2) == Some(&"__none__") && rest.len() == 3 {
-                return entity_group_expanded(
+                return Ok(entity_group_expanded(
                     schema,
                     connection,
                     project,
@@ -518,10 +512,10 @@ fn expand_project_path(
                     chain_field,
                     "__none__",
                     None,
-                );
+                )?);
             }
             if rest.len() == 3 {
-                return entity_group_expanded(
+                return Ok(entity_group_expanded(
                     schema,
                     connection,
                     project,
@@ -531,10 +525,10 @@ fn expand_project_path(
                     chain_field,
                     target_type,
                     rest[2].parse().ok(),
-                );
+                )?);
             }
             if rest.len() == 5 && rest[3] == "id" {
-                return leaf_or_empty(
+                return Ok(leaf_or_empty(
                     schema,
                     connection,
                     project,
@@ -543,9 +537,9 @@ fn expand_project_path(
                     &entity_type,
                     rest[4].parse().ok(),
                     &format!("{category_path}/{chain_field}/{target_type}/{}", rest[2]),
-                );
+                )?);
             }
-            Ok(fault_body(
+            Err(OpError::rpc_fault(
                 format!(
                     "Unexpected field name in path: {} (expecting id)",
                     rest.get(3).copied().unwrap_or_default()
@@ -553,7 +547,7 @@ fn expand_project_path(
                 Some(107),
             ))
         }
-        _ => Ok(fault_body(
+        _ => Err(OpError::rpc_fault(
             format!(
                 "Unexpected field name in path: {} (expecting id)",
                 rest.get(1).copied().unwrap_or_default()
@@ -1124,13 +1118,13 @@ fn title_case(value: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Handle `nav_search` for either a string query or an entity reference.
+/// Search navigation by string or entity, returning structured faults.
 pub(super) fn nav_search(
     schema: &Schema,
     database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
-) -> ReadResult<Value> {
+) -> Result<Value, OpError> {
     let empty = Value::Object(Map::new());
     let params = params.unwrap_or(&empty);
     let Some(object) = params.as_object() else {
@@ -1172,7 +1166,7 @@ pub(super) fn nav_search(
     }
     let seed = match parse_seed(schema, object.get("seed_entity_field")) {
         Ok(seed) => seed,
-        Err(message) => return Ok(fault_body(message, Some(107))),
+        Err(message) => return Err(OpError::rpc_fault(message, Some(107))),
     };
     let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
