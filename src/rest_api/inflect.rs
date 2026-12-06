@@ -375,6 +375,109 @@ mod tests {
         }
     }
 
+    /// Accept and reject exactly the entity paths the reference did (plan §2.5).
+    #[test]
+    fn reference_path_matrix() {
+        let schema = schema(&[
+            "Asset",
+            "HumanUser",
+            "EventLogEntry",
+            "Software",
+            "Status",
+            "Reply",
+            "Version_sg_deliveries_Connection",
+            "CustomNonProjectEntity01",
+            "CustomEntity10",
+            "WorkDayRule",
+        ]);
+        let preferences = SitePreferences::default();
+        for (segment, expected) in [
+            ("assets", "Asset"),
+            ("Assets", "Asset"),
+            ("asset", "Asset"),
+            ("Asset", "Asset"),
+            ("human_users", "HumanUser"),
+            ("HumanUsers", "HumanUser"),
+            ("humanUsers", "HumanUser"),
+            ("HUMAN_USERS", "HumanUser"),
+            ("Human_User", "HumanUser"),
+            ("human_user", "HumanUser"),
+            ("event_log_entries", "EventLogEntry"),
+            ("EventLogEntries", "EventLogEntry"),
+            ("EVENT_LOG_ENTRIES", "EventLogEntry"),
+            ("event_log_entry", "EventLogEntry"),
+            ("event_log_entrys", "EventLogEntry"),
+            ("event_log_entry_s", "EventLogEntry"),
+            ("softwares", "Software"),
+            ("statuses", "Status"),
+            ("status", "Status"),
+            ("Replies", "Reply"),
+            (
+                "version_sg_deliveries_connections",
+                "Version_sg_deliveries_Connection",
+            ),
+            (
+                "Version_sg_deliveries_Connection",
+                "Version_sg_deliveries_Connection",
+            ),
+            ("custom_non_project_entity01s", "CustomNonProjectEntity01"),
+            ("custom_non_project_entity_01s", "CustomNonProjectEntity01"),
+            ("custom_non_project_entity_01", "CustomNonProjectEntity01"),
+            ("CustomNonProjectEntity01s", "CustomNonProjectEntity01"),
+            ("customNonProjectEntity01", "CustomNonProjectEntity01"),
+            ("CUSTOM_NON_PROJECT_ENTITY01S", "CustomNonProjectEntity01"),
+            ("custom_entity10s", "CustomEntity10"),
+            ("custom_entity_10s", "CustomEntity10"),
+            ("custom_entity_10", "CustomEntity10"),
+            ("CustomEntity10s", "CustomEntity10"),
+        ] {
+            assert_eq!(
+                resolve_entity_type(&schema, &preferences, segment),
+                Some(expected),
+                "{segment}"
+            );
+        }
+        for segment in [
+            "humanuser",
+            "Human-Users",
+            "human-users",
+            "human users",
+            "event_log_entries_",
+            "entrys",
+            "statuss",
+            "human_userses",
+            "workdayrule",
+            "custom_non_project_entities01",
+            "customentity10",
+            "nonsense",
+        ] {
+            assert_eq!(
+                resolve_entity_type(&schema, &preferences, segment),
+                None,
+                "{segment}"
+            );
+        }
+    }
+
+    /// Treat types disabled by their `use_<plural>` preference as unroutable.
+    #[test]
+    fn disabled_types_are_not_routable() {
+        let schema = schema(&["CustomEntity10"]);
+        let preferences = |enabled: bool| {
+            let mut values = serde_json::Map::new();
+            values.insert("use_custom_entity10s".to_owned(), json!(enabled));
+            SitePreferences::from_preferences_read_fallback(&values)
+        };
+        assert_eq!(
+            resolve_entity_type(&schema, &preferences(true), "custom_entity10s"),
+            Some("CustomEntity10")
+        );
+        assert_eq!(
+            resolve_entity_type(&schema, &preferences(false), "custom_entity10s"),
+            None
+        );
+    }
+
     /// Insert separators where Rails does and leave plain words untouched.
     #[test]
     fn underscore_matches_active_support() {
