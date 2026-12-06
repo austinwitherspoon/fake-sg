@@ -878,6 +878,29 @@ def test_rest_trace_normalizes_known_link_ids_and_response_timestamps() -> None:
     }
 
 
+def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:
+    """Keep generated stream IDs and typed metadata replayable across captures."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.remember_entity({"type": "Note", "id": 31}, "Note")
+    trace.record_request("activity_stream_read", {})
+    trace.record_rest_exchange({
+        "request": {"path": "/api/v1.1/entity/assets/1/activity_stream", "query": []},
+        "response": {"body": {"data": {
+            "entity_type": "Note", "entity_id": 31, "latest_update_id": 51,
+            "earliest_update_id": 51, "updates": [{
+                "id": 51, "update_type": "note", "meta": {"type": "Other", "entity_type": "Note", "entity_id": 31},
+            }],
+        }}},
+    })
+    data = trace.exchanges_since(0)[0]["response"]["body"]["data"]
+    assert data["entity_id"] == "<Note#0>"
+    assert data["updates"][0]["meta"]["entity_id"] == "<Note#0>"
+    assert data["updates"][0]["id"] == data["latest_update_id"] == data["earliest_update_id"]
+    assert trace.normalize({"query": [("min_id", "51"), ("max_id", "51")]})["query"] == [
+        ("min_id", data["latest_update_id"]), ("max_id", data["latest_update_id"]),
+    ]
+
+
 def test_rest_trace_normalizes_caller_and_project_ids_in_urls() -> None:
     """Hide the caller and synthetic project IDs in request bodies and signed links."""
     trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True, caller_id=17)

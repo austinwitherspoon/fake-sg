@@ -1019,6 +1019,14 @@ class CaptureRequestTrace:
             return value
 
         remember_paths(exchange.get("response", {}).get("body"))
+        request_path = exchange.get("request", {}).get("path", "")
+        body = exchange.get("response", {}).get("body")
+        if self.rest and request_path.endswith("/activity_stream") and isinstance(body, dict):
+            data = body.get("data")
+            if isinstance(data, dict) and isinstance(data.get("updates"), list):
+                for update in data["updates"]:
+                    if isinstance(update, dict) and isinstance(update.get("id"), int):
+                        self.remember_entity({"type": "ActivityUpdate", "id": update["id"]}, "ActivityUpdate")
         exchange = copy.deepcopy(exchange)
         if "response" in exchange and "body" in exchange["response"]:
             exchange["response"]["body"] = normalize_timestamps(exchange["response"]["body"])
@@ -1082,6 +1090,12 @@ class CaptureRequestTrace:
                     normalized[key] = "<caller>"
                 elif key == "code" and isinstance(item, str) and re.fullmatch(r"[0-9a-f]{6}", item):
                     normalized[key] = "<code>"
+                elif self.rest and key == "id" and isinstance(item, int) and "update_type" in value:
+                    normalized[key] = self.dynamic_ids.get(("ActivityUpdate", item), item)
+                elif self.rest and key in {"latest_update_id", "earliest_update_id"} and isinstance(item, int):
+                    normalized[key] = self.dynamic_ids.get(("ActivityUpdate", item), item)
+                elif key == "entity_id" and isinstance(item, int) and isinstance(value.get("entity_type"), str):
+                    normalized[key] = self.dynamic_ids.get((value["entity_type"], item), item)
                 elif key == "id" and isinstance(item, int) and isinstance(kind, str):
                     normalized[key] = self.dynamic_ids.get((kind, item), item)
                 elif key in {"entity_id", "record_id"} and isinstance(item, int) and isinstance(kind, str):
@@ -1109,9 +1123,12 @@ class CaptureRequestTrace:
                     pairs = []
                     for pair in item:
                         if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] in {
-                            "filter[id]", "user_id", "project_id",
+                            "filter[id]", "user_id", "project_id", "min_id", "max_id",
                         }:
-                            target = {"user_id": "HumanUser", "project_id": "Project"}.get(pair[0], kind)
+                            target = {
+                                "user_id": "HumanUser", "project_id": "Project",
+                                "min_id": "ActivityUpdate", "max_id": "ActivityUpdate",
+                            }.get(pair[0], kind)
                             parts = str(pair[1]).split(",")
                             ids = [
                                 self.dynamic_ids.get((target, int(part)), part) if part.isdecimal() else part
