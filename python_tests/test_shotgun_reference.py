@@ -43,6 +43,23 @@ def test_capture_script_runs_by_path() -> None:
     assert "--output" in result.stdout
 
 
+def test_query_capture_accepts_reference_server_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow a REST capture to use the RPC client's version without requesting RPC info."""
+    client = MagicMock()
+    client.find_one.return_value = {"code": "synthetic"}
+    client.schema_field_read.return_value = {}
+    client.server_caps.version = None
+    monkeypatch.setattr(capture_shotgun_queries, "make_queries", lambda seed: [])
+    monkeypatch.setattr(capture_shotgun_queries, "make_filter_matrix", lambda seed: {})
+    seed = {
+        "project": {"type": "Project", "id": 1},
+        "project_code": "synthetic",
+        "entities": {},
+    }
+    result = capture_shotgun_queries.capture_queries(client, seed, [], (8, 2, 1))
+    assert result["server_version"] == (8, 2, 1)
+
+
 def test_mutation_reference_outcomes(query_results: dict[str, Any]) -> None:
     """Keep representative mutation results, relationship modes, and faults in the fixture."""
     steps = query_results["mutations"]

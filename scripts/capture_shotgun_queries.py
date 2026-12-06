@@ -1658,8 +1658,9 @@ def capture_queries(
     client: Shotgun,
     shotgun_data_snapshot: dict[str, Any],
     private_values: list[str | None],
+    server_version: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
-    """Run each query against the new seed and keep faults separate from empty results."""
+    """Capture query outcomes, using an RPC-provided server version when supplied."""
     project = client.find_one(
         "Project",
         [["id", "is", shotgun_data_snapshot["project"]["id"]]],
@@ -1667,7 +1668,8 @@ def capture_queries(
     )
     if project is None or project.get("code") != shotgun_data_snapshot["project_code"]:
         raise ValueError("The synthetic project was not found on the server")
-    server_version = client.server_caps.version
+    if server_version is None:
+        server_version = client.server_caps.version
     if server_version is None:
         raise RuntimeError("The server did not report its version")
     entity_types = {
