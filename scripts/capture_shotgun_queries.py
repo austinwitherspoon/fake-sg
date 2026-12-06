@@ -6776,6 +6776,19 @@ STANDALONE_SECTIONS = {
     "page_settings_queries": capture_page_settings_queries,
 }
 
+REST_SECTIONS = (
+    "queries", "dotted_queries", "mutations", "mutation_defaults",
+    "entity_mutations", "note_mutations", "field_type_mutations",
+    "relationship_mutations", "booking_mutations", "parent_retirement_mutations",
+    "task_dependency_mutations", "task_schedule_mutations", "task_create_mutations",
+    "task_split_mutations", "project_calendar_mutations", "user_calendar_mutations",
+    "recurring_calendar_mutations", "calendar_precedence_mutations", "workday_rule_mutations",
+    "summarize_queries", "text_search_queries", "page_settings_queries",
+    "uploaded_attachment", "thumbnail_mutations", "web_url_attachments", "local_url_attachments",
+    "activity_queries", "navigation_queries", "export_page_queries", "follow_queries",
+    "work_schedule_api",
+)
+
 
 def install_capture_request_tracing() -> None:
     """Wrap public capture functions and keep the section dispatch table in sync."""

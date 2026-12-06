@@ -60,6 +60,15 @@ def test_query_capture_accepts_reference_server_version(monkeypatch: pytest.Monk
     assert result["server_version"] == (8, 2, 1)
 
 
+def test_rest_sections_select_shared_standalone_captures() -> None:
+    """Include standalone phase-exit captures without the RPC-only sections."""
+    excluded = {"authentication_queries", "permission_queries", "subscription_queries"}
+    sections = set(capture_shotgun_queries.REST_SECTIONS)
+    assert not sections & excluded
+    assert set(capture_shotgun_queries.STANDALONE_SECTIONS) - excluded <= sections
+    assert {"queries", "mutations", "work_schedule_api", "uploaded_attachment"} <= sections
+
+
 def test_mutation_reference_outcomes(query_results: dict[str, Any]) -> None:
     """Keep representative mutation results, relationship modes, and faults in the fixture."""
     steps = query_results["mutations"]
