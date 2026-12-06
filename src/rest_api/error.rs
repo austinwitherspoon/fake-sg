@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use crate::shotgun_api::fault::{Fault, FaultKind};
 
 /// One REST error and the response details required by the source protocol.
+#[derive(Debug)]
 pub(super) struct RestError {
     pub status: StatusCode,
     pub code: i64,

@@ -6,7 +6,7 @@
 //! so later validation sees the same raw strings the reference coerces.
 
 use axum::http::StatusCode;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::error::RestError;
 
@@ -204,6 +204,8 @@ pub(super) struct ReadParams {
     pub(super) return_only: Option<String>,
     /// `options[include_archived_projects]`, coerced to a boolean.
     pub(super) include_archived_projects: Option<bool>,
+    /// Simple list filters (`filter[path]=value`), still unchecked raw values.
+    pub(super) filter: Option<Map<String, Value>>,
 }
 
 /// The default `page[size]` when the client sends none.
@@ -239,6 +241,14 @@ pub(super) fn validate_read(
         fields: name_list(params, "fields", kind, false, &mut failures),
         ..ReadParams::default()
     };
+    if kind == ReadKind::List
+        && let Some(filter) = params.get("filter")
+    {
+        match filter {
+            Value::Object(filter) => result.filter = Some(filter.clone()),
+            _ => failures.add(&["filter"], "must be a hash"),
+        }
+    }
     result.sort = name_list(params, "sort", kind, true, &mut failures).map(|names| {
         names
             .into_iter()
@@ -381,6 +391,39 @@ fn name_list(
         ),
     }
     None
+}
+
+/// Turn simple list filters into an engine filter group combined with AND.
+///
+/// Each `filter[path]=value` becomes one condition whose values are the
+/// comma-separated parts of the raw string, split like Ruby's `String#split`
+/// (trailing empty parts are dropped). One part means `is` and several mean
+/// `in`; an empty value therefore becomes `is` with no values, which the
+/// engine rejects with the reference's message. Values stay strings so the
+/// engine applies its usual coercion and faults. A nested value, such as
+/// `filter[id][x]=1`, fails with the reference's `Invalid filter`.
+pub(super) fn simple_filters(filter: &Map<String, Value>) -> Result<Value, Box<RestError>> {
+    let mut conditions = Vec::with_capacity(filter.len());
+    for (path, value) in filter {
+        let Value::String(text) = value else {
+            return Err(Box::new(RestError {
+                status: StatusCode::BAD_REQUEST,
+                code: 103,
+                title: "Invalid filter".into(),
+                source: Value::Null,
+                detail: Value::Null,
+                id: None,
+                crud_error_uuid: false,
+            }));
+        };
+        let mut values: Vec<&str> = text.split(',').collect();
+        while values.last() == Some(&"") {
+            values.pop();
+        }
+        let relation = if values.len() > 1 { "in" } else { "is" };
+        conditions.push(json!({"path": path, "relation": relation, "values": values}));
+    }
+    Ok(json!({"logical_operator": "and", "conditions": conditions}))
 }
 
 /// Coerce a parameter to a boolean the way dry-types' params coercion does.
@@ -848,6 +891,61 @@ mod tests {
             check(json!({"fields": null}), ReadKind::Search).unwrap_err(),
             json!({"fields": ["fields must be filled"]})
         );
+    }
+
+    /// Require a hash of filters and keep it for later translation.
+    #[test]
+    fn filter_must_be_a_hash() {
+        let parsed = check(json!({"filter": {"code": "x"}}), ReadKind::List).unwrap();
+        assert_eq!(parsed.filter.unwrap()["code"], "x");
+        assert_eq!(
+            check(json!({"filter": "abc"}), ReadKind::List).unwrap_err(),
+            json!({"filter": ["filter must be a hash"]})
+        );
+        assert_eq!(
+            check(
+                json!({"fields": "", "filter": ["3"], "sort": "", "page": {"size": "0", "number": "0"}}),
+                ReadKind::List
+            )
+            .unwrap_err()
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+            ["fields", "filter", "sort", "page"]
+        );
+    }
+
+    /// Split simple filters on commas into AND-combined `is` and `in` conditions.
+    #[test]
+    fn simple_filters_split_like_ruby() {
+        let filter = parse_query(
+            "filter[code]=a+b&filter[id]=1,2&filter[x]=&filter[y]=,&filter[z]=1,,2&filter[w]=1,",
+        )
+        .remove("filter")
+        .unwrap();
+        let Value::Object(filter) = filter else {
+            panic!("filter must parse as a hash");
+        };
+        assert_eq!(
+            simple_filters(&filter).unwrap(),
+            json!({"logical_operator": "and", "conditions": [
+                {"path": "code", "relation": "is", "values": ["a b"]},
+                {"path": "id", "relation": "in", "values": ["1", "2"]},
+                {"path": "x", "relation": "is", "values": []},
+                {"path": "y", "relation": "is", "values": []},
+                {"path": "z", "relation": "in", "values": ["1", "", "2"]},
+                {"path": "w", "relation": "is", "values": ["1"]},
+            ]})
+        );
+        let nested = parse_query("filter[id][x]=3").remove("filter").unwrap();
+        let Value::Object(nested) = nested else {
+            panic!("filter must parse as a hash");
+        };
+        let error = simple_filters(&nested).unwrap_err();
+        assert_eq!((error.status, error.code), (StatusCode::BAD_REQUEST, 103));
+        assert_eq!(error.title, "Invalid filter");
+        assert_eq!(error.source, Value::Null);
     }
 
     /// Split names exactly where Rack's key pattern does.
