@@ -8,6 +8,7 @@
 
 use serde_json::{Map, Value, json};
 
+use super::params::{DEFAULT_PAGE_SIZE, ReadParams};
 use crate::schema::Schema;
 
 /// Return whether a returned field is a direct entity or multi-entity link.
@@ -107,6 +108,115 @@ pub(super) fn record(
         "id": id,
         "links": {"self": record_path},
     })
+}
+
+/// Escape one query component like Ruby's `CGI.escape`.
+///
+/// Letters, digits, `_`, `.`, `-`, and `~` stay as they are, a space becomes
+/// `+`, and every other byte is percent-encoded in upper case, so `,`, `*`,
+/// and brackets become `%2C`, `%2A`, `%5B`, and `%5D`.
+fn cgi_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'.' | b'-' | b'~' => {
+                escaped.push(char::from(byte));
+            }
+            b' ' => escaped.push('+'),
+            _ => escaped.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    escaped
+}
+
+/// List the recognized read parameters of `params` as query pairs.
+///
+/// Only parameters the reference echoes appear, with the values it
+/// validated: comma-joined `fields` and `sort`, raw `filter[...]` values,
+/// coerced `page` integers, and options as `true`/`false` or the
+/// `return_only` value. Unknown parameters and options are left out.
+fn query_pairs(params: &ReadParams) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    if let Some(fields) = &params.fields {
+        pairs.push(("fields".to_owned(), fields.join(",")));
+    }
+    for (path, value) in params.filter.iter().flatten() {
+        if let Some(value) = value.as_str() {
+            pairs.push((format!("filter[{path}]"), value.to_owned()));
+        }
+    }
+    if let Some(sort) = &params.sort {
+        let keys: Vec<String> = sort
+            .iter()
+            .map(|key| format!("{}{}", if key.descending { "-" } else { "" }, key.field))
+            .collect();
+        pairs.push(("sort".to_owned(), keys.join(",")));
+    }
+    if let Some(size) = params.page_size {
+        pairs.push(("page[size]".to_owned(), size.to_string()));
+    }
+    if let Some(number) = params.page_number {
+        pairs.push(("page[number]".to_owned(), number.to_string()));
+    }
+    if let Some(include) = params.include_archived_projects {
+        pairs.push((
+            "options[include_archived_projects]".to_owned(),
+            include.to_string(),
+        ));
+    }
+    if let Some(return_only) = &params.return_only {
+        pairs.push(("options[return_only]".to_owned(), return_only.clone()));
+    }
+    pairs
+}
+
+/// Append a canonical query to `path`, as Rails' `Hash#to_query` builds it.
+///
+/// Each pair is escaped as `key=value` and the encoded pairs are sorted as
+/// strings before joining, so `fields` comes before `filter%5B...`. A path
+/// with no pairs gets no `?`.
+pub(super) fn canonical_link(path: &str, pairs: &[(String, String)]) -> String {
+    let mut encoded: Vec<String> = pairs
+        .iter()
+        .map(|(key, value)| format!("{}={}", cgi_escape(key), cgi_escape(value)))
+        .collect();
+    encoded.sort();
+    if encoded.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path}?{}", encoded.join("&"))
+    }
+}
+
+/// Return the canonical `self` link for a read with these parameters.
+pub(super) fn self_link(path: &str, params: &ReadParams) -> String {
+    canonical_link(path, &query_pairs(params))
+}
+
+/// Build a collection's `links`: `self`, an always-present `next`, and `prev` after page 1.
+///
+/// `shown` holds the parameters the links repeat. `self` includes `page`
+/// only when the client sent it, while `next` and `prev` always carry both
+/// `page[number]` and `page[size]` (500 unless the client chose a size).
+/// `next` appears even on the last or an empty page.
+pub(super) fn collection_links(path: &str, shown: &ReadParams) -> Value {
+    let size = shown.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
+    let number = shown.page_number.unwrap_or(1);
+    let page_link = |page: i64| {
+        let params = ReadParams {
+            page_size: Some(size),
+            page_number: Some(page),
+            ..shown.clone()
+        };
+        self_link(path, &params)
+    };
+    let mut links = Map::new();
+    links.insert("self".into(), json!(self_link(path, shown)));
+    links.insert("next".into(), json!(page_link(number.saturating_add(1))));
+    if number > 1 {
+        links.insert("prev".into(), json!(page_link(number - 1)));
+    }
+    Value::Object(links)
 }
 
 #[cfg(test)]
@@ -263,6 +373,73 @@ mod tests {
             record_value(&schema(), row)["relationships"]["project"],
             json!({"data": null, "links": {"self": "/api/v1.1/entity/assets/7/relationships/project"}})
         );
+    }
+
+    /// Parse and validate a list query as the read handlers do.
+    fn list_params(query: &str) -> ReadParams {
+        crate::rest_api::params::validate_read(
+            &crate::rest_api::params::parse_query(query),
+            crate::rest_api::params::ReadKind::List,
+        )
+        .unwrap()
+    }
+
+    /// Canonicalize queries like the reference: sorted, escaped, coerced, and filtered.
+    #[test]
+    fn collection_links_match_reference_examples() {
+        let path = "/api/v1.1/entity/assets";
+        assert_eq!(
+            collection_links(
+                path,
+                &list_params(
+                    "filter[code]=synthetic rest&unknown=a+b&fields=code,description&sort=code&options[bogus]=1"
+                )
+            ),
+            json!({
+                "self": "/api/v1.1/entity/assets?fields=code%2Cdescription&filter%5Bcode%5D=synthetic+rest&sort=code",
+                "next": "/api/v1.1/entity/assets?fields=code%2Cdescription&filter%5Bcode%5D=synthetic+rest&page%5Bnumber%5D=2&page%5Bsize%5D=500&sort=code",
+            })
+        );
+        assert_eq!(
+            collection_links(
+                path,
+                &list_params(
+                    "filter[id]=0&fields=id,*&page[size]=%2B5&options[include_archived_projects]=Y"
+                )
+            ),
+            json!({
+                "self": "/api/v1.1/entity/assets?fields=id%2C%2A&filter%5Bid%5D=0&options%5Binclude_archived_projects%5D=true&page%5Bsize%5D=5",
+                "next": "/api/v1.1/entity/assets?fields=id%2C%2A&filter%5Bid%5D=0&options%5Binclude_archived_projects%5D=true&page%5Bnumber%5D=2&page%5Bsize%5D=5",
+            })
+        );
+        assert_eq!(
+            collection_links(path, &list_params("filter[id]=0&page[number]=3")),
+            json!({
+                "self": "/api/v1.1/entity/assets?filter%5Bid%5D=0&page%5Bnumber%5D=3",
+                "next": "/api/v1.1/entity/assets?filter%5Bid%5D=0&page%5Bnumber%5D=4&page%5Bsize%5D=500",
+                "prev": "/api/v1.1/entity/assets?filter%5Bid%5D=0&page%5Bnumber%5D=2&page%5Bsize%5D=500",
+            })
+        );
+        assert_eq!(
+            collection_links("/api/v1/entity/assets/_search", &ReadParams::default()),
+            json!({
+                "self": "/api/v1/entity/assets/_search",
+                "next": "/api/v1/entity/assets/_search?page%5Bnumber%5D=2&page%5Bsize%5D=500",
+            })
+        );
+        assert_eq!(
+            self_link(
+                path,
+                &list_params("filter[id]=1, 2&sort=-project.Project.name,id")
+            ),
+            "/api/v1.1/entity/assets?filter%5Bid%5D=1%2C+2&sort=-project.Project.name%2Cid"
+        );
+    }
+
+    /// Escape like Ruby's CGI.escape, keeping only unreserved characters.
+    #[test]
+    fn query_components_escape_like_cgi() {
+        assert_eq!(cgi_escape("a b,*[]~-._é"), "a+b%2C%2A%5B%5D~-._%C3%A9");
     }
 
     /// Wrap a row with the default version prefix.
