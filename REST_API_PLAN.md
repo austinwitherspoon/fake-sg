@@ -454,6 +454,12 @@ input, which pins down the mapping.
   putting `multi_entity_update_modes` in the body treated it as an unknown
   entity field. The adapter must reject nonempty modes rather than silently
   change their meaning; these cases cannot be paired with RPC mutations.
+- **Draft Notes:** updating a draft Note can succeed with `data: {}`. The
+  adapter raises `RestUntranslatable` after the successful write rather than
+  inventing the returned field values; subsequent reads still observe the write.
+- **Non-integer mutation IDs:** a numeric string in a REST path is coerced to
+  an integer even though RPC rejects it. The adapter rejects non-integer IDs
+  before update, delete, or revive to avoid changing the wrong record.
 
 ### 2.9 Other endpoints (Observed)
 

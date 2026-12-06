@@ -65,6 +65,60 @@ def test_token_grant_fault(status: int, fault_type: type[Exception]) -> None:
     assert result.value.rest_error == details
 
 
+def test_non_json_token_failure_is_authentication_fault() -> None:
+    """Preserve a non-JSON token rejection without losing its authentication status."""
+    error = HTTPError(
+        "https://example.invalid", 401, "failure", Message(), io.BytesIO(b"unauthorized"),
+    )
+    with patch("scripts.shotgun_rest_client.urlopen", side_effect=error):
+        with pytest.raises(AuthenticationFault, match="HTTP 401") as result:
+            RestShotgun("https://example.invalid", login="user", password="pw")
+    assert result.value.rest_error["body"] == b"unauthorized"
+
+
+@pytest.mark.parametrize(("status", "fault_type"), [(302, Fault), (401, AuthenticationFault)])
+def test_non_json_rest_fault_preserves_http_response(status: int, fault_type: type[Exception]) -> None:
+    """Expose redirects and non-JSON failures as faults with their original bytes."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    headers = Message()
+    headers["Content-Type"] = "text/html"
+    response = RestResponse(status, headers, b"<html>failure</html>")
+    with patch.object(client, "raw", return_value=response):
+        with pytest.raises(fault_type, match=f"HTTP {status}") as result:
+            client._rest_checked("DELETE", "/entity/assets/-1")
+    assert result.value.rest_error == {
+        "status": status, "content_type": "text/html", "body": b"<html>failure</html>",
+    }
+
+
+def test_update_rejects_empty_success_record() -> None:
+    """Report that a successful REST write omitted values needed for the RPC result."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    with patch.object(client, "_rest_json", return_value={"data": {}}) as send:
+        with pytest.raises(RestUntranslatable, match="succeeded but omitted"):
+            client.update("Note", 1, {"publish_status": "draft"})
+    assert send.call_count == 1
+
+
+@pytest.mark.parametrize("operation", ["update", "delete", "revive"])
+def test_mutations_reject_non_integer_ids_without_request(operation: str) -> None:
+    """Do not let REST path coercion mutate a record for an invalid RPC ID."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    with patch.object(client, "raw") as raw:
+        with pytest.raises(RestUntranslatable, match="non-integer entity ID"):
+            if operation == "update":
+                client.update("Note", "1", {"subject": "changed"})
+            else:
+                getattr(client, operation)("Note", "1")
+        raw.assert_not_called()
+
+
 def test_missing_credentials() -> None:
     """Reject missing credentials before attempting an HTTP request."""
     with pytest.raises(ValueError, match="credential"):
@@ -657,17 +711,22 @@ def test_capture_redacts_signed_urls_in_exchanges() -> None:
 def test_rest_trace_normalizes_tokens_uuids_and_origins() -> None:
     """Keep live bearer tokens, dashed UUIDs, and site origins out of REST fixtures."""
     trace = capture_shotgun_queries.CaptureRequestTrace(
-        ["https://example.invalid", "example.invalid"], rest=True,
+        ["https://example.invalid", "example.invalid", "synthetic-login"], rest=True,
+        caller_values=["synthetic-login", "Synthetic Caller"],
     )
     value = {
         "link": "https://example.invalid/path/123e4567-e89b-12d3-a456-426614174000",
         "message": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature",
         "refresh_token": "secret",
+        "caller": "Synthetic Caller (synthetic-login)",
+        "unrelated": "synthetic-login-extra",
     }
     assert trace.normalize(value) == {
         "link": "<origin>/path/<uuid>",
         "message": "Bearer <token>",
         "refresh_token": "<token>",
+        "caller": "<caller> (<caller>)",
+        "unrelated": "<caller>-extra",
     }
 
 

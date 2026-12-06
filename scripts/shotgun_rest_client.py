@@ -261,12 +261,9 @@ class RestShotgun(Shotgun):
                 token = json.loads(body)
         except HTTPError as error:
             body = error.read()
-            _record_exchange(request, RestResponse(error.code, error.headers, body))
-            details = json.loads(body)["errors"][0]
-            fault_type = AuthenticationFault if error.code == 401 else Fault
-            fault = fault_type(details["title"])
-            fault.rest_error = details
-            raise fault from error
+            response = RestResponse(error.code, error.headers, body)
+            _record_exchange(request, response)
+            self._raise_rest_error(response)
         self.access_token = token["access_token"]
         self.refresh_token = token["refresh_token"]
         self._field_schemas: dict[str, dict] = {}
@@ -323,10 +320,27 @@ class RestShotgun(Shotgun):
         return response
 
     def _raise_rest_error(self, response: RestResponse) -> None:
-        """Raise the Shotgun fault represented by a failed REST response."""
-        details = response.json()["errors"][0]
+        """Raise a Shotgun fault, preserving non-JSON HTTP failures as well."""
+        try:
+            document = response.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            document = None
+        if (
+            isinstance(document, dict)
+            and isinstance(document.get("errors"), list)
+            and document["errors"]
+            and isinstance(document["errors"][0], dict)
+            and isinstance(document["errors"][0].get("title"), str)
+        ):
+            details = document["errors"][0]
+        else:
+            details = {
+                "status": response.status,
+                "content_type": response.headers.get("Content-Type"),
+                "body": response.body,
+            }
         fault_type = AuthenticationFault if response.status == 401 else Fault
-        fault = fault_type(details["title"])
+        fault = fault_type(details.get("title", f"HTTP {response.status}"))
         fault.rest_error = details
         raise fault
 
@@ -545,6 +559,8 @@ class RestShotgun(Shotgun):
         multi_entity_update_modes: dict | None = None,
     ) -> dict:
         """Update supplied fields and return their values in Shotgun form."""
+        if type(entity_id) is not int:
+            raise RestUntranslatable("REST paths cannot preserve the type of a non-integer entity ID")
         if multi_entity_update_modes:
             raise RestUntranslatable("REST update does not expose multi_entity_update_modes")
         values = data.copy()
@@ -556,6 +572,10 @@ class RestShotgun(Shotgun):
                 query=[("options[fields]", ",".join(values))],
                 json_body=self._transform_outbound(values),
             )
+            if result["data"] == {}:
+                raise RestUntranslatable(
+                    "REST update succeeded but omitted the record, so its RPC result cannot be reconstructed"
+                )
             record = self._record(result["data"])
         else:
             record = {"type": entity_type, "id": entity_id}
@@ -571,6 +591,8 @@ class RestShotgun(Shotgun):
 
     def delete(self, entity_type: str, entity_id: int) -> bool:
         """Retire a record, returning false when it was already retired."""
+        if type(entity_id) is not int:
+            raise RestUntranslatable("REST paths cannot preserve the type of a non-integer entity ID")
         try:
             self._rest_checked("DELETE", f"/entity/{quote(_entity_path(entity_type), safe='')}/{entity_id}")
         except Fault as fault:
@@ -585,6 +607,8 @@ class RestShotgun(Shotgun):
 
     def revive(self, entity_type: str, entity_id: int) -> bool:
         """Restore a retired record and return whether its state changed."""
+        if type(entity_id) is not int:
+            raise RestUntranslatable("REST paths cannot preserve the type of a non-integer entity ID")
         result = self._rest_json(
             "POST", f"/entity/{quote(_entity_path(entity_type), safe='')}/{entity_id}",
             query=[("revive", "true")],
