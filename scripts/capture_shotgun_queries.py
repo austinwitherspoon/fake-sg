@@ -5892,6 +5892,8 @@ class RawRpcRecorder:
 
     def rpc(self, method: str, params: Any = None, auth: dict[str, Any] | None = None) -> Any:
         """Send one JSON-RPC call and return the whole decoded response body."""
+        if isinstance(self.client, RestShotgun):
+            raise RuntimeError("Raw JSON-RPC captures cannot run through a REST client")
         auth_params = auth or self.client._auth_params()
         trace = _ACTIVE_REQUEST_TRACE.get()
         if trace:

@@ -653,3 +653,15 @@ def test_capture_rest_spec_omits_private_spec_metadata() -> None:
     assert result["sha256"] == hashlib.sha256(spec).hexdigest()
     assert "private" not in repr(result)
     raw.assert_called_once_with("GET", "/spec.json", authenticated=False)
+
+
+def test_raw_rpc_capture_rejects_rest_client() -> None:
+    """Prevent RPC-only capture cases from silently bypassing the REST adapter."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    recorder = capture_shotgun_queries.RawRpcRecorder(client, "synthetic")
+    with patch("scripts.capture_shotgun_queries.urlopen") as send:
+        with pytest.raises(RuntimeError, match="cannot run through a REST client"):
+            recorder.rpc("follow", {})
+        send.assert_not_called()
