@@ -1,10 +1,13 @@
 """Check REST reference capture metadata without connecting to a server."""
 
+import hashlib
+import json
+
 import pytest
 
 from rest_reference import (
     bind_auth_response, bind_entity_results, bound_auth_request, exchanges, paired_query_results,
-    resolve_entity_placeholders, spec_coverage, validate_entity_dependencies,
+    prepare_rest_request, resolve_entity_placeholders, spec_coverage, validate_entity_dependencies,
 )
 
 
@@ -121,6 +124,51 @@ def test_entity_placeholders_resolve_in_ids_and_paths() -> None:
         resolve_entity_placeholders("<caller_id>", {})
     with pytest.raises(ValueError, match="Missing entity binding"):
         resolve_entity_placeholders("<offset:<Asset#1>-1>", {})
+
+
+def test_prepare_rest_request_preserves_encoding_and_auth_bindings() -> None:
+    """Rebuild JSON, raw text, and authenticated forms without exposing credentials."""
+    request = {
+        "method": "POST", "path": "/entity/assets/<Asset#1>", "query": [("id", "<string:<Asset#1>>")],
+        "content-type": "application/json", "accept": None, "authorization_present": True,
+        "body_encoding": "json", "body": {"id": "<Asset#1>", "code": "synthetic-<uuid>"},
+    }
+    prepared = prepare_rest_request(request, {"<Asset#1>": 42}, substitutions={"<uuid>": "synthetic"})
+    assert prepared["path"] == "/entity/assets/42"
+    assert prepared["query"] == [("id", "42")]
+    assert json.loads(prepared["body"]) == {"id": 42, "code": "synthetic-synthetic"}
+    assert prepared["authenticated"] is True
+    raw = prepare_rest_request({**request, "body_encoding": "text", "body": "{"}, {"<Asset#1>": 42})
+    assert raw["body"] == b"{"
+    form = prepare_rest_request({
+        **request, "content-type": "application/x-www-form-urlencoded", "authorization_present": False,
+        "body_encoding": "form", "body": [["username", "<private>"], ["password", "<private>"]],
+    }, {"<Asset#1>": 42}, bindings={"form": {"username": "<login>", "password": "<password>"}},
+        auth_values={"<login>": "user", "<password>": "pw"})
+    assert form["body"] == b"username=user&password=pw"
+    assert form["authenticated"] is False
+    assert request["body"]["id"] == "<Asset#1>"
+
+
+def test_prepare_rest_request_rejects_missing_or_incorrect_inputs() -> None:
+    """Do not replay incomplete, unbound, or corrupted captured requests."""
+    content = b"synthetic"
+    request = {
+        "method": "PUT", "path": "/upload", "query": [],
+        "content-type": "application/octet-stream", "accept": None, "authorization_present": True,
+        "body_encoding": "bytes", "body": {
+            "bytes_sha256": hashlib.sha256(content).hexdigest(), "length": len(content),
+        },
+    }
+    assert prepare_rest_request(request, {}, body_bytes=content)["body"] == content
+    with pytest.raises(ValueError, match="missing replay bytes"):
+        prepare_rest_request(request, {})
+    with pytest.raises(ValueError, match="does not match"):
+        prepare_rest_request(request, {}, body_bytes=b"wrong")
+    with pytest.raises(ValueError, match="unresolved"):
+        prepare_rest_request({**request, "path": "/upload/<uuid>"}, {}, body_bytes=content)
+    with pytest.raises(ValueError, match="authorization presence"):
+        prepare_rest_request({**request, "authorization_present": None}, {}, body_bytes=content)
 
 
 def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:

@@ -73,15 +73,41 @@ def _capture_body(body: bytes | None, content_type: str) -> Any:
     if "json" in media_type:
         try:
             return _redact_exchange(json.loads(body))
-        except (ValueError, UnicodeDecodeError):
-            return body.decode("utf-8", errors="replace")
+        except UnicodeDecodeError:
+            return {"bytes_sha256": hashlib.sha256(body).hexdigest(), "length": len(body)}
+        except ValueError:
+            return body.decode("utf-8")
     if media_type.startswith("text/"):
-        text = body.decode("utf-8", errors="replace")
+        try:
+            text = body.decode("utf-8")
+        except UnicodeDecodeError:
+            return {"bytes_sha256": hashlib.sha256(body).hexdigest(), "length": len(body)}
         try:
             return _redact_exchange(json.loads(text))
         except ValueError:
             return text
     return {"bytes_sha256": hashlib.sha256(body).hexdigest(), "length": len(body)}
+
+
+def _body_encoding(body: bytes | None, content_type: str) -> str:
+    """Distinguish JSON values from raw text and binary request bodies for replay."""
+    if body is None:
+        return "none"
+    if not body:
+        return "text"
+    media_type = content_type.partition(";")[0].strip().lower()
+    if media_type == "application/x-www-form-urlencoded":
+        return "form"
+    if "json" in media_type or media_type.startswith("text/"):
+        try:
+            value = body if "json" in media_type else body.decode("utf-8")
+            json.loads(value)
+        except UnicodeDecodeError:
+            return "bytes"
+        except ValueError:
+            return "text"
+        return "json"
+    return "bytes"
 
 
 def _record_exchange(request: Request, response: RestResponse) -> None:
@@ -107,6 +133,7 @@ def _record_exchange(request: Request, response: RestResponse) -> None:
             "content-type": request_content_type or None,
             "accept": request.get_header("Accept"),
             "authorization_present": request.has_header("Authorization"),
+            "body_encoding": _body_encoding(request.data, request_content_type),
             "body": _capture_body(request.data, request_content_type),
         },
         "response": {

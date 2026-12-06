@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import re
 from collections.abc import Iterator
 from typing import Any
+from urllib.parse import urlencode
 
 from scripts.capture_shotgun_queries import CaptureRequestTrace
 
@@ -152,6 +155,91 @@ def bind_auth_response(
             raise ValueError(f"Authentication response is missing token field: {field}")
         pending[name] = value
     values.update(pending)
+
+
+def prepare_rest_request(
+    request: dict[str, Any], entities: dict[str, int], *,
+    bindings: dict[str, Any] | None = None, auth_values: dict[str, str] | None = None,
+    request_headers: dict[str, str] | None = None, body_bytes: bytes | None = None,
+    substitutions: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Prepare a captured request for ``RestShotgun.raw`` without guessing missing data."""
+    request, auth_headers = bound_auth_request(request, bindings or {}, auth_values or {})
+    request = resolve_entity_placeholders(request, entities)
+
+    def substitute(value: Any) -> Any:
+        """Replace explicit string bindings in request values and query pairs."""
+        if isinstance(value, str):
+            for name, replacement in (substitutions or {}).items():
+                value = value.replace(name, replacement)
+            return value
+        if isinstance(value, dict):
+            return {key: substitute(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [substitute(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(substitute(item) for item in value)
+        return value
+
+    request = substitute(request)
+    if not isinstance(request.get("authorization_present"), bool):
+        raise ValueError("Captured request is missing authorization presence")
+    headers = dict(request_headers or {})
+    for key in ("content-type", "accept"):
+        if request.get(key) is not None:
+            headers[key] = request[key]
+    headers.update(auth_headers)
+    if any(key.lower() == "authorization" for key in headers) and not request["authorization_present"]:
+        raise ValueError("Authentication binding conflicts with captured authorization presence")
+    prepared = {
+        "method": request["method"], "path": request["path"],
+        "query": request.get("query"), "headers": headers,
+        "authenticated": request["authorization_present"],
+    }
+    encoding = request.get("body_encoding")
+    body = request.get("body")
+    if body_bytes is not None and encoding != "bytes":
+        raise ValueError("Unexpected binary payload for a non-binary request")
+    if encoding == "none":
+        if body is not None or body_bytes is not None:
+            raise ValueError("Unexpected content for an empty request")
+    elif encoding == "json":
+        prepared["body"] = json.dumps(body).encode("utf-8")
+    elif encoding == "text":
+        if not isinstance(body, str):
+            raise ValueError("Captured text request has no text body")
+        prepared["body"] = body.encode("utf-8")
+    elif encoding == "form":
+        if body == "":
+            prepared["body"] = b""
+        elif isinstance(body, list) and all(isinstance(pair, (list, tuple)) and len(pair) == 2 for pair in body):
+            prepared["body"] = urlencode([tuple(pair) for pair in body]).encode("utf-8")
+        else:
+            raise ValueError("Captured form request has invalid fields")
+    elif encoding == "bytes":
+        if not isinstance(body, dict) or body_bytes is None:
+            raise ValueError("Captured binary request is missing replay bytes")
+        if body != {"bytes_sha256": hashlib.sha256(body_bytes).hexdigest(), "length": len(body_bytes)}:
+            raise ValueError("Captured binary request does not match replay bytes")
+        prepared["body"] = body_bytes
+    else:
+        raise ValueError("Captured request is missing a valid body encoding")
+
+    def reject_unresolved(value: Any) -> None:
+        """Reject redactions that need an explicit replay binding."""
+        if isinstance(value, str) and re.search(
+            r"<(?:private|token|caller|uuid|origin|prefix|signature|expiration|datetime(?::[a-z]+)?)>", value,
+        ):
+            raise ValueError("Captured request contains an unresolved replay placeholder")
+        if isinstance(value, dict):
+            for item in value.values():
+                reject_unresolved(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                reject_unresolved(item)
+
+    reject_unresolved((prepared["path"], prepared["query"], body, headers))
+    return prepared
 
 
 def resolve_entity_placeholders(value: Any, entities: dict[str, int]) -> Any:

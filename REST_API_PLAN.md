@@ -1033,7 +1033,8 @@ error-body differences. So:
   Upload captures retain their final cleanup and explicit synthetic overrides
   for the invalid-signature and expired-URL cases.
   Exchanges record whether an Authorization header was present without storing
-  its value. Protocol captures retain their synthetic CORS request headers and
+  its value, and distinguish JSON, form, text, binary, and absent request
+  bodies. Protocol captures retain their synthetic CORS request headers and
   final cleanup.
   Record, schema, and site captures retain their final REST cleanup, with
   site calendar-rule cleanup recorded between the surrounding REST calls.
@@ -1048,7 +1049,9 @@ error-body differences. So:
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions
   for credentials, refresh rotation, bearer variants, and optional expiry.
-  The literal exchange replayer still needs to apply these bindings. Custom
+  Request preparation resolves explicit bindings and verifies binary payloads;
+  the literal exchange replayer still needs to execute setup, substitutions,
+  comparisons, and cleanup. Custom
   entity cases record preference changes and restoration; replay must restore
   the flags even if a case fails.
 - The capture runs as `--api rpc|rest|both` (default `both`). It writes the

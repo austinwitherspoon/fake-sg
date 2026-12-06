@@ -21,7 +21,7 @@ from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunErr
 from scripts import capture_shotgun_queries
 from scripts.shotgun_rest_client import (
     REST_EXCHANGE_RECORDER, RestResponse, RestShotgun, RestUntranslatable, _entity_path,
-    _capture_body, _record_exchange,
+    _body_encoding, _capture_body, _record_exchange,
 )
 from scripts.capture_shotgun_queries import CaptureCases, attach_captured_request, trace_capture_requests
 
@@ -702,6 +702,20 @@ def test_capture_records_exchanges_per_case_and_scrubs_secrets() -> None:
     assert two[0]["request"]["authorization_present"] is True
     assert cases[2]["rest_exchanges"][0]["request"]["authorization_present"] is False
     assert "secret" not in repr(cases) and "hidden" not in repr(cases)
+
+
+def test_body_encoding_distinguishes_json_text_and_bytes() -> None:
+    """Keep replayable JSON string values distinct from malformed JSON text."""
+    assert _body_encoding(b'"value"', "application/json") == "json"
+    assert _body_encoding(b"{", "application/json") == "text"
+    assert _body_encoding(b"", "application/json") == "text"
+    assert _body_encoding(b"x=1", "application/x-www-form-urlencoded") == "form"
+    assert _body_encoding(b"binary", "application/octet-stream") == "bytes"
+    assert _body_encoding(b"\xff", "application/json") == "bytes"
+    assert _capture_body(b"\xff", "application/json") == {
+        "bytes_sha256": hashlib.sha256(b"\xff").hexdigest(), "length": 1,
+    }
+    assert _body_encoding(None, "") == "none"
 
 
 def test_capture_records_exchanges_for_explicit_request_cases() -> None:
