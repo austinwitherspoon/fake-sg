@@ -284,7 +284,16 @@ fn validate_fields(
             FieldType::MultiEntity(_) => {
                 let links = value.as_array().ok_or_else(|| {
                     super::fault::invalid_field_type(
-                        method, name, field_name, "[Array]", "[Array]", value,
+                        method,
+                        name,
+                        field_name,
+                        "[Array]",
+                        if method == "update" {
+                            "[Array, Hash]"
+                        } else {
+                            "[Array]"
+                        },
+                        value,
                     )
                 })?;
                 for link in links {
@@ -3785,6 +3794,40 @@ mod tests {
     //! Check mutation validation fault formats.
 
     use super::*;
+
+    /// Keep create and update multi-link type faults distinct in REST.
+    #[test]
+    fn multi_link_type_fault_lists_update_hash_class() {
+        let mut entity = schema::Entity::default();
+        entity.fields.insert(
+            "shots".into(),
+            schema::Field {
+                display_column_id: None,
+                data_type: FieldType::new("multi_entity", Default::default()).unwrap(),
+                display_name: None,
+                description: None,
+                storage: schema::FieldStorage::None,
+            },
+        );
+        for (method, rest_classes) in [("create", "[Array]"), ("update", "[Array, Hash]")] {
+            let fields = [json!({"field_name": "shots", "value": null})];
+            let ReadError::Structured(fault) =
+                validate_fields(&Schema::default(), method, "Asset", &entity, &fields).unwrap_err()
+            else {
+                panic!("expected a structured fault");
+            };
+            assert_eq!(
+                fault.message,
+                format!(
+                    "API {method}() Asset.shots expected [Array] data type(s) but got NilClass:\nnil"
+                )
+            );
+            assert_eq!(
+                fault.summary.as_deref(),
+                Some(format!("API {method}() Asset.shots expected {rest_classes} data type(s) but got NilClass: nil").as_str())
+            );
+        }
+    }
 
     /// Keep a missing mutation target's REST detail and original RPC message.
     #[test]

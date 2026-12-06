@@ -84,10 +84,12 @@ pub(super) fn scalar_class(
     };
     if let Some(expected) = expected {
         let rpc_classes = format!("[{expected}]");
-        let rest_classes = if matches!(kind, FieldType::Jsonb(_)) {
-            format!("[{SERIALIZABLE_CLASSES}]")
-        } else {
-            rpc_classes.clone()
+        let rest_classes = match kind {
+            FieldType::Jsonb(_) => format!("[{SERIALIZABLE_CLASSES}]"),
+            FieldType::Float(_) | FieldType::Currency(_) => {
+                "[String, BigDecimal, Float, NilClass]".to_owned()
+            }
+            _ => rpc_classes.clone(),
         };
         return Err(crate::shotgun_api::fault::invalid_field_type(
             method,
@@ -1021,6 +1023,29 @@ mod tests {
                 "API create() Asset.sg_fake_sg_text expected [String, NilClass] data type(s) but got Integer: 123"
             )
         );
+    }
+
+    /// Report REST's additional accepted string class for float and currency values.
+    #[test]
+    fn decimal_type_fault_lists_rest_string_class() {
+        for field_type in ["float", "currency"] {
+            let kind = FieldType::new(field_type, Default::default()).unwrap();
+            let ReadError::Structured(fault) =
+                scalar_class("update", "Asset", "value", &kind, &json!(1)).unwrap_err()
+            else {
+                panic!("expected a structured fault");
+            };
+            assert_eq!(
+                fault.message,
+                "API update() Asset.value expected [BigDecimal, Float, NilClass] data type(s) but got Integer:\n1"
+            );
+            assert_eq!(
+                fault.summary.as_deref(),
+                Some(
+                    "API update() Asset.value expected [String, BigDecimal, Float, NilClass] data type(s) but got Integer: 1"
+                )
+            );
+        }
     }
 
     /// Keep the reference's multiline class layout for serializable write faults.
