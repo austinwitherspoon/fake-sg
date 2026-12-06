@@ -56,7 +56,7 @@ reference sections replay green.
   `CaptureCases.append` and `attach_captured_request`.
 - [x] Add `--api rpc|rest|both` (default `both`); keep `--section` working
   per API.
-- [ ] Write `python_tests/test_data/shotgun_rest_queries.pkl` with the
+- [x] Write `python_tests/test_data/shotgun_rest_queries.pkl` with the
   existing top-level layout plus `rest_api_version`,
   `rest_spec: {"sha256","paths"}`, and REST-only sections.
 - [ ] Seed a separate project for each REST run; pair cases with the RPC
@@ -123,15 +123,15 @@ reference sections replay green.
 
 ### Capture and fixture tests
 
-- [ ] Capture `shotgun_rest_queries.pkl` from the reference site.
-- [ ] Run `check_public_data` on the REST pickle.
-- [ ] Extend `write_query_matrix` with the REST part of `TEST_QUERIES.md`
+- [x] Capture `shotgun_rest_queries.pkl` from the reference site.
+- [x] Run `check_public_data` on the REST pickle.
+- [x] Extend `write_query_matrix` with the REST part of `TEST_QUERIES.md`
   (§5.7) and extend the "every capture is listed" test to the REST pickle.
 - [ ] Add `python_tests/test_rest_reference.py` (no server): spec path and
   method coverage, no private values, placeholders resolve,
   `RestUntranslatable` only where listed, and paired RPC/REST equality with a
   documented list of differences.
-- [ ] Load the REST snapshot in `conftest.py` next to `snapshot`.
+- [x] Load the REST snapshot in `conftest.py` next to `snapshot`.
 
 ## Phase 1: Engine refactor and REST skeleton
 
