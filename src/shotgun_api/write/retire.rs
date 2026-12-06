@@ -1192,15 +1192,19 @@ fn validate_revival_uniqueness(
             existing == value
         };
         if conflicts {
-            return Err(fault(match kind {
-                "HumanUser" => format!(
-                    "API revive() CRUD ERROR #10: Revive failed for [HumanUser with id={id}]: Can't revive the Person because the column 'Login' (login) has a non-unique value '{value}'."
-                ),
-                "PublishedFileType" => format!(
-                    "API revive() CRUD ERROR #10: Revive failed for [PublishedFileType with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'PublishedFileType'"
-                ),
-                _ => unreachable!(),
-            }));
+            return Err(crate::shotgun_api::fault::crud_failure_with_uuid(
+                "revive",
+                10,
+                match kind {
+                    "HumanUser" => format!(
+                        "Revive failed for [HumanUser with id={id}]: Can't revive the Person because the column 'Login' (login) has a non-unique value '{value}'."
+                    ),
+                    "PublishedFileType" => format!(
+                        "Revive failed for [PublishedFileType with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'PublishedFileType'"
+                    ),
+                    _ => unreachable!(),
+                },
+            ));
         }
     }
     Ok(())
@@ -1438,4 +1442,64 @@ fn retire_entity_connections(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Verify retirement errors retain both transport formats.
+
+    use super::*;
+    use crate::schema::{Field, FieldStorage, FieldType, Metadata};
+    use crate::shotgun_api::fault::FaultKind;
+
+    /// Duplicate user and published-file-type revival errors include CRUD metadata.
+    #[test]
+    fn duplicate_revival_faults_keep_rpc_and_rest_details() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE HumanUser (id INTEGER, login TEXT); \
+                 CREATE TABLE PublishedFileType (id INTEGER, code TEXT); \
+                 CREATE TABLE _fake_sg_retired_entities (entity_type TEXT, entity_id INTEGER); \
+                 INSERT INTO HumanUser VALUES (1, 'Name'), (2, 'name'); \
+                 INSERT INTO PublishedFileType VALUES (1, 'name'), (2, 'name');",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        for (kind, field, title) in [
+            (
+                "HumanUser",
+                "login",
+                "Revive failed for [HumanUser with id=2]: Can't revive the Person because the column 'Login' (login) has a non-unique value 'name'.",
+            ),
+            (
+                "PublishedFileType",
+                "code",
+                "Revive failed for [PublishedFileType with id=2]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'PublishedFileType'",
+            ),
+        ] {
+            let mut entity = schema::Entity::default();
+            entity.fields.insert(
+                field.into(),
+                Field {
+                    display_column_id: None,
+                    data_type: FieldType::new("text", Metadata::default()).unwrap(),
+                    display_name: None,
+                    description: None,
+                    storage: FieldStorage::Scalar(field.into()),
+                },
+            );
+            let Err(ReadError::Structured(fault)) =
+                validate_revival_uniqueness(&entity, &transaction, kind, 2)
+            else {
+                panic!("expected a structured duplicate revival fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert_eq!(
+                fault.message,
+                format!("API revive() CRUD ERROR #10: {title}")
+            );
+            assert!(matches!(fault.kind, FaultKind::CrudWithUuid));
+        }
+    }
 }
