@@ -83,6 +83,19 @@ def _rest_filters(filters: Any) -> Any:
     return filters
 
 
+def _search_filters(filters: list | tuple | dict, filter_operator: str | None) -> Any:
+    """Choose REST's array or logical-hash format for Shotgun search filters."""
+    if isinstance(filters, dict):
+        if filter_operator:
+            raise ShotgunError("Deprecated: Use of filter_operator for find() is not valid any more. See the documentation on find()")
+        return _rest_filters(filters)
+    if filter_operator not in (None, "all", "any", "and", "or"):
+        raise ShotgunError(f"Invalid filter_operator {filter_operator}")
+    if any(isinstance(item, dict) for item in filters) or filter_operator in ("any", "or"):
+        return _rest_filters({"filter_operator": filter_operator or "all", "filters": filters})
+    return filters
+
+
 class RestShotgun(Shotgun):
     """Authenticate a Shotgun-compatible capture client using a REST token."""
 
@@ -223,21 +236,7 @@ class RestShotgun(Shotgun):
             raise ValueError("page parameter must be a positive integer")
         if additional_filter_presets:
             raise RestUntranslatable("additional_filter_presets has no REST translation")
-        if isinstance(filters, dict):
-            if filter_operator:
-                raise ShotgunError("Deprecated: Use of filter_operator for find() is not valid any more. See the documentation on find()")
-            rest_filters = _rest_filters(filters)
-        else:
-            if filter_operator not in (None, "all", "any", "and", "or"):
-                raise ShotgunError(f"Invalid filter_operator {filter_operator}")
-            nested = any(isinstance(item, dict) for item in filters)
-            if nested or filter_operator in ("any", "or"):
-                rest_filters = _rest_filters({
-                    "filter_operator": filter_operator or "all",
-                    "filters": filters,
-                })
-            else:
-                rest_filters = filters
+        rest_filters = _search_filters(filters, filter_operator)
         kind = "hash" if isinstance(rest_filters, dict) else "array"
         size = min(limit or _SEARCH_PAGE_SIZE, _SEARCH_PAGE_SIZE)
         payload: dict[str, Any] = {
@@ -289,6 +288,37 @@ class RestShotgun(Shotgun):
             additional_filter_presets=additional_filter_presets,
         )
         return results[0] if results else None
+
+    def summarize(
+        self,
+        entity_type: str,
+        filters: list | tuple | dict,
+        summary_fields: list[dict],
+        filter_operator: str | None = None,
+        grouping: list[dict] | None = None,
+        include_archived_projects: bool = True,
+    ) -> dict:
+        """Summarize matching records and preserve the REST error details."""
+        if grouping is not None and not isinstance(grouping, list):
+            raise ValueError("summarize() 'grouping' parameter must be a list or None")
+        if isinstance(filters, dict):
+            rest_filters = _rest_filters(filters)
+        else:
+            rest_filters = _search_filters(filters, filter_operator)
+        kind = "hash" if isinstance(rest_filters, dict) else "array"
+        payload: dict[str, Any] = {
+            "filters": rest_filters,
+            "summary_fields": summary_fields,
+            "options": {"include_archived_projects": include_archived_projects},
+        }
+        if grouping is not None:
+            payload["grouping"] = grouping
+        result = self._rest_json(
+            "POST", f"/entity/{quote(_entity_path(entity_type), safe='')}/_summarize",
+            headers={"Content-Type": f"application/vnd+shotgun.api3_{kind}+json"},
+            json_body=self._transform_outbound(payload),
+        )
+        return self._transform_inbound(result["data"])
 
     def _call_rpc(self, *args: object, **kwargs: object) -> object:
         """Reject untranslated operations instead of silently issuing JSON-RPC."""

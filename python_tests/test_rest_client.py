@@ -198,3 +198,25 @@ def test_search_entity_paths_match_standard_schema() -> None:
             assert _entity_path(entity_type) == plural
     assert _entity_path("Software") == "software"
     assert _entity_path("CustomEntity10") == "custom_entity10s"
+
+
+def test_summarize_translates_grouped_filters() -> None:
+    """Send summary and grouping options with the translated filter shape."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    response = RestResponse(200, Message(), b'{"data":{"summaries":{"id":2},"groups":[]}}')
+    with patch.object(client, "raw", return_value=response) as raw:
+        result = client.summarize(
+            "Asset", [["id", "is", 1], ["id", "is", 2]],
+            [{"field": "id", "type": "count"}], filter_operator="any",
+            grouping=[], include_archived_projects=False,
+        )
+    assert result == {"summaries": {"id": 2}, "groups": []}
+    assert raw.call_args.args == ("POST", "/entity/assets/_summarize")
+    payload = raw.call_args.kwargs["json_body"]
+    assert payload["filters"] == {
+        "logical_operator": "or", "conditions": [["id", "is", 1], ["id", "is", 2]],
+    }
+    assert payload["grouping"] == []
+    assert payload["options"]["include_archived_projects"] is False
