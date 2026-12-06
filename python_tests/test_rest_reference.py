@@ -429,6 +429,9 @@ def test_replay_upload_uses_synthetic_bytes_and_removes_temporary_file() -> None
     request = {"method": "GET", "path": "/test", "query": [], "content-type": None, "accept": None,
                "authorization_present": True, "body_encoding": "none", "body": None}
     cases = [{"label": "upload", "setup": [{
+        "method": "create", "kwargs": {"entity_type": "Asset", "data": {"code": "synthetic"}},
+        "result": {"type": "Asset", "id": "<Asset#1>"},
+    }, {
         "method": "upload", "kwargs": {"entity_type": "Asset", "entity_id": "<Asset#1>", "field_name": "image"},
         "file": {"name": "synthetic.txt", "bytes": b"synthetic"},
         "result": {"type": "Attachment", "id": "<Attachment#2>"},
@@ -438,6 +441,7 @@ def test_replay_upload_uses_synthetic_bytes_and_removes_temporary_file() -> None
     headers["Content-Type"] = "application/json"
     client, setup = MagicMock(), MagicMock()
     client.raw.return_value = RestResponse(200, headers, b"{}")
+    setup.create.return_value = {"type": "Asset", "id": 9}
     paths = []
 
     def upload(**kwargs: object) -> int:
@@ -448,9 +452,44 @@ def test_replay_upload_uses_synthetic_bytes_and_removes_temporary_file() -> None
         return 12
 
     client.upload.side_effect = upload
-    replay_rest_cases(client, setup, cases, entities={"<Asset#1>": 9})
+    replay_rest_cases(client, setup, cases)
     assert not paths[0].exists()
     client.delete.assert_called_once_with("Attachment", 12)
+
+
+def test_replay_thumbnail_upload_retires_owned_record_on_failure() -> None:
+    """Create thumbnails from synthetic files and clean up when a later request fails."""
+    request = {"method": "GET", "path": "/test", "query": [], "content-type": None, "accept": None,
+               "authorization_present": True, "body_encoding": "none", "body": None}
+    cases = [{"label": "thumbnail", "setup": [
+        {"method": "create", "kwargs": {"entity_type": "Asset", "data": {}},
+         "result": {"type": "Asset", "id": "<Asset#1>"}},
+        {"method": "upload_thumbnail", "kwargs": {"entity_type": "Asset", "entity_id": "<Asset#1>"},
+         "file": {"name": "synthetic.png", "bytes": b"synthetic"}},
+    ], "rest_exchanges": [{"request": request,
+                           "response": {"status": 200, "content-type": "application/json", "body": {}}}]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    client.raw.return_value = RestResponse(400, headers, b"{}")
+    setup.create.return_value = {"type": "Asset", "id": 9}
+    setup.find.return_value = [{"type": "Attachment", "id": 12}]
+    paths = []
+
+    def upload(**kwargs: object) -> None:
+        """Check that the temporary file contains the recorded payload."""
+        path = Path(str(kwargs["path"]))
+        assert path.read_bytes() == b"synthetic"
+        paths.append(path)
+
+    setup.upload_thumbnail.side_effect = upload
+    with pytest.raises(AssertionError, match="REST status differs"):
+        replay_rest_cases(client, setup, cases)
+    assert not paths[0].exists()
+    assert [call.args for call in setup.delete.call_args_list] == [("Attachment", 12), ("Asset", 9)]
+    with pytest.raises(ValueError, match="upload requires an owned record"):
+        replay_rest_cases(client, setup, [{**cases[0], "setup": cases[0]["setup"][1:]}],
+                          entities={"<Asset#1>": 9})
 
 
 def test_replay_signed_upload_binds_actual_signature_and_upload_info() -> None:

@@ -571,13 +571,15 @@ def replay_rest_cases(
             if method == "delete":
                 kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
                 reject_unresolved_replay_input(kwargs)
+                if (kwargs["entity_type"], kwargs["entity_id"]) not in owned:
+                    raise ValueError("Replay setup deletion requires an owned record")
                 result = setup_client.delete(**kwargs)
                 if result != action.get("result"):
                     raise AssertionError("Replay setup deletion result differs")
                 if result:
                     owned.discard((kwargs["entity_type"], kwargs["entity_id"]))
                 return
-            if method == "upload":
+            if method in {"upload", "upload_thumbnail"}:
                 file = action.get("file")
                 if (
                     not isinstance(file, dict) or not isinstance(file.get("name"), str) or not file["name"]
@@ -586,9 +588,17 @@ def replay_rest_cases(
                     raise ValueError("Replay upload is missing a safe synthetic file")
                 kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
                 reject_unresolved_replay_input(kwargs)
+                owner = (kwargs["entity_type"], kwargs["entity_id"])
+                if owner not in owned:
+                    raise ValueError("Replay setup upload requires an owned record")
+                if method == "upload_thumbnail":
+                    cleanup.callback(retire_uploaded_attachments, *owner)
                 with TemporaryDirectory() as directory:
                     path = Path(directory) / file["name"]
                     path.write_bytes(file["bytes"])
+                    if method == "upload_thumbnail":
+                        setup_client.upload_thumbnail(path=str(path), **kwargs)
+                        return
                     entity_id = client.upload(path=str(path), **kwargs)
                 if type(entity_id) is not int:
                     raise ValueError("Replay upload returned an invalid Attachment ID")
