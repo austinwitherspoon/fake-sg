@@ -66,7 +66,8 @@ impl From<Fault> for RestError {
             None => (json!({}), json!(fault.detail)),
         };
         let code = match fault.kind {
-            FaultKind::Validation | FaultKind::NotFound => 103,
+            FaultKind::Validation => 103,
+            FaultKind::NotFound => fault.code,
             FaultKind::Auth => 102,
             FaultKind::Unclassified => fault.code,
         };
@@ -119,22 +120,27 @@ mod tests {
         assert_eq!(error.detail, Value::Null);
     }
 
-    /// Keep a missing record's detail at the top level and use REST's code.
+    /// Keep each missing record's source-specific code and top-level detail.
     #[test]
     fn missing_record_fault_keeps_detail() {
-        let error = RestError::from(Fault {
-            code: 104,
-            omit_rpc_code: false,
-            message: "RPC missing".into(),
-            summary: Some("Not Found".into()),
-            field: None,
-            detail: Some("Note: 12 not found".into()),
-            kind: FaultKind::NotFound,
-        });
-        assert_eq!(error.status, StatusCode::NOT_FOUND);
-        assert_eq!(error.code, 103);
-        assert_eq!(error.source, Value::Null);
-        assert_eq!(error.detail, "Note: 12 not found");
+        for (code, detail) in [
+            (103, "Note: 12 not found"),
+            (104, "Entity of type [Note] with id=12 does not exist."),
+        ] {
+            let error = RestError::from(Fault {
+                code,
+                omit_rpc_code: false,
+                message: "RPC missing".into(),
+                summary: Some("Not Found".into()),
+                field: None,
+                detail: Some(detail.into()),
+                kind: FaultKind::NotFound,
+            });
+            assert_eq!(error.status, StatusCode::NOT_FOUND);
+            assert_eq!(error.code, code);
+            assert_eq!(error.source, Value::Null);
+            assert_eq!(error.detail, detail);
+        }
     }
 
     /// Preserve null and fixed upload signature IDs rather than generating one.
