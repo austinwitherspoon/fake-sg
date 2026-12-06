@@ -230,7 +230,12 @@ def test_query_matrix_lists_every_capture_with_results(
     first = path.read_text(encoding="utf-8")
     write_query_matrix(path)
 
-    assert first == render_query_matrix(query_results) == path.read_text(encoding="utf-8")
+    rest_path = capture_shotgun_queries.DEFAULT_REST_QUERY_FILE
+    rest_results = None
+    if rest_path.is_file():
+        with rest_path.open("rb") as stream:
+            rest_results = pickle.load(stream)
+    assert first == render_query_matrix(query_results, rest_results) == path.read_text(encoding="utf-8")
     assert "results or faults captured from a real Shotgun server" in first
     assert "| `checkbox` | `is`, `is_not` |" in first
     assert "| Case | Request / input | Result |" in first
@@ -281,6 +286,29 @@ def test_query_matrix_lists_every_capture_with_results(
         and capture_shotgun_queries.format_result(result) != "<result not separately captured>"
         for section, case, request, result in capture_shotgun_queries.captured_test_rows(query_results)
     )
+
+
+def test_query_matrix_includes_rest_requests_and_responses(query_results: dict[str, Any]) -> None:
+    """Pair REST exchange details with RPC cases and list REST-only observations."""
+    first = query_results["queries"][0]
+    exchange = {
+        "request": {"method": "POST", "path": "/api/v1.1/entity/assets/_search",
+                    "query": [("page[size]", "1")], "body": {"filters": []}},
+        "response": {"status": 200, "body": {"data": []}},
+    }
+    results = {
+        "queries": [{"query_id": first["query_id"], "rest_exchanges": [exchange]}],
+        "rest_protocol": [{"label": "head", "rest_exchanges": [{
+            "request": {"method": "HEAD", "path": "/api/v1.1/entity/assets/1", "query": [], "body": None},
+            "response": {"status": 200, "body": ""},
+        }]}],
+    }
+    text = "\n".join(capture_shotgun_queries.render_rest_query_matrix(query_results, results))
+    assert first["query_id"] in text
+    assert "POST /api/v1.1/entity/assets/_search?page%5Bsize%5D=1" in text
+    assert "200 {&#x27;data&#x27;: []}" in text
+    assert "HEAD /api/v1.1/entity/assets/1" in text
+    assert "| `head` |" in text
 
 
 def test_query_matrix_formats_calls_and_results_as_python() -> None:

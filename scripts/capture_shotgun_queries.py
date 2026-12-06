@@ -1770,7 +1770,93 @@ def captured_test_rows(
     return rows
 
 
-def render_query_matrix(query_results: dict[str, Any]) -> str:
+def rest_test_rows(
+    results: dict[str, Any],
+) -> list[tuple[str, str, dict[str, Any], list[dict[str, Any]]]]:
+    """Collect REST cases and their HTTP exchanges, including named observations."""
+    rows = []
+    exchange_metadata = results.get("_rest_exchange_metadata", {})
+    for section in REST_SECTIONS:
+        if section not in results:
+            continue
+        captured = results[section]
+
+        def append(case: str, record: Any) -> None:
+            """Keep one case and use named exchange metadata when needed."""
+            data = record if isinstance(record, dict) else {"result": record}
+            exchanges = data.get("rest_exchanges", exchange_metadata.get(section, {}).get(case, []))
+            rows.append((section, case, data, exchanges))
+
+        def case_name(record: Any, index: int) -> str:
+            """Use stable query IDs, labels, or entity-name variants where available."""
+            if isinstance(record, dict):
+                if record.get("query_id") or record.get("label"):
+                    return str(record.get("query_id") or record["label"])
+                if record.get("variant"):
+                    return f"{record.get('entity_type') or record.get('form')}/{record['variant']}"
+                if record.get("entity_type"):
+                    return str(record["entity_type"])
+            return f"case-{index:03d}"
+
+        if isinstance(captured, list):
+            for index, record in enumerate(captured, 1):
+                append(case_name(record, index), record)
+        elif isinstance(captured, dict):
+            for name, value in captured.items():
+                if isinstance(value, list) and value and all(isinstance(item, dict) for item in value):
+                    for index, record in enumerate(value, 1):
+                        append(f"{name}/{case_name(record, index)}", record)
+                else:
+                    append(name, value)
+        else:
+            append(section, captured)
+    return rows
+
+
+def render_rest_query_matrix(
+    rpc_results: dict[str, Any], rest_results: dict[str, Any],
+) -> list[str]:
+    """Render paired RPC calls and the actual REST exchanges for every captured case."""
+    rpc_requests = {
+        (section, case): request
+        for section, case, request, _ in captured_test_rows(rpc_results)
+    }
+    rows = rest_test_rows(rest_results)
+    lines = ["", "## REST captures", ""]
+    current = None
+    for section, case, record, exchanges in rows:
+        if section != current:
+            current = section
+            lines.extend([
+                f"### REST `{section}`", "",
+                "| Case | Shotgun call | REST request | Status / response |",
+                "| --- | --- | --- | --- |",
+            ])
+        request = rpc_requests.get((section, case), record.get("request"))
+        if request is None and "method" in record and "kwargs" in record:
+            request = {"method": record["method"], "kwargs": record["kwargs"]}
+        rpc_call = format_request(section, case, request) if request is not None else "REST-only case"
+        request_parts = []
+        response_parts = []
+        for exchange in exchanges:
+            sent, received = exchange["request"], exchange["response"]
+            query = urlencode(sent.get("query") or [])
+            path = sent["path"] + ("?" + query if query else "")
+            body = "" if sent.get("body") is None else f" {python_repr(sent['body'])}"
+            request_parts.append(f"{sent['method']} {path}{body}")
+            response_parts.append(f"{received['status']} {python_repr(received.get('body'))}")
+        lines.append(
+            f"| `{case}` | {python_cell(rpc_call)} | "
+            f"{python_cell('; '.join(request_parts) or 'No HTTP exchange captured')} | "
+            f"{python_cell('; '.join(response_parts) or format_result(record))} |"
+        )
+    lines.append("")
+    return lines
+
+
+def render_query_matrix(
+    query_results: dict[str, Any], rest_results: dict[str, Any] | None = None,
+) -> str:
     """Render the operator matrix and every captured test with its recorded result."""
     operator_matrix = query_results["operator_matrix"]
     rows = captured_test_rows(query_results)
@@ -1820,18 +1906,25 @@ def render_query_matrix(query_results: dict[str, Any]) -> str:
                 f"{python_cell(format_result(result))} |"
             )
         lines.append("")
+    if rest_results is not None:
+        lines.extend(render_rest_query_matrix(query_results, rest_results))
     return "\n".join(lines)
 
 
 def write_query_matrix(
     path: Path = DEFAULT_QUERY_MATRIX_FILE,
     query_file: Path = DEFAULT_QUERY_FILE,
+    rest_query_file: Path = DEFAULT_REST_QUERY_FILE,
 ) -> None:
-    """Overwrite the generated document from the trusted captured query fixture."""
+    """Overwrite the generated document from the trusted RPC and optional REST fixtures."""
     with query_file.open("rb") as stream:
         query_results = pickle.load(stream)
+    rest_results = None
+    if rest_query_file.is_file():
+        with rest_query_file.open("rb") as stream:
+            rest_results = pickle.load(stream)
     with path.open("w", encoding="utf-8", newline="\n") as stream:
-        stream.write(render_query_matrix(query_results))
+        stream.write(render_query_matrix(query_results, rest_results))
 
 
 def filter_arguments(
