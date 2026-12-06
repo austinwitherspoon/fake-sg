@@ -877,6 +877,30 @@ def test_rest_site_capture_rejects_unexpected_preferences() -> None:
     assert delete.call_count == 3
 
 
+def test_entity_metadata_probe_discards_response_body() -> None:
+    """Keep source records and schema values out of the persisted HTTP exchanges."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    response = RestResponse(200, Message(), b'{"data":{"private":"site data"}}')
+    captured = []
+
+    def raw(*args: object, **kwargs: object) -> RestResponse:
+        """Simulate a raw exchange carrying a private schema body."""
+        recorder = REST_EXCHANGE_RECORDER.get()
+        assert recorder is not None
+        recorder({"request": {"method": "GET"}, "response": {"status": 200, "body": {"private": "site data"}}})
+        return response
+
+    marker = REST_EXCHANGE_RECORDER.set(captured.append)
+    try:
+        with patch.object(client, "raw", side_effect=raw):
+            assert capture_shotgun_queries.redacted_rest_raw(client, "GET", "/schema") is response
+    finally:
+        REST_EXCHANGE_RECORDER.reset(marker)
+    assert captured == [{"request": {"method": "GET"}, "response": {"status": 200, "body": "<site-data>"}}]
+
+
 def test_rest_auth_capture_keeps_only_claim_shapes_and_retires_once() -> None:
     """Capture claim structure without token contents and avoid a second user retirement."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

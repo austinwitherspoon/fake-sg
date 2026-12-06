@@ -37,7 +37,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from textwrap import indent
 from time import perf_counter, sleep
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -602,6 +602,99 @@ def capture_rest_site(client: RestShotgun, private_values: list[str | None]) -> 
         if user is not None:
             client.delete("HumanUser", user["id"])
         client.delete("Project", project["id"])
+
+
+def rest_entity_metadata(client: RestShotgun, setup_client: Shotgun | None) -> tuple[dict, dict]:
+    """Fetch routable types and canonical JavaScript names without persisting site schema data."""
+    setup = rpc_setup_client(client, setup_client)
+    token = setup.get_session_token()
+    if not token:
+        raise RuntimeError("The reference did not issue an RPC session token")
+    request = Request(client.base_url.rstrip("/") + "/page/reload_schema", headers={
+        "Cookie": f"_session_id={token}",
+    })
+    with urlopen(request, context=client._ssl_context) as response:
+        javascript = json.load(response)["schema"]["entity_types"]
+    response = redacted_rest_raw(client, "GET", "/schema")
+    if response.status != 200:
+        client._raise_rest_error(response)
+    return response.json()["data"], javascript
+
+
+def redacted_rest_raw(client: RestShotgun, method: str, path: str, **kwargs: Any) -> Any:
+    """Record a request's status while discarding unrelated source schema or record values."""
+    recorder = REST_EXCHANGE_RECORDER.get()
+    if recorder is None:
+        return client.raw(method, path, **kwargs)
+
+    def redact(exchange: dict[str, Any]) -> None:
+        """Retain protocol metadata but not the source response body."""
+        exchange["response"]["body"] = "<site-data>"
+        recorder(exchange)
+
+    token = REST_EXCHANGE_RECORDER.set(redact)
+    try:
+        return client.raw(method, path, **kwargs)
+    finally:
+        REST_EXCHANGE_RECORDER.reset(token)
+
+
+def capture_rest_entity_path_forms(
+    client: RestShotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
+    """Capture accepted and rejected entity path spellings without storing source schema."""
+    routable, javascript = rest_entity_metadata(client, setup_client)
+    cases = CaptureCases()
+    for kind in sorted(routable):
+        metadata = javascript[kind]
+        singular = metadata["name_underscored"]
+        plural = metadata["name_pluralized_underscored"]
+        forms = (
+            ("exact", kind), ("singular", singular), ("plural", plural),
+            ("upper", plural.upper()), ("lower_camel", kind[0].lower() + kind[1:]),
+            ("spaced", plural.replace("_", " ")), ("dashed", plural.replace("_", "-")),
+        )
+        for label, form in forms:
+            response = redacted_rest_raw(client, "GET", f"/schema/{quote(form, safe='')}")
+            cases.append({"entity_type": kind, "form": form, "variant": label, "status": response.status})
+    for form in (
+        "event_log_entrys", "event_log_entry_s", "softwares", "statuss", "human_userses",
+        "workdayrule", "AppWelcome", "Banner", "CustomEntity01",
+    ):
+        response = redacted_rest_raw(client, "GET", f"/schema/{quote(form, safe='')}")
+        cases.append({"entity_type": None, "form": form, "variant": "edge", "status": response.status})
+    check_public_data(cases, private_values)
+    return cases
+
+
+def capture_rest_entity_link_mismatches(
+    client: RestShotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> dict[str, Any]:
+    """Check record link plurals while discarding every source record's data and ID."""
+    routable, javascript = rest_entity_metadata(client, setup_client)
+    checked = CaptureCases()
+    mismatches = []
+    for kind in sorted(routable):
+        plural = javascript[kind]["name_pluralized_underscored"]
+        response = redacted_rest_raw(client, "GET", f"/entity/{quote(plural, safe='')}", query=[
+            ("page[size]", "1"),
+        ])
+        if response.status != 200:
+            raise RuntimeError(f"Could not inspect {kind} record links: HTTP {response.status}")
+        records = response.json()["data"]
+        actual = None
+        if records:
+            path = urlsplit(records[0]["links"]["self"]).path
+            match = re.search(r"/entity/([^/]+)/\d+$", path)
+            if not match:
+                raise ValueError(f"Unexpected self link for {kind}")
+            actual = match.group(1)
+            if actual != plural:
+                mismatches.append({"entity_type": kind, "expected": plural, "actual": actual})
+        checked.append({"entity_type": kind, "has_record": bool(records), "matches": actual == plural if records else None})
+    result = {"checked": checked, "mismatches": mismatches}
+    check_public_data(result, private_values)
+    return result
 
 
 class CaptureRequestTrace:
@@ -7626,6 +7719,8 @@ STANDALONE_SECTIONS = {
 REST_ONLY_SECTIONS = {
     "rest_protocol": capture_rest_protocol, "rest_auth": capture_rest_auth,
     "rest_records": capture_rest_records, "rest_uploads": capture_rest_uploads, "rest_site": capture_rest_site,
+    "rest_entity_path_forms": capture_rest_entity_path_forms,
+    "rest_entity_link_mismatches": capture_rest_entity_link_mismatches,
 }
 
 REST_SECTIONS = (
@@ -7639,7 +7734,7 @@ REST_SECTIONS = (
     "uploaded_attachment", "thumbnail_mutations", "web_url_attachments", "local_url_attachments",
     "activity_queries", "navigation_queries", "export_page_queries", "follow_queries",
     "work_schedule_api", "rest_protocol", "rest_simple_filters", "rest_auth", "rest_records", "rest_uploads",
-    "rest_site",
+    "rest_site", "rest_entity_path_forms", "rest_entity_link_mismatches",
 )
 
 
