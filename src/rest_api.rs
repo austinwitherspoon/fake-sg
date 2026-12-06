@@ -14,6 +14,7 @@ mod error;
 mod jwt;
 mod secrets;
 mod token;
+mod write;
 
 /// Register REST version prefixes, including the reference's unknown-version response.
 pub(crate) fn routes() -> Router {
@@ -84,7 +85,8 @@ async fn dispatch(
             .into_response();
     }
     let accept = supported_accept.as_deref();
-    let route = RestPath::parse(uri.path()).map(|path| path.route);
+    let rest_path = RestPath::parse(uri.path());
+    let route = rest_path.map(|path| path.route);
     if method == Method::POST && route == Some("auth/access_token") {
         return token::grant(
             schema,
@@ -151,7 +153,7 @@ async fn dispatch(
     } else {
         None
     };
-    let _context = crate::shotgun_api::OpContext {
+    let context = crate::shotgun_api::OpContext {
         schema,
         database,
         claim,
@@ -162,6 +164,24 @@ async fn dispatch(
         && let Some(response) = validate_entity_write_body(&headers, &body, content_type(accept))
     {
         return response;
+    }
+    if let Some(rest_path) = rest_path {
+        let parts: Vec<_> = rest_path.route.split('/').collect();
+        if let ["entity", entity] = parts.as_slice()
+            && method == Method::POST
+            && !entity.is_empty()
+            && *entity != "_batch"
+            && *entity != "_text_search"
+        {
+            return write::create(
+                rest_path.prefix,
+                entity,
+                context,
+                &body,
+                content_type(accept),
+            )
+            .await;
+        }
     }
     if is_query(&method, route) {
         if let Some(response) = validate_query_body(&body, is_json, content_type(accept)) {

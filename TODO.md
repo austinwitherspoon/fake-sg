@@ -263,7 +263,7 @@ reference sections replay green.
 
 ## Phase 4: Writes (§2.4, §2.8)
 
-- [ ] `POST /entity/{entity}` create through `write::write`, returning 201
+- [x] `POST /entity/{entity}` create through `write::write`, returning 201
   with no top-level links.
 - [ ] Create-format renderer: non-null fields only without `options[fields]`
   (multi-entity always, as `[]`), Ruby `Time#to_s` datetimes, and empty
