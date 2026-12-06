@@ -1601,6 +1601,18 @@ class CaptureCases(list[Any]):
         """Serialize recorded cases as a built-in list for portable fixtures."""
         return list, (list(self),)
 
+    def finish_rest_teardown(self) -> None:
+        """Attach final REST cleanup exchanges to the last case for replay."""
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if not trace or not trace.rest or not self:
+            return
+        exchanges = trace.exchanges_since(self._request_sequence)
+        if exchanges:
+            self[-1].setdefault("teardown", []).append({
+                "method": "rest_exchanges", "kwargs": {}, "rest_exchanges": exchanges,
+            })
+        self._request_sequence = trace.sequence
+
 
 def trace_capture_requests(function: Any) -> Any:
     """Trace Shotgun calls during one capture without changing its public arguments."""
@@ -3140,6 +3152,7 @@ def capture_parent_retirement_mutations(
                 client.revive(kind, parent["id"])
             for record in reversed(records):
                 client.delete(record["type"], record["id"])
+    cases.finish_rest_teardown()
     check_public_data(cases, private_values)
     return cases
 
@@ -3199,6 +3212,7 @@ def capture_booking_mutations(
                 })
     finally:
         client.delete("Booking", booking["id"])
+    cases.finish_rest_teardown()
     check_public_data(cases, private_values)
     return cases
 
@@ -3241,6 +3255,7 @@ def capture_task_schedule_mutations(
                 cases.append(case)
             finally:
                 client.delete("Task", task["id"])
+    cases.finish_rest_teardown()
     return cases
 
 
@@ -3271,6 +3286,7 @@ def capture_task_create_mutations(
             cases.append(case)
         finally:
             client.delete("Task", task["id"])
+    cases.finish_rest_teardown()
     return cases
 
 
@@ -3408,6 +3424,7 @@ def capture_task_split_mutations(
             cases.append(case)
         finally:
             client.delete("Task", task["id"])
+    cases.finish_rest_teardown()
     return cases
 
 

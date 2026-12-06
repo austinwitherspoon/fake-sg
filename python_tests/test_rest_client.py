@@ -808,6 +808,26 @@ def test_web_attachment_capture_normalizes_implicit_attachment_ids() -> None:
     assert cases[0]["rest_exchanges"][0]["response"]["body"]["data"]["id"].startswith("<Attachment#")
 
 
+def test_capture_cases_keep_final_rest_cleanup() -> None:
+    """Keep cleanup after the last observation exactly once."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    marker = capture_shotgun_queries._ACTIVE_REQUEST_TRACE.set(trace)
+    try:
+        cases = CaptureCases()
+        trace.record_request("create", {})
+        trace.record_rest_exchange({"request": {"path": "/create"}, "response": {}})
+        cases.append({"label": "case"})
+        trace.record_request("delete", {})
+        trace.record_rest_exchange({"request": {"path": "/delete"}, "response": {}})
+        cases.finish_rest_teardown()
+        cases.finish_rest_teardown()
+    finally:
+        capture_shotgun_queries._ACTIVE_REQUEST_TRACE.reset(marker)
+    assert [item["request"]["path"] for item in cases[0]["rest_exchanges"]] == ["/create"]
+    assert [item["request"]["path"] for item in cases[0]["teardown"][0]["rest_exchanges"]] == ["/delete"]
+    assert len(cases[0]["teardown"]) == 1
+
+
 def test_capture_token_grant_and_binary_body() -> None:
     """Capture token grants and binary uploads without storing secrets or file bytes."""
     token_response = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

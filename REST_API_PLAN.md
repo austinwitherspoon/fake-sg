@@ -1023,6 +1023,9 @@ error-body differences. So:
   Static replay checks also validate request-only cases without HTTP exchanges.
   Exchanges nested in setup, intervention, and teardown actions are checked
   in order before their result identities are bound.
+  Seed-based Booking, parent-retirement, and Task scheduling captures retain
+  their final REST cleanup exchanges as teardown on the last case. Earlier
+  cleanup exchanges remain at the start of the following case.
   Export capture records its seeded records, structured web forms, preference
   save/restore, interleaved retirements, and cleanup. Task setup uses REST to
   preserve the source's observed scheduling behavior.
