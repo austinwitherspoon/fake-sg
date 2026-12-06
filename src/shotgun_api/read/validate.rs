@@ -694,11 +694,11 @@ impl<'a> Validator<'a> {
             .and_then(Value::as_str)
             .is_some_and(|kind| write::is_api_entity(self.schema, kind))
         {
-            return Err(fault(format!(
-                "API read() invalid/missing entity hash string 'type':\n{}\nValid entity types:\n{}",
-                ruby_value(value),
-                write::valid_entity_types(self.schema)
-            )));
+            return Err(crate::shotgun_api::fault::invalid_entity_hash_type(
+                "read",
+                value,
+                &write::valid_entity_types(self.schema),
+            ));
         }
         if !object.get("id").is_some_and(write::json_integer) {
             return Err(fault(format!(

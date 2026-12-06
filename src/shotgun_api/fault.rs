@@ -2,7 +2,29 @@
 
 use std::fmt;
 
+use serde_json::Value;
+
 use super::read::ReadError;
+
+/// Describe an invalid entity hash type in both observed transport formats.
+pub(crate) fn invalid_entity_hash_type(method: &str, value: &Value, valid: &str) -> ReadError {
+    let prefix = format!("API {method}() invalid/missing entity hash string 'type':");
+    ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!(
+            "{prefix}\n{}\nValid entity types:\n{valid}",
+            super::read::ruby_value(value)
+        ),
+        summary: Some(format!(
+            "{prefix} {} Valid entity types: {valid}",
+            super::ruby::inspect(value)
+        )),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
+}
 
 /// A client-facing fault with its original RPC message and optional REST details.
 #[derive(Debug)]
@@ -110,6 +132,27 @@ impl std::error::Error for OpError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep reference entity-type lists intact while changing only the transport separators.
+    #[test]
+    fn invalid_entity_type_preserves_transport_formats() {
+        let value = serde_json::json!({"type": "Nope", "id": 1});
+        let valid = "[\"Asset\",\n \"Shot\"]";
+        let ReadError::Structured(fault) = invalid_entity_hash_type("read", &value, valid) else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() invalid/missing entity hash string 'type':\n{\"type\" => \"Nope\", \"id\" => 1}\nValid entity types:\n[\"Asset\",\n \"Shot\"]"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API read() invalid/missing entity hash string 'type': {\"type\" => \"Nope\", \"id\" => 1} Valid entity types: [\"Asset\",\n \"Shot\"]"
+            )
+        );
+        assert!(fault.field.is_none());
+    }
 
     /// Preserve the source message and operation-specific code when adapting a fault.
     #[test]

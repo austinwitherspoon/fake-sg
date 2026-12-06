@@ -161,11 +161,7 @@ pub(super) fn entity_hash<'a>(
         .and_then(Value::as_str)
         .filter(|kind| is_api_entity(schema, kind))
         .ok_or_else(|| {
-            fault(format!(
-                "API {method}() invalid/missing entity hash string 'type':\n{}\nValid entity types:\n{}",
-                super::read::ruby_value(value),
-                valid_entity_types(schema)
-            ))
+            super::fault::invalid_entity_hash_type(method, value, &valid_entity_types(schema))
         })?;
     let id = object
         .get("id")
