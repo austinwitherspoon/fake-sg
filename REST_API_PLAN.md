@@ -1060,6 +1060,8 @@ error-body differences. So:
   supported interventions run at their recorded exchange boundaries, embedded
   REST setup creates replay their exchanges with failure cleanup, and
   synthetic file and thumbnail uploads use temporary files and owned records.
+  RPC setup can validate the shared synthetic footage/timecode fields, update
+  owned records, and bind verified lookup results.
   Successful single-record and batch REST creates are also registered for
   cleanup before their responses are compared.
   PageSettings cannot be retired on the reference server, so replay only

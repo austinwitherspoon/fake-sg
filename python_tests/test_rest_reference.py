@@ -327,6 +327,42 @@ def test_replay_checks_untranslatable_text_search_without_http() -> None:
     replay_rest_cases(client, MagicMock(), cases, entities={"<Project#1>": 9})
 
 
+def test_replay_schema_requirement_update_and_lookup() -> None:
+    """Validate shared fields and bind lookup results while updating only owned records."""
+    request = {"method": "GET", "path": "/test", "query": [], "content-type": None, "accept": None,
+               "authorization_present": True, "body_encoding": "none", "body": None}
+    cases = [{"label": "setup", "setup": [
+        {"method": "ensure_asset_field", "kwargs": {"name": "sg_fake_sg_footage", "kind": "footage"}},
+        {"method": "create", "kwargs": {"entity_type": "Asset", "data": {}},
+         "result": {"type": "Asset", "id": "<Asset#1>"}},
+        {"method": "update", "kwargs": {"entity_type": "Asset", "entity_id": "<Asset#1>",
+                                         "data": {"sg_fake_sg_footage": 165}},
+         "result": {"type": "Asset", "id": "<Asset#1>", "sg_fake_sg_footage": "10-05"}},
+        {"method": "find_one", "kwargs": {"entity_type": "Icon", "filters": [], "fields": ["name"]},
+         "result": {"type": "Icon", "id": "<Icon#2>", "name": "Active"}},
+    ], "rest_exchanges": [{"request": request,
+                           "response": {"status": 200, "content-type": "application/json", "body": {}}}]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    client.raw.return_value = RestResponse(200, headers, b"{}")
+    setup.schema_field_read.return_value = {"sg_fake_sg_footage": {"data_type": {"value": "footage"}}}
+    setup.create.return_value = {"type": "Asset", "id": 9}
+    setup.update.return_value = {"type": "Asset", "id": 9, "sg_fake_sg_footage": "10-05"}
+    setup.find_one.side_effect = [{"type": "Icon", "id": 12, "name": "Active"}, {"type": "Asset", "id": 9}]
+    entities: dict[str, int] = {}
+    replay_rest_cases(client, setup, cases, entities=entities)
+    assert entities["<Icon#2>"] == 12
+    setup.delete.assert_called_once_with("Asset", 9)
+
+    setup.schema_field_read.return_value = {}
+    with pytest.raises(ValueError, match="missing or has the wrong type"):
+        replay_rest_cases(client, setup, cases)
+    with pytest.raises(ValueError, match="update requires an owned record"):
+        replay_rest_cases(client, setup, [{**cases[0], "setup": [cases[0]["setup"][2]]}],
+                          entities={"<Asset#1>": 9})
+
+
 def test_replay_checks_scoped_search_matches_without_exposing_other_results() -> None:
     """Compare only the recorded synthetic matches from a redacted global search."""
     request = {"method": "POST", "path": "/api/v1.1/entity/_text_search", "query": [],

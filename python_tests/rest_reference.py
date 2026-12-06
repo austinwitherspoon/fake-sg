@@ -584,6 +584,29 @@ def replay_rest_cases(
                     raise ValueError("Calendar cleanup requires a replay-owned Project or user")
                 retire_workday_rules(owner_field, owner)
                 return
+            if method == "ensure_asset_field":
+                kwargs = action["kwargs"]
+                if (kwargs.get("name"), kwargs.get("kind")) not in {
+                    ("sg_fake_sg_footage", "footage"), ("sg_fake_sg_timecode", "timecode"),
+                }:
+                    raise ValueError("Unsupported synthetic field requirement")
+                fields = setup_client.schema_field_read("Asset", kwargs["name"])
+                if fields.get(kwargs["name"], {}).get("data_type", {}).get("value") != kwargs["kind"]:
+                    raise ValueError(f"Required synthetic Asset field is missing or has the wrong type: {kwargs['name']}")
+                return
+            if method in {"update", "find_one"}:
+                kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
+                reject_unresolved_replay_input(kwargs)
+                if method == "update" and (kwargs["entity_type"], kwargs["entity_id"]) not in owned:
+                    raise ValueError("Replay setup update requires an owned record")
+                result = getattr(setup_client, method)(**kwargs)
+                pending = dict(entities)
+                bind_entity_results(action["result"], result, pending)
+                expected = resolve_replay_input(action["result"], pending, substitutions)
+                if result != expected:
+                    raise AssertionError(f"Replay setup {method} result differs")
+                entities.update(pending)
+                return
             if method == "delete":
                 kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
                 reject_unresolved_replay_input(kwargs)
