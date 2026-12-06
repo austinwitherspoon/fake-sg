@@ -307,6 +307,7 @@ def validate_entity_dependencies(
                     resolve_entity_placeholders(request.get(key), entities)
                 if 200 <= exchange["response"]["status"] < 300:
                     remember(exchange["response"].get("body"))
+            resolve_entity_placeholders(case.get("request"), entities)
             for action in case.get("teardown", []):
                 if not isinstance(action, dict) or not isinstance(action.get("kwargs"), dict):
                     raise ValueError("Invalid replay teardown action")

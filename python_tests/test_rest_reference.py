@@ -180,6 +180,10 @@ def test_static_entity_dependency_check() -> None:
         validate_entity_dependencies([{
             "label": "teardown", "teardown": [{"kwargs": {"entity_id": "<Task#2>"}}],
         }])
+    with pytest.raises(ValueError, match="untranslatable: Missing entity binding"):
+        validate_entity_dependencies([{
+            "label": "untranslatable", "request": {"kwargs": {"entity_id": "<Task#2>"}},
+        }])
 
 
 def test_static_entity_dependencies_include_interventions() -> None:
