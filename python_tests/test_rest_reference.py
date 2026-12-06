@@ -115,6 +115,56 @@ def test_paired_summarize_queries_match_with_documented_exceptions(rest_snapshot
     assert differences == accepted_by_rest
 
 
+def test_paired_task_dependencies_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare dependency captures without hiding REST's write-order effects."""
+    rpc = {case["label"]: case for case in snapshot["task_dependency_mutations"]}
+    rest = {case["label"]: case for case in rest_snapshot["task_dependency_mutations"]}
+    assert rpc.keys() == rest.keys()
+    link_fields = {"many_set_first", "many_set_both"}
+    ordered_fields = {"order_pinned_start", "order_dates", "order_milestone", "order_splits", "order_split_content"}
+    state_fields = {"pin_earlier_unpin_state", "pin_again_state", "pin_upstream_later_state", "pin_upstream_earlier_state"}
+    for label, expected in rpc.items():
+        actual = rest[label]
+        assert actual["outcome"] == expected["outcome"], label
+        if expected["outcome"] == "error":
+            assert (actual.get("fault_type") == "RestUntranslatable") == (label == "loop_add_mode"), label
+            continue
+        assert expected["outcome"] == "result", label
+        result = copy.deepcopy(expected["result"])
+        if label in link_fields:
+            for name, value in result:
+                if name == "upstream_tasks":
+                    for task in value:
+                        task["template_task_id"] = None
+        elif label in ordered_fields:
+            assert result != actual["result"], label
+            assert dict(result) == dict(actual["result"]), label
+            continue
+        elif label == "order_duration":
+            assert dict(result) == {
+                "type": "Task", "start_date": "2026-12-03", "due_date": "2026-12-20", "duration": 5760,
+            }
+            assert dict(actual["result"]) == {
+                "type": "Task", "start_date": "2026-12-03", "due_date": "2026-12-04", "duration": 960,
+            }
+            continue
+        elif label == "pin_earlier_unpin":
+            assert dict(result) == {"type": "Task", "pinned": False, "start_date": "2026-12-01"}
+            assert dict(actual["result"]) == {"type": "Task", "pinned": False, "start_date": "2026-12-09"}
+            continue
+        elif label in state_fields:
+            downstream = result[1]
+            assert downstream["start_date"] == "2026-12-01" and downstream["due_date"] == "2026-12-02"
+            downstream["start_date"], downstream["due_date"] = "2026-12-09", "2026-12-10"
+            if label == "pin_earlier_unpin_state":
+                assert downstream["pinned"] is True and downstream["dependency_violation"] is True
+                downstream["pinned"] = downstream["dependency_violation"] = False
+            elif label in {"pin_again_state", "pin_upstream_earlier_state"}:
+                assert downstream["dependency_violation"] is True
+                downstream["dependency_violation"] = False
+        assert actual["result"] == result, label
+
+
 def test_paired_field_types_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare field-type captures, including REST-only validation and ID shifts."""
     rpc = {case["label"]: case for case in snapshot["field_type_mutations"]}

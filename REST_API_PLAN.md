@@ -448,6 +448,9 @@ input, which pins down the mapping.
 - REST rejects string values for `Note.meta` that RPC accepts. Its footage
   `greater_than` filter also rejects the captured string operands that RPC
   accepts.
+- REST Task links may include `template_task_id: null`. REST update response
+  field order can differ from RPC, and the captured ordering changes dependent
+  Task scheduling for simultaneous pin/date and duration/date updates.
 - Revive: `POST /entity/{e}/{id}?revive=true` returns 200
   `{"data":{"type","id"},"links":{"self"},"meta":{"did_revive":true|false}}`
   (`false` when the record was already active). A missing `revive` gives
