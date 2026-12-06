@@ -95,14 +95,14 @@ reference sections replay green.
 
 ### Entity name checks (§5.5)
 
-- [ ] Output agreement: for every `/schema` type with a record, check that
+- [x] Output agreement: for every `/schema` type with a record, check that
   the record `self` link equals `name_pluralized_underscored`; store
   mismatches (expected none).
-- [ ] Input resolution: build `rest_entity_path_forms` from every routable
+- [x] Input resolution: build `rest_entity_path_forms` from every routable
   type (exact, `name_underscored`, `name_pluralized_underscored`, upper case,
   lower camel case, spaced, dashed), the §2.5 hand-picked edge cases, and some
   non-routable internal and disabled types, using `GET /schema/{form}`.
-- [ ] Add opt-in `--custom-entities` that enables one unused custom entity of
+- [x] Add opt-in `--custom-entities` that enables one unused custom entity of
   each kind, creates and retires a record, runs the path forms, and restores
   `use_<plural>` in a `finally` block.
 
