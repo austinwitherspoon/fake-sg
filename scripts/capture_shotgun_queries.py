@@ -5983,6 +5983,17 @@ class RawRpcRecorder:
                     params["type"], params["id"], fields,
                     params.get("min_id"), params.get("max_id"), params.get("limit"),
                 )
+            if method == "export_page":
+                if (
+                    not isinstance(params, dict)
+                    or type(params.get("page_id")) is not int
+                    or not isinstance(params.get("format"), str)
+                    or not isinstance(params.get("layout_name"), (str, type(None)))
+                ):
+                    raise RestUntranslatable("REST export requires a numeric Page ID and string format")
+                return {"results": target.export_page(
+                    params["page_id"], params["format"], params.get("layout_name"),
+                )}
             raise RuntimeError("Raw JSON-RPC captures cannot run through a REST client")
         auth_params = auth or self.client._auth_params()
         trace = _ACTIVE_REQUEST_TRACE.get()
@@ -6568,7 +6579,9 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
                 pass
 
 
-def capture_export_page_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_export_page_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture export_page() CSV output and the web page that makes a Page exportable.
 
     The site preference ``enable_export_csv_api`` is turned off and on through
@@ -6583,7 +6596,13 @@ def capture_export_page_queries(client: Shotgun, private_values: list[str | None
     recorder.verbatim_keys = {"results"}
     run, rpc, create = recorder.run, recorder.rpc, recorder.create
     recorder.caller = client.find_one("HumanUser", [["login", "is", client.config.user_login]], ["name"])
-    cookie = f"_session_id={client.get_session_token()}"
+    if isinstance(client, RestShotgun):
+        if setup_client is None or isinstance(setup_client, RestShotgun):
+            raise ValueError("REST export capture requires an RPC setup client for the web session")
+        web_client = setup_client
+    else:
+        web_client = client
+    cookie = f"_session_id={web_client.get_session_token()}"
 
     def web(path: str, data: dict[str, Any] | None) -> dict[str, Any]:
         """Send a web form with the session cookie; return status, media type, and body."""
@@ -6959,7 +6978,7 @@ def preserve_previous_standalone_sections(
 
 def run_rest_sections(
     client: RestShotgun, private_values: list[str | None], output: Path,
-    sections: list[str], server_version: tuple[int, ...],
+    sections: list[str], server_version: tuple[int, ...], setup_client: Shotgun | None = None,
 ) -> None:
     """Capture selected independent REST sections without modifying the RPC fixture.
 
@@ -6987,7 +7006,11 @@ def run_rest_sections(
     metadata = results.get("_request_metadata", {})
     for section in sections:
         CAPTURED_REQUEST_METADATA.pop(section, None)
-        results[section] = STANDALONE_SECTIONS[section](client, private_values)
+        function = STANDALONE_SECTIONS[section]
+        arguments: dict[str, Any] = {"private_values": private_values}
+        if "setup_client" in inspect.signature(function).parameters:
+            arguments["setup_client"] = setup_client
+        results[section] = function(client, **arguments)
         if section in CAPTURED_REQUEST_METADATA:
             metadata[section] = CAPTURED_REQUEST_METADATA[section]
         else:
@@ -7026,7 +7049,7 @@ def run_rest_capture(
             rest_private_values = [*private_values, *caller_values]
             CAPTURED_REQUEST_METADATA.clear()
             if args.section:
-                run_rest_sections(client, rest_private_values, args.output, args.section, server_version)
+                run_rest_sections(client, rest_private_values, args.output, args.section, server_version, setup)
                 return
             seed = seed_project(setup, args.project_name)
             check_public_data(seed, rest_private_values)
@@ -7041,6 +7064,8 @@ def run_rest_capture(
                 arguments: dict[str, Any] = {"private_values": rest_private_values}
                 if "seed" in parameters:
                     arguments["seed"] = results["seed"]
+                if "setup_client" in parameters:
+                    arguments["setup_client"] = setup
                 results[section] = function(client, **arguments)
                 print(f"Captured {len(results[section])} {section} steps")
             if CAPTURED_REQUEST_METADATA:

@@ -834,6 +834,19 @@ def test_raw_activity_capture_uses_matching_sudo_client() -> None:
     update.assert_called_once_with({"type": "Project", "id": 7}, None)
 
 
+def test_raw_export_capture_translates_valid_page_and_rejects_bad_ids() -> None:
+    """Translate export calls without coercing invalid Page IDs through a URL."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    recorder = capture_shotgun_queries.RawRpcRecorder(client, "synthetic")
+    with patch.object(client, "export_page", return_value="csv data") as export:
+        assert recorder.rpc("export_page", {"page_id": 7, "format": "csv"}) == {"results": "csv data"}
+        with pytest.raises(RestUntranslatable):
+            recorder.rpc("export_page", {"page_id": "7", "format": "csv"})
+    export.assert_called_once_with(7, "csv", None)
+
+
 def test_rest_section_capture_is_isolated_and_atomic(tmp_path: Path) -> None:
     """Create and refresh a REST-only fixture without writing partial failures."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
