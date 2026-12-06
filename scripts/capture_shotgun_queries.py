@@ -1533,6 +1533,25 @@ class CaptureRequestTrace:
 
                 value = re.sub(r"(/exports/page/)(\d+)(?=[./?#]|$)", normalize_page_id, value)
                 value = re.sub(r"(Page id=)(\d+)(?=\D|$)", normalize_page_id, value)
+
+                def normalize_attachment_id(match: re.Match[str]) -> str:
+                    """Normalize a known Attachment ID in a file-serving URL."""
+                    replacement = self.dynamic_ids.get(("Attachment", int(match.group(2))), match.group(2))
+                    return match.group(1) + replacement
+
+                value = re.sub(
+                    r"(/file_serve/attachment/)(\d+)(?=[/?#]|$)", normalize_attachment_id, value,
+                )
+
+                def normalize_missing_entity(match: re.Match[str]) -> str:
+                    """Normalize a known ID in a typed missing-record fault."""
+                    replacement = self.dynamic_ids.get((match.group(2), int(match.group(3))), match.group(3))
+                    return match.group(1) + replacement
+
+                value = re.sub(
+                    r"(Entity of type \[([A-Za-z][A-Za-z0-9_]*)\] with id=)(\d+)(?=\D|$)",
+                    normalize_missing_entity, value,
+                )
                 def normalize_query_id(match: re.Match[str]) -> str:
                     """Normalize known user or project IDs embedded in URL queries."""
                     kind = "HumanUser" if match.group(2) == "user_id" else "Project"

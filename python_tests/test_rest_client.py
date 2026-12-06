@@ -1034,6 +1034,28 @@ def test_rest_trace_normalizes_known_link_ids_and_response_timestamps() -> None:
     }
 
 
+def test_rest_trace_normalizes_file_serving_attachment_ids() -> None:
+    """Keep uploaded file links portable without replacing unknown IDs."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.remember_entity({"type": "Attachment", "id": 41}, "Attachment")
+    assert trace.normalize("https://example.invalid/file_serve/attachment/41") == (
+        "<origin>/file_serve/attachment/<Attachment#0>"
+    )
+    assert trace.normalize("/file_serve/attachment/99") == "/file_serve/attachment/99"
+
+
+def test_rest_trace_normalizes_typed_missing_record_faults() -> None:
+    """Keep replayed missing-record faults portable without changing unknown IDs."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.remember_entity({"type": "Asset", "id": 41}, "Asset")
+    assert trace.normalize("Entity of type [Asset] with id=41 does not exist.") == (
+        "Entity of type [Asset] with id=<Asset#0> does not exist."
+    )
+    assert trace.normalize("Entity of type [Asset] with id=99 does not exist.") == (
+        "Entity of type [Asset] with id=99 does not exist."
+    )
+
+
 def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:
     """Keep generated stream IDs and typed metadata replayable across captures."""
     trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
