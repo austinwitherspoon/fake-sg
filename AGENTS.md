@@ -138,7 +138,17 @@ planned features as already implemented.
   bump them, and the Python version is dynamic from `Cargo.toml`), builds abi3 wheels and CLI archives for Linux glibc/musl, macOS,
   and Windows on x86_64 and arm64, publishes to PyPI through trusted publishing,
   then creates the GitHub release.
-- `python_tests/`: pytest integration tests.
+- `python_tests/`: pytest integration tests, one module per behavior.
+  `conftest.py` loads the reference snapshot and builds the shared synthetic
+  site (`client`) and permission callers (`permission_clients`); each module
+  gets its own server, and modules needing another site define their own
+  `client`. Synthetic-site tests are split into `test_find.py` (read replays and
+  filters), `test_mutations.py`, `test_relationship_mutations.py`,
+  `test_retirement.py`, `test_task_scheduling.py`, `test_files_and_images.py`,
+  `test_identity_attribution.py`, and `test_permissions_{reads,writes,web}.py`.
+  Keep fault, ordering, side-effect, and rollback checks with the behavior they
+  cover, and shared helpers in plain modules (`permission_catalog.py`,
+  `web_session.py`, `synthetic_site.py`).
 - `scripts/`: combined synthetic Shotgun seeding and reference-query capture, plus
   `export_test_schema.py`, which exports standard (non-custom) field metadata
   from a clone for test fixtures without any records or descriptions.

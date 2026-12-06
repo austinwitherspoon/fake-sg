@@ -11,7 +11,6 @@ here because the fixture leaves out custom fields.
 """
 
 import json
-import pickle
 import sqlite3
 from pathlib import Path
 
@@ -147,13 +146,6 @@ def build_database(path: Path) -> None:
             "VALUES (900001, ?, 'Synthetic Author', 'Synthetic', 'Author', 'Synthetic Author', 'act')",
             (CALLER_LOGIN,),
         )
-
-
-@pytest.fixture(scope="module")
-def snapshot():
-    """Load the tracked, trusted reference snapshot."""
-    with (TEST_DATA / "shotgun_queries.pkl").open("rb") as stream:
-        return pickle.load(stream)
 
 
 @pytest.fixture(scope="module")

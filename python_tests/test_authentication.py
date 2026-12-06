@@ -8,7 +8,6 @@ and role-based sudo checks, which the snapshot can't show.
 """
 
 import json
-import pickle
 import re
 import sqlite3
 import time
@@ -23,19 +22,11 @@ from permission_catalog import write_permission_catalog
 from scripts.capture_shotgun_queries import capture_authentication_queries
 from test_standard_mutations import CALLER_LOGIN, build_database
 
-TEST_DATA = Path(__file__).parent / "test_data"
 CALLER_PASSWORD = "caller-password"
 READ = {
     "type": "HumanUser", "filters": {"logical_operator": "and", "conditions": []}, "return_fields": ["id"],
     "paging": {"entities_per_page": 1, "current_page": 1}, "return_only": "active",
 }
-
-
-@pytest.fixture(scope="module")
-def snapshot():
-    """Load the tracked, trusted reference snapshot."""
-    with (TEST_DATA / "shotgun_queries.pkl").open("rb") as stream:
-        return pickle.load(stream)
 
 
 @pytest.fixture

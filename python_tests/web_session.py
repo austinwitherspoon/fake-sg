@@ -3,9 +3,10 @@
 Web endpoints such as ``/page/set_permissions`` and ``/preferences/get_prefs``
 identify the caller by the session cookie that ``get_session_token`` issues
 and redirect requests without one to the login page, like a real site.
+``NoRedirect`` lets tests inspect those redirects instead of following them.
 """
 
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, urlopen
 
 from shotgun_api3 import Shotgun
 
@@ -21,3 +22,11 @@ def web_open(request: Request | str, client: Shotgun, **kwargs):
         request = Request(request)
     request.add_header("Cookie", f"_session_id={client.get_session_token()}")
     return urlopen(request, **kwargs)
+
+
+class NoRedirect(HTTPRedirectHandler):
+    """Report redirects as errors so tests can inspect them."""
+
+    def redirect_request(self, *args, **kwargs):
+        """Refuse to follow the redirect."""
+        return None

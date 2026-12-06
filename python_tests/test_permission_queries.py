@@ -7,31 +7,21 @@ server whose ``admin`` and ``api_admin`` roles allow everything, like the
 reference site's, and compares it with the trusted snapshot.
 """
 
-import pickle
 import sqlite3
 from pathlib import Path
 
-import pytest
 from shotgun_api3 import Shotgun
 
 from permission_catalog import write_permission_catalog
 from scripts.capture_shotgun_queries import capture_permission_queries
 from test_standard_mutations import CALLER_LOGIN, build_database, without_requests
 
-TEST_DATA = Path(__file__).parent / "test_data"
 ENTITY_RULES = ("see_entity", "see_field", "create_entity", "retire_entity", "update_field")
 EMPTY_RULES = (
     "see_entity_condition", "update_field_condition", "retire_entity_condition",
     "see_assigned_projects_only", "see_tasks_with_no_project", "see_notes_with_no_project",
 )
 GLOBAL_RULES = ("set_permissions", "admin_ui_access", "sudo")
-
-
-@pytest.fixture(scope="module")
-def snapshot():
-    """Load the tracked, trusted reference snapshot."""
-    with (TEST_DATA / "shotgun_queries.pkl").open("rb") as stream:
-        return pickle.load(stream)
 
 
 def template(set_id: int, code: str, first_rule: int) -> dict:

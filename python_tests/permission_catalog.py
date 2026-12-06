@@ -116,3 +116,21 @@ def read_permission_catalog(database: sqlite3.Connection, kind: str) -> dict:
     ).fetchone()
     payload.update(json.loads(row[0]) if row else {})
     return payload
+
+
+def set_read_rules(path, kind, group_type, rules):
+    """Replace synthetic rules in SQLite so subsequent reads see the role change.
+
+    Edits the rule group ``group_type`` of the ``synthetic`` role that the
+    ``permission_clients`` fixture gives callers of type ``kind``, adding the
+    group when it is missing.
+    """
+    with sqlite3.connect(path) as database:
+        payload = read_permission_catalog(database, kind)
+        groups = payload["permission_rule_sets"]["synthetic"]["rule_groups"]
+        group = next((group for group in groups if group["rule_type"] == group_type), None)
+        if group is None:
+            group = {"rule_type": group_type}
+            groups.append(group)
+        group["rules"] = rules
+        write_permission_catalog(database, kind, payload)

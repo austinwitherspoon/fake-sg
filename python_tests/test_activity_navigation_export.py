@@ -9,7 +9,6 @@ step. The captures cover ``note_thread_read()``, ``activity_stream_read()``,
 exportable.
 """
 
-import pickle
 import sqlite3
 from pathlib import Path
 
@@ -17,7 +16,7 @@ import pytest
 from shotgun_api3 import Shotgun
 
 from python_tests.test_standard_mutations import (
-    CALLER_LOGIN, TEST_DATA, build_database, without_requests,
+    CALLER_LOGIN, build_database, without_requests,
 )
 from scripts.capture_shotgun_queries import (
     capture_activity_queries, capture_export_page_queries, capture_follow_queries,
@@ -70,13 +69,6 @@ def add_event_log_support(path: Path) -> None:
                 meta TEXT
             )
         """)
-
-
-@pytest.fixture(scope="module")
-def snapshot():
-    """Load the tracked, trusted reference snapshot."""
-    with (TEST_DATA / "shotgun_queries.pkl").open("rb") as stream:
-        return pickle.load(stream)
 
 
 def start_client(path: Path) -> Shotgun:
