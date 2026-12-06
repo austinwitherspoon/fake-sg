@@ -733,6 +733,21 @@ mod tests {
                 "Invalid JSON body",
                 json!({"body": "not a number or other value (after ) at line 1, column 1 in 'not json"}),
             ),
+            (
+                "NaN junk",
+                "Invalid JSON body",
+                json!({"body": "unexpected character (after ) at line 1, column 5 in 'NaN junk"}),
+            ),
+            (
+                "-x",
+                "Invalid JSON body",
+                json!({"body": "unexpected character (after ) at line 1, column 2 in '-x"}),
+            ),
+            (
+                "{\"a\":NaN,\"b\":}",
+                "Invalid JSON body",
+                json!({"body": "expected hash value, not a hash close (after b) at line 1, column 14 in '{\"a\":NaN,\"b\":}"}),
+            ),
         ] {
             let response = app
                 .clone()
@@ -835,6 +850,24 @@ mod tests {
                 "[nan,]",
                 "expected array element, not an array close (after ) at line 1, column 6 ",
             ),
+            (
+                "/api/v1/entity/assets",
+                "POST",
+                "-x",
+                "unexpected character 'x' [0x78] (after ) at line 0, column 2 ",
+            ),
+            (
+                "/api/v1/entity/assets",
+                "POST",
+                "NaN junk",
+                "unexpected character 'j' [0x6a] (after ) at line 1, column 5 ",
+            ),
+            (
+                "/api/v1/entity/assets",
+                "POST",
+                "{\"a\":NaN,\"b\":}",
+                "expected hash value, not a hash close (after b) at line 1, column 14 ",
+            ),
         ] {
             let response = app()
                 .oneshot(
@@ -870,6 +903,8 @@ mod tests {
             "{\"value\":NaN}",
             "[nan,1]",
             "-Infinity",
+            "[-,1]",
+            "{\"a\":-}",
         ] {
             let response = app()
                 .oneshot(

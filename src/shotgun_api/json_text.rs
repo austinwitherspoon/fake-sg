@@ -240,18 +240,29 @@ pub(crate) fn request_parse_error(text: &str) -> Option<RequestParseError> {
         return None;
     }
     scan(text, true).map(|error| match error {
-        ParseError::Oj(error) => RequestParseError::InvalidJson(format!(
-            "{} (after {}) at line {}, column {} ",
-            error.message, error.path, error.line, error.column
-        )),
+        ParseError::Oj(mut error) => {
+            let rest = text.strip_prefix('-');
+            if rest.is_some_and(|rest| {
+                !rest.starts_with(|character: char| character.is_ascii_digit())
+                    && !rest.starts_with("Infinity")
+            }) {
+                error.line = error.line.saturating_sub(1);
+                if error.message == "unexpected characters after the JSON document" {
+                    error.column += 1;
+                }
+            }
+            RequestParseError::InvalidJson(format!(
+                "{} (after {}) at line {}, column {} ",
+                error.message, error.path, error.line, error.column
+            ))
+        }
         ParseError::InvalidFloat => RequestParseError::InvalidFloat,
     })
 }
 
 /// Describe errors from the later body parser when no JSON media type was supplied.
 pub(crate) fn body_parse_error(text: &str) -> Option<RequestParseError> {
-    let error = scan(text, false)?;
-    scan(text, true)?;
+    let error = scan_mode(text, false, true)?;
     Some(match error {
         ParseError::Oj(error) => RequestParseError::InvalidJson(format!(
             "{} (after {}) at line {}, column {} in '{text}",
@@ -278,6 +289,11 @@ enum ParseError {
 /// Returns `None` for text this scan accepts; Oj itself is lenient about a few
 /// forms (`NaN`, a bare `-`, unknown escapes) that are reported generically.
 fn scan(text: &str, request: bool) -> Option<ParseError> {
+    scan_mode(text, request, request)
+}
+
+/// Scan using the selected diagnostic style and lenient request token rules.
+fn scan_mode(text: &str, request: bool, lenient_tokens: bool) -> Option<ParseError> {
     let chars: Vec<char> = text.chars().collect();
     let mut stack: Vec<Frame> = Vec::new();
     let mut complete = false;
@@ -310,7 +326,7 @@ fn scan(text: &str, request: bool) -> Option<ParseError> {
         let Some(&character) = chars.get(index) else {
             break;
         };
-        let lenient = request
+        let lenient = lenient_tokens
             .then(|| {
                 ["-Infinity", "Infinity", "NaN", "nan"]
                     .into_iter()
@@ -477,6 +493,10 @@ fn scan(text: &str, request: bool) -> Option<ParseError> {
                         }
                         if index == digits {
                             // Oj reads a bare minus sign as zero.
+                            if lenient_tokens {
+                                complete_value(&mut stack, &mut complete, request);
+                                continue;
+                            }
                             return None;
                         }
                         if chars[digits] == '0' && index > digits + 1 {
