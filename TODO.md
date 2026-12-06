@@ -139,7 +139,7 @@ reference sections replay green.
   `ServerOptions`) and extract each `shotgun_api::dispatch` arm into an
   `op_*` operation returning `Result<Value, Fault>` (§3.2). Ship alone with no
   behavior change; the full pytest suite must pass.
-- [ ] Add the structured `Fault` type (code, message, summary, field, detail,
+- [x] Add the structured `Fault` type (code, message, summary, field, detail,
   kind) (§3.3); keep JSON-RPC output byte-identical.
 - [ ] Convert fault sites to structured faults one family at a time, driven
   by paired captures: unknown fields, invalid relations, value types, missing

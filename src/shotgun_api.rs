@@ -24,6 +24,7 @@ mod decimal;
 mod dependency;
 mod event_log;
 mod export_page;
+pub(crate) mod fault;
 pub(crate) mod follow;
 pub(crate) mod footage;
 pub(crate) mod identity;
@@ -226,7 +227,7 @@ fn auth_fault(error: identity::AuthError) -> Response {
 /// supports: no S3 uploads, no browser or app-session-launcher login flows,
 /// and only the default (password) authentication method. The page limit
 /// comes from the cloned `api_max_entities_per_page` preference.
-pub(crate) fn op_info(context: &OpContext) -> Result<Value, read::ReadError> {
+pub(crate) fn op_info(context: &OpContext) -> Result<Value, fault::OpError> {
     let conn = context.database.open_read_only()?;
     let page_limit = SitePreferences::load(&conn)?.api_max_entities_per_page();
     Ok(json!({
@@ -495,15 +496,28 @@ pub(crate) struct OpContext {
     pub(crate) options: ServerOptions,
 }
 
+/// Convert an engine result into a transport-neutral operation result.
+fn operation_result(
+    result: Result<Value, read::ReadError>,
+    code: i64,
+) -> Result<Value, fault::OpError> {
+    result.map_err(|error| fault::OpError::from_read(error, code))
+}
+
 /// Read requested site preferences, rejecting a missing or invalid preference list.
 pub(crate) fn op_preferences_read(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let raw_prefs = params
         .and_then(|p| p.get("prefs"))
         .and_then(Value::as_array)
-        .ok_or_else(|| read::fault("API preferences_read() 'prefs' must be an array."))?;
+        .ok_or_else(|| {
+            fault::OpError::from_read(
+                read::fault("API preferences_read() 'prefs' must be an array."),
+                103,
+            )
+        })?;
     let requested: Vec<String> = raw_prefs
         .iter()
         .filter_map(Value::as_str)
@@ -518,9 +532,12 @@ pub(crate) fn op_preferences_read(
 pub(crate) fn op_read(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    read::read(&schema, &context.database, params, context.claim.as_ref())
+    operation_result(
+        read::read(&schema, &context.database, params, context.claim.as_ref()),
+        104,
+    )
 }
 
 /// Run a mutation through the shared engine with caller and session attribution.
@@ -529,16 +546,19 @@ pub(crate) fn op_write(
     method: &str,
     params: Option<&Value>,
     session_uuid: Option<&str>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    write::write(
-        &schema,
-        &context.database,
-        method,
-        params,
-        context.origin.as_deref(),
-        context.claim.as_ref(),
-        session_uuid,
+    operation_result(
+        write::write(
+            &schema,
+            &context.database,
+            method,
+            params,
+            context.origin.as_deref(),
+            context.claim.as_ref(),
+            session_uuid,
+        ),
+        104,
     )
 }
 
@@ -546,81 +566,96 @@ pub(crate) fn op_write(
 pub(crate) fn op_summarize(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    summarize::summarize(&schema, &context.database, params, context.claim.as_ref())
+    operation_result(
+        summarize::summarize(&schema, &context.database, params, context.claim.as_ref()),
+        104,
+    )
 }
 
 /// Search display names through the shared search engine for the current caller.
 pub(crate) fn op_text_search(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    text_search::text_search(&schema, &context.database, params, context.claim.as_ref())
+    operation_result(
+        text_search::text_search(&schema, &context.database, params, context.claim.as_ref()),
+        104,
+    )
 }
 
 /// Follow an entity through the shared social engine.
 pub(crate) fn op_follow(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    follow::follow(&schema, &context.database, params)
+    operation_result(follow::follow(&schema, &context.database, params), 103)
 }
 
 /// Remove a follow through the shared social engine.
 pub(crate) fn op_unfollow(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    follow::unfollow(&schema, &context.database, params)
+    operation_result(follow::unfollow(&schema, &context.database, params), 103)
 }
 
 /// Read an entity's followers through the shared social engine.
 pub(crate) fn op_followers(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    follow::followers(&schema, &context.database, params)
+    operation_result(follow::followers(&schema, &context.database, params), 103)
 }
 
 /// Read a user's followed entities through the shared social engine.
 pub(crate) fn op_following(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    follow::following(&schema, &context.database, params)
+    operation_result(follow::following(&schema, &context.database, params), 103)
 }
 
 /// Read the full schema through the shared schema engine.
 pub(crate) fn op_schema_read(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    schema_ops::schema_read(&schema, &context.database, params)
+    operation_result(
+        schema_ops::schema_read(&schema, &context.database, params),
+        104,
+    )
 }
 
 /// Read entity metadata through the shared schema engine.
 pub(crate) fn op_schema_entity_read(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    schema_ops::schema_entity_read(&schema, &context.database, params)
+    operation_result(
+        schema_ops::schema_entity_read(&schema, &context.database, params),
+        104,
+    )
 }
 
 /// Read field metadata through the shared schema engine.
 pub(crate) fn op_schema_field_read(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    schema_ops::schema_field_read(&schema, &context.database, params)
+    operation_result(
+        schema_ops::schema_field_read(&schema, &context.database, params),
+        104,
+    )
 }
 
 /// Create a schema field for the current caller and session.
@@ -628,14 +663,17 @@ pub(crate) fn op_schema_field_create(
     context: &OpContext,
     params: Option<&Value>,
     session_uuid: Option<&str>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let mut schema = context.schema.write().unwrap_or_else(|e| e.into_inner());
-    schema_ops::schema_field_create(
-        &mut schema,
-        &context.database,
-        params,
-        context.claim.as_ref(),
-        session_uuid,
+    operation_result(
+        schema_ops::schema_field_create(
+            &mut schema,
+            &context.database,
+            params,
+            context.claim.as_ref(),
+            session_uuid,
+        ),
+        104,
     )
 }
 
@@ -644,14 +682,17 @@ pub(crate) fn op_schema_field_update(
     context: &OpContext,
     params: Option<&Value>,
     session_uuid: Option<&str>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let mut schema = context.schema.write().unwrap_or_else(|e| e.into_inner());
-    schema_ops::schema_field_update(
-        &mut schema,
-        &context.database,
-        params,
-        context.claim.as_ref(),
-        session_uuid,
+    operation_result(
+        schema_ops::schema_field_update(
+            &mut schema,
+            &context.database,
+            params,
+            context.claim.as_ref(),
+            session_uuid,
+        ),
+        104,
     )
 }
 
@@ -660,14 +701,17 @@ pub(crate) fn op_schema_field_delete(
     context: &OpContext,
     params: Option<&Value>,
     session_uuid: Option<&str>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let mut schema = context.schema.write().unwrap_or_else(|e| e.into_inner());
-    schema_ops::schema_field_delete(
-        &mut schema,
-        &context.database,
-        params,
-        context.claim.as_ref(),
-        session_uuid,
+    operation_result(
+        schema_ops::schema_field_delete(
+            &mut schema,
+            &context.database,
+            params,
+            context.claim.as_ref(),
+            session_uuid,
+        ),
+        104,
     )
 }
 
@@ -675,9 +719,12 @@ pub(crate) fn op_schema_field_delete(
 pub(crate) fn op_work_schedule_read(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    schedule::work_schedule_read(&schema, &context.database, params)
+    operation_result(
+        schedule::work_schedule_read(&schema, &context.database, params),
+        104,
+    )
 }
 
 /// Update a work schedule for the current caller and session.
@@ -685,86 +732,118 @@ pub(crate) fn op_work_schedule_update(
     context: &OpContext,
     params: Option<&Value>,
     session_uuid: Option<&str>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    write::work_schedule_update(
-        &schema,
-        &context.database,
-        params,
-        context.claim.as_ref(),
-        session_uuid,
+    operation_result(
+        write::work_schedule_update(
+            &schema,
+            &context.database,
+            params,
+            context.claim.as_ref(),
+            session_uuid,
+        ),
+        104,
     )
 }
 
 /// Read locally stored user subscriptions.
-pub(crate) fn op_user_subscriptions_read(context: &OpContext) -> Result<Value, read::ReadError> {
-    subscriptions::user_subscriptions_read(&context.database)
+pub(crate) fn op_user_subscriptions_read(context: &OpContext) -> Result<Value, fault::OpError> {
+    operation_result(
+        subscriptions::user_subscriptions_read(&context.database),
+        103,
+    )
 }
 
 /// Create locally stored user subscriptions.
 pub(crate) fn op_user_subscriptions_create(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
-    subscriptions::user_subscriptions_create(&context.database, params)
+) -> Result<Value, fault::OpError> {
+    operation_result(
+        subscriptions::user_subscriptions_create(&context.database, params),
+        103,
+    )
 }
 
 /// Read a Note conversation using the shared activity engine.
 pub(crate) fn op_note_thread(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    note_thread::note_thread_contents(&schema, &context.database, params, context.claim.as_ref())
+    operation_result(
+        note_thread::note_thread_contents(
+            &schema,
+            &context.database,
+            params,
+            context.claim.as_ref(),
+        ),
+        104,
+    )
 }
 
 /// Read an activity stream for the current caller.
 pub(crate) fn op_activity_stream(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    activity::activity_stream(&schema, &context.database, params, context.claim.as_ref())
+    operation_result(
+        activity::activity_stream(&schema, &context.database, params, context.claim.as_ref()),
+        104,
+    )
 }
 
 /// Expand project navigation for the current caller.
 pub(crate) fn op_nav_expand(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    nav::nav_expand(&schema, &context.database, params, context.claim.as_ref())
+    operation_result(
+        nav::nav_expand(&schema, &context.database, params, context.claim.as_ref()),
+        104,
+    )
 }
 
 /// Search project navigation for the current caller.
 pub(crate) fn op_nav_search(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    nav::nav_search(&schema, &context.database, params, context.claim.as_ref())
+    operation_result(
+        nav::nav_search(&schema, &context.database, params, context.claim.as_ref()),
+        104,
+    )
 }
 
 /// Export a Page layout for the current caller.
 pub(crate) fn op_export_page(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    export_page::export_page(&schema, &context.database, params, context.claim.as_ref())
+    operation_result(
+        export_page::export_page(&schema, &context.database, params, context.claim.as_ref()),
+        104,
+    )
 }
 
 /// Update the current caller's last-accessed Project state.
 pub(crate) fn op_update_project_last_accessed(
     context: &OpContext,
     params: Option<&Value>,
-) -> Result<Value, read::ReadError> {
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    user_state::update_project_last_accessed(
-        &schema,
-        &context.database,
-        params,
-        context.claim.as_ref(),
+    operation_result(
+        user_state::update_project_last_accessed(
+            &schema,
+            &context.database,
+            params,
+            context.claim.as_ref(),
+        ),
+        104,
     )
 }
 
@@ -804,11 +883,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                     .await;
             match result {
                 Ok(Ok(value)) => Json(value).into_response(),
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 103, "message": message
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "error_code": fault.code, "message": fault.message
                 }))
                 .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
+                Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun preferences_read internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -839,11 +918,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                         Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
                     }
                 }
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 104, "message": message
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "error_code": fault.code, "message": fault.message
                 }))
                 .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
+                Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun read internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -879,7 +958,7 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
             let result = tokio::task::spawn_blocking(move || {
                 let value = op_write(&context, method, params.as_ref(), session_uuid.as_deref())?;
                 let url_options = upload::UrlOptions::load(&context.database)?;
-                Ok::<_, read::ReadError>((value, url_options))
+                Ok::<_, fault::OpError>((value, url_options))
             })
             .await;
             match result {
@@ -889,11 +968,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                         Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
                     }
                 }
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 104, "message": message
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "error_code": fault.code, "message": fault.message
                 }))
                 .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
+                Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun {method} internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -918,11 +997,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
             .await;
             match result {
                 Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 104, "message": message
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "error_code": fault.code, "message": fault.message
                 }))
                 .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
+                Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun work_schedule_read internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -948,11 +1027,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
             .await;
             match result {
                 Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 104, "message": message
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "error_code": fault.code, "message": fault.message
                 }))
                 .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
+                Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun work_schedule_update internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -985,11 +1064,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
             .await;
             match result {
                 Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 104, "message": message
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "error_code": fault.code, "message": fault.message
                 }))
                 .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
+                Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun {method_name} internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -1031,11 +1110,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
             .await;
             match result {
                 Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 104, "message": message
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "error_code": fault.code, "message": fault.message
                 }))
                 .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
+                Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun {method_name} internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -1058,11 +1137,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                 tokio::task::spawn_blocking(move || op_summarize(&context, params.as_ref())).await;
             match result {
                 Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 104, "message": message
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "error_code": fault.code, "message": fault.message
                 }))
                 .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
+                Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun summarize internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -1093,11 +1172,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                         Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
                     }
                 }
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 104, "message": message
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "error_code": fault.code, "message": fault.message
                 }))
                 .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
+                Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun query_display_name_cache internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -1136,11 +1215,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                     Json(value).into_response()
                 }
                 Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 103, "message": message
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "error_code": fault.code, "message": fault.message
                 }))
                 .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
+                Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun {method_name} internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -1162,11 +1241,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                 tokio::task::spawn_blocking(move || op_user_subscriptions_read(&context)).await;
             match result {
                 Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 103, "message": message
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "error_code": fault.code, "message": fault.message
                 }))
                 .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
+                Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun user_subscriptions_read internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -1191,11 +1270,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
             .await;
             match result {
                 Ok(Ok(value)) => Json(value).into_response(),
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "error_code": 103, "message": message
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "error_code": fault.code, "message": fault.message
                 }))
                 .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
+                Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun user_subscriptions_create internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -1232,7 +1311,7 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                     _ => op_update_project_last_accessed(&context, params),
                 }?;
                 let url_options = upload::UrlOptions::load(&context.database)?;
-                Ok::<_, read::ReadError>((body, url_options))
+                Ok::<_, fault::OpError>((body, url_options))
             })
             .await;
             match result {
@@ -1245,11 +1324,11 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                     }
                     Json(body).into_response()
                 }
-                Ok(Err(read::ReadError::Fault(message))) => Json(json!({
-                    "exception": true, "message": message, "error_code": 104
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "message": fault.message, "error_code": fault.code
                 }))
                 .into_response(),
-                Ok(Err(read::ReadError::Internal(error))) => {
+                Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun {rpc_method:?} internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
@@ -1378,6 +1457,34 @@ mod tests {
             "params": [{"script_name": "s", "script_key": "k"}]
         });
         assert!(read_params(&payload).is_none());
+    }
+
+    /// Keep the exact JSON-RPC fault envelope after converting to structured faults.
+    #[tokio::test]
+    async fn structured_fault_preserves_rpc_response_bytes() {
+        use std::{path::PathBuf, sync::Arc, sync::RwLock};
+
+        let context = OpContext {
+            schema: Arc::new(RwLock::new(crate::schema::Schema::default())),
+            database: Database::file(PathBuf::from("unused.sqlite")),
+            claim: None,
+            origin: None,
+            options: ServerOptions::default(),
+        };
+        let response = dispatch(
+            RpcMethod::PreferencesRead,
+            json!({"method_name": "preferences_read", "params": [{}, {}]}),
+            context,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            br#"{"exception":true,"error_code":103,"message":"API preferences_read() 'prefs' must be an array."}"#
+        );
     }
 
     /// Return HTTP 500 for internal database failures instead of a Shotgun API client fault.

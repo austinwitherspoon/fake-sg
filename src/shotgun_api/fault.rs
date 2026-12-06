@@ -1,0 +1,112 @@
+//! Structured operation faults shared by the API transports.
+
+use std::fmt;
+
+use super::read::ReadError;
+
+/// A client-facing fault with its original RPC message and optional REST details.
+#[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "REST rendering will consume the optional fields in the next phase"
+)]
+pub(crate) struct Fault {
+    pub(crate) code: i64,
+    pub(crate) message: String,
+    pub(crate) summary: Option<String>,
+    pub(crate) field: Option<String>,
+    pub(crate) detail: Option<String>,
+    pub(crate) kind: FaultKind,
+}
+
+/// Classification of a fault when a source-specific kind is known.
+#[derive(Debug)]
+#[allow(
+    dead_code,
+    reason = "Fault families are classified as they migrate to structured errors"
+)]
+pub(crate) enum FaultKind {
+    /// The existing engine has not yet classified this fault.
+    Unclassified,
+    /// The request failed a validation check.
+    Validation,
+    /// The requested resource does not exist.
+    NotFound,
+    /// The caller could not authenticate.
+    Auth,
+}
+
+/// Separate client-facing operation faults from internal failures.
+#[derive(Debug)]
+pub(crate) enum OpError {
+    Fault(Fault),
+    Internal(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl OpError {
+    /// Preserve an engine error while assigning the operation's RPC fault code.
+    pub(crate) fn from_read(error: ReadError, code: i64) -> Self {
+        match error {
+            ReadError::Fault(message) => Self::Fault(Fault {
+                code,
+                message,
+                summary: None,
+                field: None,
+                detail: None,
+                kind: FaultKind::Unclassified,
+            }),
+            ReadError::Internal(error) => Self::Internal(error),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for OpError {
+    /// Preserve SQLite failures as internal errors rather than API faults.
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+impl fmt::Display for OpError {
+    /// Display the original message or the underlying internal error.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fault(fault) => formatter.write_str(&fault.message),
+            Self::Internal(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl std::error::Error for OpError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Preserve the source message and operation-specific code when adapting a fault.
+    #[test]
+    fn wraps_fault_without_changing_the_message() {
+        for code in [103, 104] {
+            let error = OpError::from_read(ReadError::Fault("API read() bad field".into()), code);
+            let OpError::Fault(fault) = error else {
+                panic!("expected an operation fault");
+            };
+            assert_eq!(fault.code, code);
+            assert_eq!(fault.message, "API read() bad field");
+            assert!(fault.summary.is_none());
+            assert!(fault.field.is_none());
+            assert!(fault.detail.is_none());
+            assert!(matches!(fault.kind, FaultKind::Unclassified));
+        }
+    }
+
+    /// Keep a database failure internal instead of rendering it as a client fault.
+    #[test]
+    fn preserves_internal_errors() {
+        let error = ReadError::from(rusqlite::Error::InvalidQuery);
+        assert!(matches!(
+            OpError::from_read(error, 103),
+            OpError::Internal(_)
+        ));
+    }
+}
