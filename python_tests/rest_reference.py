@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 from scripts.capture_shotgun_queries import CaptureRequestTrace
-from scripts.shotgun_rest_client import RestResponse, _capture_body, _entity_path
+from scripts.shotgun_rest_client import RestResponse, RestShotgun, _capture_body, _entity_path
 
 ENTITY_PLACEHOLDER = re.compile(r"<([A-Za-z][A-Za-z0-9_]*)#(?:seed:[A-Za-z0-9_]+|[0-9]+)>")
 REPLAY_ID_PLACEHOLDER = re.compile(r"(?:<caller_id>|" + ENTITY_PLACEHOLDER.pattern + r")")
@@ -356,6 +356,26 @@ def compare_rest_response(
     if actual_body != expected_body:
         raise AssertionError("REST response body differs")
     entities.update(pending)
+
+
+def replay_rest_exchange(
+    client: RestShotgun, exchange: dict[str, Any], entities: dict[str, int], *,
+    bindings: dict[str, Any] | None = None, auth_values: dict[str, str] | None = None,
+    request_headers: dict[str, str] | None = None, body_bytes: bytes | None = None,
+    substitutions: dict[str, str] | None = None, caller_values: list[str] | None = None,
+) -> None:
+    """Send and compare one recorded exchange, saving successful token bindings."""
+    if bindings and bindings.get("response") and auth_values is None:
+        raise ValueError("Authentication response bindings require a mutable value dictionary")
+    prepared = prepare_rest_request(
+        exchange["request"], entities, bindings=bindings, auth_values=auth_values,
+        request_headers=request_headers, body_bytes=body_bytes, substitutions=substitutions,
+    )
+    response = client.raw(**prepared)
+    compare_rest_response(exchange, response, entities, caller_values=caller_values)
+    if bindings and bindings.get("response"):
+        assert auth_values is not None
+        bind_auth_response(response.json(), bindings, auth_values)
 
 
 def validate_entity_dependencies(

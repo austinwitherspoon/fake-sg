@@ -1051,8 +1051,9 @@ error-body differences. So:
   for credentials, refresh rotation, bearer variants, and optional expiry.
   Request preparation resolves explicit bindings and verifies binary payloads.
   Response comparison normalizes captured values and binds matching identities
-  only after the whole response matches. The literal exchange replayer still
-  needs to execute setup, substitutions, and cleanup. Custom
+  only after the whole response matches. Individual exchanges can be replayed
+  and compared, including token bindings; replay still needs to orchestrate
+  setup, substitutions, and cleanup. Custom
   entity cases record preference changes and restoration; replay must restore
   the flags even if a case fails.
 - The capture runs as `--api rpc|rest|both` (default `both`). It writes the

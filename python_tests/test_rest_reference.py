@@ -3,12 +3,14 @@
 import hashlib
 import json
 from email.message import Message
+from unittest.mock import MagicMock
 
 import pytest
 
 from rest_reference import (
     bind_auth_response, bind_entity_results, bound_auth_request, compare_rest_response, exchanges, paired_query_results,
-    prepare_rest_request, resolve_entity_placeholders, spec_coverage, validate_entity_dependencies,
+    prepare_rest_request, replay_rest_exchange, resolve_entity_placeholders, spec_coverage,
+    validate_entity_dependencies,
 )
 from scripts.shotgun_rest_client import RestResponse
 
@@ -195,6 +197,33 @@ def test_compare_rest_response_binds_only_after_full_match() -> None:
     assert entities == {"<Asset#1>": 42}
     with pytest.raises(AssertionError, match="status differs"):
         compare_rest_response(exchange, RestResponse(400, headers, b"{}"), entities)
+
+
+def test_replay_exchange_saves_tokens_only_after_matching_response() -> None:
+    """Replay a grant and retain its token only after validating the result."""
+    exchange = {
+        "request": {"method": "POST", "path": "/api/v1.1/auth/access_token", "query": [],
+                    "content-type": "application/x-www-form-urlencoded", "accept": None,
+                    "authorization_present": False, "body_encoding": "form",
+                    "body": [["password", "<private>"]]},
+        "response": {"status": 200, "content-type": "application/json",
+                     "body": {"access_token": "<token>", "expires_in": 600}},
+    }
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client = MagicMock()
+    client.raw.return_value = RestResponse(
+        200, headers, b'{"access_token":"actual-secret","expires_in":600}',
+    )
+    bindings = {"form": {"password": "<password>"}, "response": {"access_token": "<new_token>"}}
+    values = {"<password>": "test-password"}
+    replay_rest_exchange(client, exchange, {}, bindings=bindings, auth_values=values)
+    assert values["<new_token>"] == "actual-secret"
+    assert client.raw.call_args.kwargs["body"] == b"password=test-password"
+    assert client.raw.call_args.kwargs["authenticated"] is False
+    with pytest.raises(ValueError, match="mutable value"):
+        replay_rest_exchange(client, exchange, {}, bindings=bindings)
+    assert client.raw.call_count == 1
 
 
 def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:
