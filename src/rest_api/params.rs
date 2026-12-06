@@ -200,6 +200,10 @@ pub(super) struct ReadParams {
     pub(super) page_size: Option<i64>,
     /// `page[number]`, starting at 1.
     pub(super) page_number: Option<i64>,
+    /// `options[return_only]`: `active` or `retired`.
+    pub(super) return_only: Option<String>,
+    /// `options[include_archived_projects]`, coerced to a boolean.
+    pub(super) include_archived_projects: Option<bool>,
 }
 
 /// The default `page[size]` when the client sends none.
@@ -216,6 +220,9 @@ pub(super) const MAX_PAGE_SIZE: i64 = 5000;
 pub(super) enum ParamError {
     /// Ordinary parameter failures, reported together as one 400 fault.
     Invalid(Failures),
+    /// A parameter group the reference reads before validating, such as an
+    /// `options` value that is not a hash, which it answers with a 500.
+    ServerError,
 }
 
 /// Validate read parameters in the reference's schema order.
@@ -256,6 +263,54 @@ pub(super) fn validate_read(
             _ => failures.add(&["page"], "must be a hash"),
         }
     }
+    match params.get("options") {
+        None => {}
+        Some(Value::Object(options)) => {
+            if let Some(value) = options.get("include_archived_projects") {
+                result.include_archived_projects = match value {
+                    Value::Null => {
+                        failures.add(&["options", "include_archived_projects"], "must be filled");
+                        None
+                    }
+                    Value::String(text) if text.is_empty() => {
+                        failures.add(&["options", "include_archived_projects"], "must be filled");
+                        None
+                    }
+                    value => coerce_boolean(value).or_else(|| {
+                        failures.add(&["options", "include_archived_projects"], "must be boolean");
+                        None
+                    }),
+                };
+            }
+            if let Some(value) = options.get("return_only") {
+                result.return_only = match value {
+                    Value::String(text) if matches!(text.as_str(), "active" | "retired") => {
+                        Some(text.clone())
+                    }
+                    Value::Null => {
+                        failures.add(&["options", "return_only"], "must be filled");
+                        None
+                    }
+                    Value::String(text) if text.is_empty() => {
+                        failures.add(&["options", "return_only"], "must be filled");
+                        None
+                    }
+                    Value::String(_) => {
+                        failures.add(
+                            &["options", "return_only"],
+                            "must be one of: active, retired",
+                        );
+                        None
+                    }
+                    _ => {
+                        failures.add(&["options", "return_only"], "must be a string");
+                        None
+                    }
+                };
+            }
+        }
+        Some(_) => return Err(ParamError::ServerError),
+    }
     if failures.is_empty() {
         Ok(result)
     } else {
@@ -293,6 +348,7 @@ fn name_list(
             })
     };
     match (value, kind) {
+        (Value::Null, _) => failures.add(&[name], "must be filled"),
         (Value::String(text), _) if text.is_empty() => failures.add(&[name], "must be filled"),
         (Value::String(text), _) => {
             let items: Vec<&str> = text.split(',').collect();
@@ -325,6 +381,30 @@ fn name_list(
         ),
     }
     None
+}
+
+/// Coerce a parameter to a boolean the way dry-types' params coercion does.
+///
+/// JSON booleans pass through, JSON integers 1 and 0 count as true and
+/// false, and strings must be one of the listed spellings. Mixed-case
+/// spellings such as `tRue` are rejected, as at the reference.
+pub(super) fn coerce_boolean(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(flag) => Some(*flag),
+        Value::Number(number) => match number.as_i64()? {
+            1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        },
+        Value::String(text) => match text.as_str() {
+            "1" | "on" | "On" | "ON" | "t" | "true" | "True" | "TRUE" | "T" | "y" | "yes"
+            | "Yes" | "YES" | "Y" => Some(true),
+            "0" | "off" | "Off" | "OFF" | "f" | "false" | "False" | "FALSE" | "F" | "n" | "no"
+            | "No" | "NO" | "N" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Validate one positive `page` integer, recording the first rule it breaks.
@@ -491,6 +571,7 @@ mod tests {
         };
         validate_read(&params, kind).map_err(|error| match error {
             ParamError::Invalid(failures) => failures.into_error().source,
+            ParamError::ServerError => json!("server error"),
         })
     }
 
@@ -688,6 +769,85 @@ mod tests {
                 json!({"page": {"size": [message]}}),
             );
         }
+    }
+
+    /// Coerce option booleans and return_only values like the reference.
+    #[test]
+    fn options_follow_reference_coercion() {
+        for (value, expected) in [
+            (json!("true"), true),
+            (json!("TRUE"), true),
+            (json!("On"), true),
+            (json!("y"), true),
+            (json!("1"), true),
+            (json!(1), true),
+            (json!(true), true),
+            (json!("False"), false),
+            (json!("off"), false),
+            (json!("N"), false),
+            (json!("0"), false),
+            (json!(0), false),
+        ] {
+            let parsed = check(
+                json!({"options": {"include_archived_projects": value.clone(), "return_only": "retired"}}),
+                ReadKind::Search,
+            )
+            .unwrap();
+            assert_eq!(parsed.include_archived_projects, Some(expected), "{value}");
+            assert_eq!(parsed.return_only.as_deref(), Some("retired"));
+        }
+        for (archived, return_only, expected) in [
+            (
+                json!("YeS"),
+                json!("nope"),
+                json!({
+                    "include_archived_projects": ["include_archived_projects must be boolean"],
+                    "return_only": ["return_only must be one of: active, retired"],
+                }),
+            ),
+            (
+                json!(""),
+                json!(""),
+                json!({
+                    "include_archived_projects": ["include_archived_projects must be filled"],
+                    "return_only": ["return_only must be filled"],
+                }),
+            ),
+            (
+                json!(null),
+                json!(null),
+                json!({
+                    "include_archived_projects": ["include_archived_projects must be filled"],
+                    "return_only": ["return_only must be filled"],
+                }),
+            ),
+            (
+                json!(2),
+                json!(5),
+                json!({
+                    "include_archived_projects": ["include_archived_projects must be boolean"],
+                    "return_only": ["return_only must be a string"],
+                }),
+            ),
+        ] {
+            assert_eq!(
+                check(
+                    json!({"options": {"include_archived_projects": archived, "return_only": return_only}}),
+                    ReadKind::Search
+                )
+                .unwrap_err(),
+                json!({"options": expected})
+            );
+        }
+        assert!(check(json!({"options": {"bogus": 1}}), ReadKind::List).is_ok());
+        assert_eq!(
+            check(json!({"options": "5"}), ReadKind::List).unwrap_err(),
+            json!("server error")
+        );
+        assert_eq!(
+            check(json!({"fields": null}), ReadKind::Search).unwrap_err(),
+            json!({"fields": ["fields must be filled"]})
+        );
     }
 
     /// Split names exactly where Rack's key pattern does.
