@@ -476,7 +476,7 @@ impl<'a> Validator<'a> {
                     leaf.entity,
                     leaf.name,
                     leaf.data_type(),
-                    &condition,
+                    condition,
                 ));
             }
             _ => {}
