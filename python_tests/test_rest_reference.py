@@ -56,6 +56,32 @@ def test_rest_and_rpc_captures_use_distinct_seeds_and_paired_case_ids(rest_snaps
         assert set(rest_ids) == set(rpc_ids), section
 
 
+def test_paired_filter_faults_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare filter errors while preserving the observed REST title differences."""
+    rest = {case["query_id"]: case for case in rest_snapshot["queries"]}
+    for expected in snapshot["queries"]:
+        if expected["outcome"] != "error":
+            continue
+        query_id = expected["query_id"]
+        rpc_message = expected["error"]["message"]
+        actual = rest[query_id]["error"]["message"]
+        if " data type doesn't support " in rpc_message:
+            title, separator, _ = rpc_message.partition(":\n")
+            assert separator, query_id
+        elif query_id.startswith("invalid/unknown_field/"):
+            title, separator, _ = rpc_message.partition(":\n")
+            assert separator, query_id
+            title += "."
+        elif query_id.startswith("invalid/number_wrong_type/"):
+            assert "expected [Integer, NilClass]" in rpc_message, query_id
+            title = "Invalid data for 'number' data type"
+        elif " data type(s) but got " in rpc_message:
+            title = rpc_message.replace(":\n", ": ", 1)
+        else:
+            title = rpc_message
+        assert actual == title, query_id
+
+
 def test_paired_dotted_queries_have_matching_outcomes(rest_snapshot, snapshot) -> None:
     """Compare dotted-path results and each observed family of transport fault differences."""
     rpc = {case["label"]: case for case in snapshot["dotted_queries"]}
