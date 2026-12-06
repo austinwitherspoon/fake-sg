@@ -132,6 +132,57 @@ def test_paired_reference_sections_match_in_order(rest_snapshot, snapshot, secti
         assert rest_data == rpc_data, (section, index)
 
 
+@pytest.mark.parametrize(
+    ("section", "indexes", "path", "rpc_value", "rest_value"),
+    [
+        ("user_calendar_mutations", {1, 3, 4}, ("result", "due_date"), "2026-12-09", "2026-12-10"),
+        ("recurring_calendar_mutations", {6, 7, 8, 11}, ("result", "due_date"), "2026-12-10", "2026-12-09"),
+        ("calendar_precedence_mutations", {1, 2, 3}, ("due_date",), "2026-12-09", "2026-12-10"),
+    ],
+)
+def test_paired_user_calendars_match_with_documented_exceptions(
+    rest_snapshot, snapshot, section, indexes, path, rpc_value, rest_value,
+) -> None:
+    """Compare every user-calendar case while checking the captured date differences."""
+    rpc, rest = snapshot[section], rest_snapshot[section]
+    assert len(rpc) == len(rest)
+    assert indexes <= set(range(len(rpc)))
+    for index, (expected, actual) in enumerate(zip(rpc, rest)):
+        rpc_data = {key: copy.deepcopy(value) for key, value in expected.items() if key != "request"}
+        rest_data = {
+            key: value for key, value in actual.items()
+            if key not in {"request", "rest_exchanges", "setup", "teardown"}
+        }
+        if index in indexes:
+            target = rpc_data
+            observed = rest_data
+            for key in path[:-1]:
+                target, observed = target[key], observed[key]
+            assert target[path[-1]] == rpc_value and observed[path[-1]] == rest_value, index
+            target[path[-1]] = rest_value
+        assert rest_data == rpc_data, (section, index)
+
+
+def test_paired_task_scheduling_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Check all task updates and REST's duration-versus-due-date precedence."""
+    rpc, rest = snapshot["task_schedule_mutations"], rest_snapshot["task_schedule_mutations"]
+    assert len(rpc) == len(rest) == 66
+    exceptions = {8, 19, 30, 41, 52, 63}
+    for index, (expected, actual) in enumerate(zip(rpc, rest)):
+        rpc_data = {key: copy.deepcopy(value) for key, value in expected.items() if key != "request"}
+        rest_data = {
+            key: value for key, value in actual.items()
+            if key not in {"request", "rest_exchanges", "setup", "teardown"}
+        }
+        if index in exceptions:
+            assert rpc_data["result"]["due_date"] == "2026-12-10"
+            assert rpc_data["result"]["duration"] == 1920
+            assert rest_data["result"]["due_date"] == "2026-12-07"
+            assert rest_data["result"]["duration"] == 120
+            rpc_data["result"].update(due_date="2026-12-07", duration=120)
+        assert rest_data == rpc_data, index
+
+
 def test_paired_mutation_defaults_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare create defaults after normalizing independently seeded project IDs."""
     traces = []

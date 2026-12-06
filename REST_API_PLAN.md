@@ -453,6 +453,10 @@ input, which pins down the mapping.
 - REST Task links may include `template_task_id: null`. REST update response
   field order can differ from RPC, and the captured ordering changes dependent
   Task scheduling for simultaneous pin/date and duration/date updates.
+  The six paired schedule updates containing start, due, and duration also
+  retain different due dates and durations. Some user-calendar and recurring
+  rule captures differ by one work day; their exact cases are checked in the
+  paired fixture tests.
 - The paired smart-cut sequence has seven updates whose computed fields differ
   between transports. Booking creation returns an omitted `vacation` value
   rather than RPC's false, and Attachment display names are unwrapped text.
