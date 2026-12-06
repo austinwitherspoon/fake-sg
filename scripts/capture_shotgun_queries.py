@@ -371,6 +371,120 @@ def capture_rest_auth(
             setup.delete("HumanUser", user["id"])
 
 
+def capture_rest_records(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture record envelopes, relationships, writes, and batch rollback on disposable records."""
+    project = client.create("Project", {"name": f"synthetic rest records {uuid4().hex}"})
+    active_assets: list[int] = []
+    attachment_id = None
+    try:
+        asset = client.create("Asset", {"project": project, "code": f"synthetic records {uuid4().hex}"})
+        active_assets.append(asset["id"])
+        asset_path = f"/entity/assets/{asset['id']}"
+        cases = CaptureCases()
+        trace = _ACTIVE_REQUEST_TRACE.get()
+
+        def request(label: str, method: str, path: str, **kwargs: Any) -> Any:
+            """Record one HTTP exchange and its protocol outcome."""
+            response = client.raw(method, path, **kwargs)
+            if label in {"list_default", "list_all_fields"} and response.status == 200:
+                if any(row["id"] != asset["id"] for row in response.json()["data"]):
+                    raise RuntimeError("REST record list escaped its synthetic Asset scope")
+            cases.append({"label": label})
+            return response
+
+        scope = [("filter[id]", str(asset["id"]))]
+        request("list_default", "GET", "/entity/assets", query=scope)
+        request("list_all_fields", "GET", "/entity/assets", query=[*scope, ("fields", "*")])
+        request("single_default", "GET", asset_path)
+        request("single_all_fields", "GET", asset_path, query=[("fields", "*")])
+        request("direct_and_dotted", "GET", asset_path, query=[
+            ("fields", "code,project,shots,project.Project.code,project.Project.created_by,shots.Shot.code"),
+        ])
+        for field in ("project", "shots", "code", "sg_fake_sg_no_such_field"):
+            request(f"relationship_{field}", "GET", f"{asset_path}/relationships/{field}")
+        request("relationship_missing_record", "GET", "/entity/assets/999999999/relationships/project")
+        request("file_non_file", "GET", f"{asset_path}/code")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "synthetic.txt"
+            path.write_bytes(b"synthetic REST record attachment")
+            attachment_id = client.upload("Asset", asset["id"], str(path), field_name="sg_creative_brief")
+        if trace:
+            trace.remember_entity({"type": "Attachment", "id": attachment_id}, "Attachment")
+            cases._request_sequence = trace.sequence
+        for alt in (None, "original", "thumbnail", "invalid"):
+            query = [("alt", alt)] if alt else None
+            request(f"file_{alt or 'default'}", "GET", f"{asset_path}/sg_creative_brief", query=query)
+
+        for label, query in (("create_default", None), ("create_empty_fields", [("options[fields]", "")])):
+            response = client.raw("POST", "/entity/assets", query=query, json_body={
+                "code": f"synthetic rest create {uuid4().hex}", "project": entity_link(project),
+            })
+            if response.status != 201:
+                client._raise_rest_error(response)
+            created = response.json()["data"]
+            active_assets.append(created["id"])
+            if trace:
+                trace.remember_entity(created, "Asset")
+            cases.append({"label": label})
+        request("update_default", "PUT", asset_path, json_body={"description": "synthetic update"})
+        request("update_empty", "PUT", asset_path, json_body={})
+        request("update_empty_fields", "PUT", asset_path, query=[("options[fields]", "")], json_body={
+            "description": "synthetic empty fields",
+        })
+        batch_create = client.raw("POST", "/entity/_batch", json_body={"requests": [{
+            "request_type": "create", "entity": "Asset",
+            "data": {"project": entity_link(project), "code": f"synthetic batch {uuid4().hex}"},
+        }]})
+        if not 200 <= batch_create.status < 300:
+            client._raise_rest_error(batch_create)
+        batch_asset = batch_create.json()["data"][0]["data"]
+        active_assets.append(batch_asset["id"])
+        if trace:
+            trace.remember_entity(batch_asset, "Asset")
+        cases.append({"label": "batch_create"})
+        request("batch_update", "POST", "/entity/_batch", json_body={"requests": [{
+            "request_type": "update", "entity": "Asset", "record_id": batch_asset["id"],
+            "data": {"description": "synthetic batch update"},
+        }]})
+        batch_delete = request("batch_delete", "POST", "/entity/_batch", json_body={"requests": [{
+            "request_type": "delete", "entity": "Asset", "record_id": batch_asset["id"],
+        }]})
+        if not 200 <= batch_delete.status < 300:
+            client._raise_rest_error(batch_delete)
+        active_assets.remove(batch_asset["id"])
+        rollback_code = f"synthetic_rollback_{uuid4().hex}"
+        request("batch_rollback", "POST", "/entity/_batch", json_body={"requests": [
+            {"request_type": "create", "entity": "Asset", "data": {
+                "project": entity_link(project), "code": rollback_code,
+            }},
+            {"request_type": "update", "entity": "Asset", "record_id": 999999999,
+             "data": {"code": "synthetic invalid update"}},
+        ]})
+        rollback_read = client.raw("GET", "/entity/assets", query=[
+            ("filter[code]", rollback_code), ("fields", "code"),
+        ])
+        if rollback_read.status != 200:
+            client._raise_rest_error(rollback_read)
+        for row in rollback_read.json()["data"]:
+            if row["attributes"]["code"] != rollback_code:
+                raise RuntimeError("Rollback verification returned an unrelated Asset")
+            active_assets.append(row["id"])
+        cases.append({"label": "batch_rollback_read"})
+        deletion = request("delete_first", "DELETE", asset_path)
+        if not 200 <= deletion.status < 300:
+            client._raise_rest_error(deletion)
+        active_assets.remove(asset["id"])
+        request("delete_second", "DELETE", asset_path)
+        check_public_data(cases, private_values)
+        return cases
+    finally:
+        if attachment_id is not None:
+            client.delete("Attachment", attachment_id)
+        for entity_id in active_assets:
+            client.delete("Asset", entity_id)
+        client.delete("Project", project["id"])
+
+
 class CaptureRequestTrace:
     """Keep the most recent top-level Shotgun call while one capture runs."""
 
@@ -590,6 +704,8 @@ class CaptureRequestTrace:
         """Replace generated IDs, UUIDs, temporary paths, and private values."""
         if isinstance(value, dict):
             kind = value.get("type", value.get("entity_type", entity_type))
+            if self.rest and isinstance(value.get("entity"), str):
+                kind = value["entity"]
             if self.rest and isinstance(value.get("path"), str):
                 match = re.search(r"/entity/([^/?#]+)", value["path"])
                 if match:
@@ -617,10 +733,10 @@ class CaptureRequestTrace:
                     normalized[key] = "<code>"
                 elif key == "id" and isinstance(item, int) and isinstance(kind, str):
                     normalized[key] = self.dynamic_ids.get((kind, item), item)
-                elif key == "entity_id" and isinstance(item, int) and isinstance(kind, str):
+                elif key in {"entity_id", "record_id"} and isinstance(item, int) and isinstance(kind, str):
                     normalized[key] = self.dynamic_ids.get((kind, item), item)
                 elif (
-                    key in {"id", "entity_id"}
+                    key in {"id", "entity_id", "record_id"}
                     and isinstance(item, str)
                     and item.isdecimal()
                     and isinstance(kind, str)
@@ -7363,7 +7479,9 @@ STANDALONE_SECTIONS = {
     "page_settings_queries": capture_page_settings_queries,
 }
 
-REST_ONLY_SECTIONS = {"rest_protocol": capture_rest_protocol, "rest_auth": capture_rest_auth}
+REST_ONLY_SECTIONS = {
+    "rest_protocol": capture_rest_protocol, "rest_auth": capture_rest_auth, "rest_records": capture_rest_records,
+}
 
 REST_SECTIONS = (
     "queries", "dotted_queries", "mutations", "mutation_defaults",
@@ -7375,7 +7493,7 @@ REST_SECTIONS = (
     "summarize_queries", "text_search_queries", "page_settings_queries",
     "uploaded_attachment", "thumbnail_mutations", "web_url_attachments", "local_url_attachments",
     "activity_queries", "navigation_queries", "export_page_queries", "follow_queries",
-    "work_schedule_api", "rest_protocol", "rest_simple_filters", "rest_auth",
+    "work_schedule_api", "rest_protocol", "rest_simple_filters", "rest_auth", "rest_records",
 )
 
 
