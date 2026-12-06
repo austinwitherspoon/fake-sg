@@ -1502,6 +1502,12 @@ class CaptureRequestTrace:
             if self.rest:
                 if value in self.upload_timestamps:
                     return "<datetime:iso>"
+                generated_name = re.fullmatch(r"(Booking|New Published File Type) (\d+)", value)
+                if generated_name:
+                    kind = "Booking" if generated_name.group(1) == "Booking" else "PublishedFileType"
+                    replacement = self.dynamic_ids.get((kind, int(generated_name.group(2))))
+                    if replacement:
+                        value = f"{generated_name.group(1)} {replacement}"
                 def normalize_link(match: re.Match[str]) -> str:
                     """Replace known IDs in entity links without altering unknown IDs."""
                     kind = self.rest_entity_paths.get(match.group(2))

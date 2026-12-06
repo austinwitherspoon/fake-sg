@@ -1089,6 +1089,17 @@ def test_rest_trace_preserves_known_caller_link_for_request_replay() -> None:
     }
 
 
+def test_rest_trace_normalizes_generated_entity_names() -> None:
+    """Keep generated entity display names tied to their own record IDs."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.remember_entity({"type": "Booking", "id": 41}, "Booking")
+    trace.remember_entity({"type": "PublishedFileType", "id": 42}, "PublishedFileType")
+    assert trace.normalize("Booking 41") == "Booking <Booking#0>"
+    assert trace.normalize("New Published File Type 42") == "New Published File Type <PublishedFileType#1>"
+    assert trace.normalize("Booking 42") == "Booking 42"
+    assert trace.normalize("custom Booking 41") == "custom Booking 41"
+
+
 def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:
     """Keep generated stream IDs and typed metadata replayable across captures."""
     trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)

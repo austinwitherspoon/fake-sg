@@ -1062,6 +1062,7 @@ error-body differences. So:
   Successful single-record and batch REST creates are also registered for
   cleanup before their responses are compared.
   Known typed record IDs in echoed Ruby fault hashes are normalized for replay.
+  Generated Booking and PublishedFileType names retain their record identity.
   Summary comparisons evaluate recorded sums of freshly bound record IDs.
   Request-only update/delete translation faults are checked locally with HTTP
   disabled, rather than being mistaken for successful empty exchanges.
