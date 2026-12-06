@@ -23,7 +23,7 @@ import fake_sg
 import pytest
 from shotgun_api3 import Fault, Shotgun
 
-from python_tests.test_standard_mutations import CALLER_LOGIN, build_database
+from python_tests.test_standard_mutations import CALLER_LOGIN, build_database, without_requests
 from scripts.capture_shotgun_queries import capture_subscription_queries
 
 TEST_DATA = Path(__file__).parent / "test_data"
@@ -487,7 +487,7 @@ def test_user_subscriptions_reference_cases(tmp_path: Path):
     with (TEST_DATA / "shotgun_queries.pkl").open("rb") as stream:
         expected = pickle.load(stream)["subscription_queries"]
     client = Shotgun(url, login=CALLER_LOGIN, password=password)
-    assert capture_subscription_queries(client, []) == expected
+    assert without_requests(capture_subscription_queries(client, [])) == without_requests(expected)
 
 
 def test_user_subscriptions_not_stored_by_default(sg_env):

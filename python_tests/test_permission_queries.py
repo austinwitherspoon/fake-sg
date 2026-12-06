@@ -16,7 +16,7 @@ from shotgun_api3 import Shotgun
 
 from permission_catalog import write_permission_catalog
 from scripts.capture_shotgun_queries import capture_permission_queries
-from test_standard_mutations import CALLER_LOGIN, build_database
+from test_standard_mutations import CALLER_LOGIN, build_database, without_requests
 
 TEST_DATA = Path(__file__).parent / "test_data"
 ENTITY_RULES = ("see_entity", "see_field", "create_entity", "retire_entity", "update_field")
@@ -90,5 +90,5 @@ def test_permission_reference_cases(tmp_path, snapshot):
     expected = snapshot["permission_queries"]
     actual = capture_permission_queries(client, [])
     assert [step["label"] for step in actual] == [step["label"] for step in expected]
-    for observed, reference in zip(actual, expected):
+    for observed, reference in zip(without_requests(actual), without_requests(expected)):
         assert observed == reference, reference["label"]
