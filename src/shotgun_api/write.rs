@@ -2120,11 +2120,19 @@ fn human_user_names(
     };
     let (name, first, last) = if let Some(value) = provided_name {
         let Some(name) = normalized(value) else {
-            return Err(fault(if creating {
-                "API create() CRUD ERROR #6: Create failed for [HumanUser]: undefined method 'split' for nil".to_owned()
+            return Err(if creating {
+                super::fault::crud_failure(
+                    "create",
+                    6,
+                    "Create failed for [HumanUser]: undefined method 'split' for nil".into(),
+                )
             } else {
-                "API update() CRUD ERROR #5: Update failed for [HumanUser.name]: undefined method 'split' for nil".to_owned()
-            }));
+                super::fault::crud_failure(
+                    "update",
+                    5,
+                    "Update failed for [HumanUser.name]: undefined method 'split' for nil".into(),
+                )
+            });
         };
         let parts: Vec<_> = name.split_whitespace().collect();
         let (first, last) = if parts.len() == 1 {
@@ -3851,6 +3859,56 @@ mod tests {
     //! Check mutation validation fault formats.
 
     use super::*;
+
+    /// Keep empty HumanUser name errors in the source's CRUD fault family.
+    #[test]
+    fn empty_human_user_name_faults_are_structured() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE HumanUser (id INTEGER, firstname TEXT, lastname TEXT); \
+                 INSERT INTO HumanUser VALUES (1, 'First', 'Last');",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut entity = schema::Entity::default();
+        for name in ["name", "firstname", "lastname"] {
+            entity.fields.insert(
+                name.into(),
+                schema::Field {
+                    display_column_id: None,
+                    data_type: FieldType::new("text", schema::Metadata::default()).unwrap(),
+                    display_name: None,
+                    description: None,
+                    storage: schema::FieldStorage::Scalar(name.into()),
+                },
+            );
+        }
+        for (creating, value, prefix, title) in [
+            (
+                true,
+                json!(""),
+                "API create() CRUD ERROR #6: ",
+                "Create failed for [HumanUser]: undefined method 'split' for nil",
+            ),
+            (
+                false,
+                Value::Null,
+                "API update() CRUD ERROR #5: ",
+                "Update failed for [HumanUser.name]: undefined method 'split' for nil",
+            ),
+        ] {
+            let fields = [json!({"field_name": "name", "value": value})];
+            let Err(ReadError::Structured(fault)) =
+                human_user_names(&entity, &transaction, 1, &fields, creating)
+            else {
+                panic!("expected structured HumanUser fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert_eq!(fault.message, format!("{prefix}{title}"));
+            assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
+        }
+    }
 
     /// Validate incomplete routed connection rows with the reference CRUD title.
     #[test]
