@@ -663,5 +663,18 @@ def test_raw_rpc_capture_rejects_rest_client() -> None:
     recorder = capture_shotgun_queries.RawRpcRecorder(client, "synthetic")
     with patch("scripts.capture_shotgun_queries.urlopen") as send:
         with pytest.raises(RuntimeError, match="cannot run through a REST client"):
-            recorder.rpc("follow", {})
+            recorder.rpc("unsupported_method", {})
         send.assert_not_called()
+
+
+def test_raw_social_capture_uses_rest_methods() -> None:
+    """Translate shared social cases instead of sending JSON-RPC traffic."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    recorder = capture_shotgun_queries.RawRpcRecorder(client, "synthetic")
+    user = {"type": "HumanUser", "id": 1}
+    entity = {"type": "Shot", "id": 2}
+    with patch.object(client, "follow", return_value={"followed": True}) as follow:
+        assert recorder.rpc("follow", {"user": user, "entity": entity}) == {"followed": True}
+    follow.assert_called_once_with(user=user, entity=entity)
