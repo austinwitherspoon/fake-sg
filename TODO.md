@@ -144,8 +144,8 @@ reference sections replay green.
 - [ ] Convert fault sites to structured faults one family at a time, driven
   by paired captures: unknown fields, invalid relations, value types, missing
   records, and invalid entity types first.
-- [ ] Add `src/rest_api.rs` and `src/rest_api/` with module docs (§3.1).
-- [ ] Merge `rest_api::routes` in `src/lib.rs` and add `/api/v1` to
+- [x] Add `src/rest_api.rs` and `src/rest_api/` with module docs (§3.1).
+- [x] Merge `rest_api::routes` in `src/lib.rs` and add `/api/v1` to
   `prefixed_route`'s prefix list.
 - [ ] Route under `/api/v1` and `/api/v1.1` with links using the called
   prefix; `/api/v2` returns 404.
@@ -163,7 +163,7 @@ reference sections replay green.
   `/auth/access_token`.
 - [ ] JSON body parser with Ruby-style parse messages (unexpected token at
   column N, empty input) and `Expected Hash but received Array.`
-- [ ] `GET /` info with the §2.2 keys, values describing fake-sg like
+- [x] `GET /` info with the §2.2 keys, values describing fake-sg like
   JSON-RPC `info()`.
 
 ## Phase 2: Authentication (§2.3, §3.4)

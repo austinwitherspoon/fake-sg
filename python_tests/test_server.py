@@ -6,6 +6,7 @@ and editors receive, rather than only inspecting the Rust source.
 
 import ast
 import inspect
+import json
 import runpy
 import shutil
 import socket
@@ -168,6 +169,21 @@ def test_shotgun_client_receives_rpc_error(server_url: str) -> None:
         assert error.value.errcode == 501
     finally:
         client.close()
+
+
+def test_rest_info_and_unknown_route(server_url: str) -> None:
+    """Expose REST info and generic faults on the same Python server port."""
+    for prefix in ("api/v1", "api/v1.1"):
+        request = Request(f"{server_url}/{prefix}/", headers={"Accept": "application/json"})
+        with urlopen(request, timeout=5) as response:
+            assert response.headers["Content-Type"] == "application/json; charset=utf-8"
+            assert json.load(response)["data"]["api_version"] == "1.1"
+        request = Request(f"{server_url}/{prefix}/not-a-route", headers={"Accept": "application/json"})
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=5)
+        assert error.value.code == 404
+        fault = json.load(error.value)["errors"][0]
+        assert fault["title"] == "Not Found" and fault["code"] == 103
 
 
 def test_server_starts(schema_database):

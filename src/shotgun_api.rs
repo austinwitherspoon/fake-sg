@@ -1355,10 +1355,16 @@ async fn prefixed_route(mut request: axum::extract::Request) -> Response {
 
     let uri = request.uri().clone();
     let path = uri.path();
-    let start = ["/api3/json", "/page/", "/permissions/", "/preferences/"]
-        .iter()
-        .filter_map(|prefix| path.find(prefix).filter(|index| *index > 0))
-        .min();
+    let start = [
+        "/api3/json",
+        "/api/v1",
+        "/page/",
+        "/permissions/",
+        "/preferences/",
+    ]
+    .iter()
+    .filter_map(|prefix| path.find(prefix).filter(|index| *index > 0))
+    .min();
     let Some(start) = start else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1372,6 +1378,7 @@ async fn prefixed_route(mut request: axum::extract::Request) -> Response {
     *request.uri_mut() = stripped;
     let router = Router::new()
         .route("/api3/json", post(json_rpc))
+        .merge(crate::rest_api::routes())
         .merge(web::routes());
     match router.oneshot(request).await {
         Ok(response) => response,
