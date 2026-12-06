@@ -1436,22 +1436,24 @@ fn batch_fault(index: usize, error: ReadError) -> ReadError {
 }
 
 /// Wrap an update failure from the create transaction in the source's create fault.
-fn create_update_fault(error: ReadError) -> ReadError {
+fn create_update_fault(name: &str, error: ReadError) -> ReadError {
     let prefix = "API update() CRUD ERROR #5: ";
+    let wrap = |detail: &str| {
+        let title = format!("Invalid field value, update failed [5 - {detail}]");
+        if matches!(name, "Asset" | "Project" | "Task" | "WorkDayRule") {
+            super::fault::crud_failure_with_uuid("create", 6, title)
+        } else {
+            super::fault::crud_failure("create", 6, title)
+        }
+    };
     match error {
         ReadError::Fault(message) => match message.strip_prefix(prefix) {
-            Some(detail) => fault(format!(
-                "API create() CRUD ERROR #6: Invalid field value, update failed [5 - {detail}]"
-            )),
+            Some(detail) => wrap(detail),
             None => ReadError::Fault(message),
         },
         ReadError::Structured(error) => {
             if let Some(detail) = error.message.strip_prefix(prefix) {
-                super::fault::crud_failure(
-                    "create",
-                    6,
-                    format!("Invalid field value, update failed [5 - {detail}]"),
-                )
+                wrap(detail)
             } else {
                 ReadError::Structured(error)
             }
@@ -1921,7 +1923,7 @@ fn create_with_schedule_mode(
         true,
         check_permissions,
     )
-    .map_err(create_update_fault)?;
+    .map_err(|error| create_update_fault(name, error))?;
     if matches!(name, "Note" | "Reply")
         && let Some(event_id) = new_entity_event
     {
@@ -4341,7 +4343,7 @@ mod tests {
             5,
             "Update failed for [Note.project]: Project expected, got Shot".into(),
         );
-        let ReadError::Structured(error) = create_update_fault(error) else {
+        let ReadError::Structured(error) = create_update_fault("Note", error) else {
             panic!("expected a structured fault");
         };
         let summary = "Invalid field value, update failed [5 - Update failed for [Note.project]: Project expected, got Shot]";
@@ -4362,7 +4364,8 @@ mod tests {
             update.summary.as_deref(),
             Some("Update failed for [Note.project]: Value is not legal.")
         );
-        let ReadError::Structured(create) = create_update_fault(ReadError::Structured(update))
+        let ReadError::Structured(create) =
+            create_update_fault("Note", ReadError::Structured(update))
         else {
             panic!("expected a structured fault");
         };
@@ -4372,5 +4375,44 @@ mod tests {
                 "Invalid field value, update failed [5 - Update failed for [Note.project]: Value is not legal.]"
             )
         );
+    }
+
+    /// Retain the source's UUID distinction when creation wraps an update failure.
+    #[test]
+    fn create_update_fault_metadata_depends_on_entity() {
+        for (name, with_uuid) in [
+            ("Asset", true),
+            ("Project", true),
+            ("Task", true),
+            ("WorkDayRule", true),
+            ("Page", false),
+            ("PageSetting", false),
+        ] {
+            let message = format!(
+                "API update() CRUD ERROR #5: Update failed for [{name}.field]: Invalid statement."
+            );
+            for error in [
+                fault(message.clone()),
+                super::super::fault::crud_failure(
+                    "update",
+                    5,
+                    format!("Update failed for [{name}.field]: Invalid statement."),
+                ),
+            ] {
+                let ReadError::Structured(error) = create_update_fault(name, error) else {
+                    panic!("expected structured create fault");
+                };
+                assert_eq!(
+                    error.message,
+                    format!(
+                        "API create() CRUD ERROR #6: Invalid field value, update failed [5 - Update failed for [{name}.field]: Invalid statement.]"
+                    )
+                );
+                assert_eq!(
+                    matches!(error.kind, super::super::fault::FaultKind::CrudWithUuid),
+                    with_uuid
+                );
+            }
+        }
     }
 }
