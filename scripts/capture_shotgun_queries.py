@@ -497,6 +497,13 @@ def capture_rest_records(client: RestShotgun, private_values: list[str | None]) 
             client._raise_rest_error(deletion)
         active_assets.remove(asset["id"])
         request("delete_second", "DELETE", asset_path)
+        request("revive_missing", "POST", asset_path)
+        request("revive_false", "POST", asset_path, query=[("revive", "false")])
+        revival = request("revive_first", "POST", asset_path, query=[("revive", "true")])
+        if not 200 <= revival.status < 300:
+            client._raise_rest_error(revival)
+        active_assets.append(asset["id"])
+        request("revive_second", "POST", asset_path, query=[("revive", "true")])
         check_public_data(cases, private_values)
         return cases
     finally:
