@@ -23,21 +23,77 @@ fn is_relationship(schema: &Schema, entity_type: &str, field: &str) -> bool {
             .is_some_and(|field| matches!(field.data_type.as_str(), "entity" | "multi_entity"))
 }
 
+/// Return the path segment REST links use for an entity type (`assets`).
+///
+/// This is the clone's `name_pluralized_underscored`, which keeps irregular
+/// and custom-entity plurals exact. A type without JavaScript metadata falls
+/// back to its own name, which REST paths also accept.
+pub(super) fn entity_segment<'a>(schema: &'a Schema, entity_type: &'a str) -> &'a str {
+    schema
+        .entities
+        .get(entity_type)
+        .and_then(|entity| entity.name_pluralized_underscored())
+        .unwrap_or(entity_type)
+}
+
+/// Build a relationship's `{"data", "links"}` value.
+///
+/// `self` points at the relationships endpoint for this field. A non-null
+/// single-entity value also gets `related`, the linked record's own link;
+/// multi-entity values never do. Link values keep every key the engine
+/// returned, such as `name` or the extra keys of `open_notes` items.
+fn relationship(
+    schema: &Schema,
+    prefix: &str,
+    record_path: &str,
+    field: &str,
+    value: Value,
+) -> Value {
+    let mut links = Map::new();
+    links.insert(
+        "self".into(),
+        json!(format!("{record_path}/relationships/{field}")),
+    );
+    if let Value::Object(target) = &value
+        && let (Some(kind), Some(id)) =
+            (target.get("type").and_then(Value::as_str), target.get("id"))
+    {
+        links.insert(
+            "related".into(),
+            json!(format!(
+                "{prefix}/entity/{}/{id}",
+                entity_segment(schema, kind)
+            )),
+        );
+    }
+    json!({"data": value, "links": links})
+}
+
 /// Wrap one engine record in the REST record envelope.
 ///
 /// `type` and `id` move to the top level; the remaining fields are split
-/// into `attributes` and `relationships` (each relationship as
-/// `{"data": value}`).
-pub(super) fn record(schema: &Schema, entity_type: &str, mut row: Map<String, Value>) -> Value {
+/// into `attributes` and `relationships`. `prefix` is the version prefix
+/// the client called (`/api/v1.1`), which every link repeats.
+pub(super) fn record(
+    schema: &Schema,
+    prefix: &str,
+    entity_type: &str,
+    mut row: Map<String, Value>,
+) -> Value {
     let id = row.remove("id").unwrap_or(Value::Null);
     let kind = row
         .remove("type")
         .unwrap_or_else(|| Value::String(entity_type.to_owned()));
+    let record_path = format!(
+        "{prefix}/entity/{}/{id}",
+        entity_segment(schema, entity_type)
+    );
     let mut attributes = Map::new();
     let mut relationships = Map::new();
     for (field, value) in row {
         if is_relationship(schema, entity_type, &field) {
-            relationships.insert(field, json!({"data": value}));
+            let value = relationship(schema, prefix, &record_path, &field, value);
+            relationships.insert(field, value);
         } else {
             attributes.insert(field, value);
         }
@@ -70,7 +126,10 @@ mod tests {
 
     /// Build an Asset schema with scalar, entity, and multi-entity fields.
     pub(super) fn schema() -> Schema {
-        let mut asset = Entity::default();
+        let mut asset = Entity {
+            javascript_schema: Some(json!({"name_pluralized_underscored": "assets"})),
+            ..Entity::default()
+        };
         for (name, data_type) in [
             ("code", "text"),
             ("image", "image"),
@@ -82,6 +141,13 @@ mod tests {
         }
         let mut schema = Schema::default();
         schema.entities.insert("Asset".into(), asset);
+        schema.entities.insert(
+            "Project".into(),
+            Entity {
+                javascript_schema: Some(json!({"name_pluralized_underscored": "projects"})),
+                ..Entity::default()
+            },
+        );
         schema
     }
 
@@ -99,26 +165,73 @@ mod tests {
         }) else {
             unreachable!();
         };
-        let record = record(&schema(), "Asset", row);
+        let record = record(&schema(), "/api/v1.1", "Asset", row);
         assert_eq!(
-            record,
+            record["attributes"],
             json!({
-                "type": "Asset",
-                "attributes": {
-                    "code": "hero",
-                    "project.Project.created_by": {"type": "HumanUser", "id": 3, "name": "U"},
-                    "unknown": 1,
-                },
-                "relationships": {
-                    "project": {"data": {"type": "Project", "id": 2, "name": "P"}},
-                    "shots": {"data": []},
-                },
-                "id": 7,
+                "code": "hero",
+                "project.Project.created_by": {"type": "HumanUser", "id": 3, "name": "U"},
+                "unknown": 1,
             })
+        );
+        assert_eq!(
+            record["relationships"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["project", "shots"]
         );
         assert_eq!(
             record.as_object().unwrap().keys().collect::<Vec<_>>(),
             ["type", "attributes", "relationships", "id"]
         );
+    }
+
+    /// Link every relationship to its endpoint and non-null single links to their records.
+    #[test]
+    fn relationships_have_self_and_related_links() {
+        let Value::Object(row) = json!({
+            "type": "Asset",
+            "id": 7,
+            "project": {"type": "Project", "id": 2, "name": "P"},
+            "shots": [{"type": "Shot", "id": 4, "name": "S"}],
+            "open_notes": [{"type": "Note", "id": 5, "name": "N", "subject": "x", "created_at": "2026-12-06 03:45:24 UTC"}],
+        }) else {
+            unreachable!();
+        };
+        let record = record(&schema(), "/api/v1", "Asset", row);
+        assert_eq!(
+            record["relationships"],
+            json!({
+                "project": {
+                    "data": {"type": "Project", "id": 2, "name": "P"},
+                    "links": {
+                        "self": "/api/v1/entity/assets/7/relationships/project",
+                        "related": "/api/v1/entity/projects/2",
+                    },
+                },
+                "shots": {
+                    "data": [{"type": "Shot", "id": 4, "name": "S"}],
+                    "links": {"self": "/api/v1/entity/assets/7/relationships/shots"},
+                },
+                "open_notes": {
+                    "data": [{"type": "Note", "id": 5, "name": "N", "subject": "x", "created_at": "2026-12-06 03:45:24 UTC"}],
+                    "links": {"self": "/api/v1/entity/assets/7/relationships/open_notes"},
+                },
+            })
+        );
+        let Value::Object(row) = json!({"type": "Asset", "id": 7, "project": null}) else {
+            unreachable!();
+        };
+        assert_eq!(
+            record_value(&schema(), row)["relationships"]["project"],
+            json!({"data": null, "links": {"self": "/api/v1.1/entity/assets/7/relationships/project"}})
+        );
+    }
+
+    /// Wrap a row with the default version prefix.
+    fn record_value(schema: &Schema, row: Map<String, Value>) -> Value {
+        record(schema, "/api/v1.1", "Asset", row)
     }
 }
