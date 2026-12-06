@@ -373,10 +373,62 @@ fn single_body(context: &OpContext, request: &RecordRequest) -> Result<Value, Re
     Ok(records.body(record, links))
 }
 
+/// Answer `GET /entity/{entity}/{id}/relationships/{field}` with one link field's value.
+///
+/// The field must exist and be an entity or multi-entity field, checked
+/// before the record. `fields` and `page` are ignored, while `options`
+/// choose active or retired records and appear in the `self` link.
+fn relationship_body(
+    context: &OpContext,
+    request: &RecordRequest,
+    field: &str,
+) -> Result<Value, ReadFailure> {
+    let entity_type = entity_type(context, &request.read.segment)?;
+    let mut params = validate_record(
+        &parse_query(&request.query),
+        &request.id,
+        RecordRoute::Relationship,
+    )?;
+    if !matches!(
+        field_type(context, &entity_type, field)?,
+        FieldType::Entity(_) | FieldType::MultiEntity(_)
+    ) {
+        return Err(RestError {
+            status: StatusCode::BAD_REQUEST,
+            code: 103,
+            title: format!("Field '{field}' is not a relationship field"),
+            source: json!({"related_field": [" is not an Entity or Multi Entity field."]}),
+            detail: Value::Null,
+            id: None,
+            crud_error_uuid: false,
+        }
+        .into());
+    }
+    params.read.fields = Some(vec![field.to_owned()]);
+    let read = record_read(context, &entity_type, &params, DefaultFields::None);
+    params.read.fields = None;
+    let Some(mut row) = read_row(context, &read)? else {
+        return Err(record_not_found(&entity_type, params.id, 103));
+    };
+    let data = row.remove(field).unwrap_or(Value::Null);
+    let path = format!("{}/relationships/{field}", request.path());
+    Ok(json!({"data": data, "links": {"self": envelope::self_link(&path, &params.read)}}))
+}
+
 /// Handle `GET` and `HEAD` on `/entity/{entity}/{id}`.
 pub(super) async fn single(context: OpContext, request: RecordRequest) -> Response {
     let read = request.read.clone();
     respond(read, move |_| single_body(&context, &request)).await
+}
+
+/// Handle `GET` and `HEAD` on `/entity/{entity}/{id}/relationships/{field}`.
+pub(super) async fn relationship(
+    context: OpContext,
+    request: RecordRequest,
+    field: String,
+) -> Response {
+    let read = request.read.clone();
+    respond(read, move |_| relationship_body(&context, &request, &field)).await
 }
 
 /// Handle `POST /entity/{entity}/_search`.

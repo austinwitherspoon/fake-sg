@@ -284,6 +284,19 @@ async fn dispatch(
             };
             return entity::single(context, request).await;
         }
+        ["entity", segment, id, "relationships", field]
+            if inflect::is_entity_segment(segment)
+                && is_record_id(id)
+                && !field.is_empty()
+                && (method == Method::GET || head) =>
+        {
+            let request = entity::RecordRequest {
+                read: read_request(segment),
+                id: (*id).to_owned(),
+                query,
+            };
+            return entity::relationship(context, request, (*field).to_owned()).await;
+        }
         ["entity", segment, "_search"]
             if inflect::is_entity_segment(segment) && method == Method::POST =>
         {
