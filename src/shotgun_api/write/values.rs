@@ -417,17 +417,25 @@ pub(super) fn password_value(
     if problems.is_empty() {
         return Ok(Some(SqlValue::Text(hash_credential(text)?.stored)));
     }
-    Err(fault(if creating {
-        format!(
-            "API create() CRUD ERROR #6: Create failed for [{entity}]: Validation failed: {}",
-            problems.join(", ")
+    Err(if creating {
+        crate::shotgun_api::fault::crud_failure(
+            "create",
+            6,
+            format!(
+                "Create failed for [{entity}]: Validation failed: {}",
+                problems.join(", ")
+            ),
         )
     } else {
-        format!(
-            "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: {}",
-            problems.join("\n")
+        crate::shotgun_api::fault::crud_failure(
+            "update",
+            5,
+            format!(
+                "Update failed for [{entity}.{field}]: {}",
+                problems.join("\n")
+            ),
         )
-    }))
+    })
 }
 
 /// Salt and hash a password or script key, reporting random-number failures as internal.
@@ -1158,6 +1166,26 @@ mod tests {
             fault.summary.as_deref(),
             Some("Update failed for [Asset.sg_fake_sg_timecode]: Invalid statement.")
         );
+        assert!(matches!(
+            fault.kind,
+            crate::shotgun_api::fault::FaultKind::Crud
+        ));
+    }
+
+    /// Keep password validation messages in the reference CRUD envelope.
+    #[test]
+    fn invalid_password_has_reference_title() {
+        let ReadError::Structured(fault) =
+            password_value(true, "HumanUser", "password_proxy", &json!(" ")).unwrap_err()
+        else {
+            panic!("expected a structured fault");
+        };
+        let title = "Create failed for [HumanUser]: Validation failed: Password can't be blank, Password is too short (minimum is 3 characters)";
+        assert_eq!(
+            fault.message,
+            format!("API create() CRUD ERROR #6: {title}")
+        );
+        assert_eq!(fault.summary.as_deref(), Some(title));
         assert!(matches!(
             fault.kind,
             crate::shotgun_api::fault::FaultKind::Crud
