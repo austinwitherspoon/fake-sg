@@ -131,7 +131,8 @@ def test_rest_full_capture_uses_separate_seed_and_is_atomic(
     with output.open("rb") as stream:
         results = pickle.load(stream)
     assert results["rest_api_version"] == "1.1"
-    assert set(capture_shotgun_queries.REST_SECTIONS) <= results.keys()
+    assert set(capture_shotgun_queries.REST_SECTIONS) - {"rest_custom_entity_paths"} <= results.keys()
+    assert "rest_custom_entity_paths" not in results
     setup.close.assert_called_once()
     client.close.assert_called_once()
 

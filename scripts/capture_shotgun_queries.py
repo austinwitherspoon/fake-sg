@@ -723,6 +723,102 @@ def capture_rest_entity_link_mismatches(
     return result
 
 
+def capture_rest_custom_entity_paths(
+    client: RestShotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
+    """Temporarily enable unused custom entities and capture their REST path forms."""
+    setup = rpc_setup_client(client, setup_client)
+    session = setup.get_session_token()
+    if not session:
+        raise RuntimeError("The reference did not issue an RPC session token")
+    cookie = {"Cookie": f"_session_id={session}"}
+
+    def preferences() -> dict[str, Any]:
+        """Read current preferences solely to choose and restore custom-entity flags."""
+        request = Request(client.base_url.rstrip("/") + "/preferences/get_prefs", headers=cookie)
+        with urlopen(request, context=client._ssl_context) as response:
+            return json.load(response)["prefs"]
+
+    def set_preference(name: str, value: str) -> None:
+        """Change one custom-entity flag and confirm its actual saved value."""
+        request = Request(
+            client.base_url.rstrip("/") + "/preferences/update_prefs",
+            data=urlencode({"pref_type": "site", name: value}).encode("utf-8"),
+            headers=cookie, method="POST",
+        )
+        with urlopen(request, context=client._ssl_context) as response:
+            response.read()
+        if preferences()[name]["value"] != value:
+            raise RuntimeError(f"Could not set custom entity preference {name}")
+
+    original = preferences()
+    selections = []
+    for prefix in ("custom_entity", "custom_non_project_entity"):
+        candidates = [
+            f"use_{prefix}{index:02d}s" for index in range(1, 100)
+            if f"use_{prefix}{index:02d}s" in original
+            and original[f"use_{prefix}{index:02d}s"]["value"] == "no"
+        ]
+        if not candidates:
+            raise RuntimeError(f"No unused {prefix} preference is available")
+        selections.append((prefix, candidates))
+
+    project = client.create("Project", {"name": f"synthetic custom entity {uuid4().hex}"})
+    cases = CaptureCases()
+    try:
+        for prefix, candidates in selections:
+            captured = False
+            for name in candidates:
+                index = name.removeprefix(f"use_{prefix}").removesuffix("s")
+                kind = ("CustomEntity" if prefix == "custom_entity" else "CustomNonProjectEntity") + index
+                entity = None
+                retired = False
+                try:
+                    set_preference(name, "yes")
+                    active = setup.find(kind, [], ["id"], limit=1)
+                    retired_records = setup.find(kind, [], ["code"], retired_only=True)
+                    if active or any(
+                        not isinstance(record.get("code"), str)
+                        or not record["code"].startswith("synthetic custom ")
+                        for record in retired_records
+                    ):
+                        continue
+                    data: dict[str, Any] = {"code": f"synthetic custom {uuid4().hex}"}
+                    if prefix == "custom_entity":
+                        data["project"] = entity_link(project)
+                    entity = setup.create(kind, data)
+                    if not setup.delete(kind, entity["id"]):
+                        raise RuntimeError(f"Could not retire synthetic {kind} record")
+                    retired = True
+                    trace = _ACTIVE_REQUEST_TRACE.get()
+                    if trace:
+                        cases._request_sequence = trace.sequence
+                    singular = name.removeprefix("use_").removesuffix("s")
+                    plural = name.removeprefix("use_")
+                    for variant, form in (
+                        ("exact", kind), ("singular", singular), ("plural", plural),
+                        ("upper", plural.upper()), ("lower_camel", kind[0].lower() + kind[1:]),
+                        ("spaced", plural.replace("_", " ")), ("dashed", plural.replace("_", "-")),
+                    ):
+                        response = redacted_rest_raw(client, "GET", f"/schema/{quote(form, safe='')}")
+                        cases.append({"entity_type": kind, "form": form, "variant": variant, "status": response.status})
+                    captured = True
+                finally:
+                    try:
+                        if entity is not None and not retired:
+                            setup.delete(kind, entity["id"])
+                    finally:
+                        set_preference(name, original[name]["value"])
+                if captured:
+                    break
+            if not captured:
+                raise RuntimeError(f"No empty {prefix} entity type is available")
+        check_public_data(cases, private_values)
+        return cases
+    finally:
+        client.delete("Project", project["id"])
+
+
 class CaptureRequestTrace:
     """Keep the most recent top-level Shotgun call while one capture runs."""
 
@@ -7747,6 +7843,7 @@ REST_ONLY_SECTIONS = {
     "rest_records": capture_rest_records, "rest_uploads": capture_rest_uploads, "rest_site": capture_rest_site,
     "rest_entity_path_forms": capture_rest_entity_path_forms,
     "rest_entity_link_mismatches": capture_rest_entity_link_mismatches,
+    "rest_custom_entity_paths": capture_rest_custom_entity_paths,
 }
 
 REST_SECTIONS = (
@@ -7760,7 +7857,7 @@ REST_SECTIONS = (
     "uploaded_attachment", "thumbnail_mutations", "web_url_attachments", "local_url_attachments",
     "activity_queries", "navigation_queries", "export_page_queries", "follow_queries",
     "work_schedule_api", "rest_protocol", "rest_simple_filters", "rest_auth", "rest_records", "rest_uploads",
-    "rest_site", "rest_entity_path_forms", "rest_entity_link_mismatches",
+    "rest_site", "rest_entity_path_forms", "rest_entity_link_mismatches", "rest_custom_entity_paths",
 )
 
 
@@ -7900,6 +7997,8 @@ def run_rest_capture(
             results["rest_spec"] = capture_rest_spec(client)
             for section in REST_SECTIONS:
                 if section == "queries":
+                    continue
+                if section == "rest_custom_entity_paths" and not getattr(args, "custom_entities", False):
                     continue
                 function = globals()[f"capture_{section}"]
                 parameters = inspect.signature(function).parameters
@@ -8046,6 +8145,10 @@ def main() -> None:
         "--thumbnail-fixtures", nargs=2, type=Path, metavar=("SOURCE_DIR", "OUTPUT_DIR"),
         help="Capture JPEG references for the known synthetic thumbnail source fixtures",
     )
+    parser.add_argument(
+        "--custom-entities", action="store_true",
+        help="Temporarily enable unused custom entities to capture REST path forms",
+    )
     args = parser.parse_args()
     write_query_matrix(query_file=DEFAULT_QUERY_FILE)
     if args.section and args.thumbnail_fixtures:
@@ -8054,6 +8157,10 @@ def main() -> None:
         parser.error("--output requires --api rpc or --api rest")
     if args.thumbnail_fixtures and args.api == "rest":
         parser.error("--thumbnail-fixtures requires the JSON-RPC API")
+    if args.custom_entities and (args.api == "rpc" or args.thumbnail_fixtures):
+        parser.error("--custom-entities requires REST capture without --thumbnail-fixtures")
+    if args.section and "rest_custom_entity_paths" in args.section and not args.custom_entities:
+        parser.error("rest_custom_entity_paths requires --custom-entities")
     if args.api == "rest" and args.section:
         unsupported = set(args.section) - set(REST_SECTIONS)
         if unsupported:
@@ -8074,6 +8181,8 @@ def main() -> None:
         rest_args.output = args.output or DEFAULT_REST_QUERY_FILE
         if args.section:
             rest_args.section = [section for section in args.section if section in REST_SECTIONS]
+            if args.custom_entities and "rest_custom_entity_paths" not in rest_args.section:
+                rest_args.section.append("rest_custom_entity_paths")
             if not rest_args.section:
                 return
         run_rest_capture(rest_args, server, settings, private_values)

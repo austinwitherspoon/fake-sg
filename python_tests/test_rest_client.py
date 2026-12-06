@@ -906,6 +906,36 @@ def test_entity_metadata_probe_discards_response_body() -> None:
     assert captured == [{"request": {"method": "GET"}, "response": {"status": 200, "body": "<site-data>"}}]
 
 
+def test_custom_entity_capture_restores_preference_on_failure() -> None:
+    """Restore the original site flag even when a custom-entity lookup fails."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    setup.get_session_token.return_value = "session"
+    setup.find.side_effect = RuntimeError("synthetic lookup failure")
+    initial = {
+        "use_custom_entity01s": {"value": "no"},
+        "use_custom_non_project_entity01s": {"value": "no"},
+    }
+    enabled = {**initial, "use_custom_entity01s": {"value": "yes"}}
+    responses = [
+        TokenResponse(json.dumps({"prefs": initial}).encode()), TokenResponse(b"{}"),
+        TokenResponse(json.dumps({"prefs": enabled}).encode()), TokenResponse(b"{}"),
+        TokenResponse(json.dumps({"prefs": initial}).encode()),
+    ]
+    with (
+        patch.object(client, "create", return_value={"type": "Project", "id": 1}),
+        patch.object(client, "delete") as delete,
+        patch("scripts.capture_shotgun_queries.urlopen", side_effect=responses) as web,
+    ):
+        with pytest.raises(RuntimeError, match="synthetic lookup failure"):
+            capture_shotgun_queries.capture_rest_custom_entity_paths(client, [], setup_client=setup)
+    posts = [parse_qs(call.args[0].data.decode()) for call in web.call_args_list if call.args[0].data]
+    assert [post["use_custom_entity01s"] for post in posts] == [["yes"], ["no"]]
+    delete.assert_called_once_with("Project", 1)
+
+
 def test_rest_auth_capture_keeps_only_claim_shapes_and_retires_once() -> None:
     """Capture claim structure without token contents and avoid a second user retirement."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

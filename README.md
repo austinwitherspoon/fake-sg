@@ -397,6 +397,8 @@ REST-only `rest_protocol`, `rest_auth`, `rest_records`, `rest_uploads`, and
 credentials and records claim shapes, not claim values.
 The `rest_entity_path_forms` and `rest_entity_link_mismatches` sections check
 entity naming without saving the source schema or unrelated records.
+`--custom-entities` also temporarily enables unused custom entity types for
+path checks and restores their site preferences afterward.
 
 - **Use a disposable test site only:** The script creates new test projects and
   adds custom fields to your site's schema.
