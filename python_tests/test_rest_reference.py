@@ -143,3 +143,9 @@ def test_static_entity_dependency_check() -> None:
     with pytest.raises(ValueError, match="read: Missing entity binding"):
         validate_entity_dependencies(cases[1:])
     validate_entity_dependencies(cases[1:], {"<Asset#1>": 42})
+    validate_entity_dependencies([{"label": "legacy", "setup": {"observation": True}}],
+                                 legacy_observations=True)
+    validate_entity_dependencies([{"label": "legacy", "setup": [{"splits": []}]}],
+                                 legacy_observations=True)
+    with pytest.raises(ValueError, match="Invalid replay setup"):
+        validate_entity_dependencies([{"label": "bad", "setup": "not a setup list"}])

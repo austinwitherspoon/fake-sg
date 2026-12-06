@@ -217,12 +217,15 @@ def bind_entity_results(expected: Any, actual: Any, entities: dict[str, int]) ->
 
 
 def validate_entity_dependencies(
-    cases: list[dict[str, Any]], initial_entities: dict[str, int] | None = None,
+    cases: list[dict[str, Any]], initial_entities: dict[str, int] | None = None, *,
+    legacy_observations: bool = False,
 ) -> None:
     """Check that setup or an earlier response introduces each requested entity.
 
     This static check assigns temporary IDs; actual replay binds the values
     returned by the server. It does not check non-entity placeholders.
+    Legacy captures may use ``setup`` for observations rather than actions;
+    callers must explicitly opt in to ignoring those observation shapes.
     """
     entities = dict(initial_entities or {})
 
@@ -241,7 +244,18 @@ def validate_entity_dependencies(
 
     for case in cases:
         try:
-            for action in case.get("setup", []):
+            setup = case.get("setup", [])
+            if legacy_observations and (
+                isinstance(setup, dict)
+                or isinstance(setup, list)
+                and all(isinstance(item, dict) and "method" not in item for item in setup)
+            ):
+                setup = []
+            if not isinstance(setup, list):
+                raise ValueError("Invalid replay setup")
+            for action in setup:
+                if not isinstance(action, dict) or not isinstance(action.get("kwargs"), dict):
+                    raise ValueError("Invalid replay setup action")
                 resolve_entity_placeholders(action["kwargs"], entities)
                 remember(action.get("result"))
             for exchange in case.get("rest_exchanges", []):
