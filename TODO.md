@@ -127,7 +127,7 @@ reference sections replay green.
 - [x] Run `check_public_data` on the REST pickle.
 - [x] Extend `write_query_matrix` with the REST part of `TEST_QUERIES.md`
   (§5.7) and extend the "every capture is listed" test to the REST pickle.
-- [ ] Add `python_tests/test_rest_reference.py` (no server): spec path and
+- [x] Add `python_tests/test_rest_reference.py` (no server): spec path and
   method coverage, no private values, placeholders resolve,
   `RestUntranslatable` only where listed, and paired RPC/REST equality with a
   documented list of differences.
