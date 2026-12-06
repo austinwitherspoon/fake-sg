@@ -766,6 +766,8 @@ def test_paired_text_search_match_with_documented_exceptions(rest_snapshot, snap
             else:
                 assert expected["outcome"] == "error", label
                 assert actual.get("fault_type") != "RestUntranslatable", label
+                assert label in {"ts/fault_short_empty", "ts/fault_unknown_entity"}, label
+                assert actual["message"] == "Request Parameters invalid.", label
 
 
 def test_paired_task_dependencies_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
