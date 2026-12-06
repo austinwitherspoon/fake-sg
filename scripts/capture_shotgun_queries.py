@@ -1005,17 +1005,18 @@ class CaptureRequestTrace:
     def record_rest_exchange(self, exchange: dict[str, Any]) -> None:
         """Associate a sanitized HTTP exchange with the active public call."""
         def remember_paths(value: Any) -> None:
-            """Learn REST plural names from typed response records."""
+            """Learn REST plural names and IDs from typed response records."""
             if isinstance(value, dict):
                 kind = value.get("type")
                 links = value.get("links")
                 if isinstance(kind, str) and isinstance(links, dict):
                     link = links.get("self")
                     if isinstance(link, str):
-                        match = re.search(r"/entity/([^/]+)/\d+(?:[/?#]|$)", link)
-                        if match:
+                        match = re.search(r"/entity/([^/]+)/(\d+)(?:[/?#]|$)", link)
+                        if match and value.get("id") == int(match.group(2)):
                             self.rest_entity_paths[match.group(1)] = kind
                             self.rest_entity_paths[kind] = kind
+                            self.remember_entity(value, kind)
                 for item in value.values():
                     remember_paths(item)
             elif isinstance(value, list):

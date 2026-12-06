@@ -944,6 +944,25 @@ def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:
     assert empty["earliest_update_id"] == 0
 
 
+def test_rest_trace_learns_implicit_entities_from_response_links() -> None:
+    """Normalize IDs discovered only in REST response records and later requests."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.record_request("find", {})
+    trace.record_rest_exchange({
+        "request": {"path": "/api/v1.1/entity/assets"},
+        "response": {"body": {"data": [{
+            "type": "Attachment", "id": 42,
+            "links": {"self": "/api/v1.1/entity/attachments/42"},
+        }]}},
+    })
+    body = trace.exchanges_since(0)[0]["response"]["body"]["data"][0]
+    assert body["id"] == "<Attachment#0>"
+    assert body["links"]["self"] == "/api/v1.1/entity/attachments/<Attachment#0>"
+    assert trace.normalize("/api/v1.1/entity/attachments/42") == (
+        "/api/v1.1/entity/attachments/<Attachment#0>"
+    )
+
+
 def test_rest_trace_normalizes_caller_and_project_ids_in_urls() -> None:
     """Hide the caller and synthetic project IDs in request bodies and signed links."""
     trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True, caller_id=17)
