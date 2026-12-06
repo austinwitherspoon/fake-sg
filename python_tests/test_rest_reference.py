@@ -122,6 +122,48 @@ def test_replay_calendar_lookup_and_rest_mutations_are_owned() -> None:
     setup.delete.assert_called_once_with("WorkDayRule", 11)
 
 
+def test_replay_accepts_empty_unfollow_response() -> None:
+    """Do not parse a successful 204 social response as a record update."""
+    client, setup = MagicMock(), MagicMock()
+    setup.create.return_value = {"type": "Asset", "id": 9}
+    setup.find_one.return_value = {"id": 9}
+    setup.delete.return_value = True
+    client.raw.return_value = RestResponse(204, Message(), b"")
+    case = {
+        "label": "unfollow",
+        "setup": [{"method": "create", "kwargs": {"entity_type": "Asset", "data": {}},
+                   "result": {"type": "Asset", "id": "<Asset#1>"}}],
+        "rest_exchanges": [{
+            "request": {"method": "PUT", "path": "/api/v1.1/entity/assets/<Asset#1>/unfollow",
+                        "query": [], "content-type": "application/json", "accept": None,
+                        "authorization_present": True, "body_encoding": "json", "body": {"user_id": 1}},
+            "response": {"status": 204, "content-type": None, "body": ""},
+        }],
+    }
+    replay_rest_cases(client, setup, [case])
+    setup.delete.assert_called_once_with("Asset", 9)
+
+
+def test_replay_reports_malformed_json_with_case_label() -> None:
+    """Preserve the decoding error as the cause instead of failing to construct it."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client = MagicMock()
+    client.raw.return_value = RestResponse(200, headers, b"not-json")
+    case = {
+        "label": "invalid-create",
+        "rest_exchanges": [{
+            "request": {"method": "POST", "path": "/api/v1.1/entity/assets",
+                        "query": [], "content-type": "application/json", "accept": None,
+                        "authorization_present": True, "body_encoding": "json", "body": {}},
+            "response": {"status": 200, "content-type": "application/json", "body": {}},
+        }],
+    }
+    with pytest.raises(ValueError, match="invalid-create") as error:
+        replay_rest_cases(client, MagicMock(), [case])
+    assert isinstance(error.value.__cause__, json.JSONDecodeError)
+
+
 def test_work_schedule_cases_interleave_stages_and_local_faults() -> None:
     """Keep schedule setup and cleanup around their recorded observations."""
     names = ("update_payloads", "after_updates_read", "after_dur_off", "after_dur_on", "after_due_off")

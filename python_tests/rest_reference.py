@@ -1692,18 +1692,19 @@ def replay_rest_cases(
                                 None,
                             )
                             data = exchange["request"].get("body")
-                            result = response.json().get("data")
-                            attributes = result.get("attributes") if isinstance(result, dict) else None
-                            if owner and isinstance(data, dict) and isinstance(attributes, dict):
-                                for field, value in data.items():
-                                    created = attributes.get(field)
-                                    if (
-                                        isinstance(value, dict) and ("url" in value or "local_path" in value)
-                                        and "id" not in value
-                                        and isinstance(created, dict) and created.get("type") == "Attachment"
-                                        and created.get("link_type") in {"web", "local"}
-                                    ):
-                                        register_record("Attachment", created, value)
+                            if owner and isinstance(data, dict):
+                                result = response.json().get("data")
+                                attributes = result.get("attributes") if isinstance(result, dict) else None
+                                if isinstance(attributes, dict):
+                                    for field, value in data.items():
+                                        created = attributes.get(field)
+                                        if (
+                                            isinstance(value, dict) and ("url" in value or "local_path" in value)
+                                            and "id" not in value
+                                            and isinstance(created, dict) and created.get("type") == "Attachment"
+                                            and created.get("link_type") in {"web", "local"}
+                                        ):
+                                            register_record("Attachment", created, value)
                         if schema_binding is not None:
                             link = response.json().get("links", {}).get("self")
                             if not isinstance(link, str):
@@ -1835,7 +1836,10 @@ def replay_rest_cases(
                 for action in case.get("teardown", []):
                     action_step(action)
             except (AssertionError, ValueError) as error:
-                raise type(error)(f"{case.get('label', case.get('query_id', '<unlabelled>'))}: {error}") from error
+                message = f"{case.get('label', case.get('query_id', '<unlabelled>'))}: {error}"
+                if isinstance(error, AssertionError):
+                    raise AssertionError(message) from error
+                raise ValueError(message) from error
 
 
 def jwt_claim_shapes(token: str) -> dict[str, Any]:
