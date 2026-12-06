@@ -11,7 +11,7 @@
 use rusqlite::types::Value as SqlValue;
 use serde_json::Value;
 
-use super::read::{ReadError, fault};
+use super::read::ReadError;
 
 /// Return whether a field stores a JSON document behind a `text` schema type.
 pub(crate) fn is_json_text_field(entity: &str, field: &str) -> bool {
@@ -57,15 +57,21 @@ pub(super) fn stored_value(
                 }
                 .render(text)
             });
-            Err(fault(if creating {
-                format!(
-                    "API create() CRUD ERROR #6: Invalid field value, update failed [5 - Update failed for [{entity}.{field}]: {detail}]"
+            Err(if creating {
+                super::fault::crud_failure(
+                    "create",
+                    6,
+                    format!(
+                        "Invalid field value, update failed [5 - Update failed for [{entity}.{field}]: {detail}]"
+                    ),
                 )
             } else {
-                format!(
-                    "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: {detail}"
+                super::fault::crud_failure(
+                    "update",
+                    5,
+                    format!("Update failed for [{entity}.{field}]: {detail}"),
                 )
-            }))
+            })
         }
     }
 }
@@ -617,6 +623,27 @@ fn position(chars: &[char], offset: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep the JSON text parser's RPC prefix separate from its REST title.
+    #[test]
+    fn invalid_document_has_transport_specific_fault() {
+        let error = stored_value(
+            false,
+            "PageSetting",
+            "settings_json",
+            &Value::from("not json"),
+        )
+        .unwrap_err();
+        let ReadError::Structured(error) = error else {
+            panic!("expected a structured fault");
+        };
+        let summary = "Update failed for [PageSetting.settings_json]: not a number or other value (after ) at line 1, column 1 [parse.c:470] in 'not json";
+        assert_eq!(
+            error.message,
+            format!("API update() CRUD ERROR #5: {summary}")
+        );
+        assert_eq!(error.summary.as_deref(), Some(summary));
+    }
 
     /// Reproduce every Oj parse fault observed on the reference server.
     #[test]
