@@ -115,6 +115,34 @@ def test_paired_summarize_queries_match_with_documented_exceptions(rest_snapshot
     assert differences == accepted_by_rest
 
 
+def test_paired_booking_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare Booking validation, stored state, and transport-specific echoes."""
+    rpc = {case["label"]: case for case in snapshot["booking_mutations"]}
+    rest = {case["label"]: case for case in rest_snapshot["booking_mutations"]}
+    assert rpc.keys() == rest.keys()
+    crud_errors = {"missing_start", "missing_end", "reversed_dates", "clear_start", "clear_end"}
+    for label, expected in rpc.items():
+        actual = rest[label]
+        result = {key: copy.deepcopy(value) for key, value in expected.items() if key not in {"label", "request"}}
+        observed = {
+            key: value for key, value in actual.items()
+            if key not in {"label", "request", "rest_exchanges", "setup", "teardown"}
+        }
+        if label in crud_errors:
+            result["error"], count = re.subn(r"^API (create|update)\(\) CRUD ERROR #[56]: ", "", result["error"])
+            assert count == 1, label
+        elif label == "equal_dates":
+            assert result["values"]["vacation"] is False and observed["values"]["vacation"] is None
+            result["values"]["vacation"] = None
+        elif label in {"reversed_start_first", "reversed_end_first"}:
+            assert result["response"] != observed["response"], label
+            assert observed["response"] == {
+                key: observed["values"][key] for key in result["response"]
+            }, label
+            result["response"] = observed["response"]
+        assert observed == result, label
+
+
 def test_paired_activity_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare activity captures and classify REST-only validation and envelopes."""
     rpc = {case["label"]: case for case in snapshot["activity_queries"]}

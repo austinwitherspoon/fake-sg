@@ -454,6 +454,9 @@ input, which pins down the mapping.
 - The paired smart-cut sequence has seven updates whose computed fields differ
   between transports. Booking creation returns an omitted `vacation` value
   rather than RPC's false, and Attachment display names are unwrapped text.
+- Booking date-validation REST titles omit RPC's CRUD prefix. When two
+  reversed dates are updated together, REST echoes the final stored dates,
+  while RPC echoes the submitted dates.
 - Revive: `POST /entity/{e}/{id}?revive=true` returns 200
   `{"data":{"type","id"},"links":{"self"},"meta":{"did_revive":true|false}}`
   (`false` when the record was already active). A missing `revive` gives
