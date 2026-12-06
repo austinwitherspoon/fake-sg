@@ -991,8 +991,10 @@ error-body differences. So:
   can create their disposable entities through JSON-RPC and retire the test
   Page. The first file case in `rest_records` also records the upload bytes and
   Attachment placeholder; upload transfer cases keep synthetic `body_bytes`
-  alongside their digests. Other standalone sections still need equivalent
-  replayable setup metadata. `rest_auth` records the synthetic sudo user,
+  alongside their digests. The web and local URL attachment sections also
+  record their RPC-created Project, Asset, and, for local URLs, LocalStorage.
+  Other standalone sections still need equivalent replayable setup metadata.
+  `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions
   for credentials, refresh rotation, bearer variants, and optional expiry.
   The literal exchange replayer still needs to apply these bindings. Custom

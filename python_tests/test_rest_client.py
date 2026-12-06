@@ -6,6 +6,7 @@ import io
 import hashlib
 import json
 import pickle
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
@@ -1565,6 +1566,37 @@ def test_rest_auth_slow_capture_waits_and_checks_expired_token() -> None:
         "wait_for_expiry": "expired_token_grant",
     }
     assert jwt not in repr(cases)
+
+
+@pytest.mark.parametrize(
+    ("capture", "types"),
+    [
+        (capture_shotgun_queries.capture_web_url_attachments, ["Project", "Asset"]),
+        (capture_shotgun_queries.capture_local_url_attachments, ["LocalStorage", "Project", "Asset"]),
+    ],
+)
+def test_rest_attachment_captures_record_rpc_setup(
+    capture: Callable[..., list[dict]], types: list[str],
+) -> None:
+    """Keep disposable URL attachment setup replayable and outside REST exchanges."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    setup.create.side_effect = [
+        {"type": entity_type, "id": index + 1} for index, entity_type in enumerate(types)
+    ]
+    with (
+        patch.object(client, "update", return_value={"sg_creative_brief": {}}),
+        patch.object(client, "find", return_value=[]),
+    ):
+        cases = capture(client, [], setup_client=setup)
+    operations = cases[0]["setup"]
+    assert [operation["kwargs"]["entity_type"] for operation in operations] == types
+    project = next(operation["result"] for operation in operations if operation["result"]["type"] == "Project")
+    assert operations[-1]["kwargs"]["data"]["project"] == project
+    assert all(operation["result"]["id"].startswith("<") for operation in operations)
+    assert setup.delete.call_count == len(types)
 
 
 @pytest.mark.parametrize(

@@ -3969,16 +3969,21 @@ def capture_work_schedule_api(
 
 
 def capture_web_url_attachments(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture Attachment creation and links for repeated web URL writes."""
-    project = client.create("Project", {"name": f"synthetic web attachments {uuid4().hex}"})
+    setup = rpc_setup_client(client, setup_client)
+    project_data = {"name": f"synthetic web attachments {uuid4().hex}"}
+    project = setup.create("Project", project_data)
     asset = None
     cases = CaptureCases()
     try:
-        asset = client.create("Asset", {"project": project, "code": "synthetic web attachments"})
+        asset_data = {"project": entity_link(project), "code": "synthetic web attachments"}
+        asset = setup.create("Asset", asset_data)
         trace = _ACTIVE_REQUEST_TRACE.get()
         if trace:
+            trace.remember_entity(project, "Project")
+            trace.remember_entity(asset, "Asset")
             cases._request_sequence = trace.sequence
         for value in (
             {"url": "https://example.invalid/a.txt"},
@@ -4013,17 +4018,23 @@ def capture_web_url_attachments(
             }
             check_public_data(case, private_values)
             cases.append(case)
+        if isinstance(client, RestShotgun) and trace:
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(project, project_data),
+                rest_create_setup(asset, asset_data),
+            ])
     finally:
         if asset is not None:
-            client.delete("Asset", asset["id"])
-        client.delete("Project", project["id"])
+            setup.delete("Asset", asset["id"])
+        setup.delete("Project", project["id"])
     return cases
 
 
 def capture_local_url_attachments(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture local URL paths and Attachment links using disposable storage roots."""
+    setup = rpc_setup_client(client, setup_client)
     suffix = uuid4().hex
     roots = {
         "linux": f"/fake_sg_reference_{suffix}",
@@ -4033,13 +4044,19 @@ def capture_local_url_attachments(
     storage = project = asset = None
     cases = CaptureCases()
     try:
-        storage = client.create("LocalStorage", {
+        storage_data = {
             "code": f"synthetic_{suffix}", **{f"{key}_path": value for key, value in roots.items()},
-        })
-        project = client.create("Project", {"name": f"synthetic local attachments {suffix}"})
-        asset = client.create("Asset", {"project": project, "code": "synthetic local attachments"})
+        }
+        project_data = {"name": f"synthetic local attachments {suffix}"}
+        storage = setup.create("LocalStorage", storage_data)
+        project = setup.create("Project", project_data)
+        asset_data = {"project": entity_link(project), "code": "synthetic local attachments"}
+        asset = setup.create("Asset", asset_data)
         trace = _ACTIVE_REQUEST_TRACE.get()
         if trace:
+            trace.remember_entity(storage, "LocalStorage")
+            trace.remember_entity(project, "Project")
+            trace.remember_entity(asset, "Asset")
             cases._request_sequence = trace.sequence
 
         def clean(value: dict[str, Any]) -> dict[str, Any]:
@@ -4097,13 +4114,19 @@ def capture_local_url_attachments(
             }
             check_public_data(case, private_values)
             cases.append(case)
+        if isinstance(client, RestShotgun) and trace:
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(storage, storage_data),
+                rest_create_setup(project, project_data),
+                rest_create_setup(asset, asset_data),
+            ])
     finally:
         if asset is not None:
-            client.delete("Asset", asset["id"])
+            setup.delete("Asset", asset["id"])
         if project is not None:
-            client.delete("Project", project["id"])
+            setup.delete("Project", project["id"])
         if storage is not None:
-            client.delete("LocalStorage", storage["id"])
+            setup.delete("LocalStorage", storage["id"])
     return cases
 
 
