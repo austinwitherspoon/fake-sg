@@ -961,6 +961,27 @@ def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:
     assert empty["earliest_update_id"] == 0
 
 
+def test_rest_trace_normalizes_reused_upload_timestamp() -> None:
+    """Replace server-generated upload timestamps when clients send them back."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.record_request("raw", {})
+    trace.record_rest_exchange({
+        "request": {"method": "GET", "path": "/api/v1.1/entity/assets/1/image/_upload"},
+        "response": {"body": {"data": {"timestamp": "2026-01-02T03:04:05Z"}}},
+    })
+    trace.record_request("raw", {})
+    trace.record_rest_exchange({
+        "request": {"method": "POST", "path": "/api/v1.1/entity/assets/1/image/_upload",
+                    "body": {"upload_info": {"timestamp": "2026-01-02T03:04:05Z"},
+                             "user_value": "2020-01-02T03:04:05Z"}},
+        "response": {"body": {}},
+    })
+    assert trace.exchanges_since(0)[0]["response"]["body"]["data"]["timestamp"] == "<datetime:iso>"
+    body = trace.exchanges_since(1)[0]["request"]["body"]
+    assert body["upload_info"]["timestamp"] == "<datetime:iso>"
+    assert body["user_value"] == "2020-01-02T03:04:05Z"
+
+
 @pytest.mark.parametrize("recorder_type", ["note", "raw"])
 def test_recorders_distinguish_untranslatable_calls(recorder_type: str) -> None:
     """Keep adapter-only failures distinct from faults returned by the server."""

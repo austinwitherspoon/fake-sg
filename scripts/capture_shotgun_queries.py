@@ -1040,6 +1040,7 @@ class CaptureRequestTrace:
         self.case_requests: dict[str, list[dict[str, Any]]] = {}
         self.case_exchanges: dict[str, list[dict[str, Any]]] = {}
         self.rest_exchanges: list[tuple[int, dict[str, Any]]] = []
+        self.upload_timestamps: set[str] = set()
 
     def profile(self, frame: Any, event: str, value: Any) -> None:
         """Capture arguments from public Shotgun methods and note created record IDs."""
@@ -1209,6 +1210,16 @@ class CaptureRequestTrace:
         remember_paths(exchange.get("response", {}).get("body"))
         request_path = exchange.get("request", {}).get("path", "")
         body = exchange.get("response", {}).get("body")
+        if (
+            self.rest and request_path.endswith("/_upload")
+            and exchange.get("request", {}).get("method") == "GET"
+            and isinstance(body, dict) and isinstance(body.get("data"), dict)
+        ):
+            timestamp = body["data"].get("timestamp")
+            if isinstance(timestamp, str) and re.fullmatch(
+                r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", timestamp,
+            ):
+                self.upload_timestamps.add(timestamp)
         if self.rest and request_path.endswith("/activity_stream") and isinstance(body, dict):
             data = body.get("data")
             if isinstance(data, dict):
@@ -1355,6 +1366,8 @@ class CaptureRequestTrace:
             return "<datetime>"
         if isinstance(value, str):
             if self.rest:
+                if value in self.upload_timestamps:
+                    return "<datetime:iso>"
                 def normalize_link(match: re.Match[str]) -> str:
                     """Replace known IDs in entity links without altering unknown IDs."""
                     kind = self.rest_entity_paths.get(match.group(2))
