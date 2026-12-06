@@ -1055,9 +1055,13 @@ explicit cases:
     batch rollback.
 - **`rest_uploads`:** the full flow for record attachments, image, and
   filmstrip; signature and expiry faults; multipart rejection; missing
-  completion keys.
-- **`rest_site`:** info, spec (hash and paths only), preferences GET and
-  update, license, subscriptions, transcode, the export 422, work day rules,
+  completion keys; default-field upload and multipart route probes. On the
+  reference, default-field initiation returns 200, an unsigned PUT or empty
+  completion returns 400, and both multipart routes return 400 with or
+  without a field.
+- **`rest_site`:** info, spec (hash and paths only), redacted schema,
+  preferences GET and update, license, subscriptions, transcode, the export
+  422, work day rules,
   `_update_last_accessed`, the hierarchy faults, and the social-route
   validation faults.
 

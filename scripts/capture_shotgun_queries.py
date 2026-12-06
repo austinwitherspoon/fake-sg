@@ -620,6 +620,24 @@ def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) 
             if not 200 <= completed.status < 300:
                 client._raise_rest_error(completed)
             cases.append({"label": f"{label}/complete"})
+        for label, method, suffix, kwargs in (
+            ("default/start", "GET", "/_upload", {"query": [("filename", "synthetic.txt")]}),
+            ("default/transfer", "PUT", "/_upload", {
+                "body": b"synthetic REST upload", "headers": {"Content-Type": "application/octet-stream"},
+            }),
+            ("default/complete", "POST", "/_upload", {"json_body": {}}),
+            ("default/multipart", "GET", "/_upload/multipart", {}),
+            ("default/multipart_abort", "POST", "/_upload/multipart_abort", {"json_body": {}}),
+            ("attachment/multipart", "GET", "/sg_creative_brief/_upload/multipart", {}),
+            ("attachment/multipart_abort", "POST", "/sg_creative_brief/_upload/multipart_abort", {
+                "json_body": {},
+            }),
+        ):
+            client.raw(method, f"/entity/assets/{asset['id']}{suffix}", **kwargs)
+            case = {"label": label}
+            if "body" in kwargs:
+                case["body_bytes"] = kwargs["body"]
+            cases.append(case)
         trace = _ACTIVE_REQUEST_TRACE.get()
         if trace is not None:
             for entity in (project, asset):
@@ -675,6 +693,10 @@ def capture_rest_site(
             "label": "spec", "sha256": hashlib.sha256(spec.body).hexdigest(),
             "paths": sorted(spec.json()["paths"]),
         })
+        schema = redacted_rest_raw(client, "GET", "/schema")
+        if schema.status != 200:
+            client._raise_rest_error(schema)
+        cases.append({"label": "schema"})
         requests: list[tuple[str, str, str, dict[str, Any]]] = [
             ("preferences_unknown", "GET", "/preferences", {"query": [("prefs", "fake_sg_unknown_preference")]}),
             ("preferences_update", "PUT", "/preferences/update", {"json_body": {}}),

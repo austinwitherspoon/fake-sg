@@ -1175,8 +1175,13 @@ def test_rest_upload_capture_keeps_replay_setup_and_payloads() -> None:
     assert asset["id"].startswith("<Asset#")
     bodies = {case["label"]: case["body_bytes"] for case in cases if "body_bytes" in case}
     assert bodies["attachment/transfer"] == bodies["bad_signature"] == bodies["expired"]
+    assert bodies["default/transfer"] == bodies["attachment/transfer"]
     assert bodies["multipart"] == b"--synthetic--\r\n"
     assert bodies["image/transfer"] == bodies["filmstrip/transfer"]
+    assert {
+        "default/start", "default/complete", "default/multipart", "default/multipart_abort",
+        "attachment/multipart", "attachment/multipart_abort",
+    }.issubset({case["label"] for case in cases})
 
 
 def test_rest_site_capture_rejects_unexpected_preferences() -> None:
@@ -1194,7 +1199,7 @@ def test_rest_site_capture_rejects_unexpected_preferences() -> None:
             {"type": "Project", "id": 1}, {"type": "HumanUser", "id": 2},
             {"type": "Page", "id": 3},
         ]),
-        patch.object(capture_shotgun_queries, "redacted_rest_raw", side_effect=[info, spec]),
+        patch.object(capture_shotgun_queries, "redacted_rest_raw", side_effect=[info, spec, response]),
         patch.object(client, "raw", return_value=response),
         patch.object(client, "delete") as delete,
     ):
@@ -1218,7 +1223,7 @@ def test_rest_site_capture_records_retired_page_setup() -> None:
             {"type": "Project", "id": 1}, {"type": "HumanUser", "id": 2},
             {"type": "Page", "id": 3},
         ]),
-        patch.object(capture_shotgun_queries, "redacted_rest_raw", side_effect=[info, spec, response]),
+        patch.object(capture_shotgun_queries, "redacted_rest_raw", side_effect=[info, spec, response, response]),
         patch.object(client, "raw", return_value=response),
         patch.object(client, "delete", return_value=True),
     ):
