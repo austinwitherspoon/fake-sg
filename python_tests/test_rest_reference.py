@@ -116,6 +116,34 @@ def test_replay_uses_login_for_redacted_caller_lookup() -> None:
         replay_rest_exchange(client, exchange, {})
 
 
+def test_replay_sudo_requires_owned_user_and_closes_client() -> None:
+    """Run scoped exchanges as the synthetic user and reject unrelated sudo targets."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup, sudo = MagicMock(), MagicMock(), MagicMock()
+    client.config.user_login = "caller"
+    client.config.user_password = "secret"
+    setup.create.return_value = {"type": "HumanUser", "id": 8}
+    setup.find_one.return_value = {"type": "HumanUser", "id": 8}
+    sudo.raw.return_value = RestResponse(200, headers, b'{"data":[]}')
+    case = {"label": "sudo", "auth": {"sudo_as_login": "<prefix>_user"}, "setup": [{
+        "method": "create", "kwargs": {"entity_type": "HumanUser", "data": {"login": "<prefix>_user"}},
+        "result": {"type": "HumanUser", "id": "<HumanUser#1>"},
+    }], "rest_exchanges": [{
+        "request": {"method": "GET", "path": "/api/v1.1/example", "query": [],
+                    "content-type": None, "accept": None, "authorization_present": True,
+                    "body_encoding": "none", "body": None},
+        "response": {"status": 200, "content-type": "application/json", "body": {"data": []}},
+    }]}
+    with patch("rest_reference.RestShotgun", return_value=sudo) as factory:
+        replay_rest_cases(client, setup, [case], substitutions={"<prefix>": "synthetic"})
+        assert factory.call_args.kwargs["sudo_as_login"] == "synthetic_user"
+        sudo.close.assert_called_once()
+        setup.find_one.return_value = {"type": "HumanUser", "id": 99}
+        with pytest.raises(ValueError, match="requires an owned synthetic user"):
+            replay_rest_cases(client, setup, [case], substitutions={"<prefix>": "synthetic"})
+
+
 @pytest.mark.parametrize("setup", [{"splits": []}, [{"splits": []}, {"duration": 480}]])
 def test_replay_accepts_recorded_split_setup_observations(setup: object) -> None:
     """Replay the recorded exchanges rather than interpreting split input data as actions."""
@@ -455,6 +483,19 @@ def test_replay_checks_untranslatable_mutations_without_http() -> None:
     del missing_mode["request"]["kwargs"]["multi_entity_update_modes"]
     with pytest.raises(AssertionError, match="Unexpected REST request"):
         replay_rest_cases(client, MagicMock(), [missing_mode], entities={"<Asset#1>": 42})
+
+
+def test_replay_checks_raw_rpc_translation_fault_without_http() -> None:
+    """Reproduce invalid raw-RPC parameters without sending an HTTP request."""
+    client = object.__new__(RestShotgun)
+    case = {"label": "missing", "outcome": "error", "fault_type": "RestUntranslatable",
+            "message": "REST requires a numeric Project ID in its path",
+            "request": {"method": "raw_rpc", "kwargs": {
+                "method": "update_project_last_accessed_by_current_user", "params": {}}}}
+    replay_rest_cases(client, MagicMock(), [case])
+    case["message"] = "wrong"
+    with pytest.raises(AssertionError, match="translation fault differs"):
+        replay_rest_cases(client, MagicMock(), [case])
 
 
 def test_replay_checks_untranslatable_text_search_without_http() -> None:

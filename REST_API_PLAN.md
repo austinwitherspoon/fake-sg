@@ -1090,6 +1090,8 @@ error-body differences. So:
   caller ID and provide the display name for `<caller>` in request inputs.
   A redacted HumanUser login lookup instead uses the supplied caller login;
   last-accessed timestamps are normalized as server-generated values.
+  Scoped caller cases grant a fresh sudo token only for a replay-owned user.
+  Raw-RPC translation faults retain their inputs and are checked without HTTP.
   Signed-upload replay carries
   forward the live URL signature, expiration, and transfer information.
   Site replay verifies redacted info/spec metadata and retires scoped workday

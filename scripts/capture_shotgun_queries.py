@@ -8200,6 +8200,9 @@ class RawRpcRecorder:
     def rpc(self, method: str, params: Any = None, auth: dict[str, Any] | None = None) -> Any:
         """Send an RPC call, or translate supported social and navigation calls."""
         if isinstance(self.client, RestShotgun):
+            trace = _ACTIVE_REQUEST_TRACE.get()
+            if trace and auth is None:
+                trace.record_request("raw_rpc", {"method": method, "params": params})
             target = self.client
             if auth is not None:
                 sudo_login = auth.get("sudo_as_login")

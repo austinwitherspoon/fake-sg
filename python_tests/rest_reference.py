@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 from urllib.request import HTTPSHandler, Request, build_opener
 from uuid import uuid4
 
-from scripts.capture_shotgun_queries import CaptureRequestTrace, scope_navigation_children
+from scripts.capture_shotgun_queries import CaptureRequestTrace, RawRpcRecorder, scope_navigation_children
 from scripts.shotgun_rest_client import RestResponse, RestShotgun, RestUntranslatable, _NoRedirect, _capture_body, _entity_path
 from shotgun_api3 import Shotgun, ShotgunError
 
@@ -599,6 +599,7 @@ def replay_rest_cases(
     bind_unique_values(cases)
     upload_info: dict[str, Any] | None = None
     expiry_deadlines: dict[str, float] = {}
+    sudo_clients: dict[str, RestShotgun] = {}
 
     with ExitStack() as cleanup:
         def retire_owned(kind: str, entity_id: int) -> None:
@@ -876,6 +877,28 @@ def replay_rest_cases(
                     raise ValueError("Invalid replay setup")
                 for action in setup:
                     action_step(action)
+                case_client = client
+                auth = case.get("auth")
+                if auth is not None:
+                    if not isinstance(auth, dict) or set(auth) != {"sudo_as_login"}:
+                        raise ValueError("Invalid replay caller scope")
+                    login = resolve_replay_input(auth["sudo_as_login"], entities, substitutions)
+                    reject_unresolved_replay_input(login)
+                    if not isinstance(login, str) or not login:
+                        raise ValueError("Replay sudo login is invalid")
+                    user = setup_client.find_one("HumanUser", [["login", "is", login]], ["id"])
+                    if not user or ("HumanUser", user.get("id")) not in owned:
+                        raise ValueError("Replay sudo requires an owned synthetic user")
+                    if login not in sudo_clients:
+                        if not client.config.user_login or not client.config.user_password:
+                            raise ValueError("Replay sudo requires caller login credentials")
+                        sudo = RestShotgun(
+                            client.base_url, login=client.config.user_login, password=client.config.user_password,
+                            sudo_as_login=login, ca_certs=client._ca_certs,
+                        )
+                        sudo_clients[login] = sudo
+                        cleanup.callback(sudo.close)
+                    case_client = sudo_clients[login]
                 case_exchanges = case.get("rest_exchanges", [])
                 if not case_exchanges:
                     error_info = case.get("error")
@@ -889,9 +912,9 @@ def replay_rest_cases(
                     ):
                         kwargs = resolve_replay_input(case["kwargs"], entities, substitutions)
                         reject_unresolved_replay_input(kwargs)
-                        with patch.object(client, "raw", side_effect=AssertionError("Unexpected REST request")):
+                        with patch.object(case_client, "raw", side_effect=AssertionError("Unexpected REST request")):
                             try:
-                                getattr(client, case["method"])(**kwargs)
+                                getattr(case_client, case["method"])(**kwargs)
                             except ShotgunError as error:
                                 if type(error) is not ShotgunError or str(error) != error_info["message"]:
                                     raise AssertionError("Client validation fault differs") from error
@@ -906,15 +929,18 @@ def replay_rest_cases(
                     if (
                         case.get("outcome") != "error" or fault_type != "RestUntranslatable"
                         or not isinstance(request, dict)
-                        or request.get("method") not in {"update", "delete", "text_search", "_call_rpc"}
+                        or request.get("method") not in {"update", "delete", "text_search", "_call_rpc", "raw_rpc"}
                         or not isinstance(request.get("kwargs"), dict)
                     ):
                         raise ValueError("Replay case has no recorded exchange")
                     kwargs = resolve_replay_input(request["kwargs"], entities, substitutions)
                     reject_unresolved_replay_input(kwargs)
-                    with patch.object(client, "raw", side_effect=AssertionError("Unexpected REST request")):
+                    with patch.object(case_client, "raw", side_effect=AssertionError("Unexpected REST request")):
                         try:
-                            getattr(client, request["method"])(**kwargs)
+                            if request["method"] == "raw_rpc":
+                                RawRpcRecorder(case_client, substitutions.get("<prefix>", "synthetic")).rpc(**kwargs)
+                            else:
+                                getattr(case_client, request["method"])(**kwargs)
                         except RestUntranslatable as error:
                             if str(error) != fault_message:
                                 raise AssertionError("REST translation fault differs") from error
@@ -1069,7 +1095,7 @@ def replay_rest_cases(
                         return RestResponse(response.status, response.headers, json.dumps(body).encode())
 
                     response = replay_rest_exchange(
-                        client, exchange, entities, bindings=case.get("bindings"), auth_values=auth_values,
+                        case_client, exchange, entities, bindings=case.get("bindings"), auth_values=auth_values,
                         request_headers=case.get("request_headers"),
                         body_bytes=case.get("body_bytes") if exchange["request"].get("body_encoding") == "bytes" else None,
                         substitutions=substitutions, caller_values=caller_values,
