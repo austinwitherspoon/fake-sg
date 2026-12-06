@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from datetime import datetime
 from email.message import Message
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
@@ -12,7 +13,7 @@ from unittest.mock import patch
 import pytest
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun
 
-from scripts.shotgun_rest_client import RestShotgun, RestUntranslatable
+from scripts.shotgun_rest_client import RestResponse, RestShotgun, RestUntranslatable
 
 
 class TokenResponse(io.BytesIO):
@@ -109,3 +110,77 @@ def test_raw_accepts_other_versions_and_custom_authorization() -> None:
     request = build.return_value.open.call_args.args[0]
     assert request.full_url == "https://example.invalid/api/v2/"
     assert request.get_header("Authorization") == "Basic invalid"
+
+
+def test_find_translates_filters_and_follows_full_pages() -> None:
+    """Translate nested filters, options, and each page into flat records."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    records = [
+        {"type": "Asset", "id": 1, "attributes": {"created_at": "2026-01-02T03:04:05Z"},
+         "relationships": {"project": {"data": {"type": "Project", "id": 2}}}},
+        {"type": "Asset", "id": 2, "attributes": {}, "relationships": {}},
+    ]
+    responses = [
+        RestResponse(200, Message(), json.dumps({"data": [record]}).encode())
+        for record in records
+    ] + [RestResponse(200, Message(), b'{"data":[]}')]
+    with patch("scripts.shotgun_rest_client._SEARCH_PAGE_SIZE", 1), patch.object(
+        client, "raw", side_effect=responses,
+    ) as raw:
+        result = client.find(
+            "Asset", [{"filter_operator": "any", "filters": [["id", "is", 1]]}],
+            ["created_at", "project"], order=[{"field_name": "id", "direction": "desc"}],
+            retired_only=True, include_archived_projects=False,
+        )
+    assert result == [
+        {"type": "Asset", "id": 1, "created_at": datetime(2026, 1, 2, 3, 4, 5),
+         "project": {"type": "Project", "id": 2}},
+        {"type": "Asset", "id": 2},
+    ]
+    payloads = [call.kwargs["json_body"] for call in raw.call_args_list]
+    assert [payload["page"]["number"] for payload in payloads] == [1, 2, 3]
+    assert payloads[0]["filters"] == {
+        "logical_operator": "and",
+        "conditions": [{"logical_operator": "or", "conditions": [["id", "is", 1]]}],
+    }
+    assert payloads[0]["sort"] == "-id"
+    assert payloads[0]["options"] == {"return_only": "retired", "include_archived_projects": False}
+
+
+def test_find_one_and_search_faults() -> None:
+    """Return one record and preserve a REST search fault on the exception."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    record = {"type": "Asset", "id": 1, "attributes": {}, "relationships": {}}
+    response = RestResponse(200, Message(), json.dumps({"data": [record]}).encode())
+    with patch.object(client, "raw", return_value=response) as raw:
+        assert client.find_one("Asset", []) == {"type": "Asset", "id": 1}
+    assert raw.call_args.kwargs["json_body"]["page"]["size"] == 1
+    error = {"title": "Invalid filter", "code": 103}
+    response = RestResponse(400, Message(), json.dumps({"errors": [error]}).encode())
+    with patch.object(client, "raw", return_value=response):
+        with pytest.raises(Fault, match="Invalid filter") as result:
+            client.find("Asset", [])
+    assert result.value.rest_error == error
+    with pytest.raises(RestUntranslatable):
+        client.find("Asset", [], additional_filter_presets=[{"preset_name": "x"}])
+
+
+def test_find_translates_rpc_filter_values() -> None:
+    """Keep multiple values together when translating RPC-style filter conditions."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    response = RestResponse(200, Message(), b'{"data":[]}')
+    filters = {"logical_operator": "and", "conditions": [
+        {"path": "id", "relation": "in", "values": [1, 2]},
+        {"path": "code", "relation": "is", "values": ["test"]},
+    ]}
+    with patch.object(client, "raw", return_value=response) as raw:
+        assert client.find("Asset", filters) == []
+    assert raw.call_args.kwargs["json_body"]["filters"]["conditions"] == [
+        ["id", "in", [1, 2]], ["code", "is", "test"],
+    ]

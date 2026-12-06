@@ -8,10 +8,12 @@ from dataclasses import dataclass
 from email.message import Message
 from typing import Any
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, urlopen
 
-from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun
+from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
+
+_SEARCH_PAGE_SIZE = 500
 
 
 class RestUntranslatable(Fault):
@@ -37,6 +39,30 @@ class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
         """Return redirects to the caller rather than following them."""
         return None
+
+
+def _rest_filters(filters: Any) -> Any:
+    """Translate nested Shotgun filter groups into REST's logical hash format."""
+    if isinstance(filters, dict):
+        if "filter_operator" in filters:
+            operator = filters["filter_operator"]
+            if operator not in ("all", "any", "and", "or"):
+                raise ShotgunError(f"Invalid filter_operator {operator}")
+            return {
+                "logical_operator": "or" if operator in ("any", "or") else "and",
+                "conditions": [_rest_filters(item) for item in filters["filters"]],
+            }
+        if "logical_operator" in filters:
+            return {
+                "logical_operator": filters["logical_operator"],
+                "conditions": [_rest_filters(item) for item in filters["conditions"]],
+            }
+        if "path" in filters and "relation" in filters:
+            values = filters["values"]
+            if len(values) == 1 and filters["relation"] not in ("in", "not_in", "between", "not_between"):
+                values = values[0]
+            return [filters["path"], filters["relation"], values]
+    return filters
 
 
 class RestShotgun(Shotgun):
@@ -146,6 +172,105 @@ class RestShotgun(Shotgun):
             response = error
         with response:
             return RestResponse(response.status, response.headers, response.read())
+
+    def _rest_json(self, method: str, path: str, **kwargs: Any) -> Any:
+        """Return decoded REST data or raise a Shotgun fault with its full error."""
+        response = self.raw(method, path, **kwargs)
+        document = response.json()
+        if not 200 <= response.status < 300:
+            details = document["errors"][0]
+            fault_type = AuthenticationFault if response.status == 401 else Fault
+            fault = fault_type(details["title"])
+            fault.rest_error = details
+            raise fault
+        return document
+
+    def find(
+        self,
+        entity_type: str,
+        filters: list | tuple | dict,
+        fields: list[str] | None = None,
+        order: list[dict] | None = None,
+        filter_operator: str | None = None,
+        limit: int = 0,
+        retired_only: bool = False,
+        page: int = 0,
+        include_archived_projects: bool = True,
+        additional_filter_presets: list[dict] | None = None,
+    ) -> list[dict]:
+        """Search REST records, following pages and returning flat Shotgun records."""
+        if not isinstance(limit, int) or limit < 0:
+            raise ValueError("limit parameter must be a positive integer")
+        if not isinstance(page, int) or page < 0:
+            raise ValueError("page parameter must be a positive integer")
+        if additional_filter_presets:
+            raise RestUntranslatable("additional_filter_presets has no REST translation")
+        if isinstance(filters, dict):
+            if filter_operator:
+                raise ShotgunError("Deprecated: Use of filter_operator for find() is not valid any more. See the documentation on find()")
+            rest_filters = _rest_filters(filters)
+        else:
+            if filter_operator not in (None, "all", "any", "and", "or"):
+                raise ShotgunError(f"Invalid filter_operator {filter_operator}")
+            nested = any(isinstance(item, dict) for item in filters)
+            if nested or filter_operator in ("any", "or"):
+                rest_filters = _rest_filters({
+                    "filter_operator": filter_operator or "all",
+                    "filters": filters,
+                })
+            else:
+                rest_filters = filters
+        kind = "hash" if isinstance(rest_filters, dict) else "array"
+        size = min(limit or _SEARCH_PAGE_SIZE, _SEARCH_PAGE_SIZE)
+        payload: dict[str, Any] = {
+            "filters": rest_filters,
+            "fields": fields or ["id"],
+            "page": {"size": size, "number": page or 1},
+            "options": {
+                "return_only": "retired" if retired_only else "active",
+                "include_archived_projects": include_archived_projects,
+            },
+        }
+        if order:
+            payload["sort"] = ",".join(
+                ("-" if item.get("direction", "asc") == "desc" else "")
+                + (item["field_name"] if "field_name" in item else item["column"])
+                for item in order
+            )
+        records: list[dict] = []
+        while True:
+            document = self._rest_json(
+                "POST", f"/entity/{quote(entity_type, safe='')}/_search",
+                headers={"Content-Type": f"application/vnd+shotgun.api3_{kind}+json"},
+                json_body=self._transform_outbound(payload),
+            )
+            data = document["data"]
+            for record in data:
+                flat = {"type": record["type"], "id": record["id"], **record["attributes"]}
+                flat.update({key: value["data"] for key, value in record["relationships"].items()})
+                records.append(self._transform_inbound(flat))
+            if page or len(data) < size or (limit and len(records) >= limit):
+                return records[:limit] if limit else records
+            payload["page"]["number"] += 1
+
+    def find_one(
+        self,
+        entity_type: str,
+        filters: list | tuple | dict,
+        fields: list[str] | None = None,
+        order: list[dict] | None = None,
+        filter_operator: str | None = None,
+        retired_only: bool = False,
+        include_archived_projects: bool = True,
+        additional_filter_presets: list[dict] | None = None,
+    ) -> dict | None:
+        """Return the first search result or None when no record matches."""
+        results = self.find(
+            entity_type, filters, fields, order, filter_operator, 1, retired_only,
+            include_archived_projects=include_archived_projects,
+            additional_filter_presets=additional_filter_presets,
+        )
+        return results[0] if results else None
 
     def _call_rpc(self, *args: object, **kwargs: object) -> object:
         """Reject untranslated operations instead of silently issuing JSON-RPC."""
