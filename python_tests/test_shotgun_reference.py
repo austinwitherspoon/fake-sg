@@ -130,7 +130,9 @@ def test_rest_full_capture_uses_separate_seed_and_is_atomic(
     output = tmp_path / "rest.pkl"
     args = SimpleNamespace(section=None, output=output, project_name=None)
     capture_shotgun_queries.run_rest_capture(args, "https://example.invalid", {}, [])
-    seed_project.assert_called_once_with(setup, None)
+    seed_project.assert_called_once()
+    assert seed_project.call_args.args == (setup, None)
+    assert callable(seed_project.call_args.kwargs["on_create"])
     capture_queries.assert_called_once_with(client, seed, [], (8, 2, 1))
     with output.open("rb") as stream:
         results = pickle.load(stream)
@@ -139,6 +141,30 @@ def test_rest_full_capture_uses_separate_seed_and_is_atomic(
     assert "rest_custom_entity_paths" not in results
     setup.close.assert_called_once()
     client.close.assert_called_once()
+
+
+def test_rest_seed_cleanup_runs_after_partial_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Retire registered synthetic records and attachments even when seed construction fails."""
+    setup, client = MagicMock(), MagicMock()
+    setup.server_caps.version = (8, 2, 1)
+    setup.find.return_value = [{"type": "Attachment", "id": 13}]
+    setup.find_one.return_value = {"id": 10}
+    setup.delete.return_value = True
+    monkeypatch.setattr(capture_shotgun_queries, "Shotgun", lambda *args, **kwargs: setup)
+    monkeypatch.setattr(capture_shotgun_queries, "RestShotgun", lambda *args, **kwargs: client)
+
+    def failed_seed(_setup: Any, _name: Any, *, on_create: Any) -> None:
+        """Register a partial synthetic seed and then simulate a capture failure."""
+        on_create({"type": "Project", "id": 10})
+        raise RuntimeError("seed failed")
+
+    monkeypatch.setattr(capture_shotgun_queries, "seed_project", failed_seed)
+    args = SimpleNamespace(section=None, output=tmp_path / "rest.pkl", project_name=None)
+    with pytest.raises(RuntimeError, match="seed failed"):
+        capture_shotgun_queries.run_rest_capture(args, "https://example.invalid", {}, [])
+    assert setup.delete.call_args_list == [call("Attachment", 13), call("Project", 10)]
+    client.close.assert_called_once()
+    setup.close.assert_called_once()
 
 
 def test_mutation_reference_outcomes(query_results: dict[str, Any]) -> None:

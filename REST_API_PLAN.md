@@ -1071,6 +1071,8 @@ error-body differences. So:
   independent synthetic bindings so their uniqueness survives replay.
   Seeded case replay recreates the recorded seed operations with fresh names,
   resolves links and connection IDs, and retires its created records on exit.
+  Full REST capture also retires its separately created seed records and linked
+  attachments, including after a partial seeding or capture failure.
   Split-task captures retain their setup values as observations; replay checks
   the recorded exchanges and normalizes Task IDs in scheduling faults.
   Successful single-record and batch REST creates are also registered for

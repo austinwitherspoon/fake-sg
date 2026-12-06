@@ -28,6 +28,7 @@ import pickle
 import re
 import sys
 from collections import OrderedDict
+from contextlib import ExitStack
 from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from importlib.metadata import version
@@ -3082,8 +3083,9 @@ def find_test_fields(
 def seed_project(
     client: Shotgun,
     project_name: str | None,
+    on_create: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Create a project covering filter values and return its replay inputs."""
+    """Create filter seed records and optionally register each one immediately for cleanup."""
     if isinstance(client, RestShotgun):
         raise ValueError("Seed projects must be created with a JSON-RPC client")
     fields, definitions = find_test_fields(client)
@@ -3111,6 +3113,8 @@ def seed_project(
     def create(key: str, entity: str, data: dict[str, Any]) -> dict[str, Any]:
         """Remember replay inputs without persisting server-added or private fields."""
         result = entity_link(client.create(entity, data))
+        if on_create is not None:
+            on_create(result)
         shotgun_data_snapshot["entities"][key] = result
         shotgun_data_snapshot["entity_names"][key] = (
             data.get("code")
@@ -9701,12 +9705,24 @@ def run_rest_sections(
     save_query_results(output, results)
 
 
+def retire_rest_seed_record(client: Shotgun, entity: dict[str, Any]) -> None:
+    """Retire an owned REST seed record and any linked synthetic attachments."""
+    kind, entity_id = entity["type"], entity["id"]
+    for attachment in client.find("Attachment", [["attachment_links", "is", entity]], ["id"]):
+        if not client.delete("Attachment", attachment["id"]):
+            raise RuntimeError("Could not retire a synthetic seed attachment")
+    record = client.find_one(kind, [["id", "is", entity_id]], ["id"], include_archived_projects=True)
+    if record is not None and not client.delete(kind, entity_id):
+        raise RuntimeError(f"Could not retire synthetic seed {kind}")
+
+
 def run_rest_capture(
     args: argparse.Namespace, server: str, settings: dict[str, Any],
     private_values: list[str | None],
 ) -> None:
     """Run REST captures with a separate RPC client for seeding and server metadata."""
     setup = Shotgun(server, **settings)
+    seed_cleanup = ExitStack()
     try:
         server_version = setup.server_caps.version
         if server_version is None:
@@ -9735,7 +9751,10 @@ def run_rest_capture(
                     slow=getattr(args, "slow", False),
                 )
                 return
-            seed = seed_project(setup, args.project_name)
+            seed = seed_project(
+                setup, args.project_name,
+                on_create=lambda entity: seed_cleanup.callback(retire_rest_seed_record, setup, entity),
+            )
             check_public_data(seed, rest_private_values)
             results = capture_queries(client, seed, rest_private_values, server_version)
             results["rest_api_version"] = "1.1"
@@ -9768,7 +9787,10 @@ def run_rest_capture(
         finally:
             client.close()
     finally:
-        setup.close()
+        try:
+            seed_cleanup.close()
+        finally:
+            setup.close()
 
 
 def run_rpc_capture(
