@@ -133,8 +133,9 @@ planned features as already implemented.
   pure Rust and never depends on Python.
 - `.github/workflows/ci.yml`: lint, `cargo test`, and pytest on Linux, macOS,
   and Windows for pull requests and `main`. `release.yml` runs on `v*` tags:
-  reruns CI, checks the tag against `Cargo.toml` (the Python version is dynamic
-  from it), builds abi3 wheels and CLI archives for Linux glibc/musl, macOS,
+  reruns CI, stamps the tag's version into `Cargo.toml` and `Cargo.lock` with
+  `.github/scripts/set_version.py` (both stay `0.0.0` in source control; never
+  bump them, and the Python version is dynamic from `Cargo.toml`), builds abi3 wheels and CLI archives for Linux glibc/musl, macOS,
   and Windows on x86_64 and arm64, publishes to PyPI through trusted publishing,
   then creates the GitHub release.
 - `python_tests/`: pytest integration tests.

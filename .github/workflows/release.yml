@@ -1,9 +1,12 @@
 # Build and publish a tagged release.
 #
-# Pushing a tag such as `v1.0.0` runs the full CI suite, builds the standalone
-# `fake-sg` CLI and abi3 Python wheels for Linux (glibc and musl), macOS, and
-# Windows on x86_64 and arm64, publishes the wheels and sdist to PyPI, and
-# creates a GitHub release listing every wheel and binary. Each wheel carries
+# Pushing a tag such as `v1.0.0` stamps that version into Cargo.toml and
+# Cargo.lock with `.github/scripts/set_version.py` (both are checked in as
+# 0.0.0; Python reads its version from Cargo.toml), runs the full CI suite,
+# builds the standalone `fake-sg` CLI and abi3 Python wheels for Linux (glibc
+# and musl), macOS, and Windows on x86_64 and arm64, publishes the wheels and
+# sdist to PyPI, and creates a GitHub release listing every wheel and binary.
+# Each wheel carries
 # the native CLI in its scripts directory, so `pip install fake-sg` also puts
 # `fake-sg` on PATH. Nothing is published unless CI and every build pass.
 #
@@ -29,25 +32,25 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
+  # The checked-in version is always 0.0.0; a tag supplies the real one.
   version:
-    name: Check version
+    name: Resolve version
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v5
       - id: version
-        name: Compare the tag with Cargo.toml
-        shell: python
+        name: Read the version from the tag
         run: |
-          import os, tomllib
-          with open("Cargo.toml", "rb") as file:
-              version = tomllib.load(file)["package"]["version"]
-          ref = os.environ["GITHUB_REF"]
-          if ref.startswith("refs/tags/") and ref != f"refs/tags/v{version}":
-              raise SystemExit(f"Tag {ref} does not match Cargo.toml version {version}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write(f"version={version}\n")
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version=0.0.0
+          fi
+          # Validates the version so a malformed tag fails before any build.
+          python3 .github/scripts/set_version.py "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.target }}
@@ -80,6 +83,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Stamp the release version
+        run: python .github/scripts/set_version.py "${{ needs.version.outputs.version }}"
 
       # The stub is platform independent; generate it on the host, where a
       # shared Python library is available, so maturin packs it into the wheel.
@@ -149,9 +154,12 @@ jobs:
 
   sdist:
     name: Build sdist
+    needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - name: Stamp the release version
+        run: python3 .github/scripts/set_version.py "${{ needs.version.outputs.version }}"
       - uses: PyO3/maturin-action@v1
         with:
           command: sdist

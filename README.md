@@ -351,9 +351,11 @@ Python builds also compile the `fake-sg` binary and stage it in the ignored
 `cargo test`, and pytest on Linux, macOS, and Windows for every pull request and
 every push to `main`.
 
-Pushing a tag such as `v1.0.0` runs `.github/workflows/release.yml`. The tag
-must match the `Cargo.toml` version (the Python version is read from it). The
-workflow reruns CI, builds abi3 wheels (Python 3.10+) and standalone CLI
+Pushing a tag such as `v1.0.0` runs `.github/workflows/release.yml`. The
+version is never bumped in source control: `Cargo.toml` and `Cargo.lock` stay
+at `0.0.0`, and the workflow stamps the tag's version into them with
+`.github/scripts/set_version.py` before building (the Python package reads its
+version from `Cargo.toml`). The workflow reruns CI, builds abi3 wheels (Python 3.10+) and standalone CLI
 archives for every supported platform, smoke-tests each wheel's import and
 `fake-sg` command, publishes the wheels and sdist to PyPI, and then creates a
 GitHub release listing every wheel and binary with SHA-256 checksums. Tags with
