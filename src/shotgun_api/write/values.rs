@@ -317,23 +317,37 @@ pub(super) fn validate_integer_storage_range(
 fn integer_range_fault(creating: bool, entity: &str, field: &str, exceeds_i64: bool) -> ReadError {
     if exceeds_i64 {
         let detail = "            Provided value outside of the range of a signed 64bit integer.\n";
-        return fault(if creating {
-            format!("API create() CRUD ERROR #6: Create failed for [{entity}]: {detail}")
-        } else {
-            format!(
-                "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: {detail}\n            PostgreSQL will treat the column type in question as a numeric.\n            This may result in a slow sequential scan due to a comparison\n            being performed between an integer or bigint value and a numeric value.\n\n            To allow for this potentially unwanted behavior, set\n            ActiveRecord::Base.raise_int_wider_than_64bit to false.\n"
+        return if creating {
+            crate::shotgun_api::fault::crud_failure(
+                "create",
+                6,
+                format!("Create failed for [{entity}]: {detail}"),
             )
-        });
+        } else {
+            crate::shotgun_api::fault::crud_failure(
+                "update",
+                5,
+                format!(
+                    "Update failed for [{entity}.{field}]: {detail}\n            PostgreSQL will treat the column type in question as a numeric.\n            This may result in a slow sequential scan due to a comparison\n            being performed between an integer or bigint value and a numeric value.\n\n            To allow for this potentially unwanted behavior, set\n            ActiveRecord::Base.raise_int_wider_than_64bit to false.\n"
+                ),
+            )
+        };
     }
-    fault(if creating {
-        format!(
-            "API create() CRUD ERROR #6: Create failed for [{entity}]: PG::NumericValueOutOfRange: ERROR:  integer out of range\n"
+    if creating {
+        crate::shotgun_api::fault::crud_failure(
+            "create",
+            6,
+            format!(
+                "Create failed for [{entity}]: PG::NumericValueOutOfRange: ERROR:  integer out of range\n"
+            ),
         )
     } else {
-        format!(
-            "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: Invalid statement."
+        crate::shotgun_api::fault::crud_failure(
+            "update",
+            5,
+            format!("Update failed for [{entity}.{field}]: Invalid statement."),
         )
-    })
+    }
 }
 
 /// Convert a footage write value into a stored frame count.
@@ -1126,6 +1140,28 @@ mod tests {
                 crate::shotgun_api::fault::FaultKind::Crud
             ));
         }
+    }
+
+    /// Keep range failures in the CRUD envelope with their source-specific title.
+    #[test]
+    fn integer_range_fault_has_reference_title() {
+        let ReadError::Structured(fault) =
+            integer_range_fault(false, "Asset", "sg_fake_sg_timecode", false)
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API update() CRUD ERROR #5: Update failed for [Asset.sg_fake_sg_timecode]: Invalid statement."
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("Update failed for [Asset.sg_fake_sg_timecode]: Invalid statement.")
+        );
+        assert!(matches!(
+            fault.kind,
+            crate::shotgun_api::fault::FaultKind::Crud
+        ));
     }
 
     /// Keep scalar storage failures structured for REST and unchanged for RPC.
