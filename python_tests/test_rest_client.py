@@ -278,6 +278,22 @@ def test_find_translates_expanded_filter_operands(nested: bool) -> None:
     ]
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_find_rejects_invalid_filter_items_before_request(nested: bool) -> None:
+    """Match the RPC client's validation instead of sending malformed filter items."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    filters = [["id", "is", 1], "bad-filter"]
+    if nested:
+        filters = [{"filter_operator": "any", "filters": filters}]
+    with patch.object(client, "raw") as raw, pytest.raises(
+        ShotgunError, match="Invalid filters, expected a list, tuple or dict, got bad-filter",
+    ):
+        client.find("Asset", filters)
+    raw.assert_not_called()
+
+
 def test_search_entity_paths_match_standard_schema() -> None:
     """Use the recorded canonical plural for every available standard type."""
     path = Path(__file__).parent / "test_data" / "standard_schema.json"

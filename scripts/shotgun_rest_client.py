@@ -158,6 +158,15 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def _validate_filter_items(filters: Any) -> None:
+    """Apply the RPC client's checks to a list of filter conditions."""
+    if not isinstance(filters, (list, tuple)):
+        raise ShotgunError(f"Invalid filters, expected a list or a tuple, got {filters}")
+    for item in filters:
+        if not isinstance(item, (list, tuple, dict)):
+            raise ShotgunError(f"Invalid filters, expected a list, tuple or dict, got {item}")
+
+
 def _rest_filters(filters: Any) -> Any:
     """Translate nested Shotgun filter groups into REST's logical hash format."""
     if isinstance(filters, dict):
@@ -165,6 +174,7 @@ def _rest_filters(filters: Any) -> Any:
             operator = filters["filter_operator"]
             if operator not in ("all", "any", "and", "or"):
                 raise ShotgunError(f"Invalid filter_operator {operator}")
+            _validate_filter_items(filters["filters"])
             return {
                 "logical_operator": "or" if operator in ("any", "or") else "and",
                 "conditions": [_rest_filters(item) for item in filters["filters"]],
@@ -196,6 +206,7 @@ def _search_filters(filters: list | tuple | dict, filter_operator: str | None) -
         return _rest_filters(filters)
     if filter_operator not in (None, "all", "any", "and", "or"):
         raise ShotgunError(f"Invalid filter_operator {filter_operator}")
+    _validate_filter_items(filters)
     if any(isinstance(item, dict) for item in filters) or filter_operator in ("any", "or"):
         return _rest_filters({"filter_operator": filter_operator or "all", "filters": filters})
     return _rest_filters(filters)
