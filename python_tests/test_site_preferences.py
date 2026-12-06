@@ -24,9 +24,14 @@ from web_session import web_open
 
 
 def _load_standard_schema() -> dict[str, Any]:
-    """Load the tracked standard schema fixture used as a base for test databases."""
+    """Load the tracked standard schema fixture used as a base for test databases.
+
+    ``EventLogEntry`` is left out; tests that need event logs add their own.
+    """
     path = Path(__file__).parent / "test_data" / "standard_schema.json"
-    return json.loads(path.read_text(encoding="utf-8"))
+    schema = json.loads(path.read_text(encoding="utf-8"))
+    schema.pop("EventLogEntry", None)
+    return schema
 
 
 def _build_preferences_db(db_path: Path) -> None:

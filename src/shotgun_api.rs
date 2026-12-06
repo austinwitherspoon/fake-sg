@@ -27,6 +27,7 @@ mod export_page;
 pub(crate) mod follow;
 pub(crate) mod footage;
 mod identity;
+pub(crate) mod json_text;
 mod nav;
 mod note_thread;
 mod permissions;

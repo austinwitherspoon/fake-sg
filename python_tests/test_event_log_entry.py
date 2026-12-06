@@ -227,7 +227,7 @@ def events_since(sg: Shotgun, after_id: int) -> list[dict]:
 def env(tmp_path: Path):
     """Start a fresh fake-sg server with EventLogEntry enabled and a logged-in HumanUser."""
     db_path = tmp_path / "events.sqlite"
-    build_database(db_path)
+    build_database(db_path, skip=frozenset({"EventLogEntry"}))
     add_event_log_entry_schema(db_path)
     port = fake_sg.start_server(str(db_path))
     base_url = f"http://127.0.0.1:{port}"

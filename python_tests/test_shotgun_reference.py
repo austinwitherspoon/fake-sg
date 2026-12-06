@@ -680,6 +680,7 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
     monkeypatch.setattr(capture_shotgun_queries, "capture_field_type_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_summarize_queries", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_text_search_queries", lambda *_args: [])
+    monkeypatch.setattr(capture_shotgun_queries, "capture_page_settings_queries", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_actor_mutations", lambda *_args: {})
     monkeypatch.setattr(capture_shotgun_queries, "capture_relationship_mutations", lambda *_args: {})
     monkeypatch.setattr(capture_shotgun_queries, "capture_booking_mutations", lambda *_args: [])

@@ -366,6 +366,14 @@ fn collect_entity_matches(
     } else {
         None
     };
+    let folder_col = if etype == "Page" {
+        entity
+            .fields
+            .get("folder")
+            .and_then(|f| f.storage.scalar_column())
+    } else {
+        None
+    };
 
     let mut select_parts = vec![
         "t.id".to_owned(),
@@ -377,8 +385,8 @@ fn collect_entity_matches(
     if let Some((kind_col, id_col)) = entity_link_cols {
         select_parts.push(format!("t.{}", schema::quote(kind_col)));
         select_parts.push(format!("t.{}", schema::quote(id_col)));
-    } else if let Some(lcol) = login_col {
-        select_parts.push(format!("t.{}", schema::quote(lcol)));
+    } else if let Some(column) = login_col.or(folder_col) {
+        select_parts.push(format!("t.{}", schema::quote(column)));
         select_parts.push("NULL".to_owned());
     } else {
         select_parts.push("NULL".to_owned());
@@ -423,6 +431,20 @@ fn collect_entity_matches(
             .and_then(|f| f.storage.scalar_column())
     {
         where_expr.push_sql(&format!(" AND t.{} IS NOT 'draft'", schema::quote(pub_col)));
+    }
+
+    // Only Pages people browse are searchable: reports, project pages, and
+    // global entity pages, not layout defaults, app panes, trash, or admin pages.
+    if etype == "Page"
+        && let Some(category_col) = entity
+            .fields
+            .get("ui_category")
+            .and_then(|f| f.storage.scalar_column())
+    {
+        where_expr.push_sql(&format!(
+            " AND t.{} IN ('reports', 'project', 'global_report')",
+            schema::quote(category_col)
+        ));
     }
 
     // Apply project_ids or archived-project exclusion.
@@ -534,11 +556,20 @@ fn collect_entity_matches(
                 SqlValue::Text(login) if !login.is_empty() => ["HumanUser".to_owned(), login],
                 _ => [String::new(), String::new()],
             }
-        } else if etype == "Page"
-            && let Some(pid) = project_id
-            && let Some(pname) = cached_display(schema, transaction, display_cache, "Project", pid)?
-        {
-            ["Page".to_owned(), pname]
+        } else if etype == "Page" {
+            // Pages name their project, or "Global" when they have none,
+            // followed by their folder.
+            let context = match project_id {
+                None => Some("Global".to_owned()),
+                Some(pid) => cached_display(schema, transaction, display_cache, "Project", pid)?,
+            };
+            match (context, link_a) {
+                (Some(context), SqlValue::Text(folder)) if !folder.is_empty() => {
+                    ["Page".to_owned(), format!("{context} / {folder}")]
+                }
+                (Some(context), _) => ["Page".to_owned(), context],
+                (None, _) => [String::new(), String::new()],
+            }
         } else {
             [String::new(), String::new()]
         };

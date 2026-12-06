@@ -94,7 +94,7 @@ def start_client(path: Path) -> Shotgun:
 def client(tmp_path):
     """Start a fresh standard-schema server so streams and root nodes see only this test's data."""
     path = tmp_path / "standard.sqlite"
-    build_database(path)
+    build_database(path, skip=frozenset({"EventLogEntry"}))
     add_event_log_support(path)
     with sqlite3.connect(path) as database:
         # The export capture switches this preference off and on and restores it afterwards.
@@ -137,7 +137,7 @@ def test_export_page_reference_cases(client, snapshot):
 def test_follow_reference_cases(tmp_path, snapshot):
     """Match captured follow, unfollow, followers, and following responses."""
     path = tmp_path / "follow.sqlite"
-    build_database(path)
+    build_database(path, skip=frozenset({"EventLogEntry"}))
     with sqlite3.connect(path) as database:
         has_uuid = database.execute(
             "SELECT 1 FROM _fake_sg_display_columns WHERE entity_type = 'HumanUser' AND name = 'uuid'"
