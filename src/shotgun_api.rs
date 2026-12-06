@@ -220,20 +220,16 @@ fn auth_fault(error: identity::AuthError) -> Response {
     }
 }
 
-/// Return the `info()` payload, which needs no authentication.
+/// Build the `info()` payload without requiring authentication.
 ///
 /// Keys and order follow the source server. Values describe what `fake-sg`
 /// supports: no S3 uploads, no browser or app-session-launcher login flows,
 /// and only the default (password) authentication method. The page limit
 /// comes from the cloned `api_max_entities_per_page` preference.
-async fn server_info(database: Database) -> Response {
-    let result = tokio::task::spawn_blocking(move || -> Result<i64, rusqlite::Error> {
-        let conn = database.open_read_only()?;
-        Ok(SitePreferences::load(&conn)?.api_max_entities_per_page())
-    })
-    .await;
-    match result {
-        Ok(Ok(page_limit)) => Json(json!({
+fn op_info(context: &OpContext) -> Result<Value, read::ReadError> {
+    let conn = context.database.open_read_only()?;
+    let page_limit = SitePreferences::load(&conn)?.api_max_entities_per_page();
+    Ok(json!({
             "version": [8, 87, 0],
             "full_version": [8, 87, 0, 0],
             // S3 must stay off unless fake-sg implements the S3-style upload
@@ -254,8 +250,14 @@ async fn server_info(database: Database) -> Response {
             "analytics_site_name": null,
             "user_authentication_method": "default",
             "api_max_entities_per_page": page_limit,
-        }))
-        .into_response(),
+    }))
+}
+
+/// Return the unauthenticated `info()` result as a JSON-RPC response.
+async fn server_info(context: OpContext) -> Response {
+    let result = tokio::task::spawn_blocking(move || op_info(&context)).await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
         Ok(Err(error)) => {
             eprintln!("Shotgun info internal error: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -323,7 +325,14 @@ async fn json_rpc(
         return not_implemented().into_response();
     };
     if rpc_method == RpcMethod::Info {
-        return server_info(database).await;
+        return server_info(OpContext {
+            schema,
+            database,
+            claim: None,
+            origin,
+            options,
+        })
+        .await;
     }
     let auth_schema = schema.clone();
     let auth_database = database.clone();
