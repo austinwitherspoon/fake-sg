@@ -279,7 +279,7 @@ reference sections replay green.
   event UUID and `did_delete`, `id=0` without `record_id`, empty list
   `{"data":[]}`.
 - [ ] Batch: roll back and return the failing request's single error.
-- [ ] Settle `multi_entity_update_modes` support in `PUT`.
+- [x] Settle `multi_entity_update_modes` support in `PUT` (§2.8).
 
 ## Phase 5: Summaries, text search, schema
 
@@ -384,7 +384,7 @@ reference sections replay green.
 - [ ] Exact `page[size]` upper bound.
 - [ ] Default list ordering with no `sort`.
 - [ ] Whether `_text_search` honors `sort` and `page`.
-- [ ] `multi_entity_update_modes` in `PUT`.
+- [x] `multi_entity_update_modes` in `PUT` (§2.8).
 - [ ] Filmstrip upload type, transcode success body, and upload URL
   `expiration` window.
 - [ ] CORS headers on `OPTIONS` and normal responses.

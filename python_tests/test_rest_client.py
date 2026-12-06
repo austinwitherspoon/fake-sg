@@ -262,3 +262,73 @@ def test_text_search_zero_limit_and_missing_metadata() -> None:
         find.assert_not_called()
         with pytest.raises(Fault, match="could not be read"):
             client.text_search("abc", {"Asset": []})
+
+
+def test_create_restores_missing_nulls_and_ruby_datetimes() -> None:
+    """Translate a create response while keeping absent unknown fields absent."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    client._field_schemas["Asset"] = {
+        "description": {"data_type": {"value": "text"}},
+        "created_at": {"data_type": {"value": "date_time"}},
+    }
+    record = {
+        "type": "Asset", "id": 3,
+        "attributes": {"created_at": "2026-01-02 03:04:05 UTC"},
+        "relationships": {},
+    }
+    response = RestResponse(201, Message(), json.dumps({"data": record}).encode())
+    with patch.object(client, "raw", return_value=response) as raw:
+        result = client.create(
+            "Asset", {"description": None}, return_fields=["created_at", "unknown"],
+        )
+    assert result == {
+        "type": "Asset", "id": 3, "description": None,
+        "created_at": datetime(2026, 1, 2, 3, 4, 5),
+    }
+    assert raw.call_args.kwargs["query"] == [
+        ("options[fields]", "description,created_at,unknown"),
+    ]
+
+
+def test_retirement_and_batch_translate_results_and_faults() -> None:
+    """Distinguish repeated retirement from missing records and preserve batch order."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    client._field_schemas["Asset"] = {}
+    repeated = {
+        "status": 404, "code": 103, "title": "Not Found",
+        "detail": "Entity of type [Asset] with id=3 does not exist.",
+    }
+    responses = [
+        RestResponse(204, Message(), b""),
+        RestResponse(404, Message(), json.dumps({"errors": [repeated]}).encode()),
+        RestResponse(200, Message(), b'{"meta":{"did_revive":true}}'),
+        RestResponse(200, Message(), b'{"meta":{"did_revive":false}}'),
+    ]
+    with patch.object(client, "raw", side_effect=responses):
+        assert client.delete("Asset", 3)
+        assert not client.delete("Asset", 3)
+        assert client.revive("Asset", 3)
+        assert not client.revive("Asset", 3)
+    batch_result = {"data": [
+        {"data": {"type": "Asset", "id": 4, "attributes": {"code": "new"}, "relationships": {}}},
+        {"data": {"type": "Asset", "id": 3, "attributes": {"code": "updated"}, "relationships": {}}},
+        {"request_type": "delete", "did_delete": True},
+    ]}
+    response = RestResponse(200, Message(), json.dumps(batch_result).encode())
+    requests = [
+        {"request_type": "create", "entity_type": "Asset", "data": {"code": "new"}},
+        {"request_type": "update", "entity_type": "Asset", "entity_id": 3, "data": {"code": "updated"}},
+        {"request_type": "delete", "entity_type": "Asset", "entity_id": 3},
+    ]
+    with patch.object(client, "raw", return_value=response) as raw:
+        assert client.batch(requests) == [
+            {"type": "Asset", "id": 4, "code": "new"},
+            {"type": "Asset", "id": 3, "code": "updated"}, True,
+        ]
+    assert [item["entity"] for item in raw.call_args.kwargs["json_body"]["requests"]] == ["Asset"] * 3
+    with pytest.raises(RestUntranslatable):
+        client.update("Asset", 3, {"shots": []}, multi_entity_update_modes={"shots": "add"})

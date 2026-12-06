@@ -447,6 +447,13 @@ input, which pins down the mapping.
     request's single error (for example 404 for a missing record).
   - An empty list returns `{"data":[]}`.
   - A delete without `record_id` reports `id=0`.
+- **Multi-entity update modes:** the reference PUT spec exposes only
+  `options[fields]`. Probes with both
+  `options[multi_entity_update_modes][shots]=add` and
+  `multi_entity_update_modes[shots]=add` silently performed a set, while
+  putting `multi_entity_update_modes` in the body treated it as an unknown
+  entity field. The adapter must reject nonempty modes rather than silently
+  change their meaning; these cases cannot be paired with RPC mutations.
 
 ### 2.9 Other endpoints (Observed)
 
@@ -879,7 +886,7 @@ capture script is reimplemented on REST:
 | `summarize` | `POST /entity/{plural}/_summarize` | none known |
 | `text_search` | `POST /entity/_text_search` (`limit` → `page.size`) | `project_ids` |
 | `create` | `POST /entity/{plural}?options[fields]=…` | none |
-| `update` | `PUT /entity/{plural}/{id}` (multi-entity update modes **to verify**) | possibly `multi_entity_update_modes` |
+| `update` | `PUT /entity/{plural}/{id}` | `multi_entity_update_modes` |
 | `delete` / `revive` | `DELETE …` / `POST …?revive=true` | none |
 | `batch` | `POST /entity/_batch` (CamelCase `entity`) | none |
 | `schema_read`, `schema_entity_read`, `schema_field_read` | `GET /schema…` (with `project_id`) | none |
@@ -1132,7 +1139,8 @@ The existing "every capture is listed" test is extended to the REST pickle.
 4. Default list ordering with no `sort`.
 5. Whether `_text_search` honors `sort` and `page` (one probe returned
    unsorted results with no paging links).
-6. `multi_entity_update_modes` support in `PUT` (and the request-body form).
+6. Settled: the documented PUT interface has no multi-entity update mode;
+   the probed query forms are ignored and the body form faults (§2.8).
 7. Filmstrip upload type; the transcode metadata success body; the upload
    URL `expiration` window.
 8. CORS headers on `OPTIONS` and on normal responses.

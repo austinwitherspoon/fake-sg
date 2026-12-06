@@ -6,6 +6,7 @@ import json
 import re
 import ssl
 from dataclasses import dataclass
+from datetime import datetime
 from email.message import Message
 from typing import Any
 from urllib.error import HTTPError
@@ -96,6 +97,15 @@ def _search_filters(filters: list | tuple | dict, filter_operator: str | None) -
     return filters
 
 
+def _require_batch_keys(label: str, keys: list[str], request: dict) -> None:
+    """Reject malformed batch operations using the Shotgun client's error shape."""
+    missing = set(keys) - request.keys()
+    if missing:
+        raise ShotgunError(
+            f"{label} missing required key: {', '.join(missing)}. Value was: {request}."
+        )
+
+
 class RestShotgun(Shotgun):
     """Authenticate a Shotgun-compatible capture client using a REST token."""
 
@@ -161,6 +171,7 @@ class RestShotgun(Shotgun):
             raise fault from error
         self.access_token = token["access_token"]
         self.refresh_token = token["refresh_token"]
+        self._field_schemas: dict[str, dict] = {}
 
     def raw(
         self,
@@ -204,17 +215,46 @@ class RestShotgun(Shotgun):
         with response:
             return RestResponse(response.status, response.headers, response.read())
 
-    def _rest_json(self, method: str, path: str, **kwargs: Any) -> Any:
-        """Return decoded REST data or raise a Shotgun fault with its full error."""
+    def _rest_checked(self, method: str, path: str, **kwargs: Any) -> RestResponse:
+        """Return a successful REST response or raise its Shotgun fault."""
         response = self.raw(method, path, **kwargs)
-        document = response.json()
         if not 200 <= response.status < 300:
-            details = document["errors"][0]
+            details = response.json()["errors"][0]
             fault_type = AuthenticationFault if response.status == 401 else Fault
             fault = fault_type(details["title"])
             fault.rest_error = details
             raise fault
-        return document
+        return response
+
+    def _rest_json(self, method: str, path: str, **kwargs: Any) -> Any:
+        """Return decoded REST data or raise a Shotgun fault with its full error."""
+        return self._rest_checked(method, path, **kwargs).json()
+
+    def _fields_for_type(self, entity_type: str) -> dict:
+        """Read and cache field metadata needed to reconstruct create results."""
+        if entity_type not in self._field_schemas:
+            response = self._rest_json("GET", f"/schema/{quote(_entity_path(entity_type), safe='')}/fields")
+            self._field_schemas[entity_type] = response["data"]
+        return self._field_schemas[entity_type]
+
+    def _record(self, record: dict) -> dict:
+        """Flatten a REST record's attributes and relationships into one entity."""
+        flat = {"type": record["type"], "id": record["id"], **record["attributes"]}
+        flat.update({key: value["data"] for key, value in record["relationships"].items()})
+        return self._transform_inbound(flat)
+
+    def _created_record(self, record: dict, fields: list[str], schema: dict) -> dict:
+        """Restore omitted nulls and Ruby-formatted datetimes in a create result."""
+        flat = self._record(record)
+        for field in fields:
+            if field not in schema:
+                continue
+            if field not in flat:
+                flat[field] = None
+            elif schema[field]["data_type"]["value"] == "date_time" and isinstance(flat[field], str):
+                date = datetime.strptime(flat[field], "%Y-%m-%d %H:%M:%S UTC")
+                flat[field] = self._transform_inbound(date.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        return flat
 
     def find(
         self,
@@ -263,9 +303,7 @@ class RestShotgun(Shotgun):
             )
             data = document["data"]
             for record in data:
-                flat = {"type": record["type"], "id": record["id"], **record["attributes"]}
-                flat.update({key: value["data"] for key, value in record["relationships"].items()})
-                records.append(self._transform_inbound(flat))
+                records.append(self._record(record))
             if page or len(data) < size or (limit and len(records) >= limit):
                 return records[:limit] if limit else records
             payload["page"]["number"] += 1
@@ -374,6 +412,109 @@ class RestShotgun(Shotgun):
             matches.append(match)
         escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
         return self._transform_inbound({"matches": matches, "terms": escaped.lower().split()})
+
+    def create(
+        self, entity_type: str, data: dict, return_fields: list[str] | None = None,
+    ) -> dict:
+        """Create a record and translate the requested values into Shotgun form."""
+        if any(data.get(field) is not None for field in ("image", "filmstrip_image")):
+            raise RestUntranslatable("Thumbnail uploads are not yet translated")
+        values = {key: value for key, value in data.items() if key not in ("image", "filmstrip_image")}
+        fields = list(dict.fromkeys([*values, *(return_fields or [])]))
+        schema = self._fields_for_type(entity_type)
+        result = self._rest_json(
+            "POST", f"/entity/{quote(_entity_path(entity_type), safe='')}",
+            query=[("options[fields]", ",".join(fields))],
+            json_body=self._transform_outbound(values),
+        )
+        return self._created_record(result["data"], fields, schema)
+
+    def update(
+        self, entity_type: str, entity_id: int, data: dict,
+        multi_entity_update_modes: dict | None = None,
+    ) -> dict:
+        """Update supplied fields and return their values in Shotgun form."""
+        if multi_entity_update_modes:
+            raise RestUntranslatable("REST update does not expose multi_entity_update_modes")
+        if data.get("image") is not None or "filmstrip_image" in data:
+            raise RestUntranslatable("Thumbnail uploads are not yet translated")
+        if not data:
+            return {"type": entity_type, "id": entity_id}
+        result = self._rest_json(
+            "PUT", f"/entity/{quote(_entity_path(entity_type), safe='')}/{entity_id}",
+            query=[("options[fields]", ",".join(data))],
+            json_body=self._transform_outbound(data),
+        )
+        return self._record(result["data"])
+
+    def delete(self, entity_type: str, entity_id: int) -> bool:
+        """Retire a record, returning false when it was already retired."""
+        try:
+            self._rest_checked("DELETE", f"/entity/{quote(_entity_path(entity_type), safe='')}/{entity_id}")
+        except Fault as fault:
+            detail = getattr(fault, "rest_error", {})
+            if (
+                detail.get("status") == 404 and detail.get("code") == 103
+                and detail.get("detail") == f"Entity of type [{entity_type}] with id={entity_id} does not exist."
+            ):
+                return False
+            raise
+        return True
+
+    def revive(self, entity_type: str, entity_id: int) -> bool:
+        """Restore a retired record and return whether its state changed."""
+        result = self._rest_json(
+            "POST", f"/entity/{quote(_entity_path(entity_type), safe='')}/{entity_id}",
+            query=[("revive", "true")],
+        )
+        return result["meta"]["did_revive"]
+
+    def batch(self, requests: list[dict]) -> list:
+        """Apply one transactional REST batch and translate its positional results."""
+        if not isinstance(requests, list):
+            raise ShotgunError(f"batch() expects a list.  Instead was sent a {type(requests)}")
+        if not requests:
+            return []
+        operations = []
+        create_schemas: dict[str, dict] = {}
+        for request in requests:
+            _require_batch_keys("Batched request", ["request_type", "entity_type"], request)
+            kind = request["request_type"]
+            entity_type = request["entity_type"]
+            operation: dict[str, Any] = {"request_type": kind, "entity": entity_type}
+            if kind in ("create", "update"):
+                required = ["data"] if kind == "create" else ["entity_id", "data"]
+                _require_batch_keys(f"Batched {kind} request", required, request)
+                data = request["data"]
+                if request.get("multi_entity_update_modes"):
+                    raise RestUntranslatable("REST batch does not expose multi_entity_update_modes")
+                fields = list(dict.fromkeys([*data, *(request.get("return_fields") or [])]))
+                operation["data"] = data
+                operation["options"] = {"fields": fields}
+                if kind == "create":
+                    create_schemas[entity_type] = self._fields_for_type(entity_type)
+                else:
+                    operation["record_id"] = request["entity_id"]
+            elif kind == "delete":
+                _require_batch_keys("Batched delete request", ["entity_id"], request)
+                operation["record_id"] = request["entity_id"]
+            else:
+                raise ShotgunError(f"Invalid request_type '{kind}' for batch")
+            operations.append(operation)
+        response = self._rest_json(
+            "POST", "/entity/_batch", json_body=self._transform_outbound({"requests": operations}),
+        )
+        results = []
+        for operation, item in zip(operations, response["data"], strict=True):
+            if operation["request_type"] == "delete":
+                results.append(item["did_delete"])
+            elif operation["request_type"] == "create":
+                results.append(self._created_record(
+                    item["data"], operation["options"]["fields"], create_schemas[operation["entity"]],
+                ))
+            else:
+                results.append(self._record(item["data"]))
+        return results
 
     def _call_rpc(self, *args: object, **kwargs: object) -> object:
         """Reject untranslated operations instead of silently issuing JSON-RPC."""
