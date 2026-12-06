@@ -214,3 +214,41 @@ def bind_entity_results(expected: Any, actual: Any, entities: dict[str, int]) ->
 
     visit(expected, actual)
     entities.update(pending)
+
+
+def validate_entity_dependencies(
+    cases: list[dict[str, Any]], initial_entities: dict[str, int] | None = None,
+) -> None:
+    """Check that setup or an earlier response introduces each requested entity.
+
+    This static check assigns temporary IDs; actual replay binds the values
+    returned by the server. It does not check non-entity placeholders.
+    """
+    entities = dict(initial_entities or {})
+
+    def remember(value: Any) -> None:
+        """Learn typed placeholders from a setup result or response body."""
+        if isinstance(value, dict):
+            token = value.get("id")
+            match = ENTITY_PLACEHOLDER.fullmatch(token) if isinstance(token, str) else None
+            if match and value.get("type") == match.group(1):
+                entities.setdefault(token, len(entities) + 1)
+            for item in value.values():
+                remember(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                remember(item)
+
+    for case in cases:
+        try:
+            for action in case.get("setup", []):
+                resolve_entity_placeholders(action["kwargs"], entities)
+                remember(action.get("result"))
+            for exchange in case.get("rest_exchanges", []):
+                request = exchange["request"]
+                for key in ("path", "query", "body"):
+                    resolve_entity_placeholders(request.get(key), entities)
+                if 200 <= exchange["response"]["status"] < 300:
+                    remember(exchange["response"].get("body"))
+        except ValueError as error:
+            raise ValueError(f"{case.get('label', '<unlabelled>')}: {error}") from error

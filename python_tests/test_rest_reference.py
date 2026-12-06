@@ -4,7 +4,7 @@ import pytest
 
 from rest_reference import (
     bind_auth_response, bind_entity_results, bound_auth_request, exchanges, paired_query_results,
-    resolve_entity_placeholders, spec_coverage,
+    resolve_entity_placeholders, spec_coverage, validate_entity_dependencies,
 )
 
 
@@ -121,3 +121,25 @@ def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:
     with pytest.raises(ValueError, match="Invalid response identity"):
         bind_entity_results(expected, {"data": [{"data": {"type": "Shot", "id": 42}}]}, entities)
     assert entities == {"<Asset#1>": 42}
+
+
+def test_static_entity_dependency_check() -> None:
+    """Require setup and created responses to precede requests that use their IDs."""
+    cases = [{
+        "label": "create",
+        "setup": [{"kwargs": {}, "result": {"type": "Project", "id": "<Project#0>"}}],
+        "rest_exchanges": [{
+            "request": {"path": "/entity/assets", "body": {"project": {"id": "<Project#0>"}}},
+            "response": {"status": 201, "body": {"data": {"type": "Asset", "id": "<Asset#1>"}}},
+        }],
+    }, {
+        "label": "read",
+        "rest_exchanges": [{
+            "request": {"path": "/entity/assets/<Asset#1>"},
+            "response": {"status": 200, "body": {}},
+        }],
+    }]
+    validate_entity_dependencies(cases)
+    with pytest.raises(ValueError, match="read: Missing entity binding"):
+        validate_entity_dependencies(cases[1:])
+    validate_entity_dependencies(cases[1:], {"<Asset#1>": 42})
