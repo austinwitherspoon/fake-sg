@@ -64,6 +64,15 @@ fn empty_identifier_fault(creating: bool, name: &str, field: &str) -> ReadError 
     )
 }
 
+/// Report a project-scoped record whose project is being cleared.
+fn missing_update_project_fault(name: &str) -> ReadError {
+    super::fault::crud_failure(
+        "update",
+        31,
+        format!("Update failed for [{name}.project]. Project entities must belong to a project."),
+    )
+}
+
 /// Report an unknown mutation field in both observed transport formats.
 fn unknown_field_fault(method: &str, name: &str, field_name: &str, entry: &Value) -> ReadError {
     ReadError::Structured(Box::new(super::fault::Fault {
@@ -2386,9 +2395,7 @@ fn update_with(
             .get("value")
             .ok_or_else(|| fault("Mutation field value is missing"))?;
         if !creating && requires_project(name) && field_name == "project" && value.is_null() {
-            return Err(fault(format!(
-                "API update() CRUD ERROR #31: Update failed for [{name}.project]. Project entities must belong to a project."
-            )));
+            return Err(missing_update_project_fault(name));
         }
         if (name != "Task"
             && generated_identifier(name).is_some_and(|(identifier, _)| identifier == field_name)
@@ -3855,6 +3862,21 @@ mod tests {
             assert_eq!(fault.summary.as_deref(), Some(title));
             assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
         }
+    }
+
+    /// Keep a cleared project fault's original RPC code and reference REST title.
+    #[test]
+    fn missing_update_project_has_reference_title() {
+        let ReadError::Structured(fault) = missing_update_project_fault("Asset") else {
+            panic!("expected structured project fault");
+        };
+        let title = "Update failed for [Asset.project]. Project entities must belong to a project.";
+        assert_eq!(fault.summary.as_deref(), Some(title));
+        assert_eq!(
+            fault.message,
+            format!("API update() CRUD ERROR #31: {title}")
+        );
+        assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
     }
 
     /// Preserve the source's different missing-project input shapes.
