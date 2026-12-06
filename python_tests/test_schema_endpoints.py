@@ -372,3 +372,17 @@ def test_schema_respects_site_preferences(tmp_path: Path) -> None:
             sg.schema_field_read("Shot")
     finally:
         sg.close()
+
+
+def test_created_percent_field_accepts_values(schema_server) -> None:
+    """Write a percent field stored in a REAL column, as created fields and clones store it.
+
+    The mutation event log once read these columns as integers and failed.
+    """
+    sg, _, _ = schema_server
+    field = sg.schema_field_create("Asset", "percent", "Progress")
+    project = {"type": "Project", "id": 1}
+    asset = sg.create("Asset", {"code": "percent", "project": project, field: 50})
+    assert asset[field] == 50
+    assert sg.update("Asset", asset["id"], {field: 75})[field] == 75
+    assert sg.find_one("Asset", [["id", "is", asset["id"]]], [field])[field] == 75

@@ -1855,9 +1855,24 @@ fn read_field_value(
                 .flatten();
             Ok(json!(val.unwrap_or(0) != 0))
         }
+        // Percent columns hold REAL values; whole ones are reported as integers, as reads do.
+        FieldType::Percent(_) => {
+            let val: Option<f64> = transaction
+                .query_row(
+                    &format!("SELECT {col} FROM {table} WHERE id = ?1"),
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(match val {
+                Some(v) if v.fract() == 0.0 && v.abs() < 9.0e18 => json!(v as i64),
+                Some(v) if v.is_finite() => json!(v),
+                _ => Value::Null,
+            })
+        }
         FieldType::Number(_)
         | FieldType::Duration(_)
-        | FieldType::Percent(_)
         | FieldType::Timecode(_)
         | FieldType::Footage(_) => {
             let val: Option<i64> = transaction
