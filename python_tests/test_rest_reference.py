@@ -183,6 +183,68 @@ def test_paired_task_scheduling_match_with_documented_exceptions(rest_snapshot, 
         assert rest_data == rpc_data, index
 
 
+def test_paired_task_splits_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare split updates, including precise scheduling and CRUD-prefix differences."""
+    rpc, rest = snapshot["task_split_mutations"], rest_snapshot["task_split_mutations"]
+    assert len(rpc) == len(rest) == 89
+    split = [
+        {"start": "2026-12-07", "end": "2026-12-08"},
+        {"start": "2026-12-10", "end": "2026-12-11"},
+    ]
+    differences = {
+        3: {"start_date": ("2026-12-07", "2026-12-01"), "due_date": ("2026-12-11", "2026-12-01"),
+            "duration": (1920, 1), "splits": (split, None), "split_durations": ([2, 1, 2], None)},
+        4: {"start_date": ("2026-12-07", "2026-12-11"), "duration": (1920, 0),
+            "milestone": (False, True), "splits": (split, None)},
+        5: {"start_date": ("2026-12-07", "2026-12-19"), "due_date": ("2026-12-11", "2026-12-19"),
+            "duration": (1920, 0), "milestone": (False, True), "splits": (split, None)},
+        7: {"start_date": (None, "2026-12-07"), "due_date": (None, "2026-12-08"), "duration": (None, 960)},
+        8: {"start_date": (None, "2026-12-07")},
+        10: {"duration": (0, 480), "milestone": (True, False)},
+        14: {"start_date": ("2026-12-07", "2026-12-11"), "duration": (1920, 0),
+             "milestone": (False, True), "splits": (split, None)},
+        25: {"start_date": ("2026-12-07", "2026-12-14"), "due_date": ("2026-12-10", "2026-12-14"),
+             "duration": (1920, 0), "milestone": (False, True)},
+        63: {"due_date": (None, "2026-12-07")},
+        68: {"due_date": ("2026-12-18", "2026-12-15"), "duration": (1920, 480)},
+        69: {"duration": (1920, None)},
+        75: {"due_date": ("2026-12-18", "2026-12-10"), "duration": (4320, 1440),
+             "splits": ([split[0], {"start": "2026-12-10", "end": "2026-12-18"}],
+                        [split[0], {"start": "2026-12-10", "end": "2026-12-10"}]),
+             "split_durations": ([2, 1, 7], [2, 1, 1])},
+        76: {"duration": (4320, None)},
+        77: {"due_date": ("2026-12-18", "2026-12-14"), "duration": (1920, 480),
+             "splits": ([{"start": "2026-12-14", "end": "2026-12-15"},
+                         {"start": "2026-12-17", "end": "2026-12-18"}], None),
+             "split_durations": ([2, 1, 2], None)},
+    }
+    prefix_only = {31, 72, 78, 82, 85, 86, 87, 88}
+    for index, (expected, actual) in enumerate(zip(rpc, rest)):
+        rpc_data = {
+            key: copy.deepcopy(value) for key, value in expected.items()
+            if key not in {"request", "setup", "teardown"}
+        }
+        rest_data = {
+            key: value for key, value in actual.items()
+            if key not in {"request", "rest_exchanges", "setup", "teardown"}
+        }
+        seen = set()
+        for field, (rpc_value, rest_value) in differences.get(index, {}).items():
+            for name in ("update_result", "result"):
+                left, right = rpc_data.get(name, {}), rest_data.get(name, {})
+                if field in left and left[field] != right[field]:
+                    assert left[field] == rpc_value and right[field] == rest_value, (index, name, field)
+                    left[field] = copy.deepcopy(rest_value)
+                    seen.add(field)
+        assert seen == differences.get(index, {}).keys(), index
+        if index in prefix_only:
+            prefix = "API update() CRUD ERROR #5: "
+            assert rpc_data["error"].startswith(prefix)
+            assert rpc_data["error"][len(prefix):] == rest_data["error"]
+            rpc_data["error"] = rest_data["error"]
+        assert rpc_data == rest_data, index
+
+
 def test_paired_web_url_attachments_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare URL writes while checking REST's extra Attachment identity."""
     rpc, rest = snapshot["web_url_attachments"], rest_snapshot["web_url_attachments"]

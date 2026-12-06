@@ -465,6 +465,9 @@ input, which pins down the mapping.
   paired fixture tests.
   Three Task create captures combining splits or dates with other scheduling
   fields also produce different schedules; their exact REST results are checked.
+  Fourteen split-update cases likewise differ in dates, duration, milestone,
+  or split state; eight split-validation faults differ only by RPC's CRUD
+  prefix. The paired fixture test checks each observed value and fault.
 - The paired smart-cut sequence has seven updates whose computed fields differ
   between transports. Booking creation returns an omitted `vacation` value
   rather than RPC's false, and Attachment display names are unwrapped text.
