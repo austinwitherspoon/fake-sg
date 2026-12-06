@@ -16,7 +16,7 @@
 use std::time::Duration;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
     database::Database,
@@ -24,8 +24,9 @@ use crate::{
 };
 
 use super::{
+    fault::OpError,
     identity::Claim,
-    read::{ReadError, ReadResult, ruby_value},
+    read::{ReadError, ruby_value},
 };
 
 /// RPC name used in this method's fault messages.
@@ -166,12 +167,7 @@ pub(super) fn mark_created(
     set(transaction, entity, id, field, true)
 }
 
-/// Build a JSON-RPC fault body with an `error_code`.
-fn coded_fault(message: String, code: u8) -> Value {
-    json!({"exception": true, "message": message, "error_code": code})
-}
-
-/// Handle `update_project_last_accessed()` and return the whole response body.
+/// Update the last-accessed Project and return a structured fault on failure.
 ///
 /// Observed on a real site: `project_id` must be an integer and `user_id`, when
 /// given, an integer HumanUser ID (an unknown user is accepted and ignored).
@@ -184,25 +180,25 @@ pub(super) fn update_project_last_accessed(
     database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
-) -> ReadResult<Value> {
+) -> Result<Value, OpError> {
     let empty = Value::Object(Default::default());
     let params = params.unwrap_or(&empty);
     let Some(object) = params.as_object() else {
-        return Ok(coded_fault(
+        return Err(OpError::rpc_fault(
             format!(
                 "API {LAST_ACCESSED_METHOD}() invalid/missing hash method argument:\n{}",
                 ruby_value(params)
             ),
-            103,
+            Some(103),
         ));
     };
     let Some(project_id) = object.get("project_id").and_then(Value::as_i64) else {
-        return Ok(coded_fault(
+        return Err(OpError::rpc_fault(
             format!(
                 "API {LAST_ACCESSED_METHOD}() invalid/missing integer entity 'project_id':\n{}",
                 ruby_value(params)
             ),
-            103,
+            Some(103),
         ));
     };
     let user_id = match object.get("user_id") {
@@ -210,12 +206,12 @@ pub(super) fn update_project_last_accessed(
         Some(value) => match value.as_i64() {
             Some(id) => Some(id),
             None => {
-                return Ok(coded_fault(
+                return Err(OpError::rpc_fault(
                     format!(
                         "API {LAST_ACCESSED_METHOD}() invalid integer entity 'user_id':\n{}",
                         ruby_value(params)
                     ),
-                    103,
+                    Some(103),
                 ));
             }
         },
@@ -224,12 +220,12 @@ pub(super) fn update_project_last_accessed(
         .keys()
         .find(|key| !matches!(key.as_str(), "project_id" | "user_id"))
     {
-        return Ok(coded_fault(
+        return Err(OpError::rpc_fault(
             format!(
                 "API {LAST_ACCESSED_METHOD}() unrecognized '{key}' key:\n{}",
                 ruby_value(params)
             ),
-            103,
+            Some(103),
         ));
     }
     let mut database = database.open_read_write()?;
@@ -244,9 +240,9 @@ pub(super) fn update_project_last_accessed(
         |row| row.get(0),
     )?;
     if !exists {
-        return Ok(coded_fault(
+        return Err(OpError::rpc_fault(
             format!("API {LAST_ACCESSED_METHOD}() CRUD ERROR #: "),
-            104,
+            Some(104),
         ));
     }
     super::write::initialize_actor(schema, &transaction, claim)?;
@@ -283,5 +279,5 @@ pub(super) fn update_project_last_accessed(
         )?;
     }
     transaction.commit()?;
-    Ok(json!({"results": true}))
+    Ok(Value::Bool(true))
 }

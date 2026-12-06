@@ -822,14 +822,11 @@ pub(crate) fn op_update_project_last_accessed(
     params: Option<&Value>,
 ) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    operation_result(
-        user_state::update_project_last_accessed(
-            &schema,
-            &context.database,
-            params,
-            context.claim.as_ref(),
-        ),
-        104,
+    user_state::update_project_last_accessed(
+        &schema,
+        &context.database,
+        params,
+        context.claim.as_ref(),
     )
 }
 
@@ -1308,7 +1305,10 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                     {
                         return (StatusCode::BAD_REQUEST, message).into_response();
                     }
-                    if rpc_method == RpcMethod::ExportPage {
+                    if matches!(
+                        rpc_method,
+                        RpcMethod::ExportPage | RpcMethod::UpdateProjectLastAccessed
+                    ) {
                         Json(json!({"results": body})).into_response()
                     } else {
                         Json(body).into_response()
@@ -1598,6 +1598,40 @@ mod tests {
         assert_eq!(
             body.as_ref(),
             br#"{"exception":true,"message":"API export_page() 'format' missing:\n{}","error_code":103}"#
+        );
+    }
+
+    /// Keep Project access validation failures structured and RPC-compatible.
+    #[tokio::test]
+    async fn project_access_fault_preserves_rpc_envelope() {
+        use std::{path::PathBuf, sync::Arc, sync::RwLock};
+
+        let context = || OpContext {
+            schema: Arc::new(RwLock::new(crate::schema::Schema::default())),
+            database: Database::file(PathBuf::from("unused.sqlite")),
+            claim: None,
+            origin: None,
+            options: ServerOptions::default(),
+        };
+        let error = op_update_project_last_accessed(&context(), Some(&json!({}))).unwrap_err();
+        let fault::OpError::Fault(fault) = error else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(fault.code, 103);
+        assert!(!fault.omit_rpc_code);
+        let response = dispatch(
+            RpcMethod::UpdateProjectLastAccessed,
+            json!({"method_name": "update_project_last_accessed_by_current_user", "params": [{}, {}]}),
+            context(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            br#"{"exception":true,"message":"API update_project_last_accessed_by_current_user() invalid/missing integer entity 'project_id':\n{}","error_code":103}"#
         );
     }
 
