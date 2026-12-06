@@ -12,6 +12,8 @@ use super::read::ReadError;
 )]
 pub(crate) struct Fault {
     pub(crate) code: i64,
+    /// Some JSON-RPC methods omit the error code from their fault envelope.
+    pub(crate) omit_rpc_code: bool,
     pub(crate) message: String,
     pub(crate) summary: Option<String>,
     pub(crate) field: Option<String>,
@@ -49,6 +51,7 @@ impl OpError {
         match error {
             ReadError::Fault(message) => Self::Fault(Fault {
                 code,
+                omit_rpc_code: false,
                 message,
                 summary: None,
                 field: None,
@@ -57,6 +60,13 @@ impl OpError {
             }),
             ReadError::Internal(error) => Self::Internal(error),
         }
+    }
+}
+
+impl From<ReadError> for OpError {
+    /// Preserve engine failures from operations that normally use RPC code 104.
+    fn from(error: ReadError) -> Self {
+        Self::from_read(error, 104)
     }
 }
 

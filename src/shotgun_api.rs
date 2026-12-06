@@ -771,15 +771,7 @@ pub(crate) fn op_note_thread(
     params: Option<&Value>,
 ) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    operation_result(
-        note_thread::note_thread_contents(
-            &schema,
-            &context.database,
-            params,
-            context.claim.as_ref(),
-        ),
-        104,
-    )
+    note_thread::note_thread_contents(&schema, &context.database, params, context.claim.as_ref())
 }
 
 /// Read an activity stream for the current caller.
@@ -1324,10 +1316,13 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                     }
                     Json(body).into_response()
                 }
-                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
-                    "exception": true, "message": fault.message, "error_code": fault.code
-                }))
-                .into_response(),
+                Ok(Err(fault::OpError::Fault(fault))) => {
+                    let mut body = json!({"exception": true, "message": fault.message});
+                    if !fault.omit_rpc_code {
+                        body["error_code"] = json!(fault.code);
+                    }
+                    Json(body).into_response()
+                }
                 Ok(Err(fault::OpError::Internal(error))) => {
                     eprintln!("Shotgun {rpc_method:?} internal error: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -1485,6 +1480,51 @@ mod tests {
             body.as_ref(),
             br#"{"exception":true,"error_code":103,"message":"API preferences_read() 'prefs' must be an array."}"#
         );
+    }
+
+    /// Keep thread faults structured and preserve envelopes with and without a code.
+    #[tokio::test]
+    async fn note_thread_faults_preserve_rpc_envelopes() {
+        use std::{path::PathBuf, sync::Arc, sync::RwLock};
+
+        let context = || OpContext {
+            schema: Arc::new(RwLock::new(crate::schema::Schema::default())),
+            database: Database::file(PathBuf::from("unused.sqlite")),
+            claim: None,
+            origin: None,
+            options: ServerOptions::default(),
+        };
+        let error = op_note_thread(&context(), Some(&json!({"note_id": -1}))).unwrap_err();
+        let fault::OpError::Fault(fault) = error else {
+            panic!("expected a structured fault");
+        };
+        assert!(fault.omit_rpc_code);
+        assert_eq!(
+            fault.message,
+            "Uncaught exception! Every request must contain a note_id"
+        );
+        for (params, expected) in [
+            (
+                json!({"note_id": -1}),
+                br#"{"exception":true,"message":"Uncaught exception! Every request must contain a note_id"}"#.as_slice(),
+            ),
+            (
+                json!({}),
+                br#"{"exception":true,"message":"API note_thread_contents() 'note_id' missing:\n{}","error_code":103}"#.as_slice(),
+            ),
+        ] {
+            let response = dispatch(
+                RpcMethod::NoteThreadContents,
+                json!({"method_name": "note_thread_contents", "params": [{}, params]}),
+                context(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), expected);
+        }
     }
 
     /// Return HTTP 500 for internal database failures instead of a Shotgun API client fault.
