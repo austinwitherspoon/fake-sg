@@ -950,6 +950,17 @@ def test_paired_page_settings_match_with_documented_exceptions(rest_snapshot, sn
         assert actual["outcome"] == expected["outcome"], label
         if expected["outcome"] == "error":
             assert actual.get("fault_type") != "RestUntranslatable", label
+            rpc_message = expected["message"]
+            if " CRUD ERROR #" in rpc_message:
+                rest_message, count = re.subn(r"^API (?:create|update)\(\) CRUD ERROR #\d+: ", "", rpc_message)
+                assert count == 1, label
+            elif " data type(s) but got " in rpc_message:
+                rest_message = rpc_message.replace(":\n", ": ", 1)
+            else:
+                prefix, separator, _ = rpc_message.partition(":\n")
+                assert separator and (" is read only" in prefix or " is editable on create only" in prefix), label
+                rest_message = prefix + "."
+            assert actual["message"] == rest_message, label
             continue
         assert expected["outcome"] == "result", label
         result = copy.deepcopy(expected["result"])
