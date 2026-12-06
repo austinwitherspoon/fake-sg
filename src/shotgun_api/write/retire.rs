@@ -187,10 +187,7 @@ pub(super) fn retire(
                 if method == "revive"
                     && crate::shotgun_api::dependency::causes_loop(schema, transaction, task)?
                 {
-                    return Err(fault(format!(
-                        "API revive() CRUD ERROR #10: Revive failed for [TaskDependency with id={id}]: {}",
-                        crate::shotgun_api::dependency::LOOP
-                    )));
+                    return Err(dependency_loop_revival_fault(id));
                 }
                 crate::shotgun_api::dependency::refresh(
                     schema,
@@ -1210,6 +1207,18 @@ fn validate_revival_uniqueness(
     Ok(())
 }
 
+/// Report a dependency loop when a retired dependency is revived.
+fn dependency_loop_revival_fault(id: i64) -> ReadError {
+    crate::shotgun_api::fault::crud_failure_with_uuid(
+        "revive",
+        10,
+        format!(
+            "Revive failed for [TaskDependency with id={id}]: {}",
+            crate::shotgun_api::dependency::LOOP
+        ),
+    )
+}
+
 /// Retire or restore TaskDependency records linked to either side of a Task.
 fn retire_task_dependencies(
     schema: &Schema,
@@ -1451,6 +1460,21 @@ mod tests {
     use super::*;
     use crate::schema::{Field, FieldStorage, FieldType, Metadata};
     use crate::shotgun_api::fault::FaultKind;
+
+    /// Loop detection preserves the reference revival message and CRUD metadata.
+    #[test]
+    fn dependency_loop_revival_fault_is_structured() {
+        let ReadError::Structured(fault) = dependency_loop_revival_fault(123) else {
+            panic!("expected a structured dependency fault");
+        };
+        let title = "Revive failed for [TaskDependency with id=123]: Can't create this dependency as it causes a loop.";
+        assert_eq!(fault.summary.as_deref(), Some(title));
+        assert_eq!(
+            fault.message,
+            format!("API revive() CRUD ERROR #10: {title}")
+        );
+        assert!(matches!(fault.kind, FaultKind::CrudWithUuid));
+    }
 
     /// Duplicate user and published-file-type revival errors include CRUD metadata.
     #[test]
