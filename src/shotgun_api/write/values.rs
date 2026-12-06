@@ -138,13 +138,17 @@ pub(super) fn validate_status_code(
     value: &Value,
 ) -> Result<(), ReadError> {
     let Some(text) = value.as_str() else {
-        return Err(fault(
-            "API create() CRUD ERROR #6: Invalid field value, update failed [5 - Update failed for [Status.code]: undefined method 'downcase' for nil]",
+        return Err(super::super::fault::crud_failure(
+            "create",
+            6,
+            "Invalid field value, update failed [5 - Update failed for [Status.code]: undefined method 'downcase' for nil]".into(),
         ));
     };
     let Some(normalized) = normalized_text(text) else {
-        return Err(fault(
-            "API create() CRUD ERROR #6: Create failed for [Status]: Cannot set identifier field to empty. (Status)",
+        return Err(super::super::fault::crud_failure(
+            "create",
+            6,
+            "Create failed for [Status]: Cannot set identifier field to empty. (Status)".into(),
         ));
     };
     let column = entity
@@ -160,8 +164,10 @@ pub(super) fn validate_status_code(
     let existing = statement.query_map([id], |row| row.get::<_, String>(0))?;
     for code in existing {
         if code?.to_lowercase() == target {
-            return Err(fault(
-                "API create() CRUD ERROR #6: Create failed for [Status]: Validation failed: The Short Code is already in use by an active or retired Status.",
+            return Err(super::super::fault::crud_failure(
+                "create",
+                6,
+                "Create failed for [Status]: Validation failed: The Short Code is already in use by an active or retired Status.".into(),
             ));
         }
     }
@@ -1034,6 +1040,54 @@ mod tests {
     //! Check structured scalar validation faults.
 
     use super::*;
+
+    /// Keep Status code validation failures in the source CRUD envelope.
+    #[test]
+    fn status_code_faults_are_structured() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE Status (id INTEGER, code TEXT); INSERT INTO Status VALUES (1, 'used');").unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut entity = schema::Entity::default();
+        entity.fields.insert(
+            "code".into(),
+            schema::Field {
+                display_column_id: None,
+                data_type: FieldType::new("text", schema::Metadata::default()).unwrap(),
+                display_name: None,
+                description: None,
+                storage: schema::FieldStorage::Scalar("code".into()),
+            },
+        );
+        for (value, title) in [
+            (
+                Value::Null,
+                "Invalid field value, update failed [5 - Update failed for [Status.code]: undefined method 'downcase' for nil]",
+            ),
+            (
+                json!(""),
+                "Create failed for [Status]: Cannot set identifier field to empty. (Status)",
+            ),
+            (
+                json!("USED"),
+                "Create failed for [Status]: Validation failed: The Short Code is already in use by an active or retired Status.",
+            ),
+        ] {
+            let Err(ReadError::Structured(fault)) =
+                validate_status_code(&entity, &transaction, 2, &value)
+            else {
+                panic!("expected structured Status fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert_eq!(
+                fault.message,
+                format!("API create() CRUD ERROR #6: {title}")
+            );
+            assert!(matches!(
+                fault.kind,
+                crate::shotgun_api::fault::FaultKind::Crud
+            ));
+        }
+    }
 
     /// Keep model text-length failures in the CRUD envelope for both writes.
     #[test]
