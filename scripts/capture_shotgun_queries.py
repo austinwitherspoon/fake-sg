@@ -1614,6 +1614,58 @@ class CaptureCases(list[Any]):
         self._request_sequence = trace.sequence
 
 
+class CaptureObservationTimeline:
+    """Track ordered state changes between named dictionary observations."""
+
+    def __init__(self, trace: CaptureRequestTrace | None) -> None:
+        """Start recording at the current trace position."""
+        self.trace = trace
+        self.boundary = trace.sequence if trace else 0
+        self.pending: list[dict[str, Any]] = []
+
+    def collect_gap(self, sequence: int) -> None:
+        """Retain REST calls before the next observation or RPC action."""
+        trace = self.trace
+        if trace is None or not trace.rest:
+            return
+        if sequence < self.boundary:
+            raise ValueError("Observation overlaps an earlier observation")
+        exchanges = [
+            trace.normalize(exchange)
+            for index, exchange in trace.rest_exchanges if self.boundary < index <= sequence
+        ]
+        if exchanges:
+            self.pending.append({"method": "rest_exchanges", "kwargs": {}, "rest_exchanges": exchanges})
+        self.boundary = sequence
+
+    def record_case(self, names: list[str], sequence: int) -> None:
+        """Record one observation's exchanges and its preceding setup."""
+        trace = self.trace
+        if trace is None:
+            return
+        if trace.rest:
+            self.collect_gap(sequence)
+            trace.section_setup.append({"before": names[0], "actions": self.pending.copy()})
+            self.pending.clear()
+        trace.record_case_requests(names, sequence)
+        self.boundary = trace.sequence
+
+    def record_rpc(self, action: dict[str, Any]) -> None:
+        """Append a completed RPC action after collecting earlier REST calls."""
+        trace = self.trace
+        if trace and trace.rest:
+            self.pending.append(trace.normalize(action))
+            self.collect_gap(trace.sequence)
+
+    def finish(self, after: str) -> None:
+        """Record remaining cleanup after the final observation."""
+        trace = self.trace
+        if trace and trace.rest:
+            self.collect_gap(trace.sequence)
+            trace.section_setup.append({"after": after, "actions": self.pending.copy()})
+            self.pending.clear()
+
+
 def trace_capture_requests(function: Any) -> Any:
     """Trace Shotgun calls during one capture without changing its public arguments."""
     @functools.wraps(function)
@@ -6312,15 +6364,27 @@ def capture_relationship_mutations(
     project = seed["entities"]["secondary_project"]
     created: list[dict[str, Any]] = []
     trace = _ACTIVE_REQUEST_TRACE.get()
+    timeline = CaptureObservationTimeline(trace)
     saved_setup = client
     if isinstance(client, RestShotgun):
         if setup_client is None or isinstance(setup_client, RestShotgun):
             raise ValueError("REST SavedFilter setup requires a JSON-RPC client")
         saved_setup = setup_client
 
+    def record_case_requests(case_names: list[str], sequence: int) -> None:
+        """Record named observations and the state changes that precede them."""
+        timeline.record_case(case_names, sequence)
+
     def create(kind: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create a synthetic entity and remember it for cleanup."""
+        if trace and trace.rest and kind == "SavedFilter":
+            timeline.collect_gap(trace.sequence)
         entity = (saved_setup if kind == "SavedFilter" else client).create(kind, data)
+        if trace and trace.rest and kind == "SavedFilter":
+            timeline.record_rpc({
+                "method": "create", "kwargs": {"entity_type": kind, "data": data},
+                "result": entity,
+            })
         created.append(entity)
         return entity
 
@@ -6369,9 +6433,10 @@ def capture_relationship_mutations(
              "data": {"sg_fake_sg_list": "invalid synthetic value"}},
         ])
         record_case_requests(["batch_create_failure"], batch_create_sequence)
+        after_rollback_sequence = trace.sequence if trace else 0
         after_rollback = create("Asset", {"project": project, "code": "sequence after rollback"})
         failed_create_consumes_id = after_rollback["id"] == generated["id"] + 2
-        record_case_requests(["failed_create_consumes_id"], batch_create_sequence)
+        record_case_requests(["failed_create_consumes_id"], after_rollback_sequence)
         child = create("Asset", {"project": project, "code": "relationship mutation child"})
         shot = create("Shot", {"project": project, "code": "relationship mutation shot"})
         reverse_assigned_sequence = trace.sequence if trace else 0
@@ -6520,7 +6585,17 @@ def capture_relationship_mutations(
         return observations
     finally:
         for entity in reversed(created):
-            (saved_setup if entity["type"] == "SavedFilter" else client).delete(entity["type"], entity["id"])
+            if trace and trace.rest and entity["type"] == "SavedFilter":
+                timeline.collect_gap(trace.sequence)
+                deleted = saved_setup.delete(entity["type"], entity["id"])
+                timeline.record_rpc({
+                    "method": "delete",
+                    "kwargs": {"entity_type": entity["type"], "entity_id": entity["id"]},
+                    "result": deleted,
+                })
+            else:
+                client.delete(entity["type"], entity["id"])
+        timeline.finish("dependent_revived")
 
 
 def save_query_results(path: Path, query_results: dict[str, Any]) -> None:

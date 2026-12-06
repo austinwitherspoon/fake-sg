@@ -1026,6 +1026,8 @@ error-body differences. So:
   Seed-based Booking, parent-retirement, and Task scheduling captures retain
   their final REST cleanup exchanges as teardown on the last case. Earlier
   cleanup exchanges remain at the start of the following case.
+  Relationship observations use ordered setup stages for intervening REST
+  calls, SavedFilter RPC setup and cleanup, and final REST cleanup.
   Export capture records its seeded records, structured web forms, preference
   save/restore, interleaved retirements, and cleanup. Task setup uses REST to
   preserve the source's observed scheduling behavior.

@@ -828,6 +828,37 @@ def test_capture_cases_keep_final_rest_cleanup() -> None:
     assert len(cases[0]["teardown"]) == 1
 
 
+def test_observation_timeline_keeps_gaps_and_rpc_actions_in_order() -> None:
+    """Keep setup, observations, and cleanup distinct even with RPC interleaving."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    timeline = capture_shotgun_queries.CaptureObservationTimeline(trace)
+
+    def exchange(path: str) -> None:
+        """Record one synthetic REST call at a new trace position."""
+        trace.record_request("raw", {})
+        trace.record_rest_exchange({"request": {"path": path}, "response": {}})
+
+    exchange("/setup")
+    timeline.collect_gap(trace.sequence)
+    trace.record_request("create", {})
+    timeline.record_rpc({"method": "create", "kwargs": {}, "result": {"type": "SavedFilter", "id": 12}})
+    exchange("/more-setup")
+    marker = trace.sequence
+    exchange("/observation")
+    timeline.record_case(["first"], marker)
+    exchange("/cleanup")
+    timeline.finish("first")
+
+    setup, cleanup = trace.section_setup
+    assert setup["before"] == "first"
+    assert [action["method"] for action in setup["actions"]] == ["rest_exchanges", "create", "rest_exchanges"]
+    assert [exchange["request"]["path"] for exchange in trace.case_exchanges["first"]] == ["/observation"]
+    assert cleanup["after"] == "first"
+    assert cleanup["actions"][0]["rest_exchanges"][0]["request"]["path"] == "/cleanup"
+    with pytest.raises(ValueError, match="overlaps"):
+        timeline.record_case(["duplicate"], marker)
+
+
 def test_capture_token_grant_and_binary_body() -> None:
     """Capture token grants and binary uploads without storing secrets or file bytes."""
     token_response = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
