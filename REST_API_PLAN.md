@@ -1065,6 +1065,8 @@ error-body differences. So:
   Summary comparisons evaluate recorded sums of freshly bound record IDs.
   Request-only update/delete translation faults are checked locally with HTTP
   disabled, rather than being mistaken for successful empty exchanges.
+  Known caller links retain their redacted typed shape; replay must bind the
+  caller ID and provide the display name for `<caller>` in request inputs.
   Signed-upload replay carries
   forward the live URL signature, expiration, and transfer information.
   Site replay verifies redacted info/spec metadata and retires scoped workday

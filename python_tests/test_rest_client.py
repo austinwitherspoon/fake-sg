@@ -1076,6 +1076,19 @@ def test_rest_trace_normalizes_typed_ruby_fault_references() -> None:
     assert trace.normalize('{"type" => "Asset", "id" => 99}') == '{"type" => "Asset", "id" => 99}'
 
 
+def test_rest_trace_preserves_known_caller_link_for_request_replay() -> None:
+    """Keep the caller's typed link while redacting the actual ID and display name."""
+    trace = capture_shotgun_queries.CaptureRequestTrace(
+        [], rest=True, caller_id=17, caller_values=["Synthetic Caller"],
+    )
+    assert trace.normalize({"created_by": {"type": "HumanUser", "id": 17, "name": "Synthetic Caller"}}) == {
+        "created_by": {"type": "HumanUser", "id": "<caller_id>", "name": "<caller>"},
+    }
+    assert trace.normalize({"created_by": {"type": "HumanUser", "id": 18, "name": "Other"}}) == {
+        "created_by": "<caller>",
+    }
+
+
 def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:
     """Keep generated stream IDs and typed metadata replayable across captures."""
     trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)

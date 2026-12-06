@@ -1407,7 +1407,10 @@ class CaptureRequestTrace:
                     and isinstance(item, dict)
                     and item.get("type") == "HumanUser"
                 ):
-                    normalized[key] = "<caller>"
+                    if self.rest and self.dynamic_ids.get(("HumanUser", item.get("id"))) == "<caller_id>":
+                        normalized[key] = self.normalize(item)
+                    else:
+                        normalized[key] = "<caller>"
                 elif key == "code" and isinstance(item, str) and re.fullmatch(r"[0-9a-f]{6}", item):
                     normalized[key] = "<code>"
                 elif self.rest and key == "id" and type(item) is int and "update_type" in value:
