@@ -435,6 +435,29 @@ def test_seeded_replay_rejects_unowned_links_and_cleans_partial_seed() -> None:
     setup.delete.assert_called_once_with("Project", 10)
 
 
+def test_seeded_replay_retires_linked_attachments() -> None:
+    """Clean up attachments created while rebuilding a seed, even after replay fails."""
+    seed = {
+        "project_code": "FAKE_SG_FILTERS_abcdef123456",
+        "entities": {"asset": {"type": "Asset", "id": 1}},
+        "operations": [
+            {"method": "create", "entity_type": "Asset", "id": 1, "key": "asset", "data": {}},
+        ],
+    }
+    setup = MagicMock()
+    setup.create.return_value = {"type": "Asset", "id": 10}
+    setup.find.return_value = [{"id": 20}]
+    setup.find_one.return_value = {"id": 10}
+    setup.delete.return_value = True
+    with patch("rest_reference.replay_rest_cases", side_effect=AssertionError("replay failed")):
+        with pytest.raises(AssertionError, match="replay failed"):
+            replay_seeded_rest_cases(MagicMock(), setup, seed, [])
+    setup.find.assert_called_once_with(
+        "Attachment", [["attachment_links", "is", {"type": "Asset", "id": 10}]], ["id"],
+    )
+    assert [call.args for call in setup.delete.call_args_list] == [("Attachment", 20), ("Asset", 10)]
+
+
 def test_replay_checks_client_validation_without_sending_http() -> None:
     """Reproduce locally rejected find filters rather than treating them as empty results."""
     client = RestShotgun.__new__(RestShotgun)

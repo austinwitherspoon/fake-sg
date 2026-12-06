@@ -20,7 +20,8 @@ from urllib.request import HTTPSHandler, Request, build_opener
 from uuid import uuid4
 
 from scripts.capture_shotgun_queries import (
-    CaptureRequestTrace, RawRpcRecorder, normalize_export_csv_ids, scope_navigation_children,
+    CaptureRequestTrace, RawRpcRecorder, normalize_export_csv_ids, retire_rest_seed_record,
+    scope_navigation_children,
 )
 from scripts.shotgun_rest_client import RestResponse, RestShotgun, RestUntranslatable, _NoRedirect, _capture_body, _entity_path
 from shotgun_api3 import Shotgun, ShotgunError
@@ -875,12 +876,6 @@ def replay_seeded_rest_cases(
         return value
 
     with ExitStack() as cleanup:
-        def retire(kind: str, entity_id: int) -> None:
-            """Retire a created record unless a replay or cascade already retired it."""
-            if setup_client.find_one(kind, [["id", "is", entity_id]], ["id"], include_archived_projects=True):
-                if not setup_client.delete(kind, entity_id):
-                    raise RuntimeError(f"Failed to retire synthetic {kind}")
-
         for operation in seed["operations"]:
             method, kind = operation["method"], operation["entity_type"]
             original_id = operation["id"]
@@ -893,7 +888,7 @@ def replay_seeded_rest_cases(
                     raise ValueError("Seed create returned an invalid entity")
                 source_ids[identity] = created["id"]
                 created_ids.add(identity)
-                cleanup.callback(retire, kind, created["id"])
+                cleanup.callback(retire_rest_seed_record, setup_client, {"type": kind, "id": created["id"]})
             elif method == "find_one":
                 filters = operation["filters"]
                 if not isinstance(filters, list) or not filters or any(
