@@ -1579,6 +1579,16 @@ class CaptureRequestTrace:
                 value = re.sub(r"(/exports/page/)(\d+)(?=[./?#]|$)", normalize_page_id, value)
                 value = re.sub(r"(Page id=)(\d+)(?=\D|$)", normalize_page_id, value)
 
+                def normalize_navigation_project(match: re.Match[str]) -> str:
+                    """Normalize a synthetic Project ID in a navigation fault."""
+                    replacement = self.dynamic_ids.get(("Project", int(match.group(2))), match.group(2))
+                    return match.group(1) + replacement
+
+                value = re.sub(
+                    r"(Unexpected result looking for project: )(\d+)(?=:)",
+                    normalize_navigation_project, value,
+                )
+
                 def normalize_attachment_id(match: re.Match[str]) -> str:
                     """Normalize a known Attachment ID in a file-serving URL."""
                     replacement = self.dynamic_ids.get(("Attachment", int(match.group(2))), match.group(2))
@@ -1635,6 +1645,7 @@ class CaptureRequestTrace:
                         rf"(?<!\w){re.escape(caller_value)}(?!\w)", "<caller>", value,
                     )
                 for prefix in self.synthetic_prefixes:
+                    value = value.replace(prefix.upper(), "<prefix:upper>")
                     value = value.replace(prefix, "<prefix>")
                 value = re.sub(
                     r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
@@ -8834,6 +8845,8 @@ def capture_navigation_queries(
             """Record one nav_expand call with default seed and entity fields."""
             body = {"path": path, "seed_entity_field": None, "entity_fields": None, **params}
             run(f"expand/{label}", lambda: ours(rpc("nav_expand", body)) if keep else rpc("nav_expand", body))
+            if keep and isinstance(client, RestShotgun) and trace:
+                recorder.steps[-1]["scope_navigation_projects"] = True
 
         def path(record: dict[str, Any], *parts: Any) -> str:
             """Build a nav path below a project."""
@@ -8891,7 +8904,11 @@ def capture_navigation_queries(
         expand("trailing_slash_category", path(alpha, "Asset") + "/", keep=True)
         expand("null_path", None, keep=True)
         run("expand/no_path", lambda: ours(rpc("nav_expand", {"seed_entity_field": None, "entity_fields": None})))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["scope_navigation_projects"] = True
         run("expand/no_params", lambda: ours(rpc("nav_expand")))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["scope_navigation_projects"] = True
 
         def search(label: str, root: str, criteria: Any, seed: Any = None) -> None:
             """Record one raw nav_search call."""

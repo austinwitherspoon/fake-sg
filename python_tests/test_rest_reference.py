@@ -15,10 +15,18 @@ import pytest
 from rest_reference import (
     bind_auth_response, bind_entity_results, bound_auth_request, compare_rest_response, exchanges, jwt_claim_shapes,
     paired_query_results,
-    prepare_rest_request, replay_rest_cases, replay_rest_exchange, resolve_entity_placeholders, spec_coverage,
+    prepare_rest_request, reject_unresolved_replay_input, replay_rest_cases, replay_rest_exchange,
+    resolve_entity_placeholders, resolve_replay_input, spec_coverage,
     validate_entity_dependencies,
 )
 from scripts.shotgun_rest_client import RestResponse, RestShotgun
+
+
+def test_uppercase_synthetic_prefix_is_resolved_without_changing_case() -> None:
+    """Preserve uppercase searches when replaying with a fresh synthetic prefix."""
+    assert resolve_replay_input("<prefix:upper> <prefix>", {}, {"<prefix>": "fsgnavAb1"}) == "FSGNAVAB1 fsgnavAb1"
+    with pytest.raises(ValueError, match="unresolved replay placeholder"):
+        reject_unresolved_replay_input("<prefix:upper>")
 
 
 def test_spec_coverage_prefers_literal_routes() -> None:
@@ -438,6 +446,32 @@ def test_replay_checks_scoped_search_matches_without_exposing_other_results() ->
         replay_rest_cases(client, MagicMock(), [case], entities={"<Shot#1>": 9})
     with pytest.raises(ValueError, match="unresolved"):
         prepare_rest_request({**request, "body": "<site-data>"}, {})
+
+
+def test_replay_scopes_navigation_to_owned_projects() -> None:
+    """Filter unrelated site projects exactly as the reference capture does."""
+    request = {"method": "POST", "path": "/api/v1.1/hierarchy/_expand", "query": [],
+               "content-type": "application/json", "accept": None, "authorization_present": True,
+               "body_encoding": "json", "body": {"path": "/"}}
+    expected_child = {"ref": {"kind": "entity", "value": {"type": "Project", "id": "<Project#1>"}}}
+    case = {"label": "root", "scope_navigation_projects": True, "setup": [{
+        "method": "create", "kwargs": {"entity_type": "Project", "data": {}},
+        "result": {"type": "Project", "id": "<Project#1>"},
+    }], "rest_exchanges": [{"request": request, "response": {
+        "status": 200, "content-type": "application/json", "body": {"data": {"children": [expected_child]}}}}]}
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    setup.create.return_value = {"type": "Project", "id": 9}
+    children = [
+        {"ref": {"kind": "entity", "value": {"type": "Project", "id": 10}}},
+        {"ref": {"kind": "entity", "value": {"type": "Project", "id": 9}}},
+    ]
+    client.raw.return_value = RestResponse(200, headers, json.dumps({"data": {"children": children}}).encode())
+    replay_rest_cases(client, setup, [case])
+    client.raw.return_value = RestResponse(200, headers, json.dumps({"data": {"children": children[:1]}}).encode())
+    with pytest.raises(AssertionError, match="body differs"):
+        replay_rest_cases(client, setup, [case])
 
 
 @pytest.mark.parametrize("match", [True, False])

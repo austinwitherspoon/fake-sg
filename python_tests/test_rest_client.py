@@ -1183,12 +1183,19 @@ def test_rest_trace_normalizes_navigation_paths_and_prefixes() -> None:
     trace.synthetic_prefixes.add("fsgnavabc")
     trace.remember_entity({"type": "Project", "id": 10}, "Project")
     trace.remember_entity({"type": "Sequence", "id": 11}, "Sequence")
+    assert trace.normalize("Unexpected result looking for project: 10: 0 found.") == (
+        "Unexpected result looking for project: <Project#0>: 0 found."
+    )
+    assert trace.normalize("Unexpected result looking for project: 99: 0 found.") == (
+        "Unexpected result looking for project: 99: 0 found."
+    )
     trace.remember_entity({"type": "Shot", "id": 12}, "Shot")
     assert trace.normalize("/Project/10/Shot/sg_sequence/Sequence/11/id/12") == (
         "/Project/<Project#0>/Shot/sg_sequence/Sequence/<Sequence#1>/id/<Shot#2>"
     )
     assert trace.normalize("/Project/10/Asset/id/999") == "/Project/<Project#0>/Asset/id/999"
     assert trace.normalize("fsgnavabc sample") == "<prefix> sample"
+    assert trace.normalize("FSGNAVABC sample") == "<prefix:upper> sample"
 
 
 def test_rest_trace_normalizes_structured_id_filter_operands() -> None:

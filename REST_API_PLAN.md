@@ -1062,7 +1062,9 @@ error-body differences. So:
   synthetic file and thumbnail uploads use temporary files and owned records.
   RPC setup can validate the shared synthetic footage/timecode fields, update
   and revive owned records, and bind verified lookup results. Fresh synthetic
-  prefixes are normalized in replayed responses.
+  prefixes are normalized in replayed responses, including uppercase search
+  inputs. Navigation replay scopes root children to owned Projects and
+  normalizes synthetic Project IDs in navigation faults.
   Distinct generated user logins, email values, and Status codes receive
   independent synthetic bindings so their uniqueness survives replay.
   Successful single-record and batch REST creates are also registered for

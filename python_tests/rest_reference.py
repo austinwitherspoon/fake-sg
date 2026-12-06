@@ -18,7 +18,7 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 from urllib.request import HTTPSHandler, Request, build_opener
 from uuid import uuid4
 
-from scripts.capture_shotgun_queries import CaptureRequestTrace
+from scripts.capture_shotgun_queries import CaptureRequestTrace, scope_navigation_children
 from scripts.shotgun_rest_client import RestResponse, RestShotgun, RestUntranslatable, _NoRedirect, _capture_body, _entity_path
 from shotgun_api3 import Shotgun
 
@@ -172,6 +172,8 @@ def resolve_replay_input(value: Any, entities: dict[str, int], substitutions: di
     def substitute(value: Any) -> Any:
         """Replace explicit string bindings in request values and query pairs."""
         if isinstance(value, str):
+            if substitutions and "<prefix>" in substitutions:
+                value = value.replace("<prefix:upper>", substitutions["<prefix>"].upper())
             for name, replacement in (substitutions or {}).items():
                 value = value.replace(name, replacement)
             return value
@@ -189,7 +191,7 @@ def resolve_replay_input(value: Any, entities: dict[str, int], substitutions: di
 def reject_unresolved_replay_input(value: Any) -> None:
     """Reject redactions that need an explicit replay binding."""
     if isinstance(value, str) and re.search(
-        r"<(?:private|token|caller|uuid(?::\d+)?|code(?::\d+)?|origin|prefix|signature|expiration|site-data|datetime(?::[a-z]+)?)>", value,
+        r"<(?:private|token|caller|uuid(?::\d+)?|code(?::\d+)?|origin|prefix(?::upper)?|signature|expiration|site-data|datetime(?::[a-z]+)?)>", value,
     ):
         raise ValueError("Captured request contains an unresolved replay placeholder")
     if isinstance(value, dict):
@@ -412,6 +414,7 @@ def replay_rest_exchange(
     substitutions: dict[str, str] | None = None, caller_values: list[str] | None = None,
     query_overrides: dict[str, str] | None = None,
     on_response: Callable[[RestResponse], None] | None = None,
+    response_transform: Callable[[RestResponse], RestResponse] | None = None,
 ) -> RestResponse:
     """Send and compare one recorded exchange, saving successful token bindings."""
     if bindings and bindings.get("response") and auth_values is None:
@@ -424,6 +427,8 @@ def replay_rest_exchange(
     response = client.raw(**prepared)
     if on_response is not None:
         on_response(response)
+    if response_transform is not None:
+        response = response_transform(response)
     compare_rest_response(exchange, response, entities, caller_values=caller_values, substitutions=substitutions)
     if bindings and bindings.get("response"):
         assert auth_values is not None
@@ -873,6 +878,16 @@ def replay_rest_cases(
                             cleanup.callback(retire_schema_field, "Asset", name)
                         update_schema_state(exchange["request"], response)
 
+                    def scope_navigation(response: RestResponse) -> RestResponse:
+                        """Keep only replay-owned Projects in recorded navigation scopes."""
+                        if not case.get("scope_navigation_projects") or not request["path"].endswith("/hierarchy/_expand"):
+                            return response
+                        body = response.json()
+                        if not isinstance(body, dict):
+                            raise ValueError("Navigation scope returned an invalid response")
+                        scope_navigation_children(body.get("data"), {record: "" for record in known_records})
+                        return RestResponse(response.status, response.headers, json.dumps(body).encode())
+
                     response = replay_rest_exchange(
                         client, exchange, entities, bindings=case.get("bindings"), auth_values=auth_values,
                         request_headers=case.get("request_headers"),
@@ -880,6 +895,7 @@ def replay_rest_cases(
                         substitutions=substitutions, caller_values=caller_values,
                         query_overrides=upload_binding.get("query_overrides"),
                         on_response=record_schema_field,
+                        response_transform=scope_navigation,
                     )
                     if "scoped_search_matches" in case and request["path"].endswith("/_text_search"):
                         expected_matches = case["scoped_search_matches"]
