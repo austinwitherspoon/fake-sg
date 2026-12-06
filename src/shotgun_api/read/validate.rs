@@ -851,10 +851,17 @@ fn unrecognized_key(object: &Map<String, Value>, node: &Value, allowed: &[&str])
 
 /// Describe a relation given the wrong number of values.
 fn arity(relation: &str, size: &str, values: &[Value]) -> super::ReadError {
-    fault(format!(
-        "API read() '{relation}' 'relation' expects {size} array:\n{}",
-        ruby_value(&Value::Array(values.to_vec()))
-    ))
+    let prefix = format!("API read() '{relation}' 'relation' expects {size} array:");
+    let values = Value::Array(values.to_vec());
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("{prefix}\n{}", ruby_value(&values)),
+        summary: Some(format!("{prefix} {}", ruby::inspect(&values))),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
 }
 
 /// Describe a value whose Ruby class is not among those a field accepts.
@@ -877,14 +884,24 @@ fn expected_scalar(
     value: &Value,
     values: &[Value],
 ) -> super::ReadError {
-    fault(format!(
-        "API read() {}.{} expected {class} data type(s) but got {} ({}):\n{}",
+    let prefix = format!(
+        "API read() {}.{} expected {class} data type(s) but got {} ({}):",
         leaf.entity,
         leaf.name,
         write::ruby_class(value),
-        ruby::to_s(value),
-        ruby_value(&Value::Array(values.to_vec()))
-    ))
+        ruby::to_s(value)
+    );
+    let gap = if values.len() == 2 { "  " } else { " " };
+    let values = Value::Array(values.to_vec());
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("{prefix}\n{}", ruby_value(&values)),
+        summary: Some(format!("{prefix}{gap}{}", ruby::inspect(&values))),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
 }
 
 /// Validate an `r,g,b` color filter value outside Tasks.
@@ -913,19 +930,41 @@ fn relative(leaf: &Leaf<'_>, relation: &str, values: &[Value]) -> ReadResult<()>
     let Some(unit) = unit.as_str() else {
         return Err(expected_scalar(leaf, "String", unit, values));
     };
-    let list = ruby_value(&Value::Array(values.to_vec()));
+    let values = Value::Array(values.to_vec());
     if count.as_i64().is_none_or(|count| count < 0) {
-        return Err(fault(format!(
-            "API read() '{relation}' 'relation' expects at a positive Integer time unit:\n{list}"
-        )));
+        let prefix =
+            format!("API read() '{relation}' 'relation' expects at a positive Integer time unit:");
+        return Err(super::ReadError::Structured(Box::new(Fault {
+            code: 104,
+            omit_rpc_code: false,
+            message: format!("{prefix}\n{}", ruby_value(&values)),
+            summary: Some(format!("{prefix} {}", ruby::inspect(&values))),
+            field: None,
+            detail: None,
+            kind: FaultKind::Validation,
+        })));
     }
     if !TIME_UNITS.contains(&unit) {
-        return Err(fault(format!(
-            "API read() '{relation}' 'relation' doesn't support the '{unit}' time unit:\n{list}\nValid time units: {}",
-            ruby::inspect(&Value::Array(
-                TIME_UNITS.iter().map(|unit| Value::from(*unit)).collect()
-            ))
-        )));
+        let prefix =
+            format!("API read() '{relation}' 'relation' doesn't support the '{unit}' time unit:");
+        let valid = ruby::inspect(&Value::Array(
+            TIME_UNITS.iter().map(|unit| Value::from(*unit)).collect(),
+        ));
+        return Err(super::ReadError::Structured(Box::new(Fault {
+            code: 104,
+            omit_rpc_code: false,
+            message: format!(
+                "{prefix}\n{}\nValid time units: {valid}",
+                ruby_value(&values)
+            ),
+            summary: Some(format!(
+                "{prefix} {} Valid time units: {valid}",
+                ruby::inspect(&values)
+            )),
+            field: None,
+            detail: None,
+            kind: FaultKind::Validation,
+        })));
     }
     Ok(())
 }
@@ -1282,6 +1321,83 @@ mod tests {
     //! Check value parsers against behavior observed on a real Shotgun site.
 
     use super::*;
+
+    /// Render wrong filter arities without embedding RPC's newline in REST.
+    #[test]
+    fn arity_fault_retains_transport_messages() {
+        let super::super::ReadError::Structured(fault) = arity("is", "a 1-element", &[]) else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() 'is' 'relation' expects a 1-element array:\n[]"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("API read() 'is' 'relation' expects a 1-element array: []")
+        );
+        assert!(matches!(fault.kind, FaultKind::Validation));
+    }
+
+    /// Distinguish the relative and calendar operand layouts observed in REST.
+    #[test]
+    fn date_operand_fault_retains_transport_messages() {
+        let leaf = Leaf {
+            entity: "Asset",
+            name: "created_at",
+            data_type: None,
+        };
+        for (values, rpc_values, rest_values) in [
+            (vec![serde_json::json!("x")], "[\"x\"]", " [\"x\"]"),
+            (
+                vec![serde_json::json!("x"), serde_json::json!("DAY")],
+                "[\"x\", \"DAY\"]",
+                "  [\"x\", \"DAY\"]",
+            ),
+        ] {
+            let super::super::ReadError::Structured(fault) =
+                expected_scalar(&leaf, "Integer", &values[0], &values)
+            else {
+                panic!("expected a structured fault");
+            };
+            let prefix =
+                "API read() Asset.created_at expected Integer data type(s) but got String (x):";
+            assert_eq!(fault.message, format!("{prefix}\n{rpc_values}"));
+            assert_eq!(
+                fault.summary.as_deref(),
+                Some(format!("{prefix}{rest_values}").as_str())
+            );
+            assert!(matches!(fault.kind, FaultKind::Validation));
+        }
+    }
+
+    /// Keep relative time-unit errors in the reference REST envelope.
+    #[test]
+    fn relative_unit_fault_retains_transport_messages() {
+        let leaf = Leaf {
+            entity: "Asset",
+            name: "created_at",
+            data_type: None,
+        };
+        for (values, title) in [
+            (
+                vec![serde_json::json!(-1), serde_json::json!("DAY")],
+                "API read() 'in_last' 'relation' expects at a positive Integer time unit: [-1, \"DAY\"]",
+            ),
+            (
+                vec![serde_json::json!(1), serde_json::json!("WURPLE")],
+                "API read() 'in_last' 'relation' doesn't support the 'WURPLE' time unit: [1, \"WURPLE\"] Valid time units: [\"HOUR\", \"DAY\", \"WEEK\", \"MONTH\", \"YEAR\"]",
+            ),
+        ] {
+            let Err(super::super::ReadError::Structured(fault)) =
+                relative(&leaf, "in_last", &values)
+            else {
+                panic!("expected a structured fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert!(matches!(fault.kind, FaultKind::Validation));
+        }
+    }
 
     /// Keep the generic SQL failure's RPC prefix out of its REST title.
     #[test]
