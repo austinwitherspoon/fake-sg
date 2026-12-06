@@ -38,6 +38,24 @@ def test_rest_snapshot_spec_privacy_and_paired_filters(rest_snapshot, snapshot) 
     assert not rest_snapshot["rest_entity_link_mismatches"]["mismatches"]
 
 
+def test_rest_and_rpc_captures_use_distinct_seeds_and_paired_case_ids(rest_snapshot, snapshot) -> None:
+    """Keep independently seeded transport captures paired by stable case identifiers."""
+    assert rest_snapshot["seed"]["project_code"] != snapshot["seed"]["project_code"]
+    sections = {
+        "activity_queries", "booking_mutations", "dotted_queries", "entity_mutations",
+        "export_page_queries", "field_type_mutations", "follow_queries", "mutations",
+        "navigation_queries", "note_mutations", "page_settings_queries",
+        "summarize_queries", "task_dependency_mutations", "text_search_queries",
+    }
+    for section in sections | {"queries"}:
+        key = "query_id" if section == "queries" else "label"
+        rpc_ids = [case[key] for case in snapshot[section]]
+        rest_ids = [case[key] for case in rest_snapshot[section]]
+        assert len(rpc_ids) == len(set(rpc_ids)), section
+        assert len(rest_ids) == len(set(rest_ids)), section
+        assert set(rest_ids) == set(rpc_ids), section
+
+
 def test_rest_snapshot_contains_only_synthetic_url_origins(rest_snapshot) -> None:
     """Reject reference-server origins while allowing the named synthetic URLs."""
     origins = set()
