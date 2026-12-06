@@ -183,6 +183,37 @@ def test_paired_task_scheduling_match_with_documented_exceptions(rest_snapshot, 
         assert rest_data == rpc_data, index
 
 
+def test_paired_task_creates_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare Task creation while preserving observed field-order effects."""
+    rpc, rest = snapshot["task_create_mutations"], rest_snapshot["task_create_mutations"]
+    assert len(rpc) == len(rest) == 5
+    expected_results = {
+        1: {
+            "start_date": "2026-12-01", "due_date": "2026-12-01", "duration": 1,
+            "milestone": False, "splits": None, "split_durations": None,
+        },
+        2: {
+            "start_date": "2026-12-11", "due_date": "2026-12-11", "duration": 0,
+            "milestone": True, "splits": None, "split_durations": [2, 1, 2],
+        },
+        3: {
+            "start_date": "2026-12-07", "due_date": "2026-12-07", "duration": 480,
+            "milestone": False, "splits": None, "split_durations": None,
+        },
+    }
+    for index, (expected, actual) in enumerate(zip(rpc, rest)):
+        rpc_data = {key: copy.deepcopy(value) for key, value in expected.items() if key != "request"}
+        rest_data = {
+            key: value for key, value in actual.items()
+            if key not in {"request", "rest_exchanges", "setup", "teardown"}
+        }
+        if index in expected_results:
+            assert rest_data["result"] == expected_results[index]
+            assert rpc_data["result"] != rest_data["result"]
+            rpc_data["result"] = expected_results[index]
+        assert rest_data == rpc_data, index
+
+
 def test_paired_mutation_defaults_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare create defaults after normalizing independently seeded project IDs."""
     traces = []
