@@ -276,9 +276,13 @@ pub(super) fn update_multi(
                 && let Some(playlist) = schema.entities.get("Playlist")
                 && let Some((true, code)) = playlist_lock_state(playlist, transaction, *id)?
             {
-                return Err(fault(format!(
-                    "API {method}() CRUD ERROR #104: The Playlist {code} is locked, so no new Version can be connected to it."
-                )));
+                return Err(crate::shotgun_api::fault::crud_failure(
+                    method,
+                    104,
+                    format!(
+                        "The Playlist {code} is locked, so no new Version can be connected to it."
+                    ),
+                ));
             }
             if let Some((kind_column, id_column)) = route.reverse_columns {
                 transaction.execute(
