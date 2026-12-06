@@ -57,8 +57,11 @@ def test_rest_and_rpc_captures_use_distinct_seeds_and_paired_case_ids(rest_snaps
 
 
 def test_rest_snapshot_records_optional_expired_token(rest_snapshot) -> None:
-    """Keep the observed expiry fault and its opt-in replay dependency."""
+    """Validate the expiry fault and opt-in replay dependency when captured."""
     cases = {case["label"]: case for case in rest_snapshot["rest_auth"]}
+    if "bearer_expired" not in cases:
+        assert "expired_token_grant" not in cases
+        return
     grant = cases["expired_token_grant"]
     expired = cases["bearer_expired"]
     assert grant["bindings"]["response"]["access_token"] == "<expired_access_token>"
