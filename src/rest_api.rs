@@ -11,6 +11,8 @@ use serde_json::json;
 
 mod bearer;
 mod error;
+#[allow(dead_code, reason = "entity path resolution uses the inflector next")]
+mod inflect;
 mod jwt;
 mod secrets;
 mod token;
