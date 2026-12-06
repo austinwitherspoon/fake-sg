@@ -106,6 +106,11 @@ version has no webhook endpoints. They return the generic 404 (§2.6).
 - Unknown paths, unknown methods (for example `PATCH /entity/assets/1`), and
   non-numeric record IDs all return **404**:
   `{"errors":[{"id":"<32 hex>","status":404,"code":103,"title":"Not Found","source":null,"detail":null,"meta":null}]}`.
+  **Capture discrepancy:** with redirects disabled, the current reference
+  site's unknown paths, unsupported methods, non-numeric IDs, and `/api/v2`
+  instead return 302 to `/user/login`. The cause of the difference from the
+  earlier 404 observations is not yet established; preserve both observations
+  and resolve it before fixing replay expectations.
 - A trailing slash is accepted (`GET /entity/assets/` lists records).
 - `HEAD` works like `GET` with an empty body. `OPTIONS` returns 200 with an
   empty body and no content type. **To verify:** CORS response headers.
