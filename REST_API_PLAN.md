@@ -522,7 +522,10 @@ input, which pins down the mapping.
   Their paired Task states differ in due dates and split segments after RPC
   setup interventions; exact values are checked in the fixture test.
 - **Work schedule:** an update with an empty description is rejected, and an
-  update with `"yes"` for `working` succeeds. Typed or incomplete owner links
+  update with `"yes"` for `working` succeeds. Invalid date formats yield
+  `HTTP 400`, while other parameter validation uses `Request Parameters invalid.`
+  The rejected empty-description update leaves the prior project holiday in
+  place. Typed or incomplete owner links
   cannot be represented faithfully by REST's ID-only parameters and are
   reported as untranslatable instead of dropping the invalid type.
 

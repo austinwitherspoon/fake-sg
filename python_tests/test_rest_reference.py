@@ -284,6 +284,68 @@ def test_paired_workday_rules_match_with_documented_exceptions(rest_snapshot, sn
             assert left == right, (owner_index, stage)
 
 
+def test_paired_work_schedule_matches_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare work schedules, recalculations, and transport-specific validation."""
+    rpc, rest = snapshot["work_schedule_api"], rest_snapshot["work_schedule_api"]
+    for key in ("rule_specs", "task_specs", "after_dur_off", "after_dur_on", "after_due_off"):
+        assert rpc[key] == rest[key], key
+    assert rest["recalculation_errors"] == {
+        "after_dur_off": None, "after_dur_on": None, "after_due_off": None,
+    }
+    assert len(rpc["read_cases"]) == len(rest["read_cases"]) == 4
+    for expected, actual in zip(rpc["read_cases"], rest["read_cases"]):
+        assert {k: v for k, v in expected.items() if k != "request"} == {
+            k: v for k, v in actual.items() if k not in {"request", "rest_exchanges", "setup", "teardown"}
+        }
+    assert len(rpc["update_payloads"]) == len(rest["update_payloads"]) == 3
+    for index in (0, 2):
+        assert rpc["update_payloads"][index] == rest["update_payloads"][index]
+    assert rpc["update_payloads"][1] == {
+        "date": "2026-12-08", "working": True, "description": None,
+        "has_project": True, "has_user": False,
+    }
+    assert rest["update_payloads"][1] == {
+        "outcome": "error", "type": "Fault", "message": "Request Parameters invalid.",
+    }
+    after = copy.deepcopy(rpc["after_updates_read"])
+    assert after["project"]["2026-12-08"] == {
+        "working": True, "description": None, "reason": "PROJECT_EXCEPTION",
+    }
+    after["project"]["2026-12-08"] = {
+        "working": False, "description": "synthetic holiday", "reason": "PROJECT_EXCEPTION",
+    }
+    assert rest["after_updates_read"] == after
+    errors = {
+        "read_reversed": ("'end_date' must be greater", "Fault", "Request Parameters invalid."),
+        "read_bad_format": ("invalid format for 'start_date'", "Fault", "HTTP 400"),
+        "read_invalid_date": ("Uncaught exception! invalid date", "Fault", "HTTP 400"),
+        "read_wrong_project_type": ("'project' entity type must be 'Project'", "RestUntranslatable",
+                                    "Invalid Project schedule owner has no REST translation"),
+        "read_missing_project_id": ("'id' missing for 'project'", "RestUntranslatable",
+                                    "Invalid Project schedule owner has no REST translation"),
+        "update_both_owners": ("'user' and 'project' can not be passed", "Fault", "Request Parameters invalid."),
+        "update_bad_recalc": ("invalid value for 'recalculate_field'", "Fault", "Request Parameters invalid."),
+        "update_bad_working": ("invalid type for 'working'", None, None),
+        "update_missing_project": ("Invalid project: project [99999999] does not exist.", "Fault", None),
+        "update_missing_user": ("Invalid field value, update failed", "Fault", None),
+    }
+    assert len(rpc["error_cases"]) == len(rest["error_cases"]) == len(errors)
+    for expected, actual in zip(rpc["error_cases"], rest["error_cases"]):
+        label = expected["label"]
+        assert actual["label"] == label and actual["method"] == expected["method"]
+        rpc_error, rest_type, rest_error = errors[label]
+        assert rpc_error in expected["error"], label
+        if label == "update_bad_working":
+            assert actual["result"] == {
+                "date": "2026-12-09", "working": True, "description": None,
+                "project": {"id": "<Project#0>", "name": "synthetic ws api <uuid>", "type": "Project"},
+                "user": None,
+            }
+        else:
+            assert actual["type"] == rest_type
+            assert actual["error"] == (rest_error if rest_error is not None else expected["error"])
+
+
 def test_paired_web_url_attachments_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare URL writes while checking REST's extra Attachment identity."""
     rpc, rest = snapshot["web_url_attachments"], rest_snapshot["web_url_attachments"]
