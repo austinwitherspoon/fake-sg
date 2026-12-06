@@ -47,6 +47,23 @@ fn fault(message: impl Into<String>) -> ReadError {
     ReadError::Fault(message.into())
 }
 
+/// Render the reference CRUD error for an empty identifier on create or update.
+fn empty_identifier_fault(creating: bool, name: &str, field: &str) -> ReadError {
+    let (method, code, target) = if creating {
+        ("create", 6, name.to_owned())
+    } else {
+        ("update", 5, format!("{name}.{field}"))
+    };
+    super::fault::crud_failure(
+        method,
+        code,
+        format!(
+            "{} failed for [{target}]: Cannot set identifier field to empty. ({name})",
+            if creating { "Create" } else { "Update" }
+        ),
+    )
+}
+
 /// Report an unknown mutation field in both observed transport formats.
 fn unknown_field_fault(method: &str, name: &str, field_name: &str, entry: &Value) -> ReadError {
     ReadError::Structured(Box::new(super::fault::Fault {
@@ -1504,9 +1521,7 @@ fn create_with_schedule_mode(
         }
     }
     if name == "Department" && !supplied.contains("name") {
-        return Err(fault(
-            "API create() CRUD ERROR #6: Create failed for [Department]: Cannot set identifier field to empty. (Department)",
-        ));
+        return Err(empty_identifier_fault(true, name, "name"));
     }
     if requires_project(name)
         && !(name == "Task"
@@ -2383,20 +2398,7 @@ fn update_with(
                     .as_str()
                     .is_some_and(|text| normalized_text(text).is_none()))
         {
-            let (method, code) = if creating {
-                ("create", 6)
-            } else {
-                ("update", 5)
-            };
-            return Err(fault(format!(
-                "API {method}() CRUD ERROR #{code}: {} failed for [{name}{}]: Cannot set identifier field to empty. ({name})",
-                if creating { "Create" } else { "Update" },
-                if creating {
-                    String::new()
-                } else {
-                    format!(".{field_name}")
-                },
-            )));
+            return Err(empty_identifier_fault(creating, name, field_name));
         }
         let field = entity.fields.get(field_name).ok_or_else(|| {
             fault(format!(
@@ -3825,6 +3827,35 @@ mod tests {
     //! Check mutation validation fault formats.
 
     use super::*;
+
+    /// Keep empty identifier faults compatible with both transports.
+    #[test]
+    fn empty_identifier_fault_has_reference_titles() {
+        for (creating, title) in [
+            (
+                true,
+                "Create failed for [Department]: Cannot set identifier field to empty. (Department)",
+            ),
+            (
+                false,
+                "Update failed for [Department.name]: Cannot set identifier field to empty. (Department)",
+            ),
+        ] {
+            let ReadError::Structured(fault) =
+                empty_identifier_fault(creating, "Department", "name")
+            else {
+                panic!("expected structured identifier fault");
+            };
+            let prefix = if creating {
+                "API create() CRUD ERROR #6: "
+            } else {
+                "API update() CRUD ERROR #5: "
+            };
+            assert_eq!(fault.message, format!("{prefix}{title}"));
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
+        }
+    }
 
     /// Preserve the source's different missing-project input shapes.
     #[test]
