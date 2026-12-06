@@ -115,6 +115,64 @@ def test_paired_summarize_queries_match_with_documented_exceptions(rest_snapshot
     assert differences == accepted_by_rest
 
 
+def test_paired_activity_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare activity captures and classify REST-only validation and envelopes."""
+    rpc = {case["label"]: case for case in snapshot["activity_queries"]}
+    rest = {case["label"]: case for case in rest_snapshot["activity_queries"]}
+    assert rpc.keys() == rest.keys()
+    untranslatable = {
+        "ula/fault_missing", "ula/fault_string", "ula/fault_float", "ula/fault_null", "ula/fault_bool",
+        "ula/fault_user_string", "ula/fault_user_null", "ula/fault_extra_key", "ula/fault_list", "ula/no_params",
+        "thread/null_type_fields", "thread/extra_key", "thread/fault_missing", "thread/fault_string",
+        "thread/fault_float", "thread/fault_null", "thread/fault_fields_list", "thread/fault_fields_string",
+        "thread/fault_fields_number", "thread/fault_list", "thread/no_params",
+        "stream/entity_fields_list", "stream/string_id", "stream/extra_key", "stream/fault_no_id",
+        "stream/fault_float_id", "stream/fault_null_type", "stream/fault_fields_string",
+        "stream/fault_missing_id", "stream/fault_missing_type", "stream/fault_no_params", "stream/fault_list",
+    }
+    invalid = {
+        "ula/fault_zero", "thread/unknown_types", "thread/fault_zero", "stream/limit_0", "stream/limit_float",
+        "stream/fault_both_bounds", "stream/fault_negative_limit", "stream/fault_max_string",
+        "stream/fault_min_string", "stream/fault_min_negative",
+    }
+    other_faults = {
+        "ula/fault_unknown": "Api::Errors::CrudError",
+        "thread/retired": "Not Found",
+        "thread/fault_unknown": "Not Found",
+        "thread/fault_negative": "HTTP 302",
+        "stream/fault_bad_type": "Not Found",
+        "stream/fault_unknown_record": "HTTP 500",
+    }
+    no_result = {"ula/raw", "ula/other_user", "ula/sudo_default", "ula/retired_project", "ula/unknown_user"}
+    assert untranslatable | invalid | other_faults.keys() | no_result <= rpc.keys()
+    for label, expected in rpc.items():
+        actual = rest[label]
+        assert expected["outcome"] == "result", label
+        if label in untranslatable | invalid | other_faults.keys():
+            assert actual["outcome"] == "error", label
+            if label in untranslatable:
+                assert actual["fault_type"] == "RestUntranslatable", label
+            elif label in invalid:
+                assert actual["message"] == "Request Parameters invalid.", label
+            else:
+                assert actual["message"] == other_faults[label], label
+            continue
+        assert actual["outcome"] == "result", label
+        result = copy.deepcopy(expected["result"])
+        if label in no_result:
+            assert result == {"results": True} and actual["result"] is None, label
+        elif label == "ula/sudo_view":
+            assert result is True and actual["result"] is False
+        elif label == "stream/fault_lower_type":
+            assert result["exception"] is True and result["message"] == "Invalid parameter: type"
+            assert actual["result"] == rest["stream/only_type_id"]["result"]
+        else:
+            if label == "thread/entity_fields":
+                assert result[6]["this_file"]["content_type"] == "text/plain"
+                result[6]["this_file"]["content_type"] = "application/octet-stream"
+            assert actual["result"] == result, label
+
+
 def test_paired_page_exports_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare export data and explicit HTTP faults against the RPC captures."""
     rpc = {case["label"]: case for case in snapshot["export_page_queries"]}

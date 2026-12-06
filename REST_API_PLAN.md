@@ -577,6 +577,11 @@ input, which pins down the mapping.
 - **Navigation:** REST turns RPC's embedded exception or failed-result
   messages into HTTP faults. It also rejects some inputs that RPC accepts,
   including empty paths, extra path parts, and some entity field options.
+- **Activity and threads:** REST turns RPC's embedded exceptions into HTTP
+  faults, validates activity limits and ID bounds more strictly, accepts a
+  lowercase entity path, and reports one captured thread attachment as
+  `application/octet-stream` rather than `text/plain`. Project last-accessed
+  REST calls have no RPC-style boolean result; a sudo observation also differs.
 - **Project last accessed:** the body is `{"user_id":N}`. It returns
   `{"data":{"type":"Project","id"},"links":{"self"}}`. A missing `user_id`
   gives a validation fault.
