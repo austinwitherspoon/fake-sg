@@ -159,7 +159,7 @@ reference sections replay green.
   non-numeric IDs; accept trailing slashes.
 - [x] HEAD as GET with empty body; OPTIONS as 200 with empty body and no
   content type.
-- [ ] Response content type from `Accept` (`text/html` echoes the JSON body
+- [x] Response content type from `Accept` (`text/html` echoes the JSON body
   as `text/html; charset=utf-8`).
 - [ ] 415 checks: api3 array/hash types for `_search`, `_summarize`, and
   `_text_search`; `application/json` elsewhere; form encoding for

@@ -24,6 +24,8 @@ REPLAYED_CASES = [
     "unknown_method", "unknown_method_json", "nonnumeric_id", "nonnumeric_id_json",
     # CORS preflight with an empty body and no content type.
     "options",
+    # Accept negotiation that rejects the api3 media types alone.
+    "accept_api3_hash", "unknown_accept_api3_hash",
 ]
 
 
