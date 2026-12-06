@@ -76,7 +76,11 @@ def _capture_body(body: bytes | None, content_type: str) -> Any:
         except (ValueError, UnicodeDecodeError):
             return body.decode("utf-8", errors="replace")
     if media_type.startswith("text/"):
-        return body.decode("utf-8", errors="replace")
+        text = body.decode("utf-8", errors="replace")
+        try:
+            return _redact_exchange(json.loads(text))
+        except ValueError:
+            return text
     return {"bytes_sha256": hashlib.sha256(body).hexdigest(), "length": len(body)}
 
 

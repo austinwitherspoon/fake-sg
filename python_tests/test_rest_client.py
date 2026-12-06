@@ -19,6 +19,7 @@ from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunErr
 from scripts import capture_shotgun_queries
 from scripts.shotgun_rest_client import (
     REST_EXCHANGE_RECORDER, RestResponse, RestShotgun, RestUntranslatable, _entity_path,
+    _capture_body,
 )
 from scripts.capture_shotgun_queries import CaptureCases, attach_captured_request, trace_capture_requests
 
@@ -74,6 +75,14 @@ def test_non_json_token_failure_is_authentication_fault() -> None:
         with pytest.raises(AuthenticationFault, match="HTTP 401") as result:
             RestShotgun("https://example.invalid", login="user", password="pw")
     assert result.value.rest_error["body"] == b"unauthorized"
+
+
+def test_text_json_exchange_body_is_structured_and_redacted() -> None:
+    """Redact JSON in text responses without changing ordinary HTML or text."""
+    assert _capture_body(b'{"access_token":"secret","value":1}', "text/html; charset=utf-8") == {
+        "access_token": "<token>", "value": 1,
+    }
+    assert _capture_body(b"<html>failure</html>", "text/html") == "<html>failure</html>"
 
 
 @pytest.mark.parametrize(("status", "fault_type"), [(302, Fault), (401, AuthenticationFault)])
