@@ -1736,6 +1736,26 @@ def test_rest_workday_capture_records_rpc_interventions() -> None:
         assert case["teardown"][0]["kwargs"]["entity_id"] == rule["id"]
 
 
+def test_rest_dotted_capture_records_setup_graph() -> None:
+    """Keep linked seed records, retirement, and thumbnail bytes for REST replay."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    identities = iter(range(1, 30))
+    setup.create.side_effect = lambda entity_type, data: {"type": entity_type, "id": next(identities)}
+    setup.delete.return_value = True
+    with patch.object(client, "find", return_value=[]):
+        cases = capture_shotgun_queries.capture_dotted_queries(client, [], setup_client=setup)
+    actions = cases[0]["setup"]
+    assert len(actions) == 22
+    assert actions[0]["result"]["type"] == "Project"
+    assert actions[-3]["method"] == "delete"
+    assert [action["method"] for action in actions[-2:]] == ["upload_thumbnail", "upload_thumbnail"]
+    assert all(action["file"]["bytes"] for action in actions[-2:])
+    assert actions[1]["kwargs"]["data"]["project"] == actions[0]["result"]
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [

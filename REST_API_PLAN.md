@@ -1000,6 +1000,8 @@ error-body differences. So:
   boundaries, because the reference REST rule writes fail.
   The uploaded-attachment and thumbnail sections keep their Project/Asset
   setup in `_rest_setup_metadata` and retain their known synthetic transfer bytes.
+  The dotted-query section records its linked seed graph, retirement, and
+  thumbnail setup before the first query.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions

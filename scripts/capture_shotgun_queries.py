@@ -5314,7 +5314,9 @@ DOTTED_TEXT_RELATIONS = (
 )
 
 
-def capture_dotted_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_dotted_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture dotted-path filters and returned fields on disposable records.
 
     The records cover links that are empty, point at another entity type, or
@@ -5325,19 +5327,31 @@ def capture_dotted_queries(client: Shotgun, private_values: list[str | None]) ->
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_dotted_queries(client, private_values)
+        return _capture_dotted_queries(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_dotted_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_dotted_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run the dotted-path capture steps with client entity trimming already disabled."""
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
     recorder = NoteMutationRecorder(client)
     run = recorder.run
 
     def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create a setup record and return only its type and ID."""
-        return entity_link(recorder.create(entity_type, data))
+        if not isinstance(client, RestShotgun):
+            return entity_link(recorder.create(entity_type, data))
+        entity = setup.create(entity_type, data)
+        recorder.remember(entity)
+        if trace:
+            trace.remember_entity(entity, entity_type)
+        setup_actions.append(rest_create_setup(entity, data))
+        return entity_link(entity)
 
     project = create("Project", {"name": f"fake-sg dotted capture {uuid4().hex}"})
     scope = [["project", "is", project]]
@@ -5361,13 +5375,26 @@ def _capture_dotted_queries(client: Shotgun, private_values: list[str | None]) -
             (lonely, {}), (None, {}), (shot_four, {}), (seq_alpha, {}),
         )):
             create("Task", {"project": project, "content": f"task {index}", "entity": link, **extra})
-        if not client.delete("Sequence", seq_retired["id"]):
+        retired = setup.delete("Sequence", seq_retired["id"])
+        if not retired:
             raise RuntimeError("The synthetic Sequence retirement failed")
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "Sequence", "entity_id": seq_retired["id"]},
+                "result": retired,
+            })
         with TemporaryDirectory() as directory:
             image = Path(directory) / "synthetic.png"
-            image.write_bytes(base64.b64decode(PIXEL_PNG))
-            client.upload_thumbnail("Sequence", seq_alpha["id"], str(image))
-            client.upload_thumbnail("Asset", alpha["id"], str(image))
+            content = base64.b64decode(PIXEL_PNG)
+            image.write_bytes(content)
+            for entity in (seq_alpha, alpha):
+                setup.upload_thumbnail(entity["type"], entity["id"], str(image))
+                if isinstance(client, RestShotgun):
+                    setup_actions.append({
+                        "method": "upload_thumbnail",
+                        "kwargs": {"entity_type": entity["type"], "entity_id": entity["id"]},
+                        "file": {"name": "synthetic.png", "bytes": content},
+                    })
 
         def find(label: str, entity_type: str, filters: list[Any], fields: list[str] | None = None) -> None:
             """Record one project-scoped find ordered by ID."""
@@ -5496,10 +5523,12 @@ def _capture_dotted_queries(client: Shotgun, private_values: list[str | None]) -
             ("direct_image_relation", "Sequence", ["image", "contains", "x"]),
         ):
             find(f"condition/{label}", root, [condition])
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[0]["setup"] = trace.normalize(setup_actions)
         check_public_data(recorder.steps, private_values)
         return recorder.steps
     finally:
-        client.delete("Project", project["id"])
+        setup.delete("Project", project["id"])
 
 
 FOOTAGE_FIELD = "sg_fake_sg_footage"
