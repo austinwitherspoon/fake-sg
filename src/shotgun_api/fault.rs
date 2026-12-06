@@ -94,6 +94,23 @@ pub(crate) fn invalid_color(method: &str, value: &Value, valid_format: bool) -> 
     }))
 }
 
+/// Preserve the transports' different explanations of valid datetime formats.
+pub(crate) fn invalid_datetime(text: &str) -> ReadError {
+    let prefix =
+        format!("Invalid date time format: {text}. Correct format is 2011-01-21T13:26:09Z (UTC)");
+    ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("{prefix} or 2011-01-21T13:26:09-07:00 (UTC Offset)"),
+        summary: Some(format!(
+            "{prefix}, 2011-01-21T13:26:09-07:00 (UTC Offset) or any ISO8601 compatible string."
+        )),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
+}
+
 /// Keep a CRUD failure's full RPC message and its unprefixed REST title.
 pub(crate) fn crud_failure(method: &str, number: u32, detail: String) -> ReadError {
     ReadError::Structured(Box::new(Fault {
@@ -215,6 +232,26 @@ impl std::error::Error for OpError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep reference datetime explanations distinct without changing RPC faults.
+    #[test]
+    fn invalid_datetime_preserves_transport_formats() {
+        let ReadError::Structured(fault) = invalid_datetime("bad") else {
+            panic!("expected structured datetime fault");
+        };
+        assert_eq!(
+            fault.message,
+            "Invalid date time format: bad. Correct format is 2011-01-21T13:26:09Z (UTC) or 2011-01-21T13:26:09-07:00 (UTC Offset)"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "Invalid date time format: bad. Correct format is 2011-01-21T13:26:09Z (UTC), 2011-01-21T13:26:09-07:00 (UTC Offset) or any ISO8601 compatible string."
+            )
+        );
+        assert!(matches!(fault.kind, FaultKind::Validation));
+        assert!(fault.field.is_none());
+    }
 
     /// Keep reference punctuation for malformed link hashes and IDs.
     #[test]

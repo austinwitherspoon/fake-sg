@@ -610,9 +610,7 @@ impl<'a> Validator<'a> {
             Kind::DateTime => match value {
                 Value::Null => Ok(()),
                 Value::String(text) if utc_datetime(text).is_some() => Ok(()),
-                Value::String(text) => Err(fault(format!(
-                    "Invalid date time format: {text}. Correct format is 2011-01-21T13:26:09Z (UTC) or 2011-01-21T13:26:09-07:00 (UTC Offset)"
-                ))),
+                Value::String(text) => Err(super::super::fault::invalid_datetime(text)),
                 _ => expected(&["XMLRPC::DateTime", "String", "NilClass"]),
             },
             Kind::Jsonb => match value {

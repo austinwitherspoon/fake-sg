@@ -603,11 +603,7 @@ pub(super) fn datetime_value(
     let text = value
         .as_str()
         .ok_or_else(|| fault(format!("Invalid datetime value for {entity}.{field}")))?;
-    let invalid = || {
-        fault(format!(
-            "Invalid date time format: {text}. Correct format is 2011-01-21T13:26:09Z (UTC) or 2011-01-21T13:26:09-07:00 (UTC Offset)"
-        ))
-    };
+    let invalid = || super::super::fault::invalid_datetime(text);
     let bytes = text.as_bytes();
     if !matches!(bytes.len(), 20 | 25)
         || bytes[4] != b'-'
