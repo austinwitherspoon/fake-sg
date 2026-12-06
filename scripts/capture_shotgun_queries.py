@@ -37,7 +37,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from textwrap import indent
 from time import perf_counter, sleep
 from typing import Any
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -655,6 +655,57 @@ def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) 
                 client.delete("Attachment", attachment["id"])
             client.delete("Asset", asset["id"])
         client.delete("Project", project["id"])
+
+
+def capture_rest_schema(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture schema reads and the lifecycle of a disposable custom Asset field."""
+    cases = CaptureCases()
+    field_name = None
+    retired = False
+    try:
+        for label, path in (("entity", "/schema/assets"), ("fields", "/schema/assets/fields")):
+            response = redacted_rest_raw(client, "GET", path)
+            if response.status != 200:
+                client._raise_rest_error(response)
+            cases.append({"label": label})
+        suffix = uuid4().hex[:12]
+        response = client.raw("POST", "/schema/assets/fields", json_body={
+            "data_type": "text",
+            "properties": [{"property_name": "name", "value": f"synthetic REST schema fsg{suffix}"}],
+        })
+        if not 200 <= response.status < 300:
+            client._raise_rest_error(response)
+        candidate = unquote(urlsplit(response.json()["links"]["self"]).path.rsplit("/", 1)[-1])
+        if not candidate.startswith("sg_synthetic_rest_schema_") or suffix not in candidate:
+            raise RuntimeError("The created schema field did not have the expected synthetic name")
+        field_name = candidate
+        cases.append({"label": "create"})
+        path = f"/schema/assets/fields/{quote(field_name, safe='')}"
+        response = client.raw("GET", path)
+        if response.status != 200:
+            client._raise_rest_error(response)
+        cases.append({"label": "read"})
+        response = client.raw("PUT", path, json_body={
+            "properties": [{"property_name": "description", "value": "synthetic REST schema update"}],
+        })
+        if not 200 <= response.status < 300:
+            client._raise_rest_error(response)
+        cases.append({"label": "update"})
+        response = client.raw("DELETE", path)
+        if not 200 <= response.status < 300:
+            client._raise_rest_error(response)
+        retired = True
+        cases.append({"label": "delete"})
+        response = client.raw("POST", path, query=[("revive", "true")])
+        if not 200 <= response.status < 300:
+            client._raise_rest_error(response)
+        retired = False
+        cases.append({"label": "revive"})
+        check_public_data(cases, private_values)
+        return cases
+    finally:
+        if field_name is not None and not retired:
+            client.schema_field_delete("Asset", field_name)
 
 
 def capture_rest_site(
@@ -8201,7 +8252,8 @@ STANDALONE_SECTIONS = {
 
 REST_ONLY_SECTIONS = {
     "rest_protocol": capture_rest_protocol, "rest_auth": capture_rest_auth,
-    "rest_records": capture_rest_records, "rest_uploads": capture_rest_uploads, "rest_site": capture_rest_site,
+    "rest_records": capture_rest_records, "rest_uploads": capture_rest_uploads,
+    "rest_schema": capture_rest_schema, "rest_site": capture_rest_site,
     "rest_entity_path_forms": capture_rest_entity_path_forms,
     "rest_entity_link_mismatches": capture_rest_entity_link_mismatches,
     "rest_custom_entity_paths": capture_rest_custom_entity_paths,
@@ -8218,7 +8270,7 @@ REST_SECTIONS = (
     "uploaded_attachment", "thumbnail_mutations", "web_url_attachments", "local_url_attachments",
     "activity_queries", "navigation_queries", "export_page_queries", "follow_queries",
     "work_schedule_api", "rest_protocol", "rest_simple_filters", "rest_auth", "rest_records", "rest_uploads",
-    "rest_site", "rest_entity_path_forms", "rest_entity_link_mismatches", "rest_custom_entity_paths",
+    "rest_schema", "rest_site", "rest_entity_path_forms", "rest_entity_link_mismatches", "rest_custom_entity_paths",
 )
 
 

@@ -1059,6 +1059,8 @@ explicit cases:
   reference, default-field initiation returns 200, an unsigned PUT or empty
   completion returns 400, and both multipart routes return 400 with or
   without a field.
+- **`rest_schema`:** redacted entity and field-list reads plus create, read,
+  update, retirement, and revival of a disposable custom Asset field.
 - **`rest_site`:** info, spec (hash and paths only), redacted schema,
   preferences GET and update, license, subscriptions, transcode, the export
   422, work day rules,

@@ -1208,6 +1208,52 @@ def test_rest_site_capture_rejects_unexpected_preferences() -> None:
     assert delete.call_count == 3
 
 
+@pytest.mark.parametrize("fail_update", [False, True])
+def test_rest_schema_capture_retires_disposable_field(fail_update: bool) -> None:
+    """Clean up the synthetic field after successful or failed schema captures."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    success = RestResponse(200, Message(), b'{"data":{}}')
+    created = RestResponse(
+        201, Message(), b'{"links":{"self":"/schema/assets/fields/sg_synthetic_rest_schema_fsg123456789abc"}}',
+    )
+    failure = RestResponse(400, Message(), b'{"errors":[{"title":"synthetic failure"}]}')
+    responses = [success, success, created, success, failure if fail_update else success]
+    if not fail_update:
+        responses.extend([success, success])
+    with (
+        patch.object(client, "raw", side_effect=responses),
+        patch.object(client, "schema_field_delete", return_value=True) as cleanup,
+        patch("scripts.capture_shotgun_queries.uuid4", return_value=MagicMock(hex="123456789abc00000000000000000000")),
+    ):
+        if fail_update:
+            with pytest.raises(Fault, match="synthetic failure"):
+                capture_shotgun_queries.capture_rest_schema(client, [])
+        else:
+            cases = capture_shotgun_queries.capture_rest_schema(client, [])
+            assert [case["label"] for case in cases] == [
+                "entity", "fields", "create", "read", "update", "delete", "revive",
+            ]
+    cleanup.assert_called_once_with("Asset", "sg_synthetic_rest_schema_fsg123456789abc")
+
+
+def test_rest_schema_capture_refuses_unrelated_cleanup_target() -> None:
+    """Never retire an unrelated field if the create response names it."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    success = RestResponse(200, Message(), b'{"data":{}}')
+    created = RestResponse(201, Message(), b'{"links":{"self":"/schema/assets/fields/sg_existing"}}')
+    with (
+        patch.object(client, "raw", side_effect=[success, success, created]),
+        patch.object(client, "schema_field_delete") as cleanup,
+    ):
+        with pytest.raises(RuntimeError, match="expected synthetic name"):
+            capture_shotgun_queries.capture_rest_schema(client, [])
+    cleanup.assert_not_called()
+
+
 def test_rest_site_capture_records_retired_page_setup() -> None:
     """Recreate the synthetic site entities and retire the Page before replay."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
