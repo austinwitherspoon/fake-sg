@@ -21,6 +21,7 @@ fn unauthorized(content_type: &'static str, detail: Option<&str>, head: bool) ->
         source: Value::Null,
         detail: json!(detail),
         id: None,
+        crud_error_uuid: false,
     }
     .render(content_type, head)
 }

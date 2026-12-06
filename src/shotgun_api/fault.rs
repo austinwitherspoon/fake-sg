@@ -124,6 +124,15 @@ pub(crate) fn crud_failure(method: &str, number: u32, detail: String) -> ReadErr
     }))
 }
 
+/// Mark a CRUD failure whose REST envelope includes an event UUID.
+pub(crate) fn crud_failure_with_uuid(method: &str, number: u32, detail: String) -> ReadError {
+    let ReadError::Structured(mut fault) = crud_failure(method, number, detail) else {
+        unreachable!("CRUD failures are structured");
+    };
+    fault.kind = FaultKind::CrudWithUuid;
+    ReadError::Structured(fault)
+}
+
 /// A client-facing fault with its original RPC message and optional REST details.
 #[derive(Debug)]
 #[allow(
@@ -154,6 +163,8 @@ pub(crate) enum FaultKind {
     Validation,
     /// The shared operation failed with a source CRUD error.
     Crud,
+    /// The source also associates this CRUD error with an event UUID.
+    CrudWithUuid,
     /// The requested resource does not exist.
     NotFound,
     /// The caller could not authenticate.

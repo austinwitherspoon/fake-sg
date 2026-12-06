@@ -55,6 +55,7 @@ async fn dispatch(
                     source: json!({"body": detail}),
                     detail: serde_json::Value::Null,
                     id: Some(serde_json::Value::Null),
+                    crud_error_uuid: false,
                 }
                 .render("application/json", method == Method::HEAD);
             }
@@ -213,6 +214,7 @@ fn validate_entity_write_body(
                 source: json!({}),
                 detail: serde_json::Value::Null,
                 id: None,
+                crud_error_uuid: false,
             }
             .render(content_type, false),
         );
@@ -229,6 +231,7 @@ fn validate_entity_write_body(
                 source: json!({"content_type": "Content-Type must be one of: 'application/json'."}),
                 detail: serde_json::Value::Null,
                 id: None,
+                crud_error_uuid: false,
             }
             .render(content_type, false),
         );
@@ -245,6 +248,7 @@ fn validate_entity_write_body(
                         source: json!({"body": detail}),
                         detail: serde_json::Value::Null,
                         id: None,
+                        crud_error_uuid: false,
                     }
                     .render(content_type, false),
                 );
@@ -289,6 +293,7 @@ fn validate_entity_write_body(
                 source: json!({}),
                 detail: serde_json::Value::Null,
                 id: None,
+                crud_error_uuid: false,
             }
             .render(content_type, false),
         )

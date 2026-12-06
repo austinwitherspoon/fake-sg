@@ -33,6 +33,7 @@ fn fault(status: StatusCode, code: i32, title: &str) -> Response {
         source,
         detail: Value::Null,
         id: None,
+        crud_error_uuid: false,
     }
     .render("application/json; charset=utf-8", false)
 }
@@ -46,6 +47,7 @@ fn invalid_refresh(detail: &'static str) -> Response {
         source: Value::Null,
         detail: json!(detail),
         id: None,
+        crud_error_uuid: false,
     }
     .render("application/json; charset=utf-8", false)
 }
@@ -57,11 +59,11 @@ fn internal(error: impl std::fmt::Display) -> Response {
 }
 
 /// Generate a version-one UUID without exposing a machine network address.
-fn token_id() -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+pub(super) fn new_uuid() -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     let time = SystemTime::now().duration_since(UNIX_EPOCH)?;
     let ticks = 0x01b2_1dd2_1381_4000_u64
         .checked_add(u64::try_from(time.as_nanos() / 100)?)
-        .ok_or("JWT timestamp overflow")?;
+        .ok_or("UUID timestamp overflow")?;
     let random = credentials::random_bytes::<8>()?;
     let clock = u16::from_be_bytes([random[0], random[1]]) & 0x3fff | 0x8000;
     Ok(format!(
@@ -142,6 +144,7 @@ pub(super) async fn grant(
             source: json!({"content_type": "Content-Type must be one of: 'application/x-www-form-urlencoded'."}),
             detail: Value::Null,
             id: None,
+            crud_error_uuid: false,
         }.render(response_type, false);
     }
     let host = match headers
@@ -338,7 +341,7 @@ fn issue(
         )
     };
     let (_, _, name) = caller.parts();
-    let jti = match token_id() {
+    let jti = match new_uuid() {
         Ok(id) => id,
         Err(error) => return internal(error),
     };
@@ -358,7 +361,7 @@ fn issue(
         Ok(token) => token,
         Err(error) => return internal(error),
     };
-    let refresh_jti = match token_id() {
+    let refresh_jti = match new_uuid() {
         Ok(id) => id,
         Err(error) => return internal(error),
     };

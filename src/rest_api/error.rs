@@ -17,6 +17,8 @@ pub(super) struct RestError {
     pub detail: Value,
     /// An explicit ID, including JSON null, or None to generate a random ID.
     pub id: Option<Value>,
+    /// Whether the source associates this CRUD failure with an event UUID.
+    pub crud_error_uuid: bool,
 }
 
 impl RestError {
@@ -32,10 +34,21 @@ impl RestError {
                 }
             },
         };
+        let meta = if self.crud_error_uuid {
+            match super::token::new_uuid() {
+                Ok(uuid) => json!({"crud_error_uuid": uuid}),
+                Err(error) => {
+                    eprintln!("REST CRUD error UUID generation failed: {error}");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
+        } else {
+            Value::Null
+        };
         let body = json!({
             "errors": [{
                 "id": id, "status": self.status.as_u16(), "code": self.code,
-                "title": self.title, "source": self.source, "detail": self.detail, "meta": null,
+                "title": self.title, "source": self.source, "detail": self.detail, "meta": meta,
             }]
         });
         let mut response = (
@@ -57,20 +70,23 @@ impl From<Fault> for RestError {
         let status = match fault.kind {
             FaultKind::NotFound => StatusCode::NOT_FOUND,
             FaultKind::Auth => StatusCode::UNAUTHORIZED,
-            FaultKind::Validation | FaultKind::Crud | FaultKind::Unclassified => {
-                StatusCode::BAD_REQUEST
-            }
+            FaultKind::Validation
+            | FaultKind::Crud
+            | FaultKind::CrudWithUuid
+            | FaultKind::Unclassified => StatusCode::BAD_REQUEST,
         };
         let (source, detail) = match fault.field {
             Some(field) => (json!({field: fault.detail}), Value::Null),
             None if matches!(fault.kind, FaultKind::NotFound) => (Value::Null, json!(fault.detail)),
             None if matches!(fault.kind, FaultKind::Auth) => (Value::Null, json!(fault.detail)),
-            None if matches!(fault.kind, FaultKind::Crud) => (Value::Null, json!(fault.detail)),
+            None if matches!(fault.kind, FaultKind::Crud | FaultKind::CrudWithUuid) => {
+                (Value::Null, json!(fault.detail))
+            }
             None => (json!({}), json!(fault.detail)),
         };
         let code = match fault.kind {
             FaultKind::Validation => 103,
-            FaultKind::Crud => 104,
+            FaultKind::Crud | FaultKind::CrudWithUuid => 104,
             FaultKind::NotFound => fault.code,
             FaultKind::Auth => 102,
             FaultKind::Unclassified => fault.code,
@@ -82,6 +98,7 @@ impl From<Fault> for RestError {
             source,
             detail,
             id: None,
+            crud_error_uuid: matches!(fault.kind, FaultKind::CrudWithUuid),
         }
     }
 }
@@ -95,6 +112,7 @@ pub(super) fn not_found(content_type: &'static str, head: bool) -> Response {
         source: Value::Null,
         detail: Value::Null,
         id: None,
+        crud_error_uuid: false,
     }
     .render(content_type, head)
 }
@@ -117,6 +135,7 @@ pub(super) fn server_error(content_type: &'static str) -> Response {
             "Please contact your Shotgun administrator, or contact Shotgun support at: https://knowledge.autodesk.com/contact-support. Please pass on the following information so we can trace what happened: Request: {id} Event: ."
         )),
         id: Some(json!(id)),
+        crud_error_uuid: false,
     }
     .render(content_type, false)
 }
@@ -165,6 +184,39 @@ mod tests {
         assert_eq!(error.detail, Value::Null);
     }
 
+    /// Include a version-one UUID only on CRUD errors that carry one at the source.
+    #[tokio::test]
+    async fn crud_metadata_matches_fault_classification() {
+        for (kind, has_uuid) in [(FaultKind::Crud, false), (FaultKind::CrudWithUuid, true)] {
+            let response = RestError::from(Fault {
+                code: 104,
+                omit_rpc_code: false,
+                message: "RPC message".into(),
+                summary: Some("REST title".into()),
+                field: None,
+                detail: None,
+                kind,
+            })
+            .render("application/json", false);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let error = &body["errors"][0];
+            assert_eq!(error["code"], 104);
+            assert_eq!(error["source"], Value::Null);
+            if has_uuid {
+                let uuid = error["meta"]["crud_error_uuid"].as_str().unwrap();
+                assert_eq!(uuid.len(), 36);
+                assert_eq!(&uuid[14..15], "1");
+                assert!(matches!(&uuid[19..20], "8" | "9" | "a" | "b"));
+                assert_eq!(uuid.matches('-').count(), 4);
+            } else {
+                assert_eq!(error["meta"], Value::Null);
+            }
+        }
+    }
+
     /// Keep each missing record's source-specific code and top-level detail.
     #[test]
     fn missing_record_fault_keeps_detail() {
@@ -199,6 +251,7 @@ mod tests {
                 source: Value::Null,
                 detail: Value::Null,
                 id: Some(id.clone()),
+                crud_error_uuid: false,
             }
             .render("application/json", false);
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)

@@ -2121,7 +2121,7 @@ fn human_user_names(
     let (name, first, last) = if let Some(value) = provided_name {
         let Some(name) = normalized(value) else {
             return Err(if creating {
-                super::fault::crud_failure(
+                super::fault::crud_failure_with_uuid(
                     "create",
                     6,
                     "Create failed for [HumanUser]: undefined method 'split' for nil".into(),
@@ -3608,13 +3608,16 @@ fn validate_unique_name(
             existing == name
         } {
             return Err(match (kind, method) {
-                (_, "create") => super::fault::crud_failure(
-                    "create",
-                    61,
-                    format!(
+                (_, "create") => {
+                    let title = format!(
                         "Create failed for [{kind}]: The value for the {kind} Name field is required to be unique. <br> "
-                    ),
-                ),
+                    );
+                    if kind == "Project" {
+                        super::fault::crud_failure_with_uuid("create", 61, title)
+                    } else {
+                        super::fault::crud_failure("create", 61, title)
+                    }
+                }
                 (_, "update") => super::fault::crud_failure(
                     "update",
                     51,
@@ -3914,6 +3917,42 @@ mod tests {
         }
     }
 
+    /// Duplicate Project creation, unlike Tag creation, carries CRUD event metadata.
+    #[test]
+    fn duplicate_project_create_has_crud_uuid() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE Project (id INTEGER, name TEXT); \
+                 CREATE TABLE _fake_sg_retired_entities (entity_type TEXT, entity_id INTEGER); \
+                 INSERT INTO Project VALUES (1, 'Name'), (2, 'Name');",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut entity = schema::Entity::default();
+        entity.fields.insert(
+            "name".into(),
+            schema::Field {
+                display_column_id: None,
+                data_type: FieldType::new("text", schema::Metadata::default()).unwrap(),
+                display_name: None,
+                description: None,
+                storage: schema::FieldStorage::Scalar("name".into()),
+            },
+        );
+        for (method, with_uuid) in [("create", true), ("update", false)] {
+            let Err(ReadError::Structured(fault)) =
+                validate_unique_name(&entity, &transaction, "Project", 2, method)
+            else {
+                panic!("expected structured duplicate Project fault");
+            };
+            assert_eq!(
+                matches!(fault.kind, super::super::fault::FaultKind::CrudWithUuid),
+                with_uuid
+            );
+        }
+    }
+
     /// Keep empty HumanUser name errors in the source's CRUD fault family.
     #[test]
     fn empty_human_user_name_faults_are_structured() {
@@ -3960,7 +3999,11 @@ mod tests {
             };
             assert_eq!(fault.summary.as_deref(), Some(title));
             assert_eq!(fault.message, format!("{prefix}{title}"));
-            assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
+            assert!(matches!(
+                (creating, fault.kind),
+                (true, super::super::fault::FaultKind::CrudWithUuid)
+                    | (false, super::super::fault::FaultKind::Crud)
+            ));
         }
     }
 
