@@ -117,9 +117,11 @@ pub(super) fn update_multi(
     for link in links {
         let (kind, id) = entity_hash(schema, method, link)?;
         if let Some(detail) = link_type_error(method, owner, field_name, field, kind, false)? {
-            return Err(fault(format!(
-                "API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: {detail}"
-            )));
+            return Err(crate::shotgun_api::fault::crud_failure(
+                "update",
+                5,
+                format!("Update failed for [{owner}.{field_name}]: {detail}"),
+            ));
         }
         if id <= 0 {
             return Err(illegal_link(owner, field_name));
@@ -248,9 +250,11 @@ pub(super) fn update_multi(
                     && let Some(detail) =
                         link_type_error(method, owner, field_name, field, kind, true)?
                 {
-                    return Err(fault(format!(
-                        "API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: {detail}"
-                    )));
+                    return Err(crate::shotgun_api::fault::crud_failure(
+                        "update",
+                        5,
+                        format!("Update failed for [{owner}.{field_name}]: {detail}"),
+                    ));
                 }
                 if check_projects {
                     validate_cross_project_link(

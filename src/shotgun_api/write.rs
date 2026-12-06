@@ -1350,6 +1350,31 @@ fn batch_fault(index: usize, error: ReadError) -> ReadError {
     }
 }
 
+/// Wrap an update failure from the create transaction in the source's create fault.
+fn create_update_fault(error: ReadError) -> ReadError {
+    let prefix = "API update() CRUD ERROR #5: ";
+    match error {
+        ReadError::Fault(message) => match message.strip_prefix(prefix) {
+            Some(detail) => fault(format!(
+                "API create() CRUD ERROR #6: Invalid field value, update failed [5 - {detail}]"
+            )),
+            None => ReadError::Fault(message),
+        },
+        ReadError::Structured(error) => {
+            if let Some(detail) = error.message.strip_prefix(prefix) {
+                super::fault::crud_failure(
+                    "create",
+                    6,
+                    format!("Invalid field value, update failed [5 - {detail}]"),
+                )
+            } else {
+                ReadError::Structured(error)
+            }
+        }
+        error => error,
+    }
+}
+
 /// Create a record and project the requested fields before committing its transaction.
 fn create(
     schema: &Schema,
@@ -1815,18 +1840,7 @@ fn create_with_schedule_mode(
         true,
         check_permissions,
     )
-    .map_err(|error| match error {
-        ReadError::Fault(message) => {
-            if let Some(detail) = message.strip_prefix("API update() CRUD ERROR #5: ") {
-                fault(format!(
-                    "API create() CRUD ERROR #6: Invalid field value, update failed [5 - {detail}]"
-                ))
-            } else {
-                ReadError::Fault(message)
-            }
-        }
-        other => other,
-    })?;
+    .map_err(create_update_fault)?;
     if matches!(name, "Note" | "Reply")
         && let Some(event_id) = new_entity_event
     {
@@ -3863,5 +3877,24 @@ mod tests {
                 "Create failed for [TaskDependency]: Validation failed: Dependency type Dependency type 'bogus' is invalid, accepted values are finish-to-start-next-day, start-to-start, finish-to-finish, start-to-finish-next-day."
             )
         );
+    }
+
+    /// Convert a structured update failure into the corresponding create fault.
+    #[test]
+    fn create_wraps_structured_update_failure() {
+        let error = super::super::fault::crud_failure(
+            "update",
+            5,
+            "Update failed for [Note.project]: Project expected, got Shot".into(),
+        );
+        let ReadError::Structured(error) = create_update_fault(error) else {
+            panic!("expected a structured fault");
+        };
+        let summary = "Invalid field value, update failed [5 - Update failed for [Note.project]: Project expected, got Shot]";
+        assert_eq!(
+            error.message,
+            format!("API create() CRUD ERROR #6: {summary}")
+        );
+        assert_eq!(error.summary.as_deref(), Some(summary));
     }
 }
