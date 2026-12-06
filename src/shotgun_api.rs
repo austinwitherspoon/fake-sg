@@ -33,7 +33,7 @@ mod nav;
 mod note_thread;
 mod permissions;
 pub(crate) mod read;
-mod ruby;
+pub(crate) mod ruby;
 mod schedule;
 mod schema_ops;
 mod smart_cut;

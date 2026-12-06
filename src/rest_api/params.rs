@@ -194,8 +194,13 @@ pub(super) struct SortKey {
 pub(super) struct ReadParams {
     /// Requested fields; `*` stands for every field.
     pub(super) fields: Option<Vec<String>>,
+    /// `fields` exactly as sent once valid: a comma-separated string, or an
+    /// array in `_search` bodies. Links repeat it in this shape.
+    pub(super) fields_param: Option<Value>,
     /// Requested sort keys in priority order.
     pub(super) sort: Option<Vec<SortKey>>,
+    /// `sort` exactly as sent once valid, repeated in links like `fields_param`.
+    pub(super) sort_param: Option<Value>,
     /// `page[size]`, at most [`MAX_PAGE_SIZE`].
     pub(super) page_size: Option<i64>,
     /// `page[number]`, starting at 1.
@@ -206,6 +211,8 @@ pub(super) struct ReadParams {
     pub(super) include_archived_projects: Option<bool>,
     /// Simple list filters (`filter[path]=value`), still unchecked raw values.
     pub(super) filter: Option<Map<String, Value>>,
+    /// `_search` filters: an array, a hash, or null, with its shape still unchecked.
+    pub(super) filters: Option<Value>,
 }
 
 /// The default `page[size]` when the client sends none.
@@ -230,17 +237,29 @@ pub(super) enum ParamError {
 /// Validate read parameters in the reference's schema order.
 ///
 /// List reads check `fields` and `sort`; searches accept JSON arrays for
-/// both as well as comma-separated strings. Every failure is collected
-/// before returning.
+/// both as well as comma-separated strings, and first require `filters` to
+/// be an array, a hash, or null (its shape is checked later). Every failure
+/// is collected before returning.
 pub(super) fn validate_read(
     params: &Map<String, Value>,
     kind: ReadKind,
 ) -> Result<ReadParams, ParamError> {
     let mut failures = Failures::default();
-    let mut result = ReadParams {
-        fields: name_list(params, "fields", kind, false, &mut failures),
-        ..ReadParams::default()
-    };
+    let mut result = ReadParams::default();
+    if kind == ReadKind::Search {
+        match params.get("filters") {
+            None => failures.add(&["filters"], "is missing"),
+            Some(filters @ (Value::Array(_) | Value::Object(_) | Value::Null)) => {
+                result.filters = Some(filters.clone());
+            }
+            Some(_) => failures.add_message(
+                &["filters"],
+                "filters must be an array or filters must be a hash".into(),
+            ),
+        }
+    }
+    result.fields = name_list(params, "fields", kind, false, &mut failures);
+    result.fields_param = result.fields.as_ref().and(params.get("fields").cloned());
     if kind == ReadKind::List
         && let Some(filter) = params.get("filter")
     {
@@ -264,6 +283,7 @@ pub(super) fn validate_read(
             })
             .collect()
     });
+    result.sort_param = result.sort.as_ref().and(params.get("sort").cloned());
     if let Some(page) = params.get("page") {
         match page {
             Value::Object(page) => {
@@ -273,6 +293,22 @@ pub(super) fn validate_read(
             _ => failures.add(&["page"], "must be a hash"),
         }
     }
+    read_options(params, &mut result, &mut failures)?;
+    if failures.is_empty() {
+        Ok(result)
+    } else {
+        Err(ParamError::Invalid(failures))
+    }
+}
+
+/// Validate `options[include_archived_projects]` and `options[return_only]`.
+///
+/// An `options` value that is not a hash fails with the reference's 500.
+fn read_options(
+    params: &Map<String, Value>,
+    result: &mut ReadParams,
+    failures: &mut Failures,
+) -> Result<(), ParamError> {
     match params.get("options") {
         None => {}
         Some(Value::Object(options)) => {
@@ -321,11 +357,7 @@ pub(super) fn validate_read(
         }
         Some(_) => return Err(ParamError::ServerError),
     }
-    if failures.is_empty() {
-        Ok(result)
-    } else {
-        Err(ParamError::Invalid(failures))
-    }
+    Ok(())
 }
 
 /// Validate a `fields` or `sort` parameter and split it into names.
@@ -608,10 +640,21 @@ mod tests {
     }
 
     /// Validate one parameter map and return its parsed values or failure tree.
+    ///
+    /// Searches get empty `filters` unless the test sends its own, so tests of
+    /// other parameters need not repeat it.
     fn check(params: Value, kind: ReadKind) -> Result<ReadParams, Value> {
-        let Value::Object(params) = params else {
+        let Value::Object(mut params) = params else {
             panic!("parameters must be a hash");
         };
+        if kind == ReadKind::Search {
+            params.entry("filters").or_insert_with(|| json!([]));
+        }
+        check_exact(params, kind)
+    }
+
+    /// Validate parameters exactly as given and return the failure tree on error.
+    fn check_exact(params: Map<String, Value>, kind: ReadKind) -> Result<ReadParams, Value> {
         validate_read(&params, kind).map_err(|error| match error {
             ParamError::Invalid(failures) => failures.into_error().source,
             ParamError::ServerError => json!("server error"),
@@ -890,6 +933,32 @@ mod tests {
         assert_eq!(
             check(json!({"fields": null}), ReadKind::Search).unwrap_err(),
             json!({"fields": ["fields must be filled"]})
+        );
+    }
+
+    /// Require `_search` filters before the other parameters and keep their value.
+    #[test]
+    fn search_filters_are_required_first() {
+        let Value::Object(params) = json!({"fields": ""}) else {
+            unreachable!();
+        };
+        assert_eq!(
+            check_exact(params, ReadKind::Search).unwrap_err(),
+            json!({"filters": ["filters is missing"], "fields": ["fields must be filled"]})
+        );
+        assert_eq!(
+            check(json!({"filters": "x"}), ReadKind::Search).unwrap_err(),
+            json!({"filters": ["filters must be an array or filters must be a hash"]})
+        );
+        for filters in [json!(null), json!([]), json!({"a": 1})] {
+            let parsed = check(json!({"filters": filters}), ReadKind::Search).unwrap();
+            assert_eq!(parsed.filters, Some(filters));
+        }
+        assert_eq!(
+            check(json!({"filters": "x"}), ReadKind::List)
+                .unwrap()
+                .filters,
+            None
         );
     }
 

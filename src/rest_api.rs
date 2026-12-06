@@ -26,6 +26,7 @@ mod jwt;
     reason = "REST read routes parse their parameters in the read mapping"
 )]
 mod params;
+mod search;
 mod secrets;
 mod token;
 mod write;
@@ -251,14 +252,10 @@ async fn dispatch(
             _ => {}
         }
     }
-    if is_query(&method, route) {
-        if let Some(response) = validate_query_body(&body, is_json, content_type(accept)) {
-            return response;
-        }
-        // The reference validates query parameters before this media check.
-        if let Some(response) = validate_query_media(&headers, content_type(accept)) {
-            return response;
-        }
+    if is_query(&method, route)
+        && let Some(response) = validate_query_body(&body, is_json, content_type(accept))
+    {
+        return response;
     }
     let head = method == Method::HEAD;
     let prefix = rest_path.map_or("/api/v1.1", |path| path.prefix);
@@ -275,7 +272,19 @@ async fn dispatch(
         {
             return entity::list(context, read_request(segment), query).await;
         }
+        ["entity", segment, "_search"]
+            if inflect::is_entity_segment(segment) && method == Method::POST =>
+        {
+            let media = query_media(&headers, content_type(accept));
+            return entity::search(context, read_request(segment), query, body, media).await;
+        }
         _ => {}
+    }
+    // The reference validates query parameters before this media check.
+    if is_query(&method, route)
+        && let Err(response) = query_media(&headers, content_type(accept))
+    {
+        return response;
     }
     if redirects_to_login(accept) {
         let response_type = if accept.is_some_and(|value| {
@@ -425,21 +434,25 @@ fn validate_query_body(
     validate_json_hash_shape(body, content_type)
 }
 
-/// Require one of the api3 filter media types on query endpoints.
+/// Return the api3 filter media type of a query request, or the reference's 415.
 ///
 /// The type must match exactly: the reference rejects a `charset` parameter
-/// here. Requests without a Content-Type header are left to later handling,
-/// because the reference capture does not cover them.
-fn validate_query_media(headers: &HeaderMap, content_type: &'static str) -> Option<Response> {
-    let media_type = headers.get(header::CONTENT_TYPE)?;
-    if matches!(
-        media_type.as_bytes(),
-        b"application/vnd+shotgun.api3_array+json" | b"application/vnd+shotgun.api3_hash+json"
-    ) {
-        return None;
+/// and other letter cases here. Requests without a Content-Type header are
+/// treated as array filters, because the reference capture does not cover them.
+fn query_media(
+    headers: &HeaderMap,
+    content_type: &'static str,
+) -> Result<search::FilterMedia, Response> {
+    let Some(media_type) = headers.get(header::CONTENT_TYPE) else {
+        return Ok(search::FilterMedia::Array);
+    };
+    match media_type.as_bytes() {
+        b"application/vnd+shotgun.api3_array+json" => return Ok(search::FilterMedia::Array),
+        b"application/vnd+shotgun.api3_hash+json" => return Ok(search::FilterMedia::Hash),
+        _ => {}
     }
     let media_type = String::from_utf8_lossy(media_type.as_bytes());
-    Some(
+    Err(
         error::RestError {
             status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
             code: 103,
@@ -1490,7 +1503,7 @@ mod tests {
     /// Accept only the exact api3 filter media types on query endpoints.
     #[tokio::test]
     async fn queries_require_api3_media_types() {
-        assert!(validate_query_media(&HeaderMap::new(), "application/json").is_none());
+        assert!(query_media(&HeaderMap::new(), "application/json").is_ok());
         for (media, accepted) in [
             ("application/vnd+shotgun.api3_array+json", true),
             ("application/vnd+shotgun.api3_hash+json", true),
@@ -1503,9 +1516,9 @@ mod tests {
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(media));
-            let response = validate_query_media(&headers, "application/json; charset=utf-8");
-            assert_eq!(response.is_none(), accepted, "{media}");
-            let Some(response) = response else {
+            let response = query_media(&headers, "application/json; charset=utf-8");
+            assert_eq!(response.is_ok(), accepted, "{media}");
+            let Err(response) = response else {
                 continue;
             };
             assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);

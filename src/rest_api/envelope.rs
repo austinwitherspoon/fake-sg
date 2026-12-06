@@ -138,79 +138,94 @@ fn cgi_escape(text: &str) -> String {
     escaped
 }
 
-/// List the recognized read parameters of `params` as query pairs.
+/// Encode one parameter like Rails' `Object#to_query`.
+///
+/// Strings and other scalars become `key=value`. An array becomes one
+/// `key[]=item` pair per item, kept together in the array's order, which is
+/// how `_search` links repeat `fields` and `sort` arrays from the body.
+fn to_query(key: &str, value: &Value) -> String {
+    match value {
+        Value::Array(items) if !items.is_empty() => items
+            .iter()
+            .map(|item| to_query(&format!("{key}[]"), item))
+            .collect::<Vec<_>>()
+            .join("&"),
+        Value::Array(_) => format!("{}=", cgi_escape(&format!("{key}[]"))),
+        Value::String(text) => format!("{}={}", cgi_escape(key), cgi_escape(text)),
+        Value::Null => format!("{}=", cgi_escape(key)),
+        other => format!("{}={}", cgi_escape(key), cgi_escape(&other.to_string())),
+    }
+}
+
+/// List the recognized read parameters of `params` as encoded query entries.
 ///
 /// Only parameters the reference echoes appear, with the values it
-/// validated: comma-joined `fields` and `sort`, raw `filter[...]` values,
-/// coerced `page` integers, and options as `true`/`false` or the
-/// `return_only` value. Unknown parameters and options are left out.
-fn query_pairs(params: &ReadParams) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    if let Some(fields) = &params.fields {
-        pairs.push(("fields".to_owned(), fields.join(",")));
+/// validated: `fields` and `sort` as sent (a string or an array), raw
+/// `filter[...]` values, coerced `page` integers, and options as
+/// `true`/`false` or the `return_only` value. Unknown parameters and
+/// options are left out.
+fn query_entries(params: &ReadParams) -> Vec<String> {
+    let mut entries = Vec::new();
+    if let Some(fields) = &params.fields_param {
+        entries.push(to_query("fields", fields));
     }
     for (path, value) in params.filter.iter().flatten() {
         if let Some(value) = value.as_str() {
-            pairs.push((format!("filter[{path}]"), value.to_owned()));
+            entries.push(to_query(&format!("filter[{path}]"), &json!(value)));
         }
     }
-    if let Some(sort) = &params.sort {
-        let keys: Vec<String> = sort
-            .iter()
-            .map(|key| format!("{}{}", if key.descending { "-" } else { "" }, key.field))
-            .collect();
-        pairs.push(("sort".to_owned(), keys.join(",")));
+    if let Some(sort) = &params.sort_param {
+        entries.push(to_query("sort", sort));
     }
     if let Some(size) = params.page_size {
-        pairs.push(("page[size]".to_owned(), size.to_string()));
+        entries.push(to_query("page[size]", &json!(size)));
     }
     if let Some(number) = params.page_number {
-        pairs.push(("page[number]".to_owned(), number.to_string()));
+        entries.push(to_query("page[number]", &json!(number)));
     }
     if let Some(include) = params.include_archived_projects {
-        pairs.push((
-            "options[include_archived_projects]".to_owned(),
-            include.to_string(),
+        entries.push(to_query(
+            "options[include_archived_projects]",
+            &json!(include),
         ));
     }
     if let Some(return_only) = &params.return_only {
-        pairs.push(("options[return_only]".to_owned(), return_only.clone()));
+        entries.push(to_query("options[return_only]", &json!(return_only)));
     }
-    pairs
+    entries
 }
 
 /// Append a canonical query to `path`, as Rails' `Hash#to_query` builds it.
 ///
-/// Each pair is escaped as `key=value` and the encoded pairs are sorted as
-/// strings before joining, so `fields` comes before `filter%5B...`. A path
-/// with no pairs gets no `?`.
-pub(super) fn canonical_link(path: &str, pairs: &[(String, String)]) -> String {
-    let mut encoded: Vec<String> = pairs
-        .iter()
-        .map(|(key, value)| format!("{}={}", cgi_escape(key), cgi_escape(value)))
-        .collect();
-    encoded.sort();
-    if encoded.is_empty() {
+/// The encoded entries are sorted as strings before joining, so `fields`
+/// comes before `filter%5B...`; an array's pairs stay together in their
+/// order. A path with no entries gets no `?`.
+pub(super) fn canonical_link(path: &str, mut entries: Vec<String>) -> String {
+    entries.sort();
+    if entries.is_empty() {
         path.to_owned()
     } else {
-        format!("{path}?{}", encoded.join("&"))
+        format!("{path}?{}", entries.join("&"))
     }
 }
 
 /// Return the canonical `self` link for a read with these parameters.
 pub(super) fn self_link(path: &str, params: &ReadParams) -> String {
-    canonical_link(path, &query_pairs(params))
+    canonical_link(path, query_entries(params))
 }
 
 /// Build a collection's `links`: `self`, an always-present `next`, and `prev` after page 1.
 ///
-/// `shown` holds the parameters the links repeat. `self` includes `page`
-/// only when the client sent it, while `next` and `prev` always carry both
-/// `page[number]` and `page[size]` (500 unless the client chose a size).
-/// `next` appears even on the last or an empty page.
-pub(super) fn collection_links(path: &str, shown: &ReadParams) -> Value {
-    let size = shown.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
-    let number = shown.page_number.unwrap_or(1);
+/// `shown` holds the parameters the links repeat, and `effective` the
+/// parameters the read used. They differ for `_search`, whose links repeat
+/// only the URL query's parameters while its body can change the page. `self`
+/// includes `page` only when `shown` has it, while `next` and `prev` always
+/// carry both `page[number]` and `page[size]` from the effective page (500
+/// records on page 1 by default). `next` appears even on the last or an
+/// empty page.
+pub(super) fn collection_links(path: &str, shown: &ReadParams, effective: &ReadParams) -> Value {
+    let size = effective.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
+    let number = effective.page_number.unwrap_or(1);
     let page_link = |page: i64| {
         let params = ReadParams {
             page_size: Some(size),
@@ -393,16 +408,53 @@ mod tests {
         .unwrap()
     }
 
+    /// Build a list read's collection links from a raw query string.
+    fn links(path: &str, query: &str) -> Value {
+        let params = list_params(query);
+        collection_links(path, &params, &params)
+    }
+
+    /// Repeat `_search` arrays as Rails `key[]` pairs in their original order.
+    #[test]
+    fn search_links_repeat_arrays_in_order() {
+        let mut shown = ReadParams {
+            fields_param: Some(json!(["id", "code"])),
+            sort_param: Some(json!("-id")),
+            return_only: Some("active".into()),
+            page_number: Some(2),
+            ..ReadParams::default()
+        };
+        let effective = shown.clone();
+        assert_eq!(
+            collection_links("/api/v1.1/entity/assets/_search", &shown, &effective),
+            json!({
+                "self": "/api/v1.1/entity/assets/_search?fields%5B%5D=id&fields%5B%5D=code&options%5Breturn_only%5D=active&page%5Bnumber%5D=2&sort=-id",
+                "next": "/api/v1.1/entity/assets/_search?fields%5B%5D=id&fields%5B%5D=code&options%5Breturn_only%5D=active&page%5Bnumber%5D=3&page%5Bsize%5D=500&sort=-id",
+                "prev": "/api/v1.1/entity/assets/_search?fields%5B%5D=id&fields%5B%5D=code&options%5Breturn_only%5D=active&page%5Bnumber%5D=1&page%5Bsize%5D=500&sort=-id",
+            })
+        );
+        // A body `page` replaces the URL's page hash, and links follow it.
+        shown = ReadParams {
+            page_size: Some(1),
+            ..ReadParams::default()
+        };
+        assert_eq!(
+            collection_links("/api/v1.1/entity/assets/_search", &shown, &shown),
+            json!({
+                "self": "/api/v1.1/entity/assets/_search?page%5Bsize%5D=1",
+                "next": "/api/v1.1/entity/assets/_search?page%5Bnumber%5D=2&page%5Bsize%5D=1",
+            })
+        );
+    }
+
     /// Canonicalize queries like the reference: sorted, escaped, coerced, and filtered.
     #[test]
     fn collection_links_match_reference_examples() {
         let path = "/api/v1.1/entity/assets";
         assert_eq!(
-            collection_links(
+            links(
                 path,
-                &list_params(
-                    "filter[code]=synthetic rest&unknown=a+b&fields=code,description&sort=code&options[bogus]=1"
-                )
+                "filter[code]=synthetic rest&unknown=a+b&fields=code,description&sort=code&options[bogus]=1"
             ),
             json!({
                 "self": "/api/v1.1/entity/assets?fields=code%2Cdescription&filter%5Bcode%5D=synthetic+rest&sort=code",
@@ -410,11 +462,9 @@ mod tests {
             })
         );
         assert_eq!(
-            collection_links(
+            links(
                 path,
-                &list_params(
-                    "filter[id]=0&fields=id,*&page[size]=%2B5&options[include_archived_projects]=Y"
-                )
+                "filter[id]=0&fields=id,*&page[size]=%2B5&options[include_archived_projects]=Y"
             ),
             json!({
                 "self": "/api/v1.1/entity/assets?fields=id%2C%2A&filter%5Bid%5D=0&options%5Binclude_archived_projects%5D=true&page%5Bsize%5D=5",
@@ -422,7 +472,7 @@ mod tests {
             })
         );
         assert_eq!(
-            collection_links(path, &list_params("filter[id]=0&page[number]=3")),
+            links(path, "filter[id]=0&page[number]=3"),
             json!({
                 "self": "/api/v1.1/entity/assets?filter%5Bid%5D=0&page%5Bnumber%5D=3",
                 "next": "/api/v1.1/entity/assets?filter%5Bid%5D=0&page%5Bnumber%5D=4&page%5Bsize%5D=500",
@@ -430,7 +480,7 @@ mod tests {
             })
         );
         assert_eq!(
-            collection_links("/api/v1/entity/assets/_search", &ReadParams::default()),
+            links("/api/v1/entity/assets/_search", ""),
             json!({
                 "self": "/api/v1/entity/assets/_search",
                 "next": "/api/v1/entity/assets/_search?page%5Bnumber%5D=2&page%5Bsize%5D=500",

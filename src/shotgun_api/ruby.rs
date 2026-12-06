@@ -269,7 +269,7 @@ pub(super) fn pretty(value: &Value) -> String {
 }
 
 /// Render a value on one line like Ruby's `inspect`, which never wraps long values.
-pub(super) fn inspect(value: &Value) -> String {
+pub(crate) fn inspect(value: &Value) -> String {
     match value {
         Value::Array(values) => format!(
             "[{}]",
@@ -287,8 +287,13 @@ pub(super) fn inspect(value: &Value) -> String {
     }
 }
 
+/// Return the Ruby class name the source reports for a JSON value, such as `NilClass`.
+pub(crate) fn class_name(value: &Value) -> &'static str {
+    super::write::ruby_class(value)
+}
+
 /// Render a value like Ruby's `to_s`: strings are bare, `nil` is empty, and the rest inspect.
-pub(super) fn to_s(value: &Value) -> String {
+pub(crate) fn to_s(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::String(text) => text.clone(),

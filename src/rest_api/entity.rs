@@ -19,6 +19,7 @@ use super::{
         DEFAULT_PAGE_SIZE, ParamError, ReadKind, ReadParams, parse_query, simple_filters,
         validate_read,
     },
+    search::{self, FilterMedia},
 };
 use crate::{
     preferences::SitePreferences,
@@ -149,7 +150,51 @@ fn list_body(
     };
     let data = read_records(context, request.prefix, &entity_type, &read)?;
     let path = format!("{}/entity/{}", request.prefix, request.segment);
-    Ok(json!({"data": data, "links": envelope::collection_links(&path, &params)}))
+    Ok(json!({"data": data, "links": envelope::collection_links(&path, &params, &params)}))
+}
+
+/// Answer `POST /entity/{entity}/_search` with one page of matching records.
+///
+/// Parameters come from the URL query, with each top-level key of the JSON
+/// body replacing the query's value (a body `page` replaces the whole
+/// `page` hash). The reference checks, in order: the entity path, the
+/// parameters, the api3 media type, the filter shape, and then the engine
+/// read. Collection links repeat only the parameters named in the URL
+/// query, with their effective values, while `next` and `prev` follow the
+/// effective page.
+fn search_body(
+    context: &OpContext,
+    request: &ReadRequest,
+    query: &str,
+    body: &[u8],
+    media: Result<FilterMedia, Response>,
+) -> Result<Value, ReadFailure> {
+    let entity_type = entity_type(context, &request.segment)?;
+    let url_params = parse_query(query);
+    let mut merged = url_params.clone();
+    if let Ok(Value::Object(body)) = serde_json::from_slice::<Value>(body) {
+        merged.extend(body);
+    }
+    let params = validate_read(&merged, ReadKind::Search)?;
+    let media = media.map_err(ReadFailure::Rendered)?;
+    let filters = search::engine_filters(params.filters.as_ref().unwrap_or(&Value::Null), media)?;
+    let read = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        engine_read_params(&schema, &entity_type, &params, filters, DefaultFields::None)
+    };
+    let data = read_records(context, request.prefix, &entity_type, &read)?;
+    let sent = |key: &str| url_params.contains_key(key);
+    let shown = ReadParams {
+        fields_param: params.fields_param.clone().filter(|_| sent("fields")),
+        sort_param: params.sort_param.clone().filter(|_| sent("sort")),
+        page_size: params.page_size.filter(|_| sent("page")),
+        page_number: params.page_number.filter(|_| sent("page")),
+        return_only: params.return_only.clone().filter(|_| sent("options")),
+        include_archived_projects: params.include_archived_projects.filter(|_| sent("options")),
+        ..ReadParams::default()
+    };
+    let path = format!("{}/entity/{}/_search", request.prefix, request.segment);
+    Ok(json!({"data": data, "links": envelope::collection_links(&path, &shown, &params)}))
 }
 
 /// Run a blocking read body builder and render its result or failure.
@@ -181,6 +226,24 @@ where
         *response.body_mut() = axum::body::Body::empty();
     }
     response
+}
+
+/// Handle `POST /entity/{entity}/_search`.
+///
+/// `media` is the filter shape the Content-Type selects, or the reference's
+/// 415 for other types, which is reported only after the entity path and
+/// parameters pass their checks.
+pub(super) async fn search(
+    context: OpContext,
+    request: ReadRequest,
+    query: String,
+    body: axum::body::Bytes,
+    media: Result<FilterMedia, Response>,
+) -> Response {
+    respond(request, move |request| {
+        search_body(&context, request, &query, &body, media)
+    })
+    .await
 }
 
 /// Handle `GET` and `HEAD` on `/entity/{entity}`.
