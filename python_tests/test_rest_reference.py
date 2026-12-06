@@ -269,6 +269,16 @@ def test_paired_thumbnails_match(rest_snapshot, snapshot) -> None:
     assert rest_snapshot["thumbnail_mutations"] == snapshot["thumbnail_mutations"]
 
 
+def test_paired_uploaded_attachments_match_with_documented_exception(rest_snapshot, snapshot) -> None:
+    """Compare upload observations and the captured content-type difference."""
+    expected = copy.deepcopy(snapshot["uploaded_attachment"])
+    actual = rest_snapshot["uploaded_attachment"]
+    assert expected["content_type"] == "text/plain"
+    assert actual["content_type"] == "application/octet-stream"
+    expected["content_type"] = "application/octet-stream"
+    assert actual == expected
+
+
 def test_paired_booking_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare Booking validation, stored state, and transport-specific echoes."""
     rpc = {case["label"]: case for case in snapshot["booking_mutations"]}
