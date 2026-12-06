@@ -81,9 +81,10 @@ def capture_rest_spec(client: RestShotgun) -> dict[str, Any]:
 class CaptureRequestTrace:
     """Keep the most recent top-level Shotgun call while one capture runs."""
 
-    def __init__(self, private_values: list[str | None]) -> None:
+    def __init__(self, private_values: list[str | None], *, rest: bool = False) -> None:
         """Start a trace and remember secrets that must not enter the fixture."""
         self.private_values = [value for value in private_values if value]
+        self.rest = rest
         self.sequence = 0
         self.latest_request: dict[str, Any] | None = None
         self.requests: list[dict[str, Any]] = []
@@ -249,6 +250,8 @@ class CaptureRequestTrace:
             for key, item in value.items():
                 if key == "auth":
                     normalized[key] = "<auth>"
+                elif self.rest and key.lower() in {"access_token", "refresh_token"}:
+                    normalized[key] = "<token>"
                 elif key.lower() in {
                     "password", "api_key", "session_id", "session_token", "client_secret",
                     "access_token", "refresh_token", "auth_token", "authorization",
@@ -307,6 +310,17 @@ class CaptureRequestTrace:
         if isinstance(value, datetime):
             return "<datetime>"
         if isinstance(value, str):
+            if self.rest:
+                value = re.sub(
+                    r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
+                    "<token>", value,
+                )
+                value = re.sub(
+                    r"(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                    r"[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])",
+                    "<uuid>", value, flags=re.IGNORECASE,
+                )
+                value = re.sub(r"https?://[^/?#\s\"'<>]+", "<origin>", value)
             for private_value in self.private_values:
                 value = value.replace(private_value, "<private>")
             value = re.sub(r"[0-9a-f]{32}", "<uuid>", value, flags=re.IGNORECASE)
@@ -388,7 +402,7 @@ def trace_capture_requests(function: Any) -> Any:
             return function(client, *args, **kwargs)
         bound = inspect.signature(function).bind_partial(client, *args, **kwargs)
         private_values = bound.arguments.get("private_values", [])
-        trace = CaptureRequestTrace(private_values)
+        trace = CaptureRequestTrace(private_values, rest=isinstance(client, RestShotgun))
         for argument in bound.arguments.values():
             if isinstance(argument, dict) and isinstance(argument.get("entities"), dict):
                 trace.remember_seed_entities(argument)

@@ -573,7 +573,7 @@ def test_capture_records_exchanges_per_case_and_scrubs_secrets() -> None:
     assert one[0]["response"]["status"] == 400
     assert two[0]["request"]["body"] == [["password", "<private>"], ["grant_type", "password"]]
     assert two[0]["request"]["query"] == [("session_token", "<private>"), ("password", "<private>")]
-    assert two[0]["response"]["body"] == {"access_token": "<private>"}
+    assert two[0]["response"]["body"] == {"access_token": "<token>"}
     assert "secret" not in repr(cases) and "hidden" not in repr(cases)
 
 
@@ -620,7 +620,7 @@ def test_capture_token_grant_and_binary_body() -> None:
         ["grant_type", "password"], ["username", "user"], ["password", "<private>"],
     ]
     assert captured[0]["response"]["body"] == {
-        "access_token": "<private>", "refresh_token": "<private>",
+        "access_token": "<token>", "refresh_token": "<token>",
     }
     assert captured[1]["request"]["body"] == {
         "bytes_sha256": "9a3a45d01531a20e89ac6ae10b0b0beb0492acd7216a368aa062d1a5fecaf9cd",
@@ -651,6 +651,23 @@ def test_capture_redacts_signed_urls_in_exchanges() -> None:
         REST_EXCHANGE_RECORDER.reset(marker)
     assert captured[0]["request"]["query"] == [("signature", "<signature>"), ("x", "1")]
     assert "secret" not in repr(captured) and "123" not in repr(captured)
+
+
+def test_rest_trace_normalizes_tokens_uuids_and_origins() -> None:
+    """Keep live bearer tokens, dashed UUIDs, and site origins out of REST fixtures."""
+    trace = capture_shotgun_queries.CaptureRequestTrace(
+        ["https://example.invalid", "example.invalid"], rest=True,
+    )
+    value = {
+        "link": "https://example.invalid/path/123e4567-e89b-12d3-a456-426614174000",
+        "message": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature",
+        "refresh_token": "secret",
+    }
+    assert trace.normalize(value) == {
+        "link": "<origin>/path/<uuid>",
+        "message": "Bearer <token>",
+        "refresh_token": "<token>",
+    }
 
 
 def test_seed_project_rejects_rest_client() -> None:

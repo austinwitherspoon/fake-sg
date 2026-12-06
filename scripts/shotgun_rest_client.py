@@ -29,6 +29,7 @@ _SECRET_KEYS = {
     "access_token", "refresh_token", "auth_token",
 }
 _SIGNED_QUERY_KEYS = {"signature", "expiration", "expires", "accesskeyid"}
+_TOKEN_KEYS = {"access_token", "refresh_token"}
 
 
 def _redact_query(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -44,7 +45,8 @@ def _redact_exchange(value: Any) -> Any:
     """Remove credentials from captured JSON and form fields before storing them."""
     if isinstance(value, dict):
         return {
-            key: "<private>" if key.lower() in _SECRET_KEYS else
+            key: "<token>" if key.lower() in _TOKEN_KEYS else
+            "<private>" if key.lower() in _SECRET_KEYS else
             f"<{key.lower()}>" if key.lower() in _SIGNED_QUERY_KEYS else _redact_exchange(item)
             for key, item in value.items()
         }
