@@ -21,6 +21,57 @@ from rest_reference import (
     uploaded_attachment_cases, uploaded_attachment_checker, validate_entity_dependencies,
 )
 from scripts.shotgun_rest_client import RestResponse, RestShotgun
+from scripts.capture_shotgun_queries import REST_SECTIONS, check_rest_public_data
+
+
+def test_rest_snapshot_spec_privacy_and_paired_filters(rest_snapshot, snapshot) -> None:
+    """Check the tracked REST capture covers the spec and matches paired filter results."""
+    assert rest_snapshot["rest_api_version"] == "1.1"
+    assert len(rest_snapshot["rest_spec"]["sha256"]) == 64
+    covered, missing = spec_coverage(rest_snapshot)
+    assert len(covered) == 52
+    assert not missing
+    assert set(REST_SECTIONS) - {"rest_custom_entity_paths"} <= rest_snapshot.keys()
+    check_rest_public_data(rest_snapshot, [])
+    assert paired_query_results(rest_snapshot) == paired_query_results(snapshot)
+    assert not rest_snapshot["rest_entity_link_mismatches"]["mismatches"]
+
+
+def test_rest_snapshot_entity_dependencies(rest_snapshot) -> None:
+    """Require each captured entity placeholder to be bound before it is requested."""
+    seeded = {
+        "queries", "rest_simple_filters", "mutations", "mutation_defaults", "relationship_mutations",
+        "booking_mutations", "parent_retirement_mutations", "task_schedule_mutations",
+        "task_create_mutations", "task_split_mutations",
+    }
+    seed = {
+        f"<{entity['type']}#seed:{name}>": entity["id"]
+        for name, entity in rest_snapshot["seed"]["entities"].items()
+    }
+    seed["<caller_id>"] = 1
+    for section in REST_SECTIONS:
+        if section == "rest_custom_entity_paths" and section not in rest_snapshot:
+            continue
+        captured = rest_snapshot[section]
+        metadata = rest_snapshot.get("_rest_exchange_metadata", {}).get(section)
+        setup = rest_snapshot.get("_rest_setup_metadata", {}).get(section)
+        if section == "relationship_mutations":
+            cases = ordered_observation_cases(captured, metadata, setup)
+        elif section == "work_schedule_api":
+            cases = work_schedule_cases(captured, metadata, setup)
+        elif section == "thumbnail_mutations":
+            cases = thumbnail_mutation_cases(captured, metadata, setup)
+        elif section == "uploaded_attachment":
+            cases = uploaded_attachment_cases(captured, metadata, setup)
+        elif section == "rest_entity_link_mismatches":
+            cases = captured["checked"]
+        else:
+            cases = captured
+        assert isinstance(cases, list), section
+        validate_entity_dependencies(
+            cases, seed if section in seeded else {"<caller_id>": 1},
+            legacy_observations=section == "task_split_mutations",
+        )
 
 
 def test_ordered_observation_cases_preserves_interventions_and_cleanup() -> None:
