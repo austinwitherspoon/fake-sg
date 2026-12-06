@@ -1024,6 +1024,8 @@ error-body differences. So:
   preserve the source's observed scheduling behavior.
   Work-schedule dictionary captures use ordered section setup stages keyed
   by the observation they precede, plus cleanup after the error cases.
+  Task dependency capture records its owners and interleaved REST-created
+  Tasks, preserving the source's scheduling behavior.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions

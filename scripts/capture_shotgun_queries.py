@@ -5191,7 +5191,7 @@ DEPENDENCY_TYPES = ("finish-to-start-next-day", "start-to-start", "finish-to-fin
 
 
 def capture_task_dependency_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture TaskDependency loop faults and dependency-driven Task scheduling.
 
@@ -5203,29 +5203,51 @@ def capture_task_dependency_mutations(
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_task_dependency_mutations(client, private_values)
+        return _capture_task_dependency_mutations(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
 def _capture_task_dependency_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
 ) -> list[dict[str, Any]]:
     """Run the dependency capture steps with client entity trimming already disabled."""
     recorder = NoteMutationRecorder(client)
-    run = recorder.run
-    project = recorder.create("Project", {"name": f"fake-sg dependency capture {uuid4().hex}"})
-    user = recorder.create("HumanUser", {
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
+
+    def run(label: str, action: Callable[[], Any], **kwargs: Any) -> Any:
+        """Attach the setup Tasks and owners needed by this observation."""
+        result = recorder.run(label, action, **kwargs)
+        if setup_actions and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
+            setup_actions.clear()
+        return result
+
+    project = recorder.create_setup(
+        setup, setup_actions, "Project", {"name": f"fake-sg dependency capture {uuid4().hex}"}, link_only=False,
+    )
+    user = recorder.create_setup(setup, setup_actions, "HumanUser", {
         "login": f"fake_sg_dependency_{uuid4().hex}", "firstname": "Dependency", "lastname": "Calendar",
         "sg_status_list": "dis",
-    })
+    }, link_only=False)
     first = {"start_date": "2026-12-07", "due_date": "2026-12-08"}
     later = {"start_date": "2026-12-14", "due_date": "2026-12-15"}
     splits = [{"start": "2026-12-14", "end": "2026-12-15"}, {"start": "2026-12-17", "end": "2026-12-18"}]
 
     def task(name: str, **data: Any) -> dict[str, Any]:
-        """Create a disposable Task in the capture project."""
-        return recorder.create("Task", {"project": project, "content": name, **data})
+        """Create a Task through REST when capturing its scheduling behavior."""
+        values = {"project": project, "content": name, **data}
+        sequence = trace.sequence if trace else 0
+        entity = recorder.create("Task", values)
+        if isinstance(client, RestShotgun) and trace:
+            trace.remember_entity(entity, "Task")
+            action = rest_create_setup(entity, values)
+            action["method"] = "rest_create"
+            action["rest_exchanges"] = trace.exchanges_since(sequence)
+            setup_actions.append(action)
+        return entity
 
     def state(label: str, *tasks: dict[str, Any]) -> None:
         """Record the scheduling fields of several Tasks."""
@@ -5527,9 +5549,19 @@ def _capture_task_dependency_mutations(
         return recorder.steps
     finally:
         try:
-            client.delete("Project", project["id"])
+            deleted = setup.delete("Project", project["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": project["id"]},
+                    "result": deleted,
+                }]))
         finally:
-            client.delete("HumanUser", user["id"])
+            deleted = setup.delete("HumanUser", user["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "HumanUser", "entity_id": user["id"]},
+                    "result": deleted,
+                }]))
 
 
 # Dotted path filters and returned fields, as (label, value) pairs per leaf kind.

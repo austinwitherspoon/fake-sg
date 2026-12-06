@@ -2050,6 +2050,37 @@ def test_work_schedule_capture_records_ordered_setup_stages() -> None:
         metadata.pop("work_schedule_api", None)
 
 
+def test_dependency_capture_records_seed_tasks_before_observations() -> None:
+    """Keep dependency Tasks and the synthetic owners available for replay."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    identities = iter(range(1, 1000))
+    setup.create.side_effect = lambda entity_type, data: {"type": entity_type, "id": next(identities)}
+    setup.delete.return_value = True
+
+    def create(entity_type: str, data: dict, fields: list | None = None) -> dict:
+        """Return a synthetic identity for each Task or dependency."""
+        return {"type": entity_type, "id": next(identities)}
+
+    with (
+        patch.object(client, "create", side_effect=create),
+        patch.object(client, "update", return_value={}),
+        patch.object(client, "delete", return_value=True),
+        patch.object(client, "revive", return_value=True),
+        patch.object(client, "find", return_value=[]),
+        patch.object(client, "find_one", return_value={}),
+        patch.object(client, "batch", return_value=[]),
+        patch.object(client, "work_schedule_update", return_value={}),
+    ):
+        cases = capture_shotgun_queries.capture_task_dependency_mutations(client, [], setup_client=setup)
+    actions = cases[0]["setup"]
+    assert [action["result"]["type"] for action in actions] == ["Project", "HumanUser", "Task", "Task", "Task"]
+    assert [action["method"] for action in actions[-3:]] == ["rest_create"] * 3
+    assert [action["kwargs"]["entity_type"] for action in cases[-1]["teardown"]] == ["Project", "HumanUser"]
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [
