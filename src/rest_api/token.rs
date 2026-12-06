@@ -84,16 +84,14 @@ pub(super) async fn grant(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if content_type.split(';').next().unwrap_or("").trim() != "application/x-www-form-urlencoded" {
-        let mut response = fault(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            103,
-            &format!("Unsupported Content-Type '{content_type}'"),
-        );
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static(response_type),
-        );
-        return response;
+        return RestError {
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            code: 103,
+            title: format!("Unsupported Content-Type '{content_type}'"),
+            source: json!({"content_type": "Content-Type must be one of: 'application/x-www-form-urlencoded'."}),
+            detail: Value::Null,
+            id: None,
+        }.render(response_type, false);
     }
     let host = match headers
         .get(header::HOST)
@@ -554,6 +552,9 @@ mod tests {
             body["errors"][0]["title"],
             "Unsupported Content-Type 'application/json'"
         );
-        assert_eq!(body["errors"][0]["source"], json!({}));
+        assert_eq!(
+            body["errors"][0]["source"],
+            json!({"content_type": "Content-Type must be one of: 'application/x-www-form-urlencoded'."})
+        );
     }
 }

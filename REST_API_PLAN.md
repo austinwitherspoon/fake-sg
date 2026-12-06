@@ -176,7 +176,8 @@ Token endpoint faults all use HTTP 400 unless noted:
 | sudo to unknown/retired user | 102 | `Cannot 'sudo' - unknown or retired user: '<login>'` |
 | JSON body | 103 | **415** `Unsupported Content-Type 'application/json'` |
 
-These token faults use `"source": {}`. The 401 faults use `"source": null`.
+These token faults use `"source": {}`, except the 415 fault, whose source
+names the required form content type. The 401 faults use `"source": null`.
 
 Other endpoints need `Authorization: Bearer <access_token>`. A missing,
 malformed, or non-Bearer header returns **401**
