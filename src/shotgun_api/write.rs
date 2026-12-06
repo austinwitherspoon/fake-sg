@@ -65,6 +65,26 @@ fn empty_identifier_fault(creating: bool, name: &str, field: &str) -> ReadError 
     }
 }
 
+/// Match dynamic decimal storage overflow faults on create and update.
+fn decimal_overflow_fault(creating: bool, name: &str, field: &str) -> ReadError {
+    if creating {
+        let title = format!(
+            "Create failed for [{name}]: PG::NumericValueOutOfRange: ERROR:  numeric field overflow\n"
+        );
+        if name == "Asset" {
+            super::fault::crud_failure_with_uuid("create", 6, title)
+        } else {
+            super::fault::crud_failure("create", 6, title)
+        }
+    } else {
+        super::fault::crud_failure(
+            "update",
+            5,
+            format!("Update failed for [{name}.{field}]: Invalid statement."),
+        )
+    }
+}
+
 /// Report a project-scoped record whose project is being cleared.
 fn missing_update_project_fault(name: &str) -> ReadError {
     super::fault::crud_failure(
@@ -2862,15 +2882,7 @@ fn update_with(
                     1e9
                 };
                 if number.abs() >= limit {
-                    return Err(fault(if creating {
-                        format!(
-                            "API create() CRUD ERROR #6: Create failed for [{name}]: PG::NumericValueOutOfRange: ERROR:  numeric field overflow\n"
-                        )
-                    } else {
-                        format!(
-                            "API update() CRUD ERROR #5: Update failed for [{name}.{field_name}]: Invalid statement."
-                        )
-                    }));
+                    return Err(decimal_overflow_fault(creating, name, field_name));
                 }
             }
             if split_overrides_schedule
@@ -3882,6 +3894,36 @@ mod tests {
     //! Check mutation validation fault formats.
 
     use super::*;
+
+    /// Keep decimal overflow titles and event metadata distinct for Asset writes.
+    #[test]
+    fn decimal_overflow_faults_are_structured() {
+        for (creating, prefix, title) in [
+            (
+                true,
+                "API create() CRUD ERROR #6: ",
+                "Create failed for [Asset]: PG::NumericValueOutOfRange: ERROR:  numeric field overflow\n",
+            ),
+            (
+                false,
+                "API update() CRUD ERROR #5: ",
+                "Update failed for [Asset.sg_fake_sg_float]: Invalid statement.",
+            ),
+        ] {
+            let ReadError::Structured(fault) =
+                decimal_overflow_fault(creating, "Asset", "sg_fake_sg_float")
+            else {
+                panic!("expected structured overflow fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert_eq!(fault.message, format!("{prefix}{title}"));
+            assert!(matches!(
+                (creating, fault.kind),
+                (true, super::super::fault::FaultKind::CrudWithUuid)
+                    | (false, super::super::fault::FaultKind::Crud)
+            ));
+        }
+    }
 
     /// Preserve duplicate Tag name faults for both mutation transports.
     #[test]
