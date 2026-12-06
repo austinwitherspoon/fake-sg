@@ -102,6 +102,12 @@ def rest_create_setup(entity: dict[str, Any], data: dict[str, Any]) -> dict[str,
     }
 
 
+def string_id_placeholder(token: str, value: str) -> str:
+    """Keep a decimal ID's string type and leading zeros in a replay binding."""
+    zeros = len(value) - len(str(int(value)))
+    return f"<string:{token}:{zeros}>" if zeros else f"<string:{token}>"
+
+
 def capture_rest_protocol(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
     """Capture REST routing, negotiation, paging, and validation with disposable assets."""
     project_data = {"name": f"synthetic rest protocol {uuid4().hex}"}
@@ -1180,7 +1186,7 @@ class CaptureRequestTrace:
         """Assign one placeholder to a newly created entity."""
         kind = entity.get("type", entity_type)
         entity_id = entity.get("id")
-        if isinstance(kind, str) and isinstance(entity_id, int):
+        if isinstance(kind, str) and type(entity_id) is int:
             if self.rest:
                 self.rest_entity_paths[_entity_path(kind)] = kind
                 self.rest_entity_paths[kind] = kind
@@ -1368,31 +1374,40 @@ class CaptureRequestTrace:
                     normalized[key] = "<caller>"
                 elif key == "code" and isinstance(item, str) and re.fullmatch(r"[0-9a-f]{6}", item):
                     normalized[key] = "<code>"
-                elif self.rest and key == "id" and isinstance(item, int) and "update_type" in value:
+                elif self.rest and key == "id" and type(item) is int and "update_type" in value:
                     normalized[key] = self.dynamic_ids.get(("ActivityUpdate", item), item)
-                elif self.rest and key in {"latest_update_id", "earliest_update_id", "min_id", "max_id"} and isinstance(item, int):
+                elif self.rest and key in {"latest_update_id", "earliest_update_id", "min_id", "max_id"} and type(item) is int:
                     normalized[key] = self.dynamic_ids.get(("ActivityUpdate", item), item)
-                elif key == "entity_id" and isinstance(item, int) and isinstance(value.get("entity_type"), str):
+                elif key == "entity_id" and type(item) is int and isinstance(value.get("entity_type"), str):
                     normalized[key] = self.dynamic_ids.get((value["entity_type"], item), item)
-                elif key == "id" and isinstance(item, int) and isinstance(kind, str):
+                elif key == "id" and type(item) is int and isinstance(kind, str):
                     normalized[key] = self.dynamic_ids.get((kind, item), item)
-                elif key in {"entity_id", "record_id"} and isinstance(item, int) and isinstance(kind, str):
+                elif key in {"entity_id", "record_id"} and type(item) is int and isinstance(kind, str):
                     normalized[key] = self.dynamic_ids.get((kind, item), item)
-                elif self.rest and key in {"user_id", "project_id"} and isinstance(item, int):
+                elif self.rest and key in {"user_id", "project_id"} and type(item) is int:
                     target = "HumanUser" if key == "user_id" else "Project"
                     normalized[key] = self.dynamic_ids.get((target, item), item)
+                elif self.rest and key in {"user_id", "project_id"} and isinstance(item, str) and item.isdecimal():
+                    target = "HumanUser" if key == "user_id" else "Project"
+                    token = self.dynamic_ids.get((target, int(item)))
+                    normalized[key] = string_id_placeholder(token, item) if token else item
                 elif (
                     key in {"id", "entity_id", "record_id"}
                     and isinstance(item, str)
                     and item.isdecimal()
                     and isinstance(kind, str)
                 ):
-                    normalized[key] = self.dynamic_ids.get((kind, int(item)), item)
+                    token = self.dynamic_ids.get((kind, int(item)))
+                    normalized[key] = string_id_placeholder(token, item) if self.rest and token else token or item
                 elif key == "project_ids" and isinstance(item, list):
                     normalized[key] = [
                         self.dynamic_ids.get(("Project", project_id), project_id)
-                        if isinstance(project_id, int)
-                        else self.dynamic_ids.get(("Project", int(project_id)), project_id)
+                        if type(project_id) is int
+                        else (
+                            string_id_placeholder(self.dynamic_ids[("Project", int(project_id))], project_id)
+                            if self.rest and ("Project", int(project_id)) in self.dynamic_ids
+                            else self.dynamic_ids.get(("Project", int(project_id)), project_id)
+                        )
                         if isinstance(project_id, str) and project_id.isdecimal()
                         else self.normalize(project_id, "Project")
                         for project_id in item
@@ -1428,12 +1443,12 @@ class CaptureRequestTrace:
         if isinstance(value, list):
             if len(value) >= 3 and value[0] == "id" and isinstance(entity_type, str):
                 operator, operands = value[1], value[2]
-                if operator == "is" and isinstance(operands, int):
+                if operator == "is" and type(operands) is int:
                     operands = self.dynamic_ids.get((entity_type, operands), operands)
                 elif operator in {"in", "not_in"} and isinstance(operands, list):
                     operands = [
                         self.dynamic_ids.get((entity_type, item), item)
-                        if isinstance(item, int) else item
+                        if type(item) is int else item
                         for item in operands
                     ]
                 return [value[0], operator, operands, *[

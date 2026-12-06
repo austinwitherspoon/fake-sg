@@ -169,6 +169,13 @@ def resolve_entity_placeholders(value: Any, entities: dict[str, int]) -> Any:
         offset_match = re.fullmatch(rf"<offset:({token_pattern})([+-]\d+)>", value)
         if offset_match:
             return resolve_entity_placeholders(offset_match.group(1), entities) + int(offset_match.group(2))
+        string_match = re.fullmatch(rf"<string:({token_pattern}|<caller_id>)(?::(\d+))?>", value)
+        if string_match:
+            token = string_match.group(1)
+            if token not in entities:
+                raise ValueError(f"Missing entity binding: {token}")
+            zeros = int(string_match.group(2) or 0)
+            return "0" * zeros + str(entities[token])
         def find_id(match: re.Match[str]) -> int:
             """Look up one synthetic entity and reject an unbound identity."""
             token = match.group()

@@ -113,6 +113,8 @@ def test_entity_placeholders_resolve_in_ids_and_paths() -> None:
     ) == 49
     assert resolve_entity_placeholders("<offset:<Asset#1>-1>", {"<Asset#1>": 42}) == 41
     assert resolve_entity_placeholders("<offset:<Asset#1>+1000>", {"<Asset#1>": 42}) == 1042
+    assert resolve_entity_placeholders("<string:<Asset#1>:2>", {"<Asset#1>": 42}) == "0042"
+    assert resolve_entity_placeholders("<string:<caller_id>>", {"<caller_id>": 7}) == "7"
     with pytest.raises(ValueError, match="Missing entity binding"):
         resolve_entity_placeholders("<offset:<Asset#1>-1>", {})
 

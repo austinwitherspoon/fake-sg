@@ -1010,6 +1010,19 @@ def test_rest_trace_normalizes_structured_id_filter_operands() -> None:
     assert conditions[1]["values"] == [10]
 
 
+def test_rest_trace_preserves_invalid_id_types() -> None:
+    """Keep boolean and decimal-string IDs distinct from integer entity IDs."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.remember_entity({"type": "Shot", "id": 1}, "Shot")
+    assert trace.normalize({"type": "Shot", "id": True})["id"] is True
+    assert trace.normalize({"entity_type": "Shot", "entity_id": "001"})["entity_id"] == "<string:<Shot#0>:2>"
+    assert trace.normalize(["id", "is", True], "Shot") == ["id", "is", True]
+    assert trace.normalize(["id", "in", [True, 1]], "Shot") == ["id", "in", [True, "<Shot#0>"]]
+    trace.remember_entity({"type": "Project", "id": 2}, "Project")
+    assert trace.normalize({"project_id": "02"})["project_id"] == "<string:<Project#1>:1>"
+    assert trace.normalize({"project_id": True})["project_id"] is True
+
+
 def test_raw_recorder_disambiguates_typed_caller_id() -> None:
     """Keep the caller identifiable when another entity type shares its numeric ID."""
     client = MagicMock(spec=Shotgun)
