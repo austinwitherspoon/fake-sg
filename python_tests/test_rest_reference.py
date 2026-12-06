@@ -208,6 +208,25 @@ def test_rest_upload_capture_covers_all_flows_and_rejections(rest_snapshot) -> N
     assert cases["default/start"]["rest_exchanges"][0]["response"]["status"] == 200
 
 
+def test_rest_site_capture_covers_site_operations(rest_snapshot) -> None:
+    """Keep site and social endpoint observations without exposing site preferences."""
+    cases = {case["label"]: case for case in rest_snapshot["rest_site"]}
+    statuses = {
+        "info": 200, "spec": 200, "preferences_unknown": 200, "preferences_update": 400,
+        "license": 401, "subscriptions_read": 404, "subscriptions_create": 404,
+        "transcode_missing": 404, "retired_page_export": 422, "project_last_accessed": 200,
+        "project_last_accessed_missing_user": 400, "schedule_missing_dates": 400,
+        "schedule_invalid_update": 400, "schedule_update": 200, "schedule_read": 200,
+        "hierarchy_expand_invalid": 400, "hierarchy_search_invalid": 400,
+        "follow_invalid": 400, "unfollow_invalid": 400, "following_invalid": 400,
+    }
+    for label, status in statuses.items():
+        assert cases[label]["rest_exchanges"][0]["response"]["status"] == status, label
+    assert cases["preferences_unknown"]["rest_exchanges"][0]["response"]["body"]["data"] == {}
+    update = cases["preferences_update"]["rest_exchanges"][0]["response"]["body"]
+    assert update["errors"][0]["code"] == 111
+
+
 def test_rest_snapshot_contains_only_synthetic_url_origins(rest_snapshot) -> None:
     """Reject reference-server origins while allowing the named synthetic URLs."""
     origins = set()

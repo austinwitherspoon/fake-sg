@@ -88,7 +88,7 @@ reference sections replay green.
   `options[fields]=` empty, second-delete code, batch rollback).
 - [x] `rest_uploads`: record attachment, image, and filmstrip flows;
   signature and expiry faults; multipart rejection; missing completion keys.
-- [ ] `rest_site`: info, spec (hash and paths only), preferences GET and
+- [x] `rest_site`: info, spec (hash and paths only), preferences GET and
   update, license, subscriptions, transcode, export 422, work day rules,
   `_update_last_accessed`, hierarchy faults, and social-route validation
   faults.
