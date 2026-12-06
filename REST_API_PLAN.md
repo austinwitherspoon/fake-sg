@@ -464,6 +464,10 @@ input, which pins down the mapping.
     ui_value_displayable`, each as `{value, editable}`.
   - `project_id` must be an integer, and it changes `visible` and list
     `valid_values`.
+  - REST field schemas match RPC `schema_field_read`, but not always RPC
+    `schema_read`: for example, some polymorphic `valid_types` lists differ.
+    The adapter assembles `schema_read` from REST field schemas and preserves
+    that reference difference instead of inventing inaccessible metadata.
   - Field create returns 201 with the field record. Update returns 200 with
     the field record.
   - Delete returns 204; a second delete returns 404.
@@ -1078,8 +1082,8 @@ The existing "every capture is listed" test is extended to the REST pickle.
    - `RestUntranslatable` appears only for the listed methods and arguments;
    - **paired RPC/REST equality:** for each case in both pickles, the
      translated REST result equals the RPC result, except for a short,
-     documented list of differences (create-format datetimes, batch delete
-     shape, fault text families). This catches adapter bugs and documents the
+     documented list of differences (including REST `schema_read` field
+     metadata, batch delete shape, and fault text families). This catches adapter bugs and documents the
      differences.
 2. **Replay (`python_tests/test_rest_api.py`):**
    - start fake-sg on the same database builders the JSON-RPC tests use

@@ -332,3 +332,30 @@ def test_retirement_and_batch_translate_results_and_faults() -> None:
     assert [item["entity"] for item in raw.call_args.kwargs["json_body"]["requests"]] == ["Asset"] * 3
     with pytest.raises(RestUntranslatable):
         client.update("Asset", 3, {"shots": []}, multi_entity_update_modes={"shots": "add"})
+
+
+def test_schema_read_and_mutations_invalidate_cached_fields() -> None:
+    """Translate schema operations and refresh metadata after field changes."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    field = {"data_type": {"value": "text"}}
+    responses = [
+        RestResponse(200, Message(), json.dumps({"data": field}).encode()),
+        RestResponse(201, Message(), b'{"data":{},"links":{"self":"/api/v1.1/schema/asset/fields/sg_name"}}'),
+        RestResponse(200, Message(), b'{"data":{}}'),
+        RestResponse(204, Message(), b""),
+    ]
+    with patch.object(client, "raw", side_effect=responses) as raw:
+        assert client.schema_field_read("Asset", "code", {"type": "Project", "id": 7}) == {"code": field}
+        assert raw.call_args.kwargs["query"] == [("project_id", "7")]
+        client._field_schemas["Asset"] = {"old": field}
+        assert client.schema_field_create("Asset", "text", "Name", {"description": "help"}) == "sg_name"
+        assert "Asset" not in client._field_schemas
+        client._field_schemas["Asset"] = {"old": field}
+        assert client.schema_field_update("Asset", "sg_name", {"visible": False}, {"type": "Project", "id": 7})
+        assert raw.call_args.kwargs["json_body"]["project_id"] == 7
+        assert "Asset" not in client._field_schemas
+        client._field_schemas["Asset"] = {"old": field}
+        assert client.schema_field_delete("Asset", "sg_name")
+        assert "Asset" not in client._field_schemas

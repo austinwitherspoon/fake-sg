@@ -10,7 +10,7 @@ from datetime import datetime
 from email.message import Message
 from typing import Any
 from urllib.error import HTTPError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, urlopen
 
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
@@ -515,6 +515,76 @@ class RestShotgun(Shotgun):
             else:
                 results.append(self._record(item["data"]))
         return results
+
+    def schema_entity_read(self, project_entity: dict | None = None) -> dict:
+        """Return the entity schema, optionally scoped to a project."""
+        query = [("project_id", str(project_entity["id"]))] if project_entity else None
+        result = self._rest_json("GET", "/schema", query=query)
+        return self._transform_inbound(result["data"])
+
+    def schema_field_read(
+        self, entity_type: str, field_name: str | None = None,
+        project_entity: dict | None = None,
+    ) -> dict:
+        """Return one or all field schemas for an entity and optional project."""
+        path = f"/schema/{quote(_entity_path(entity_type), safe='')}/fields"
+        if field_name:
+            path += f"/{quote(field_name, safe='')}"
+        query = [("project_id", str(project_entity["id"]))] if project_entity else None
+        result = self._transform_inbound(self._rest_json("GET", path, query=query)["data"])
+        return {field_name: result} if field_name else result
+
+    def schema_read(self, project_entity: dict | None = None) -> dict:
+        """Assemble fields from REST; some valid_types differ from RPC schema_read."""
+        return {
+            entity_type: self.schema_field_read(entity_type, project_entity=project_entity)
+            for entity_type in self.schema_entity_read(project_entity)
+        }
+
+    def schema_field_create(
+        self, entity_type: str, data_type: str, display_name: str,
+        properties: dict | None = None,
+    ) -> str:
+        """Create a schema field and return its generated internal name."""
+        entries = [{"property_name": "name", "value": display_name}]
+        entries.extend(
+            {"property_name": name, "value": value}
+            for name, value in (properties or {}).items()
+        )
+        result = self._rest_json(
+            "POST", f"/schema/{quote(_entity_path(entity_type), safe='')}/fields",
+            json_body=self._transform_outbound({"data_type": data_type, "properties": entries}),
+        )
+        self._field_schemas.pop(entity_type, None)
+        return unquote(urlsplit(result["links"]["self"]).path.rsplit("/", 1)[-1])
+
+    def schema_field_update(
+        self, entity_type: str, field_name: str, properties: dict,
+        project_entity: dict | None = None,
+    ) -> bool:
+        """Update field properties, optionally for a specific project."""
+        payload: dict[str, Any] = {
+            "properties": [
+                {"property_name": name, "value": value}
+                for name, value in (properties or {}).items()
+            ],
+        }
+        if project_entity:
+            payload["project_id"] = project_entity["id"]
+        self._rest_json(
+            "PUT", f"/schema/{quote(_entity_path(entity_type), safe='')}/fields/{quote(field_name, safe='')}",
+            json_body=self._transform_outbound(payload),
+        )
+        self._field_schemas.pop(entity_type, None)
+        return True
+
+    def schema_field_delete(self, entity_type: str, field_name: str) -> bool:
+        """Retire a field and invalidate cached create-result metadata."""
+        self._rest_checked(
+            "DELETE", f"/schema/{quote(_entity_path(entity_type), safe='')}/fields/{quote(field_name, safe='')}",
+        )
+        self._field_schemas.pop(entity_type, None)
+        return True
 
     def _call_rpc(self, *args: object, **kwargs: object) -> object:
         """Reject untranslated operations instead of silently issuing JSON-RPC."""

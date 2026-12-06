@@ -24,7 +24,7 @@ reference sections replay green.
 - [x] Translate `summarize` and `text_search` (`limit` → `page.size`).
 - [ ] Translate `create`, `update`, `delete`, `revive`, and `batch`
   (CamelCase `entity`).
-- [ ] Translate `schema_read`, `schema_entity_read`, `schema_field_read`
+- [x] Translate `schema_read`, `schema_entity_read`, `schema_field_read`
   (with `project_id`), and `schema_field_create` / `_update` / `_delete`.
 - [ ] Translate `upload`, `upload_thumbnail`, and
   `upload_filmstrip_thumbnail` through the three-step upload flow, and
