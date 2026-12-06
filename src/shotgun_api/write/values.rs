@@ -828,11 +828,13 @@ pub(super) fn invalid_choice(
 ) -> ReadError {
     let message = format!("Update failed for [{name}.{field_name}]: {detail}");
     if creating {
-        fault(format!(
-            "API create() CRUD ERROR #6: Invalid field value, update failed [5 - {message}]"
-        ))
+        crate::shotgun_api::fault::crud_failure(
+            "create",
+            6,
+            format!("Invalid field value, update failed [5 - {message}]"),
+        )
     } else {
-        fault(format!("API update() CRUD ERROR #5: {message}"))
+        crate::shotgun_api::fault::crud_failure("update", 5, message)
     }
 }
 
@@ -1084,6 +1086,36 @@ mod tests {
             fault.kind,
             crate::shotgun_api::fault::FaultKind::Crud
         ));
+    }
+
+    /// Keep invalid list choices as CRUD faults in both create and update.
+    #[test]
+    fn invalid_choice_has_transport_specific_titles() {
+        let detail = "Update failed for [Asset.status]: 'bad' is not a valid value.";
+        for (creating, method, code, rest_title) in [
+            (
+                true,
+                "create",
+                6,
+                format!("Invalid field value, update failed [5 - {detail}]"),
+            ),
+            (false, "update", 5, detail.to_owned()),
+        ] {
+            let ReadError::Structured(fault) =
+                invalid_choice(creating, "Asset", "status", "'bad' is not a valid value.")
+            else {
+                panic!("expected a structured fault");
+            };
+            assert_eq!(
+                fault.message,
+                format!("API {method}() CRUD ERROR #{code}: {rest_title}")
+            );
+            assert_eq!(fault.summary.as_deref(), Some(rest_title.as_str()));
+            assert!(matches!(
+                fault.kind,
+                crate::shotgun_api::fault::FaultKind::Crud
+            ));
+        }
     }
 
     /// Report REST's additional accepted string class for float and currency values.
