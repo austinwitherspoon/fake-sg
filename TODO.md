@@ -22,11 +22,11 @@ reference sections replay green.
   short page, `find_one` with `page[size]=1`, `retired_only` →
   `options.return_only=retired`, and `include_archived_projects`.
 - [x] Translate `summarize` and `text_search` (`limit` → `page.size`).
-- [ ] Translate `create`, `update`, `delete`, `revive`, and `batch`
+- [x] Translate `create`, `update`, `delete`, `revive`, and `batch`
   (CamelCase `entity`).
 - [x] Translate `schema_read`, `schema_entity_read`, `schema_field_read`
   (with `project_id`), and `schema_field_create` / `_update` / `_delete`.
-- [ ] Translate `upload`, `upload_thumbnail`, and
+- [x] Translate `upload`, `upload_thumbnail`, and
   `upload_filmstrip_thumbnail` through the three-step upload flow, and
   `download_attachment` through `alt=original`.
 - [ ] Translate `follow`, `unfollow`, `followers`, `following`,

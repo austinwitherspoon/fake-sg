@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
 from urllib.error import HTTPError
@@ -12,7 +12,7 @@ from urllib.parse import parse_qs
 from unittest.mock import patch
 
 import pytest
-from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun
+from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
 
 from scripts.shotgun_rest_client import RestResponse, RestShotgun, RestUntranslatable, _entity_path
 
@@ -359,3 +359,66 @@ def test_schema_read_and_mutations_invalidate_cached_fields() -> None:
         client._field_schemas["Asset"] = {"old": field}
         assert client.schema_field_delete("Asset", "sg_name")
         assert "Asset" not in client._field_schemas
+
+
+def test_upload_uses_three_steps_and_identifies_attachment(tmp_path: Path) -> None:
+    """Upload bytes, pass the requested timestamp and identify the new attachment."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    path = tmp_path / "sample.txt"
+    path.write_bytes(b"synthetic")
+    start = {
+        "data": {"storage_service": "sg", "timestamp": "now", "upload_id": None},
+        "links": {"upload": "https://configured.invalid/api/v1.1/upload?signature=synthetic"},
+    }
+    transfer = {"data": {"upload_id": "uuid"}}
+    timestamp = datetime(2020, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=3)))
+    with patch.object(client, "_rest_json", side_effect=[start, transfer]) as json_request, patch.object(
+        client, "_rest_checked", return_value=RestResponse(201, Message(), b" ")
+    ) as complete, patch.object(
+        client, "find", side_effect=[[{"id": 1}], [{"id": 1}, {"id": 2}]],
+    ):
+        assert client.upload("Asset", 3, str(path), created_at=timestamp) == 2
+    assert json_request.call_args.args == ("PUT", "/api/v1.1/upload?signature=synthetic")
+    assert json_request.call_args.kwargs["body"] == b"synthetic"
+    assert complete.call_args.kwargs["json_body"]["upload_data"]["created_at"] == timestamp.isoformat()
+
+
+def test_upload_ambiguity_and_download(tmp_path: Path) -> None:
+    """Reject ambiguous upload IDs and return or save attachment bytes."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    path = tmp_path / "sample.txt"
+    path.write_bytes(b"synthetic")
+    start = {"data": {"storage_service": "sg"}, "links": {"upload": "/api/v1.1/upload"}}
+    with patch.object(client, "_rest_json", side_effect=[start, {"data": {}}]), patch.object(
+        client, "_rest_checked", return_value=RestResponse(201, Message(), b" ")
+    ), patch.object(client, "find", side_effect=[[], [{"id": 1}, {"id": 2}]]):
+        with pytest.raises(ShotgunError, match="uniquely identify"):
+            client.upload("Asset", 3, str(path))
+    with patch.object(client, "_rest_checked", return_value=RestResponse(200, Message(), b"contents")) as send:
+        assert client.download_attachment({"type": "Attachment", "id": 8}) == b"contents"
+        assert send.call_args.kwargs["query"] == [("alt", "original")]
+        destination = tmp_path / "download.txt"
+        assert client.download_attachment(8, str(destination)) == str(destination)
+        assert destination.read_bytes() == b"contents"
+
+
+def test_filmstrip_upload_identifies_thumbnail_from_new_event(tmp_path: Path) -> None:
+    """Resolve the filmstrip thumbnail ID from its change event rather than its URL."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    path = tmp_path / "filmstrip.png"
+    path.write_bytes(b"synthetic")
+    start = {"data": {"storage_service": "sg"}, "links": {"upload": "/api/v1.1/upload"}}
+    events = [{"id": 5}], [{"meta": {"attribute_name": "filmstrip_image", "new_value": 42}}]
+    with patch.object(client, "_rest_json", side_effect=[start, {"data": {}}]), patch.object(
+        client, "_rest_checked", return_value=RestResponse(201, Message(), b" ")
+    ), patch.object(client, "find", side_effect=events) as find:
+        assert client.upload_filmstrip_thumbnail("Asset", 3, str(path)) == 42
+    assert find.call_args.args[1] == [
+        ["entity", "is", {"type": "Asset", "id": 3}], ["id", "greater_than", 5],
+    ]

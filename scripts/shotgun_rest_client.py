@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import ssl
 from dataclasses import dataclass
 from datetime import datetime
 from email.message import Message
+from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlencode, urlsplit
@@ -417,8 +419,6 @@ class RestShotgun(Shotgun):
         self, entity_type: str, data: dict, return_fields: list[str] | None = None,
     ) -> dict:
         """Create a record and translate the requested values into Shotgun form."""
-        if any(data.get(field) is not None for field in ("image", "filmstrip_image")):
-            raise RestUntranslatable("Thumbnail uploads are not yet translated")
         values = {key: value for key, value in data.items() if key not in ("image", "filmstrip_image")}
         fields = list(dict.fromkeys([*values, *(return_fields or [])]))
         schema = self._fields_for_type(entity_type)
@@ -427,7 +427,16 @@ class RestShotgun(Shotgun):
             query=[("options[fields]", ",".join(fields))],
             json_body=self._transform_outbound(values),
         )
-        return self._created_record(result["data"], fields, schema)
+        record = self._created_record(result["data"], fields, schema)
+        for field in ("image", "filmstrip_image"):
+            if data.get(field):
+                upload = self.upload_thumbnail if field == "image" else self.upload_filmstrip_thumbnail
+                upload(entity_type, record["id"], data[field])
+                image = self.find_one(entity_type, [["id", "is", record["id"]]], [field])
+                if image is None:
+                    raise Fault(f"Created {entity_type} {record['id']} could not be read after upload")
+                record[field] = image[field]
+        return record
 
     def update(
         self, entity_type: str, entity_id: int, data: dict,
@@ -436,16 +445,27 @@ class RestShotgun(Shotgun):
         """Update supplied fields and return their values in Shotgun form."""
         if multi_entity_update_modes:
             raise RestUntranslatable("REST update does not expose multi_entity_update_modes")
-        if data.get("image") is not None or "filmstrip_image" in data:
-            raise RestUntranslatable("Thumbnail uploads are not yet translated")
-        if not data:
-            return {"type": entity_type, "id": entity_id}
-        result = self._rest_json(
-            "PUT", f"/entity/{quote(_entity_path(entity_type), safe='')}/{entity_id}",
-            query=[("options[fields]", ",".join(data))],
-            json_body=self._transform_outbound(data),
-        )
-        return self._record(result["data"])
+        values = data.copy()
+        image_path = values.pop("image") if values.get("image") is not None else None
+        filmstrip_path = values.pop("filmstrip_image", None)
+        if values:
+            result = self._rest_json(
+                "PUT", f"/entity/{quote(_entity_path(entity_type), safe='')}/{entity_id}",
+                query=[("options[fields]", ",".join(values))],
+                json_body=self._transform_outbound(values),
+            )
+            record = self._record(result["data"])
+        else:
+            record = {"type": entity_type, "id": entity_id}
+        for field, path in (("image", image_path), ("filmstrip_image", filmstrip_path)):
+            if path:
+                upload = self.upload_thumbnail if field == "image" else self.upload_filmstrip_thumbnail
+                upload(entity_type, entity_id, path)
+                image = self.find_one(entity_type, [["id", "is", entity_id]], [field])
+                if image is None:
+                    raise Fault(f"Updated {entity_type} {entity_id} could not be read after upload")
+                record[field] = image[field]
+        return record
 
     def delete(self, entity_type: str, entity_id: int) -> bool:
         """Retire a record, returning false when it was already retired."""
@@ -585,6 +605,127 @@ class RestShotgun(Shotgun):
         )
         self._field_schemas.pop(entity_type, None)
         return True
+
+    def upload(
+        self, entity_type: str, entity_id: int, path: str,
+        field_name: str | None = None, display_name: str | None = None,
+        tag_list: str | None = None, created_at: datetime | None = None,
+    ) -> int:
+        """Upload a file through REST and identify the resulting attachment or thumbnail."""
+        file_path = Path(os.path.abspath(os.path.expanduser(path or "")))
+        if not file_path.is_file():
+            raise ShotgunError(f"Path must be a valid file, got '{file_path}'")
+        content = file_path.read_bytes()
+        if not content:
+            raise ShotgunError(f"Path cannot be an empty file: '{file_path}'")
+        if created_at is not None and not isinstance(created_at, datetime):
+            raise ShotgunError(f"created_at must be a datetime.datetime instance, got '{type(created_at)}'")
+        thumbnail_field = {
+            "thumb_image": "image", "image": "image",
+            "filmstrip_thumb_image": "filmstrip_image", "filmstrip_image": "filmstrip_image",
+        }.get(field_name)
+        reference = {"type": entity_type, "id": entity_id}
+        if thumbnail_field:
+            events = self.find(
+                "EventLogEntry", [["entity", "is", reference]], ["id"],
+                order=[{"field_name": "id", "direction": "desc"}], limit=1,
+            )
+            previous_event = events[0]["id"] if events else 0
+        else:
+            existing = self.find("Attachment", [["attachment_links", "is", reference]], ["id"])
+            previous_attachments = {item["id"] for item in existing}
+        endpoint = f"/entity/{quote(_entity_path(entity_type), safe='')}/{entity_id}"
+        rest_field = thumbnail_field or field_name
+        if rest_field:
+            endpoint += f"/{quote(rest_field, safe='')}"
+        endpoint += "/_upload"
+        start = self._rest_json("GET", endpoint, query=[("filename", file_path.name)])
+        info = start["data"].copy()
+        if info["storage_service"] != "sg":
+            raise RestUntranslatable("REST uploads to external storage are not supported")
+        signed = urlsplit(start["links"]["upload"])
+        signed_path = signed.path + ("?" + signed.query if signed.query else "")
+        transferred = self._rest_json(
+            "PUT", signed_path, body=content, headers={"Content-Type": "application/octet-stream"},
+        )
+        info.update(transferred["data"])
+        upload_data: dict[str, Any] = {}
+        if display_name is not None:
+            upload_data["display_name"] = display_name
+        if created_at is not None:
+            upload_data["created_at"] = created_at.isoformat()
+        if tag_list:
+            tags = []
+            seen = set()
+            for name in (item.strip() for item in tag_list.split(",")):
+                if not name or name.lower() in seen:
+                    continue
+                seen.add(name.lower())
+                tag = self.find_one("Tag", [["name", "is", name]], ["name"])
+                if tag is None:
+                    tag = self.create("Tag", {"name": name})
+                tags.append({"type": "Tag", "id": tag["id"]})
+            upload_data["tags"] = tags
+        self._rest_checked(
+            "POST", endpoint, json_body={"upload_info": info, "upload_data": upload_data},
+        )
+        if thumbnail_field:
+            events = self.find(
+                "EventLogEntry", [["entity", "is", reference], ["id", "greater_than", previous_event]],
+                ["meta"],
+            )
+            ids = [
+                event["meta"]["new_value"] for event in events
+                if isinstance(event.get("meta"), dict)
+                and event["meta"].get("attribute_name") == thumbnail_field
+                and isinstance(event["meta"].get("new_value"), int)
+            ]
+        else:
+            attachments = self.find("Attachment", [["attachment_links", "is", reference]], ["id"])
+            ids = [item["id"] for item in attachments if item["id"] not in previous_attachments]
+        if len(ids) != 1:
+            raise ShotgunError(f"Could not uniquely identify the completed upload ({len(ids)} candidates)")
+        return ids[0]
+
+    def upload_thumbnail(self, entity_type: str, entity_id: int, path: str, **kwargs: Any) -> int:
+        """Upload a thumbnail and return the resulting thumbnail ID."""
+        return self.upload(entity_type, entity_id, path, field_name="thumb_image", **kwargs)
+
+    def upload_filmstrip_thumbnail(
+        self, entity_type: str, entity_id: int, path: str, **kwargs: Any,
+    ) -> int:
+        """Upload a filmstrip and return the resulting thumbnail ID."""
+        return self.upload(entity_type, entity_id, path, field_name="filmstrip_thumb_image", **kwargs)
+
+    def download_attachment(
+        self, attachment: dict | int | bool | None = False,
+        file_path: str | None = None, attachment_id: int | None = None,
+    ) -> str | bytes | None:
+        """Download an Attachment through its REST original-file endpoint."""
+        if attachment is False:
+            if type(attachment_id) is not int:
+                raise TypeError("Missing parameter 'attachment'")
+            attachment = attachment_id
+        if attachment is None:
+            return None
+        if isinstance(attachment, dict):
+            if attachment.get("type") == "Attachment" and isinstance(attachment.get("id"), int):
+                attachment = attachment["id"]
+            else:
+                path = urlsplit(attachment.get("url", "")).path
+                match = re.fullmatch(r"/file_serve/attachment/(\d+)", path)
+                if not match:
+                    raise RestUntranslatable("Only Attachment file URLs can be downloaded through REST")
+                attachment = int(match.group(1))
+        if type(attachment) is not int:
+            raise TypeError("Expected an Attachment dict, integer ID, or None")
+        response = self._rest_checked(
+            "GET", f"/entity/attachments/{attachment}/this_file", query=[("alt", "original")],
+        )
+        if file_path:
+            Path(file_path).write_bytes(response.body)
+            return file_path
+        return response.body
 
     def _call_rpc(self, *args: object, **kwargs: object) -> object:
         """Reject untranslated operations instead of silently issuing JSON-RPC."""

@@ -541,6 +541,13 @@ input, which pins down the mapping.
      `{"upload_info":{…from steps 1+2…},"upload_data":{"display_name",…}}`
      returns **201 with body `" "`** (one space). Missing parts list every
      missing key.
+     The completion accepts `upload_data.created_at` even though the spec
+     omits it; setting `upload_info.timestamp` alone did not set the
+     Attachment's creation time. Both image and filmstrip uploads use
+     `upload_type: "Thumbnail"`. The filmstrip URL does not expose its
+     thumbnail ID, but the corresponding `EventLogEntry` change's
+     `meta.new_value` does. The adapter uses that event and fails explicitly
+     if it cannot identify a unique new thumbnail.
   4. `multipart_upload=true` gives
      `Multi-part is not supported for this upload.` with
      `source.multipart_upload: "not supported for this storage service (sg)."`.
