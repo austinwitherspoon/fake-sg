@@ -83,11 +83,12 @@ pub(super) async fn grant(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if content_type.split(';').next().unwrap_or("").trim() != "application/x-www-form-urlencoded" {
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    if media_type != "application/x-www-form-urlencoded" {
         return RestError {
             status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
             code: 103,
-            title: format!("Unsupported Content-Type '{content_type}'"),
+            title: format!("Unsupported Content-Type '{media_type}'"),
             source: json!({"content_type": "Content-Type must be one of: 'application/x-www-form-urlencoded'."}),
             detail: Value::Null,
             id: None,
@@ -533,7 +534,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/api/v1/auth/access_token")
-                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
                     .body(Body::from("{}"))
                     .unwrap(),
             )
