@@ -865,7 +865,7 @@ def test_rest_protocol_content_type_probes_use_valid_payloads() -> None:
         patch.object(client, "create", side_effect=[
             {"type": "Project", "id": 1}, {"type": "Asset", "id": 2}, {"type": "Asset", "id": 3},
         ]),
-        patch.object(client, "raw", side_effect=[scoped, *([failure] * 39)]) as raw,
+        patch.object(client, "raw", side_effect=[scoped, *([failure] * 43)]) as raw,
         patch.object(client, "delete"),
     ):
         capture_shotgun_queries.capture_rest_protocol(client, [])

@@ -104,13 +104,11 @@ version has no webhook endpoints. They return the generic 404 (§2.6).
   `/api/v1.1/entity/…`). `/api/v2` returns 404. Spec `tokenUrl` values
   use `/api/v1`.
 - Unknown paths, unknown methods (for example `PATCH /entity/assets/1`), and
-  non-numeric record IDs all return **404**:
+  non-numeric record IDs return **404** with `Accept: application/json`:
   `{"errors":[{"id":"<32 hex>","status":404,"code":103,"title":"Not Found","source":null,"detail":null,"meta":null}]}`.
-  **Capture discrepancy:** with redirects disabled, the current reference
-  site's unknown paths, unsupported methods, non-numeric IDs, and `/api/v2`
-  instead return 302 to `/user/login`. The cause of the difference from the
-  earlier 404 observations is not yet established; preserve both observations
-  and resolve it before fixing replay expectations.
+  With no `Accept` header or with `Accept: text/html`, the current reference
+  site instead returns 302 to `/user/login`; the api3 hash media type yields
+  406. The same negotiation applies to `/api/v2`.
 - A trailing slash is accepted (`GET /entity/assets/` lists records).
 - `HEAD` works like `GET` with an empty body. `OPTIONS` returns 200 with an
   empty body and no content type. **To verify:** CORS response headers.
