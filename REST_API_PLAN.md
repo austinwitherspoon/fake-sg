@@ -1062,8 +1062,10 @@ error-body differences. So:
   synthetic file and thumbnail uploads use temporary files and owned records.
   Successful single-record and batch REST creates are also registered for
   cleanup before their responses are compared.
+  PageSettings cannot be retired on the reference server, so replay only
+  creates them under owned Pages; retiring those Pages clears their links.
   Known typed record IDs in echoed Ruby fault hashes are normalized for replay.
-  Generated Booking, PublishedFileType, and TaskDependency names retain their
+  Generated Booking, PublishedFileType, PageSetting, and TaskDependency names retain their
   record identities, as do typed IDs in CRUD faults.
   Summary comparisons evaluate recorded sums of freshly bound record IDs.
   Request-only update/delete translation faults are checked locally with HTTP

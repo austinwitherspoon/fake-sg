@@ -770,10 +770,16 @@ def replay_rest_cases(
                         """Track synthetic records and fields before comparing responses."""
                         if not 200 <= response.status < 300:
                             return
-                        def register_record(kind: str, created: Any) -> None:
+                        def register_record(kind: str, created: Any, data: Any) -> None:
                             """Retire a successful create even if its response does not match."""
                             if not isinstance(created, dict) or created.get("type") != kind or type(created.get("id")) is not int:
                                 raise ValueError("REST case create returned an invalid entity")
+                            if kind == "PageSetting":
+                                data = resolve_replay_input(data, entities, substitutions)
+                                page = data.get("page") if isinstance(data, dict) else None
+                                if not isinstance(page, dict) or (page.get("type"), page.get("id")) not in owned:
+                                    raise ValueError("PageSetting replay requires a replay-owned Page")
+                                return
                             entity_id = created["id"]
                             owned.add((kind, entity_id))
                             cleanup.callback(retire_owned, kind, entity_id)
@@ -785,7 +791,7 @@ def replay_rest_cases(
                             kind = created.get("type") if isinstance(created, dict) else None
                             if not isinstance(kind, str) or _entity_path(kind) != match.group(1):
                                 raise ValueError("REST case create returned an invalid entity type")
-                            register_record(kind, created)
+                            register_record(kind, created, exchange["request"].get("body"))
                         elif exchange["request"]["method"] == "POST" and path.endswith("/entity/_batch"):
                             body = exchange["request"].get("body")
                             requests = body.get("requests") if isinstance(body, dict) else None
@@ -797,7 +803,7 @@ def replay_rest_cases(
                                     kind = operation.get("entity")
                                     if not isinstance(kind, str) or not isinstance(result, dict):
                                         raise ValueError("REST batch create returned an invalid entity")
-                                    register_record(kind, result.get("data"))
+                                    register_record(kind, result.get("data"), operation.get("data"))
                         if schema_binding is not None:
                             link = response.json().get("links", {}).get("self")
                             if not isinstance(link, str):

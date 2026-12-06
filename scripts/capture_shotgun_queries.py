@@ -1508,6 +1508,11 @@ class CaptureRequestTrace:
                     replacement = self.dynamic_ids.get((kind, int(generated_name.group(2))))
                     if replacement:
                         value = f"{generated_name.group(1)} {replacement}"
+                page_setting_name = re.fullmatch(r"PageSetting_(\d+)", value)
+                if page_setting_name:
+                    replacement = self.dynamic_ids.get(("PageSetting", int(page_setting_name.group(1))))
+                    if replacement:
+                        value = f"PageSetting_{replacement}"
                 dependency_name = re.fullmatch(r"Task (\d+) dependent on Task (\d+)", value)
                 if dependency_name:
                     first, second = (

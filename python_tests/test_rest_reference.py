@@ -392,6 +392,28 @@ def test_replay_cleans_up_unexpected_successful_create() -> None:
     setup.delete.assert_called_once_with("Asset", 9)
 
 
+def test_replay_page_setting_requires_owned_page_and_retires_its_parent() -> None:
+    """Keep non-retirable PageSettings scoped to a Page that replay will retire."""
+    request = {"method": "POST", "path": "/api/v1.1/entity/page_settings", "query": [],
+               "content-type": "application/json", "accept": None, "authorization_present": True,
+               "body_encoding": "json", "body": {"page": {"type": "Page", "id": "<Page#1>"}}}
+    cases = [{"label": "setting", "setup": [{
+        "method": "create", "kwargs": {"entity_type": "Page", "data": {}},
+        "result": {"type": "Page", "id": "<Page#1>"},
+    }], "rest_exchanges": [{"request": request, "response": {
+        "status": 201, "content-type": "application/json",
+        "body": {"data": {"type": "PageSetting", "id": "<PageSetting#2>"}}}}]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    client.raw.return_value = RestResponse(201, headers, b'{"data":{"type":"PageSetting","id":12}}')
+    setup.create.return_value = {"type": "Page", "id": 9}
+    replay_rest_cases(client, setup, cases)
+    setup.delete.assert_called_once_with("Page", 9)
+    with pytest.raises(ValueError, match="requires a replay-owned Page"):
+        replay_rest_cases(client, setup, [{**cases[0], "setup": []}], entities={"<Page#1>": 9})
+
+
 def test_replay_batch_cleans_up_only_new_records_even_on_mismatch() -> None:
     """Track batch creates without treating updated existing records as owned."""
     request = {"method": "POST", "path": "/api/v1.1/entity/_batch", "query": [],
