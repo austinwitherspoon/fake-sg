@@ -8700,7 +8700,9 @@ def capture_export_page_queries(
                     pass
 
 
-def capture_follow_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_follow_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture follow(), unfollow(), followers(), and following() reference responses.
 
     Creates isolated synthetic Projects (one archived), HumanUsers (active,
@@ -8710,14 +8712,32 @@ def capture_follow_queries(client: Shotgun, private_values: list[str | None]) ->
     """
     prefix = f"fsgfol{uuid4().hex[:10]}"
     recorder = RawRpcRecorder(client, prefix)
-    run, rpc, create = recorder.run, recorder.rpc, recorder.create
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
+    run, rpc = recorder.run, recorder.rpc
     created: list[dict[str, Any]] = []
+    retired: set[tuple[str, int]] = set()
 
     def make(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create one synthetic record and remember it for cleanup."""
-        record = create(entity_type, data)
+        record = recorder.create_setup(setup, setup_actions, entity_type, data)
         created.append(record)
         return record
+
+    def transition(method: str, record: dict[str, Any], actions: list[dict[str, Any]]) -> None:
+        """Retire or revive one seed record and record the intervening operation."""
+        kwargs = {"entity_type": record["type"], "entity_id": record["id"]}
+        result = getattr(setup, method)(**kwargs)
+        if result is not True:
+            raise RuntimeError(f"Could not {method} synthetic {record['type']} for follow capture")
+        key = (record["type"], record["id"])
+        if method == "delete":
+            retired.add(key)
+        else:
+            retired.remove(key)
+        if isinstance(client, RestShotgun):
+            actions.append({"method": method, "kwargs": kwargs, "result": result})
 
     try:
         project = make("Project", {"name": f"{prefix} proj"})
@@ -8741,6 +8761,8 @@ def capture_follow_queries(client: Shotgun, private_values: list[str | None]) ->
         tag = make("Tag", {"name": f"{prefix}_tag"})
 
         run("follow/u_ret_shot_act", lambda: rpc("follow", {"user": u_ret, "entity": shot_act}))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
         run("follow/u_act_shot_act", lambda: rpc("follow", {"user": u_act, "entity": shot_act}))
         run("follow/u_dis_shot_act", lambda: rpc("follow", {"user": u_dis, "entity": shot_act}))
         run("follow/u_act_shot_arch", lambda: rpc("follow", {"user": u_act, "entity": shot_arch}))
@@ -8756,9 +8778,12 @@ def capture_follow_queries(client: Shotgun, private_values: list[str | None]) ->
         run("before_retire/followers_shot_arch", lambda: rpc("followers", {"entity": shot_arch}))
         run("before_retire/followers_asset", lambda: rpc("followers", {"entity": asset}))
 
-        client.delete("HumanUser", u_ret["id"])
-        client.delete("Shot", shot_ret["id"])
+        retire_actions = []
+        transition("delete", u_ret, retire_actions)
+        transition("delete", shot_ret, retire_actions)
         run("after_retire/following_u_act", lambda: rpc("following", {"user": u_act}))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(retire_actions)
         run("after_retire/following_u_ret", lambda: rpc("following", {"user": u_ret}))
         run("after_retire/followers_shot_act", lambda: rpc("followers", {"entity": shot_act}))
         run("after_retire/followers_shot_ret", lambda: rpc("followers", {"entity": shot_ret}))
@@ -8767,9 +8792,12 @@ def capture_follow_queries(client: Shotgun, private_values: list[str | None]) ->
         run("after_retire/following_u_ret_post_follow", lambda: rpc("following", {"user": u_ret}))
         run("after_retire/followers_tag", lambda: rpc("followers", {"entity": tag}))
 
-        client.revive("HumanUser", u_ret["id"])
-        client.revive("Shot", shot_ret["id"])
+        revive_actions = []
+        transition("revive", u_ret, revive_actions)
+        transition("revive", shot_ret, revive_actions)
         run("after_revive/following_u_act", lambda: rpc("following", {"user": u_act}))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(revive_actions)
         run("after_revive/following_u_ret", lambda: rpc("following", {"user": u_ret}))
         run("after_revive/followers_shot_act", lambda: rpc("followers", {"entity": shot_act}))
         run("after_revive/followers_shot_ret", lambda: rpc("followers", {"entity": shot_ret}))
@@ -8782,10 +8810,14 @@ def capture_follow_queries(client: Shotgun, private_values: list[str | None]) ->
         return recorder.steps
     finally:
         for record in reversed(created):
-            try:
-                client.delete(record["type"], record["id"])
-            except Fault:
-                pass
+            if (record["type"], record["id"]) in retired:
+                continue
+            deleted = setup.delete(record["type"], record["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": record["type"], "entity_id": record["id"]},
+                    "result": deleted,
+                }]))
 
 
 STANDALONE_SECTIONS = {

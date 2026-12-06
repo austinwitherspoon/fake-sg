@@ -1014,6 +1014,7 @@ error-body differences. So:
   Page settings capture records its Project setup and Page/Project cleanup.
   Navigation capture records the seeded hierarchy, interleaved settings and
   retirements, scoped cleanup, and portable hierarchy paths and name prefix.
+  Follow capture records the seed, retire/revive transitions, and cleanup.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions

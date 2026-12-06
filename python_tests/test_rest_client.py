@@ -1942,6 +1942,26 @@ def test_navigation_capture_records_seed_updates_and_retirements() -> None:
     assert "<prefix>" in str(actions)
 
 
+def test_follow_capture_records_retirement_and_revival() -> None:
+    """Keep follow seed records and their ordered lifecycle available to replay."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    identities = iter(range(1, 100))
+    setup.create.side_effect = lambda entity_type, data: {"type": entity_type, "id": next(identities)}
+    setup.delete.return_value = True
+    setup.revive.return_value = True
+    with patch.object(capture_shotgun_queries.RawRpcRecorder, "rpc", return_value={}):
+        cases = capture_shotgun_queries.capture_follow_queries(client, [], setup_client=setup)
+    assert len(cases[0]["setup"]) == 10
+    retired = next(case for case in cases if case["label"] == "after_retire/following_u_act")
+    revived = next(case for case in cases if case["label"] == "after_revive/following_u_act")
+    assert [action["method"] for action in retired["setup"]] == ["delete", "delete"]
+    assert [action["method"] for action in revived["setup"]] == ["revive", "revive"]
+    assert len(cases[-1]["teardown"]) == 10
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [
