@@ -99,6 +99,28 @@ pub(super) fn not_found(content_type: &'static str, head: bool) -> Response {
     .render(content_type, head)
 }
 
+/// Render the reference's generic server failure with a matching request ID.
+pub(super) fn server_error(content_type: &'static str) -> Response {
+    let id = match crate::credentials::random_token() {
+        Ok(id) => id,
+        Err(error) => {
+            eprintln!("REST error ID generation failed: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    RestError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: 100,
+        title: "Shotgun Server Error".into(),
+        source: Value::Null,
+        detail: json!(format!(
+            "Please contact your Shotgun administrator, or contact Shotgun support at: https://knowledge.autodesk.com/contact-support. Please pass on the following information so we can trace what happened: Request: {id} Event: ."
+        )),
+        id: Some(json!(id)),
+    }
+    .render(content_type, false)
+}
+
 #[cfg(test)]
 mod tests {
     //! Check structured fault conversion and unusual REST error IDs.
@@ -185,5 +207,26 @@ mod tests {
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["errors"][0]["id"], id);
         }
+    }
+
+    /// Keep the generic failure's request ID consistent with its error ID.
+    #[tokio::test]
+    async fn server_error_uses_matching_request_id() {
+        let response = server_error("application/json; charset=utf-8");
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let error = &body["errors"][0];
+        let id = error["id"].as_str().unwrap();
+        assert_eq!(error["code"], 100);
+        assert_eq!(error["source"], Value::Null);
+        assert!(
+            error["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("Request: {id} Event: ."))
+        );
     }
 }

@@ -235,7 +235,7 @@ fn validate_entity_write_body(
             }
             Some(crate::shotgun_api::json_text::RequestParseError::InvalidFloat) => {
                 eprintln!("REST JSON body parsing failed: invalid float");
-                return Some(StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                return Some(error::server_error(content_type));
             }
             None => {}
         }
@@ -756,6 +756,25 @@ mod tests {
             assert_eq!(result["errors"][0]["source"], source);
             assert!(result["errors"][0]["id"].is_string());
         }
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/entity/assets")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from("[1e]"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["errors"][0]["title"], "Shotgun Server Error");
+        assert_eq!(result["errors"][0]["code"], 100);
     }
 
     /// Check malformed application/json is rejected before routing, auth, and negotiation.
