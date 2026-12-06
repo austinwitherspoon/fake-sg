@@ -1054,6 +1054,12 @@ def test_rest_trace_normalizes_typed_missing_record_faults() -> None:
     assert trace.normalize("Entity of type [Asset] with id=99 does not exist.") == (
         "Entity of type [Asset] with id=99 does not exist."
     )
+    assert trace.normalize("Revive failed for [Asset with id=41]: fault") == (
+        "Revive failed for [Asset with id=<Asset#0>]: fault"
+    )
+    assert trace.normalize("Revive failed for [Asset with id=99]: fault") == (
+        "Revive failed for [Asset with id=99]: fault"
+    )
 
 
 def test_rest_trace_normalizes_typed_ruby_fault_references() -> None:
@@ -1098,6 +1104,8 @@ def test_rest_trace_normalizes_generated_entity_names() -> None:
     assert trace.normalize("New Published File Type 42") == "New Published File Type <PublishedFileType#1>"
     assert trace.normalize("Booking 42") == "Booking 42"
     assert trace.normalize("custom Booking 41") == "custom Booking 41"
+    trace.remember_entity({"type": "Task", "id": 43}, "Task")
+    assert trace.normalize("Task 43 dependent on Task 44") == "Task <Task#2> dependent on Task 44"
 
 
 def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:

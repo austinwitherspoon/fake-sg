@@ -1508,6 +1508,13 @@ class CaptureRequestTrace:
                     replacement = self.dynamic_ids.get((kind, int(generated_name.group(2))))
                     if replacement:
                         value = f"{generated_name.group(1)} {replacement}"
+                dependency_name = re.fullmatch(r"Task (\d+) dependent on Task (\d+)", value)
+                if dependency_name:
+                    first, second = (
+                        self.dynamic_ids.get(("Task", int(item)), item)
+                        for item in dependency_name.groups()
+                    )
+                    value = f"Task {first} dependent on Task {second}"
                 def normalize_link(match: re.Match[str]) -> str:
                     """Replace known IDs in entity links without altering unknown IDs."""
                     kind = self.rest_entity_paths.get(match.group(2))
@@ -1567,6 +1574,16 @@ class CaptureRequestTrace:
                 value = re.sub(
                     r"(Entity of type \[([A-Za-z][A-Za-z0-9_]*)\] with id=)(\d+)(?=\D|$)",
                     normalize_missing_entity, value,
+                )
+
+                def normalize_crud_entity(match: re.Match[str]) -> str:
+                    """Normalize a known typed ID in a CRUD failure."""
+                    replacement = self.dynamic_ids.get((match.group(2), int(match.group(3))), match.group(3))
+                    return match.group(1) + replacement
+
+                value = re.sub(
+                    r"(\[([A-Za-z][A-Za-z0-9_]*) with id=)(\d+)(?=\])",
+                    normalize_crud_entity, value,
                 )
 
                 def normalize_ruby_reference(match: re.Match[str]) -> str:
