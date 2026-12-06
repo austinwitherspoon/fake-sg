@@ -163,6 +163,32 @@ def test_rest_simple_filter_capture_includes_untyped_scalar_cases(rest_snapshot)
     assert cases["invalid/date_invalid/find"]["rest_exchanges"][0]["response"]["status"] == 400
 
 
+def test_rest_records_capture_covers_envelopes_and_mutations(rest_snapshot) -> None:
+    """Keep record, relationship, file, and mutation observations for REST replay."""
+    cases = {case["label"]: case for case in rest_snapshot["rest_records"]}
+    assert {
+        "list_default", "list_all_fields", "single_default", "single_all_fields", "direct_and_dotted",
+        "relationship_project", "relationship_shots", "relationship_code",
+        "relationship_sg_fake_sg_no_such_field", "relationship_missing_record",
+        "file_non_file", "file_default", "file_original", "file_thumbnail", "file_invalid",
+        "create_default", "create_empty_fields", "update_default", "update_empty", "update_empty_fields",
+        "batch_create", "batch_update", "batch_delete", "batch_rollback", "batch_rollback_read",
+        "delete_first", "delete_second", "revive_missing", "revive_false", "revive_first", "revive_second",
+    } <= cases.keys()
+    single = cases["single_all_fields"]["rest_exchanges"][0]["response"]["body"]["data"]
+    for kind, field in rest_snapshot["seed"]["fields"].items():
+        if field["entity_type"] == "Asset" and kind not in {"tag_list", "image"}:
+            assert field["field"] in single["attributes"], kind
+    assert "tags" in single["relationships"]
+    assert "image" in single["attributes"]
+    created = cases["create_default"]["rest_exchanges"][0]["response"]["body"]["data"]
+    assert created["attributes"]["created_at"] == "<datetime:ruby>"
+    assert cases["create_empty_fields"]["rest_exchanges"][0]["response"]["body"]["data"]["attributes"] == {}
+    assert cases["batch_rollback_read"]["rest_exchanges"][0]["response"]["body"]["data"] == []
+    second_delete = cases["delete_second"]["rest_exchanges"][0]["response"]
+    assert second_delete["status"] == 404 and second_delete["body"]["errors"][0]["code"] == 103
+
+
 def test_rest_snapshot_contains_only_synthetic_url_origins(rest_snapshot) -> None:
     """Reject reference-server origins while allowing the named synthetic URLs."""
     origins = set()

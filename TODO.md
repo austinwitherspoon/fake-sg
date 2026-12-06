@@ -81,7 +81,7 @@ reference sections replay green.
   session-token exchange; a script grant when `SHOTGUN_SCRIPT_NAME` and
   `SHOTGUN_API_KEY` are set; Bearer header variants; an optional `--slow`
   expired-token case.
-- [ ] `rest_records`: list versus single default fields; `fields=*`; the
+- [x] `rest_records`: list versus single default fields; `fields=*`; the
   attribute/relationship split per data type; dotted link fields; `related`
   links; the relationships endpoint and faults; file-field GETs with `alt`;
   create, update, and batch shapes (create-format datetimes,
