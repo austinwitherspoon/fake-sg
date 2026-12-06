@@ -447,6 +447,9 @@ input, which pins down the mapping.
   REST, while RPC returns compact JSON text, including inside batch results.
 - The same omitted-false response behavior occurs for captured Project,
   Asset, Version, and Note defaults; Task defaults in the capture match RPC.
+- An update with an offset datetime returns a parsed datetime through REST
+  rather than RPC's UTC text. REST rejects the captured invalid calendar date
+  that RPC normalizes.
 - REST rejects string values for `Note.meta` that RPC accepts. Its footage
   `greater_than` filter also rejects the captured string operands that RPC
   accepts.

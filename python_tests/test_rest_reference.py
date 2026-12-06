@@ -236,6 +236,69 @@ def test_paired_task_creates_match_with_documented_exceptions(rest_snapshot, sna
         assert rest_data == rpc_data, index
 
 
+def test_paired_seeded_mutations_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
+    """Compare seeded mutations with explicit transport and identity differences."""
+    traces = []
+    nonces = []
+    for fixture in (snapshot, rest_snapshot):
+        trace = CaptureRequestTrace([], rest=True)
+        trace.remember_seed_entities(fixture["seed"])
+        traces.append(trace)
+        nonce = re.search(r"[0-9a-f]{12}$", fixture["seed"]["project_code"])
+        assert nonce is not None
+        nonces.append(nonce.group())
+
+    def normalize(value, trace, nonce):
+        """Replace only seed identities and the capture's synthetic nonce."""
+        value = trace.normalize(value)
+        if isinstance(value, str):
+            return value.replace(nonce, "<seed_nonce>")
+        if isinstance(value, list):
+            return [normalize(item, trace, nonce) for item in value]
+        if isinstance(value, dict):
+            return {key: normalize(item, trace, nonce) for key, item in value.items()}
+        return value
+
+    rpc = {case["label"]: case for case in snapshot["mutations"]}
+    rest = {case["label"]: case for case in rest_snapshot["mutations"]}
+    assert rpc.keys() == rest.keys()
+    modes = {"shots_set_46", "shots_add_47", "shots_remove_48", "shots_set_49"}
+    urls = {"url_default_name", "url_named", "url_ignored_link_type", "url_empty_metadata"}
+    url_ids = {}
+    for label, expected in rpc.items():
+        actual = rest[label]
+        if label in modes:
+            assert expected["outcome"] == "result" and actual["outcome"] == "error", label
+            assert actual["error"]["type"] == "RestUntranslatable", label
+            continue
+        if label == "datetime_calendar_overflow":
+            assert expected["outcome"] == "result" and actual["outcome"] == "error"
+            assert actual["error"]["message"].startswith("Invalid date time format:")
+            continue
+        assert actual["outcome"] == expected["outcome"], label
+        if expected["outcome"] == "error":
+            assert actual["error"]["type"] == expected["error"]["type"], label
+            continue
+        assert expected["outcome"] == "result", label
+        rpc_result = copy.deepcopy(expected["result"])
+        rest_result = copy.deepcopy(actual["result"])
+        if label == "datetime_offset":
+            assert rpc_result["sg_fake_sg_date_time"] == "2026-02-01 02:00:45 UTC"
+            assert rest_result["sg_fake_sg_date_time"].isoformat() == "2026-02-01T02:00:45"
+            rpc_result["sg_fake_sg_date_time"] = rest_result["sg_fake_sg_date_time"]
+        if label == "create":
+            assert rpc_result["sg_fake_sg_checkbox"] is False
+            assert rest_result["sg_fake_sg_checkbox"] is None
+            rpc_result["sg_fake_sg_checkbox"] = None
+        if label in urls:
+            link = rest_result["sg_creative_brief"]
+            assert link.pop("type") == "Attachment", label
+            url_ids[label] = link.pop("id")
+            assert isinstance(url_ids[label], int) and url_ids[label] > 0, label
+        assert normalize(rpc_result, traces[0], nonces[0]) == normalize(rest_result, traces[1], nonces[1]), label
+    assert url_ids["url_named"] == url_ids["url_ignored_link_type"]
+
+
 def test_paired_mutation_defaults_match_with_documented_exceptions(rest_snapshot, snapshot) -> None:
     """Compare create defaults after normalizing independently seeded project IDs."""
     traces = []
