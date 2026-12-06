@@ -920,6 +920,44 @@ def test_paired_note_mutations_match_with_documented_exceptions(rest_snapshot, s
             continue
         assert actual["outcome"] == expected["outcome"], label
         if expected["outcome"] == "error":
+            rpc_message = expected["message"]
+            if label in {"delete_string_id", "string_record_id"}:
+                assert actual["fault_type"] == "RestUntranslatable"
+                assert actual["message"] == "REST paths cannot preserve the type of a non-integer entity ID"
+            elif label in {"mode_invalid", "mode_on_text"}:
+                assert actual["fault_type"] == "RestUntranslatable"
+                assert actual["message"] == "REST update does not expose multi_entity_update_modes"
+            elif label in {"batch_empty_update", "batch_failure"}:
+                assert rpc_message.startswith("API batch() request with index ")
+                assert actual["message"] == "Request Parameters invalid."
+                source = actual["rest_exchanges"][-1]["response"]["body"]["errors"][0]["source"]
+                assert source == (
+                    {"data": ["data hash containing field/value pairs is required for the given request"]}
+                    if label == "batch_empty_update" else {"entity": ["entity is not valid"]}
+                )
+            elif label in {"missing_record", "unknown_type"}:
+                assert actual["message"] == "Not Found"
+                assert rpc_message.startswith(
+                    "API update() CRUD ERROR #3:" if label == "missing_record"
+                    else "API create() invalid/missing string entity 'type':"
+                )
+            elif label == "missing_project":
+                assert rpc_message.startswith("API create() missing 'project' attribute:\n")
+                assert actual["message"] == "API create() missing 'project' attribute: {\"subject\" => \"no project\"}"
+            elif label == "user_unknown_type":
+                assert rpc_message.startswith("API update() invalid/missing entity hash string 'type':\n")
+                assert actual["message"].startswith(
+                    "API update() invalid/missing entity hash string 'type': {\"type\" => \"Nope\", \"id\" => <id>} Valid entity types: ["
+                )
+                assert '"Shot"' in actual["message"]
+            elif " CRUD ERROR #" in rpc_message:
+                rest_message, count = re.subn(r"^API update\(\) CRUD ERROR #\d+: ", "", rpc_message)
+                assert count == 1 and actual["message"] == rest_message, label
+            elif label in {"unknown_field", "updated_by_on_update"}:
+                prefix, separator, _ = rpc_message.partition(":\n")
+                assert separator and actual["message"] == prefix + ".", label
+            else:
+                assert actual["message"] == rpc_message.replace(":\n", ": ", 1), label
             continue
         assert expected["outcome"] == "result", label
         result = copy.deepcopy(expected["result"])
