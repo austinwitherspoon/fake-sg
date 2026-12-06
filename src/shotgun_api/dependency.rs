@@ -131,7 +131,7 @@ pub(super) fn validate_type(creating: bool, value: &Value) -> Result<(), ReadErr
         TYPES.join(", ")
     );
     Err(if creating {
-        super::fault::crud_failure(
+        super::fault::crud_failure_with_uuid(
             "create",
             6,
             format!("Create failed for [TaskDependency]: Validation failed: {detail}"),

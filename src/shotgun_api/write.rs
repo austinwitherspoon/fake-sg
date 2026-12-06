@@ -585,13 +585,14 @@ fn validate_connection_links(
                 |row| row.get(0),
             )?;
             if !complete {
-                return Err(super::fault::crud_failure(
-                    "create",
-                    10,
-                    format!(
-                        "Create failed for entity type [{name}]: Connection entity must have valid entities on both links."
-                    ),
-                ));
+                let title = format!(
+                    "Create failed for entity type [{name}]: Connection entity must have valid entities on both links."
+                );
+                return Err(if name == "TaskDependency" {
+                    super::fault::crud_failure_with_uuid("create", 10, title)
+                } else {
+                    super::fault::crud_failure("create", 10, title)
+                });
             }
             return Ok(());
         }
@@ -1364,11 +1365,14 @@ fn mutate(
         }) => {
             let name = params.get("type").and_then(Value::as_str).unwrap_or("");
             match method {
-                "create" => Err(super::fault::crud_failure(
-                    "create",
-                    6,
-                    format!("Create failed for [{name}]: Validation failed: There is already a connection between the entities."),
-                )),
+                "create" => {
+                    let title = format!("Create failed for [{name}]: Validation failed: There is already a connection between the entities.");
+                    Err(if name == "TaskDependency" {
+                        super::fault::crud_failure_with_uuid("create", 6, title)
+                    } else {
+                        super::fault::crud_failure("create", 6, title)
+                    })
+                }
                 "revive" => Err(fault(format!(
                     "API revive() CRUD ERROR #10: Revive failed for [{name} with id={}]: Can't unretire the entity because a field has a non-unique value for a unique index: {}",
                     params.get("id").and_then(Value::as_i64).unwrap_or_default(),
@@ -3312,7 +3316,7 @@ fn apply_dependency_write(
         && dependency::causes_loop(schema, transaction, task)?
     {
         return Err(if creating {
-            super::fault::crud_failure(
+            super::fault::crud_failure_with_uuid(
                 "create",
                 6,
                 format!("Create failed for [TaskDependency]: {}", dependency::LOOP),
@@ -4066,7 +4070,10 @@ mod tests {
             fault.message,
             format!("API create() CRUD ERROR #10: {title}")
         );
-        assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
+        assert!(matches!(
+            fault.kind,
+            super::super::fault::FaultKind::CrudWithUuid
+        ));
     }
 
     /// Keep publish status transitions and invalid values in the CRUD envelope.
@@ -4314,6 +4321,16 @@ mod tests {
                 "Create failed for [TaskDependency]: Validation failed: Dependency type Dependency type 'bogus' is invalid, accepted values are finish-to-start-next-day, start-to-start, finish-to-finish, start-to-finish-next-day."
             )
         );
+        assert!(matches!(
+            error.kind,
+            super::super::fault::FaultKind::CrudWithUuid
+        ));
+        let Err(ReadError::Structured(update)) =
+            super::super::dependency::validate_type(false, &json!("bogus"))
+        else {
+            panic!("expected structured dependency update fault");
+        };
+        assert!(matches!(update.kind, super::super::fault::FaultKind::Crud));
     }
 
     /// Convert a structured update failure into the corresponding create fault.

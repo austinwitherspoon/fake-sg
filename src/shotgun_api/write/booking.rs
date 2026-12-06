@@ -267,7 +267,7 @@ pub(super) fn validate_booking_create(
         _ => None,
     };
     if let Some(message) = message {
-        return Err(crate::shotgun_api::fault::crud_failure(
+        return Err(crate::shotgun_api::fault::crud_failure_with_uuid(
             "create",
             6,
             format!("Create failed for [Booking]: Invalid properties for new Booking: {message}."),
@@ -399,7 +399,7 @@ pub(super) fn validate_contract_write(
         return Ok(());
     };
     if creating {
-        return Err(crate::shotgun_api::fault::crud_failure(
+        return Err(crate::shotgun_api::fault::crud_failure_with_uuid(
             "create",
             6,
             format!("Create failed for [Contract]: Validation failed: {message}"),
@@ -523,8 +523,9 @@ mod tests {
             assert_eq!(fault.summary.as_deref(), Some(title));
             assert_eq!(fault.message, format!("{prefix}{title}"));
             assert!(matches!(
-                fault.kind,
-                crate::shotgun_api::fault::FaultKind::Crud
+                (creating, fault.kind),
+                (true, crate::shotgun_api::fault::FaultKind::CrudWithUuid)
+                    | (false, crate::shotgun_api::fault::FaultKind::Crud)
             ));
         }
     }
@@ -579,7 +580,7 @@ mod tests {
         );
         assert!(matches!(
             fault.kind,
-            crate::shotgun_api::fault::FaultKind::Crud
+            crate::shotgun_api::fault::FaultKind::CrudWithUuid
         ));
     }
 }
