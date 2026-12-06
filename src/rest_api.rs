@@ -9,6 +9,7 @@ use axum::{
 };
 use serde_json::json;
 
+mod bearer;
 mod error;
 mod jwt;
 mod secrets;
@@ -99,6 +100,25 @@ async fn dispatch(
             " ",
         )
             .into_response();
+    }
+    let path = uri.path().trim_end_matches('/');
+    let path = path
+        .strip_prefix("/api/v1.1/entity/")
+        .or_else(|| path.strip_prefix("/api/v1/entity/"));
+    if (method == Method::GET || method == Method::HEAD)
+        && path.is_some_and(|path| {
+            let parts: Vec<_> = path.split('/').collect();
+            matches!(parts.as_slice(), [name] if !name.is_empty())
+                || matches!(parts.as_slice(), [name, id] if !name.is_empty() && !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+        && let Err(response) = bearer::authenticate(
+            database,
+            &headers,
+            content_type(accept),
+            method == Method::HEAD,
+        ).await
+    {
+        return response;
     }
     if accept.is_none_or(|value| value.trim_start().starts_with("text/html")) {
         return (

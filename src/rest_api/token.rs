@@ -150,10 +150,11 @@ fn issue(
             Ok(claims) => claims,
             Err(_) => return fault(StatusCode::UNAUTHORIZED, 102, "Unauthorized"),
         };
-        let expected_aud = format!("{host}/api/v1/auth/access_token");
-        if claims.get("iss").and_then(Value::as_str) != Some(host.as_str())
-            || claims.get("aud").and_then(Value::as_str) != Some(expected_aud.as_str())
-        {
+        let Some(issuer) = claims.get("iss").and_then(Value::as_str) else {
+            return fault(StatusCode::UNAUTHORIZED, 102, "Unauthorized");
+        };
+        let expected_aud = format!("{issuer}/api/v1/auth/access_token");
+        if claims.get("aud").and_then(Value::as_str) != Some(expected_aud.as_str()) {
             return fault(StatusCode::UNAUTHORIZED, 102, "Unauthorized");
         }
         let Some(name) = claims.get("fake_sg_name").and_then(Value::as_str) else {
@@ -451,6 +452,22 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_ne!(rotated["access_token"], first["access_token"]);
         assert_ne!(rotated["refresh_token"], first["refresh_token"]);
+        let response = second_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/access_token")
+                    .header(header::HOST, "other.example.test")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "grant_type=refresh_token&refresh_token={refresh}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
         for token in [
             access.to_owned(),
             format!("{refresh}x"),

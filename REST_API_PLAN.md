@@ -732,7 +732,9 @@ types, missing records, and invalid entity types first.
   value BLOB)`, created on demand. It holds the JWT HS256 key and the upload
   signature key, so servers sharing one database (and server restarts) accept
   each other's tokens. `in_memory=True` copies it with the rest of the
-  database.
+  database. Verification checks the signed issuer/audience relationship rather
+  than the current request host, so shared-database servers on different ports
+  can accept each other's tokens.
 - JWT claims match §2.3. `iss` and `aud` come from the request origin's host.
   Add one private claim, `fake_sg_name` (the login or script name), because
   `identity::Claim` identifies callers by name and, with authentication off,

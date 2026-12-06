@@ -2,7 +2,39 @@
 
 use std::{error::Error, io, time::Duration};
 
+use rusqlite::OptionalExtension;
+
 use crate::{credentials, database::Database};
+
+/// Read an existing key without creating the table for an unauthenticated request.
+pub(super) fn existing(
+    database: &Database,
+    name: &str,
+) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+    let connection = database.open_read_only()?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    let table_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_fake_sg_secrets')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(None);
+    }
+    let value: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT value FROM _fake_sg_secrets WHERE name = ?1",
+            [name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if value.as_ref().is_some_and(|value| value.len() != 32) {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidData, "Invalid REST signing secret").into(),
+        );
+    }
+    Ok(value)
+}
 
 /// Load or atomically create a 32-byte signing secret shared by database users.
 pub(super) fn secret(
