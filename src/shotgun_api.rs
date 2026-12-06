@@ -780,10 +780,7 @@ pub(crate) fn op_activity_stream(
     params: Option<&Value>,
 ) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    operation_result(
-        activity::activity_stream(&schema, &context.database, params, context.claim.as_ref()),
-        104,
-    )
+    activity::activity_stream(&schema, &context.database, params, context.claim.as_ref())
 }
 
 /// Expand project navigation for the current caller.
@@ -1516,6 +1513,48 @@ mod tests {
             let response = dispatch(
                 RpcMethod::NoteThreadContents,
                 json!({"method_name": "note_thread_contents", "params": [{}, params]}),
+                context(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), expected);
+        }
+    }
+
+    /// Keep activity validation faults structured and preserve optional RPC codes.
+    #[tokio::test]
+    async fn activity_faults_preserve_rpc_envelopes() {
+        use std::{path::PathBuf, sync::Arc, sync::RwLock};
+
+        let context = || OpContext {
+            schema: Arc::new(RwLock::new(crate::schema::Schema::default())),
+            database: Database::file(PathBuf::from("unused.sqlite")),
+            claim: None,
+            origin: None,
+            options: ServerOptions::default(),
+        };
+        let error = op_activity_stream(&context(), Some(&json!({}))).unwrap_err();
+        let fault::OpError::Fault(fault) = error else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(fault.code, 103);
+        assert!(!fault.omit_rpc_code);
+        for (params, expected) in [
+            (
+                json!({}),
+                br#"{"exception":true,"message":"Invalid parameter: type","error_code":103}"#.as_slice(),
+            ),
+            (
+                json!("invalid"),
+                br#"{"exception":true,"message":"Uncaught exception! no implicit conversion of String into Integer"}"#.as_slice(),
+            ),
+        ] {
+            let response = dispatch(
+                RpcMethod::ActivityStream,
+                json!({"method_name": "activity_stream", "params": [{}, params]}),
                 context(),
             )
             .await;

@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 use crate::{database::Database, schema::Schema};
 
 use super::{
-    fault::{Fault, FaultKind, OpError},
+    fault::OpError,
     identity::Claim,
     read::{self, ReadResult, VisibilityMode, ruby_value},
 };
@@ -36,19 +36,6 @@ use super::{
 const NOTE_DEFAULTS: [&str; 3] = ["content", "created_at", "created_by"];
 /// Fields every Attachment in a thread carries after the requested ones.
 const ATTACHMENT_DEFAULTS: [&str; 2] = ["created_by", "created_at"];
-
-/// Preserve the source's optional RPC code separately from the fault message.
-fn thread_fault(message: impl Into<String>, code: Option<i64>) -> OpError {
-    OpError::Fault(Fault {
-        code: code.unwrap_or(104),
-        omit_rpc_code: code.is_none(),
-        message: message.into(),
-        summary: None,
-        field: None,
-        detail: None,
-        kind: FaultKind::Unclassified,
-    })
-}
 
 /// Read a Note thread or return a structured fault preserving the source's RPC code.
 pub(super) fn note_thread_contents(
@@ -60,7 +47,7 @@ pub(super) fn note_thread_contents(
     let empty = Value::Object(Map::new());
     let params = params.unwrap_or(&empty);
     let Some(object) = params.as_object() else {
-        return Err(thread_fault(
+        return Err(OpError::rpc_fault(
             format!(
                 "API note_thread_contents() invalid/missing hash method argument:\n{}",
                 ruby_value(params)
@@ -69,7 +56,7 @@ pub(super) fn note_thread_contents(
         ));
     };
     let Some(note_id) = object.get("note_id").and_then(Value::as_i64) else {
-        return Err(thread_fault(
+        return Err(OpError::rpc_fault(
             format!(
                 "API note_thread_contents() 'note_id' missing:\n{}",
                 ruby_value(params)
@@ -78,14 +65,14 @@ pub(super) fn note_thread_contents(
         ));
     };
     if note_id < 0 {
-        return Err(thread_fault(
+        return Err(OpError::rpc_fault(
             "Uncaught exception! Every request must contain a note_id",
             None,
         ));
     }
     let requested = match requested_fields(object.get("entity_fields")) {
         Ok(requested) => requested,
-        Err(message) => return Err(thread_fault(message, None)),
+        Err(message) => return Err(OpError::rpc_fault(message, None)),
     };
     let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
@@ -98,7 +85,7 @@ pub(super) fn note_thread_contents(
         .into_iter()
         .next()
     else {
-        return Err(thread_fault("Not Found", Some(103)));
+        return Err(OpError::rpc_fault("Not Found", Some(103)));
     };
     if note.get("publish_status").and_then(Value::as_str) == Some("draft") {
         return Ok(json!([null]));

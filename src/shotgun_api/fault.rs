@@ -46,6 +46,19 @@ pub(crate) enum OpError {
 }
 
 impl OpError {
+    /// Preserve a fault whose JSON-RPC envelope may omit its error code.
+    pub(crate) fn rpc_fault(message: impl Into<String>, code: Option<i64>) -> Self {
+        Self::Fault(Fault {
+            code: code.unwrap_or(104),
+            omit_rpc_code: code.is_none(),
+            message: message.into(),
+            summary: None,
+            field: None,
+            detail: None,
+            kind: FaultKind::Unclassified,
+        })
+    }
+
     /// Preserve an engine error while assigning the operation's RPC fault code.
     pub(crate) fn from_read(error: ReadError, code: i64) -> Self {
         match error {
