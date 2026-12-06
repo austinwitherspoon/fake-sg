@@ -362,9 +362,8 @@ class CaptureCases(list[Any]):
             trace
             and trace.sequence > self._request_sequence
             and isinstance(item, dict)
-            and not ("method" in item and "kwargs" in item)
         ):
-            if "request" not in item:
+            if "request" not in item and not ("method" in item and "kwargs" in item):
                 requests = trace.requests_since(self._request_sequence)
                 normalized = [trace.normalize(request) for request in requests]
                 item["request"] = normalized[0] if len(normalized) == 1 else normalized

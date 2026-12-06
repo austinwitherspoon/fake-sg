@@ -577,6 +577,28 @@ def test_capture_records_exchanges_per_case_and_scrubs_secrets() -> None:
     assert "secret" not in repr(cases) and "hidden" not in repr(cases)
 
 
+def test_capture_records_exchanges_for_explicit_request_cases() -> None:
+    """Keep HTTP exchanges on mutation cases that already carry method and arguments."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+
+    @trace_capture_requests
+    def capture(client: RestShotgun, private_values: list[str]) -> list:
+        """Record a case whose canonical request is already in its fields."""
+        cases = CaptureCases()
+        client.raw("GET", "/test")
+        cases.append({"label": "case", "method": "find", "kwargs": {}})
+        return cases
+
+    response = HTTPError("https://example.invalid", 404, "failure", Message(), io.BytesIO(b""))
+    with patch("scripts.shotgun_rest_client.build_opener") as build:
+        build.return_value.open.side_effect = response
+        cases = capture(client, [])
+    assert cases[0]["rest_exchanges"][0]["response"]["status"] == 404
+    assert "request" not in cases[0]
+
+
 def test_capture_token_grant_and_binary_body() -> None:
     """Capture token grants and binary uploads without storing secrets or file bytes."""
     token_response = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
