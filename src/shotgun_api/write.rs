@@ -616,13 +616,19 @@ fn validate_publish_status(
     );
     if creating {
         return if invalid {
-            Err(fault(format!(
-                "API create() CRUD ERROR #2: Create failed for [{name}]: Validation failed: {invalid_message}"
-            )))
+            Err(super::fault::crud_failure(
+                "create",
+                2,
+                format!("Create failed for [{name}]: Validation failed: {invalid_message}"),
+            ))
         } else if requested.is_empty() {
-            Err(fault(format!(
-                "API create() CRUD ERROR #6: Create failed for [{name}]: Validation failed: Publish status can't go from published to "
-            )))
+            Err(super::fault::crud_failure(
+                "create",
+                6,
+                format!(
+                    "Create failed for [{name}]: Validation failed: Publish status can't go from published to "
+                ),
+            ))
         } else {
             Ok(())
         };
@@ -650,9 +656,11 @@ fn validate_publish_status(
     message.push_str(&format!(
         "Publish status can't go from {current} to {requested}"
     ));
-    Err(fault(format!(
-        "API update() CRUD ERROR #5: Update failed for [{name}.publish_status]: {message}"
-    )))
+    Err(super::fault::crud_failure(
+        "update",
+        5,
+        format!("Update failed for [{name}.publish_status]: {message}"),
+    ))
 }
 
 /// Read whether a Playlist is locked and the code used in lock faults.
@@ -3834,6 +3842,54 @@ mod tests {
     //! Check mutation validation fault formats.
 
     use super::*;
+
+    /// Keep publish status transitions and invalid values in the CRUD envelope.
+    #[test]
+    fn publish_status_faults_preserve_transport_messages() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE Note (id INTEGER, publish_status TEXT); INSERT INTO Note VALUES (1, 'draft');").unwrap();
+        let transaction = connection.transaction().unwrap();
+        for (creating, value, rpc_prefix, title) in [
+            (
+                true,
+                json!("bogus"),
+                "API create() CRUD ERROR #2: ",
+                "Create failed for [Note]: Validation failed: Publish status publish_status 'bogus' is invalid, accepted values are: draft, pending_publication, published.",
+            ),
+            (
+                true,
+                Value::Null,
+                "API create() CRUD ERROR #6: ",
+                "Create failed for [Note]: Validation failed: Publish status can't go from published to ",
+            ),
+            (
+                false,
+                json!("published"),
+                "API update() CRUD ERROR #5: ",
+                "Update failed for [Note.publish_status]: Publish status can't go from draft to published",
+            ),
+            (
+                false,
+                json!("bogus"),
+                "API update() CRUD ERROR #5: ",
+                "Update failed for [Note.publish_status]: Publish status publish_status 'bogus' is invalid, accepted values are: draft, pending_publication, published.\nPublish status can't go from draft to bogus",
+            ),
+        ] {
+            let Err(ReadError::Structured(fault)) = validate_publish_status(
+                &transaction,
+                creating,
+                "Note",
+                "publish_status",
+                1,
+                &value,
+            ) else {
+                panic!("expected structured publish status fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert_eq!(fault.message, format!("{rpc_prefix}{title}"));
+            assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
+        }
+    }
 
     /// Keep empty identifier faults compatible with both transports.
     #[test]
