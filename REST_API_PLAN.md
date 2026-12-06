@@ -926,17 +926,17 @@ capture script is reimplemented on REST:
 | `summarize` | `POST /entity/{plural}/_summarize` | none known |
 | `text_search` | `POST /entity/_text_search` (`limit` → `page.size`) | `project_ids` |
 | `create` | `POST /entity/{plural}?options[fields]=…` | none |
-| `update` | `PUT /entity/{plural}/{id}` | `multi_entity_update_modes` |
-| `delete` / `revive` | `DELETE …` / `POST …?revive=true` | none |
-| `batch` | `POST /entity/_batch` (CamelCase `entity`) | none |
+| `update` | `PUT /entity/{plural}/{id}` | `multi_entity_update_modes`, non-integer IDs, or a successful response that omits the record |
+| `delete` / `revive` | `DELETE …` / `POST …?revive=true` | non-integer IDs |
+| `batch` | `POST /entity/_batch` (CamelCase `entity`) | `multi_entity_update_modes` |
 | `schema_read`, `schema_entity_read`, `schema_field_read` | `GET /schema…` (with `project_id`) | none |
 | `schema_field_create`, `schema_field_update`, `schema_field_delete` | `POST`/`PUT`/`DELETE /schema/{e}/fields…` | none |
-| `upload`, `upload_thumbnail`, `upload_filmstrip_thumbnail` | The three-step upload flow | none |
-| `download_attachment` | `GET /entity/attachments/{id}/this_file?alt=original` | none |
+| `upload`, `upload_thumbnail`, `upload_filmstrip_thumbnail` | The three-step upload flow | external storage |
+| `download_attachment` | `GET /entity/attachments/{id}/this_file?alt=original` | URLs that are not Attachment file URLs |
 | `follow`, `unfollow`, `followers`, `following` | Social routes | none |
 | `activity_stream_read`, `note_thread_read` | `activity_stream`, `thread_contents` | none |
 | `nav_expand`, `nav_search_string`, `nav_search_entity` | `/hierarchy/_expand`, `/hierarchy/_search` | none |
-| `work_schedule_read`, `work_schedule_update` | `/schedule/work_day_rules` | none |
+| `work_schedule_read`, `work_schedule_update` | `/schedule/work_day_rules` | invalid Project or HumanUser owners that cannot be represented in REST |
 | `preferences_read` | `GET /preferences?prefs=…` | none |
 | `update_project_last_accessed` | `PUT /entity/projects/{id}/_update_last_accessed` | none |
 | `export_page` | `GET /exports/page/{id}[/{layout}].csv` | none |
@@ -954,9 +954,9 @@ Rules for the adapter:
   `fault.rest_error`, and the raw exchange is recorded either way. 401s raise
   `AuthenticationFault`, so the capture still aborts on bad credentials.
 - **Untranslatable calls** raise `RestUntranslatable(Fault)`, a `Fault`
-  subclass, so existing `except Fault` steps record
-  `{"outcome":"error","error":{"type":"RestUntranslatable",…}}` and continue.
-  Tests check that the same steps are untranslatable on fake-sg.
+  subclass. Query cases record it in `error.type`; Note and raw-RPC-style
+  recorders retain it as `fault_type`. Tests check that the same steps are
+  untranslatable on fake-sg.
 - **Setup is not under test.** `seed_project` and similar setup helpers run
   through a plain JSON-RPC client. The adapter is used only for the capture
   functions, and IDs from the seed become placeholders as they do today.

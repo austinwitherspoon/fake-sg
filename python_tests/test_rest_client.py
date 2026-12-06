@@ -961,6 +961,30 @@ def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:
     assert empty["earliest_update_id"] == 0
 
 
+@pytest.mark.parametrize("recorder_type", ["note", "raw"])
+def test_recorders_distinguish_untranslatable_calls(recorder_type: str) -> None:
+    """Keep adapter-only failures distinct from faults returned by the server."""
+    client = MagicMock(spec=Shotgun)
+    client.config = MagicMock(user_login=None)
+    if recorder_type == "note":
+        recorder = capture_shotgun_queries.NoteMutationRecorder(client)
+    else:
+        recorder = capture_shotgun_queries.RawRpcRecorder(client, "synthetic")
+
+    def untranslatable() -> None:
+        """Raise an adapter error without contacting a server."""
+        raise RestUntranslatable("not representable")
+
+    def server_fault() -> None:
+        """Raise an ordinary server fault for comparison."""
+        raise Fault("server fault")
+
+    recorder.run("adapter", untranslatable)
+    recorder.run("server", server_fault)
+    assert recorder.steps[0]["fault_type"] == "RestUntranslatable"
+    assert "fault_type" not in recorder.steps[1]
+
+
 def test_rest_trace_learns_implicit_entities_from_response_links() -> None:
     """Normalize IDs discovered only in REST response records and later requests."""
     trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)

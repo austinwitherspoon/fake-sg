@@ -4351,6 +4351,8 @@ class NoteMutationRecorder:
             record = attach_captured_request({
                 "label": label, "outcome": "error", "message": self.normalize(str(error)),
             }, request_sequence)
+            if isinstance(error, RestUntranslatable):
+                record["fault_type"] = "RestUntranslatable"
             self.steps.append(record)
             return None
         if creates:
@@ -7355,6 +7357,8 @@ class RawRpcRecorder:
             record = attach_captured_request({
                 "label": label, "outcome": "error", "message": self.normalize(str(error)),
             }, request_sequence)
+            if isinstance(error, RestUntranslatable):
+                record["fault_type"] = "RestUntranslatable"
             self.steps.append(record)
             return None
         record = attach_captured_request({
