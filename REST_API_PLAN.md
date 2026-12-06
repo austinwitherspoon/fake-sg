@@ -468,6 +468,10 @@ input, which pins down the mapping.
   Fourteen split-update cases likewise differ in dates, duration, milestone,
   or split state; eight split-validation faults differ only by RPC's CRUD
   prefix. The paired fixture test checks each observed value and fault.
+- Dotted-filter faults use compact REST titles: CRUD read prefixes are
+  omitted, relation and missing-field titles exclude the RPC value dump, and
+  scalar value faults use inline formatting. The valid-entity list remains in
+  REST's invalid-entity-type title.
 - The paired smart-cut sequence has seven updates whose computed fields differ
   between transports. Booking creation returns an omitted `vacation` value
   rather than RPC's false, and Attachment display names are unwrapped text.

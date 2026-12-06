@@ -57,7 +57,7 @@ def test_rest_and_rpc_captures_use_distinct_seeds_and_paired_case_ids(rest_snaps
 
 
 def test_paired_dotted_queries_have_matching_outcomes(rest_snapshot, snapshot) -> None:
-    """Compare dotted-path results across transports while allowing their fault text to differ."""
+    """Compare dotted-path results and each observed family of transport fault differences."""
     rpc = {case["label"]: case for case in snapshot["dotted_queries"]}
     rest = {case["label"]: case for case in rest_snapshot["dotted_queries"]}
     assert rpc.keys() == rest.keys()
@@ -69,6 +69,22 @@ def test_paired_dotted_queries_have_matching_outcomes(rest_snapshot, snapshot) -
         else:
             assert expected["outcome"] == "error", label
             assert actual.get("fault_type") != "RestUntranslatable", label
+            rpc_message, rest_message = expected["message"], actual["message"]
+            if rpc_message.startswith("API read() CRUD ERROR #10: "):
+                assert rest_message == rpc_message.removeprefix("API read() CRUD ERROR #10: "), label
+            elif " data type doesn't support " in rpc_message:
+                assert rest_message == rpc_message.split(":\n", 1)[0], label
+            elif " doesn't exist:\n" in rpc_message:
+                assert rest_message == rpc_message.split(":\n", 1)[0] + ".", label
+            elif label == "condition/entity_unknown_type":
+                prefix = "API read() invalid/missing entity hash string 'type': "
+                assert rpc_message.startswith(prefix.rstrip() + "\n")
+                assert rest_message.startswith(prefix)
+                assert " Valid entity types: [" in rest_message and '"Shot"' in rest_message
+            else:
+                assert rest_message == rpc_message.replace(":\n", ": ").replace(
+                    '"\nCorrect format', '" Correct format',
+                ), label
 
 
 def test_paired_follow_queries_match_except_follower_uuids(rest_snapshot, snapshot) -> None:
