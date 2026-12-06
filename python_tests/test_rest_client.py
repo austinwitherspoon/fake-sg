@@ -760,6 +760,25 @@ def test_rest_trace_normalizes_known_link_ids_and_response_timestamps() -> None:
     assert body["timestamp"] == "<datetime:iso>"
 
 
+def test_rest_protocol_capture_rejects_unscoped_records() -> None:
+    """Abort before recording protocol responses if the asset filter is not isolated."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    response = RestResponse(200, Message(), b'{"data":[{"id":999}]}')
+    with (
+        patch.object(client, "create", side_effect=[
+            {"type": "Project", "id": 1}, {"type": "Asset", "id": 2}, {"type": "Asset", "id": 3},
+        ]),
+        patch.object(client, "raw", return_value=response) as raw,
+        patch.object(client, "delete") as delete,
+    ):
+        with pytest.raises(RuntimeError, match="did not isolate"):
+            capture_shotgun_queries.capture_rest_protocol(client, [])
+    assert raw.call_count == 1
+    assert delete.call_count == 3
+
+
 def test_seed_project_rejects_rest_client() -> None:
     """Keep setup independent of REST features and the operations under capture."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

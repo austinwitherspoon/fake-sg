@@ -80,6 +80,91 @@ def capture_rest_spec(client: RestShotgun) -> dict[str, Any]:
     }
 
 
+def capture_rest_protocol(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture REST routing, negotiation, paging, and validation with disposable assets."""
+    project = client.create("Project", {"name": f"synthetic rest protocol {uuid4().hex}"})
+    assets = []
+    try:
+        code = f"synthetic_rest_protocol_{uuid4().hex}"
+        for _ in range(2):
+            assets.append(client.create("Asset", {"project": project, "code": code}))
+        path = f"/entity/assets/{assets[0]['id']}"
+        scoped = [("filter[code]", code)]
+        scope_response = client.raw("GET", "/entity/assets", query=scoped)
+        if scope_response.status != 200 or {
+            row["id"] for row in scope_response.json()["data"]
+        } != {asset["id"] for asset in assets}:
+            raise RuntimeError("REST protocol capture filter did not isolate its synthetic assets")
+        cases = CaptureCases()
+        requests: list[tuple[str, str, str, dict[str, Any]]] = [
+            ("version_1", "GET", f"/api/v1{path}", {}),
+            ("version_1_1", "GET", path, {}),
+            ("version_2", "GET", f"/api/v2{path}", {}),
+            ("unknown_path", "GET", "/unknown_fake_sg_route", {}),
+            ("unknown_method", "PATCH", path, {}),
+            ("nonnumeric_id", "GET", "/entity/assets/not-an-id", {}),
+            ("missing_id", "GET", "/entity/assets/999999999", {}),
+            ("trailing_slash", "GET", "/entity/assets/", {"query": scoped}),
+            ("head", "HEAD", path, {}),
+            ("options", "OPTIONS", path, {
+                "headers": {"Origin": "https://example.invalid", "Access-Control-Request-Method": "GET"},
+            }),
+            ("accept_html", "GET", path, {"headers": {"Accept": "text/html"}}),
+            ("accept_json", "GET", path, {"headers": {"Accept": "application/json"}}),
+            ("accept_any", "GET", path, {"headers": {"Accept": "*/*"}}),
+            ("search_wrong_content_type", "POST", "/entity/assets/_search", {"json_body": []}),
+            ("summarize_wrong_content_type", "POST", "/entity/assets/_summarize", {"json_body": {}}),
+            ("text_search_wrong_content_type", "POST", "/entity/_text_search", {"json_body": {}}),
+            ("create_wrong_content_type", "POST", "/entity/assets", {
+                "headers": {"Content-Type": "text/plain"}, "body": b"{}",
+            }),
+            ("token_wrong_content_type", "POST", "/auth/access_token", {
+                "json_body": {}, "authenticated": False,
+            }),
+            ("invalid_empty", "POST", "/entity/assets", {
+                "headers": {"Content-Type": "application/json"}, "body": b"",
+            }),
+            ("invalid_garbage", "POST", "/entity/assets", {
+                "headers": {"Content-Type": "application/json"}, "body": b"{",
+            }),
+            ("invalid_array", "POST", "/entity/assets", {"json_body": []}),
+            ("sort_empty", "GET", "/entity/assets", {"query": [*scoped, ("sort", "")]}),
+            ("default_order", "GET", "/entity/assets", {"query": scoped}),
+            ("link_parameters", "GET", "/entity/assets", {"query": [
+                *scoped, ("unknown", "a b"), ("fields", "code,description"), ("sort", "code"),
+            ]}),
+            ("link_wildcard", "GET", "/entity/assets", {"query": [*scoped, ("fields", "*")]}),
+            ("auth_before_validation", "GET", "/entity/assets", {
+                "query": [("page[size]", "abc")], "authenticated": False,
+            }),
+            ("auth_before_content_type", "POST", "/entity/assets/_search", {
+                "json_body": [], "authenticated": False,
+            }),
+        ]
+        for size in ("0", "1", "4999", "5000", "5001", "abc"):
+            requests.append((f"page_size_{size}", "GET", "/entity/assets", {
+                "query": [*scoped, ("page[size]", size)],
+            }))
+        requests.append(("page_past_end", "GET", "/entity/assets", {
+            "query": [*scoped, ("page[size]", "1"), ("page[number]", "999999")],
+        }))
+        for label, method, request_path, kwargs in requests:
+            response = client.raw(method, request_path, **kwargs)
+            cases.append({
+                "label": label,
+                "cors_headers": {
+                    key.lower(): value for key, value in response.headers.items()
+                    if key.lower().startswith("access-control-") or key.lower() == "vary"
+                },
+            })
+        check_public_data(cases, private_values)
+        return cases
+    finally:
+        for asset in assets:
+            client.delete("Asset", asset["id"])
+        client.delete("Project", project["id"])
+
+
 class CaptureRequestTrace:
     """Keep the most recent top-level Shotgun call while one capture runs."""
 
@@ -7055,6 +7140,8 @@ STANDALONE_SECTIONS = {
     "page_settings_queries": capture_page_settings_queries,
 }
 
+REST_ONLY_SECTIONS = {"rest_protocol": capture_rest_protocol}
+
 REST_SECTIONS = (
     "queries", "dotted_queries", "mutations", "mutation_defaults",
     "entity_mutations", "note_mutations", "field_type_mutations",
@@ -7065,7 +7152,7 @@ REST_SECTIONS = (
     "summarize_queries", "text_search_queries", "page_settings_queries",
     "uploaded_attachment", "thumbnail_mutations", "web_url_attachments", "local_url_attachments",
     "activity_queries", "navigation_queries", "export_page_queries", "follow_queries",
-    "work_schedule_api",
+    "work_schedule_api", "rest_protocol",
 )
 
 
@@ -7080,6 +7167,8 @@ def install_capture_request_tracing() -> None:
         globals()[name] = trace_capture_requests(function)
     for section, function in STANDALONE_SECTIONS.items():
         STANDALONE_SECTIONS[section] = globals()[function.__name__]
+    for section, function in REST_ONLY_SECTIONS.items():
+        REST_ONLY_SECTIONS[section] = globals()[function.__name__]
 
 
 install_capture_request_tracing()
@@ -7127,7 +7216,8 @@ def run_rest_sections(
     An existing fixture retains its other sections. The output is written only
     after every requested section succeeds and passes the privacy check.
     """
-    unsupported = set(sections) - (set(REST_SECTIONS) & STANDALONE_SECTIONS.keys())
+    available = {**STANDALONE_SECTIONS, **REST_ONLY_SECTIONS}
+    unsupported = set(sections) - (set(REST_SECTIONS) & available.keys())
     if unsupported:
         raise ValueError(f"Sections are not standalone REST captures: {', '.join(sorted(unsupported))}")
     if output.is_file():
@@ -7148,7 +7238,7 @@ def run_rest_sections(
     metadata = results.get("_request_metadata", {})
     for section in sections:
         CAPTURED_REQUEST_METADATA.pop(section, None)
-        function = STANDALONE_SECTIONS[section]
+        function = available[section]
         arguments: dict[str, Any] = {"private_values": private_values}
         if "setup_client" in inspect.signature(function).parameters:
             arguments["setup_client"] = setup_client
@@ -7339,7 +7429,7 @@ def main() -> None:
         help="Choose the API to capture (default: both)",
     )
     parser.add_argument(
-        "--section", action="append", choices=sorted(STANDALONE_SECTIONS),
+        "--section", action="append", choices=sorted(set(STANDALONE_SECTIONS) | set(REST_ONLY_SECTIONS)),
         help="Recapture only this standalone section of an existing fixture (repeatable)",
     )
     parser.add_argument(
@@ -7358,12 +7448,17 @@ def main() -> None:
         unsupported = set(args.section) - set(REST_SECTIONS)
         if unsupported:
             parser.error(f"Sections are JSON-RPC-only: {', '.join(sorted(unsupported))}")
+    if args.api == "rpc" and args.section and set(args.section) & REST_ONLY_SECTIONS.keys():
+        parser.error("REST-only sections require --api rest or both")
     server, settings = shotgun_settings(args)
     private_values = private_connection_values(server, settings)
     if args.api in ("rpc", "both"):
         rpc_args = copy.copy(args)
         rpc_args.output = args.output or DEFAULT_QUERY_FILE
-        run_rpc_capture(rpc_args, server, settings, private_values)
+        if args.section:
+            rpc_args.section = [section for section in args.section if section in STANDALONE_SECTIONS]
+        if not args.section or rpc_args.section:
+            run_rpc_capture(rpc_args, server, settings, private_values)
     if args.api in ("rest", "both") and not args.thumbnail_fixtures:
         rest_args = copy.copy(args)
         rest_args.output = args.output or DEFAULT_REST_QUERY_FILE
