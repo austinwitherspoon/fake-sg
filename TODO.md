@@ -40,15 +40,20 @@ effects. [read.rs](src/shotgun_api/read.rs) combines request processing,
 filter compilation, SQL, sorting, and result projection. Their size and
 cross-module dependencies make changes harder to review.
 
-- [ ] Split these modules incrementally along cohesive boundaries, reusing
+- [x] Split these modules incrementally along cohesive boundaries, reusing
   existing [read validation](src/shotgun_api/read/validate.rs) and dotted
   path handling rather than duplicating behavior.
-- [ ] Keep transaction ownership, request and fault ordering, batch rollback,
+- [x] Keep transaction ownership, request and fault ordering, batch rollback,
   ID allocation, permissions, relationship handling, and event side effects
   unchanged. Avoid moving logic solely to shorten files.
-- [ ] Run focused reference replay and integration tests after each extraction;
+- [x] Run focused reference replay and integration tests after each extraction;
   include reads, standalone and batch mutations, links, permissions, and
   scheduling as applicable.
+  (`write.rs` now delegates to `write/{values,links,retire,booking,upload}.rs`
+  and `read.rs` to `read/{filter,project,sort}.rs`. Each extraction moved code
+  unchanged apart from imports and visibility; `cargo test` ran after each, and
+  the full pytest suite, including reference replays, passed on the result.
+  Transaction orchestration, CRUD, and Task scheduling remain in `write.rs`.)
 
 ### Organize integration tests around behavior
 

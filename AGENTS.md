@@ -81,14 +81,22 @@ planned features as already implemented.
 ## Layout and entry points
 
 - `src/lib.rs`: shared Axum routes.
-- `src/shotgun_api.rs` and `src/shotgun_api/`: Shotgun HTTP endpoints and read
-  implementation. `activity.rs` records and reads activity streams,
+- `src/shotgun_api.rs` and `src/shotgun_api/`: Shotgun HTTP endpoints. `activity.rs` records and reads activity streams,
   `note_thread.rs` reads Note conversations, `nav.rs` implements project
   navigation, and `export_page.rs` exports configured Page layouts.
   `src/shotgun_api/ruby.rs` ports Ruby's `pp` layout so faults
   echo request values exactly like the source server, `smart_cut.rs` keeps Shot
   smart cut fields consistent, and `user_state.rs` stores per-caller fields
   such as `read_by_current_user` and `current_user_favorite`.
+- `src/shotgun_api/read.rs`: read request parsing and query execution.
+  `read/filter.rs` compiles filters to SQL, `read/project.rs` decodes returned
+  values, `read/sort.rs` orders results with Shotgun's text collation,
+  `read/dotted.rs` resolves dotted paths, and `read/validate.rs` checks requests.
+- `src/shotgun_api/write.rs`: mutation transactions, CRUD, and batch ordering.
+  `write/values.rs` validates and converts scalar values, `write/links.rs`
+  maintains routed multi-entity links, `write/retire.rs` handles retirement,
+  revival, and their cascades, `write/booking.rs` validates Booking and
+  Contract writes, and `write/upload.rs` stores uploads and thumbnails.
 - `src/shotgun_api/web.rs`: session-cookie web pages (permissions, preferences,
   schema, and Page export configuration) documented in `UNOFFICIAL_APIS.md`;
   `web/roles.rs` serves the role create, rename, reset, retire, and rule
