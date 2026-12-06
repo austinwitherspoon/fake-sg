@@ -5131,11 +5131,14 @@ class NoteMutationRecorder:
             )
         return value
 
-    def run(self, label: str, call: Any, creates: bool = False) -> Any:
+    def run(
+        self, label: str, call: Any, creates: bool = False, *, include_pending_requests: bool = False,
+    ) -> Any:
         """Record one result or explicit API fault and return the raw result.
 
         Set ``creates`` when the call returns new records, such as a batch, so
-        they receive placeholders before the result is normalized.
+        they receive placeholders before the result is normalized. Include
+        pending requests only when the RPC reference groups setup with a case.
         """
         trace = _ACTIVE_REQUEST_TRACE.get()
         request_sequence = trace.sequence if trace else 0
@@ -5144,18 +5147,22 @@ class NoteMutationRecorder:
         except AuthenticationFault:
             raise
         except Fault as error:
-            record = attach_captured_request({
+            record = {
                 "label": label, "outcome": "error", "message": self.normalize(str(error)),
-            }, request_sequence)
+            }
+            if not include_pending_requests:
+                record = attach_captured_request(record, request_sequence)
             if isinstance(error, RestUntranslatable):
                 record["fault_type"] = "RestUntranslatable"
             self.steps.append(record)
             return None
         if creates:
             self.remember(result)
-        record = attach_captured_request({
+        record = {
             "label": label, "outcome": "result", "result": self.normalize(result),
-        }, request_sequence)
+        }
+        if not include_pending_requests:
+            record = attach_captured_request(record, request_sequence)
         self.steps.append(record)
         return result
 
@@ -5441,7 +5448,7 @@ def _capture_entity_mutations(
             shot = recorder.create("Shot", {"project": project, "code": "smart cut"}, ["created_by"] + SMART_CUT_FIELDS)
             return {field: shot[field] for field in SMART_CUT_FIELDS}
 
-        run("shot_create_cut_fields", create_shot)
+        run("shot_create_cut_fields", create_shot, include_pending_requests=not isinstance(client, RestShotgun))
         if shot is None:
             raise RuntimeError("Could not create the synthetic smart-cut Shot")
         recorder.caller = shot["created_by"]
