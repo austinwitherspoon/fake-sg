@@ -485,6 +485,70 @@ def capture_rest_records(client: RestShotgun, private_values: list[str | None]) 
         client.delete("Project", project["id"])
 
 
+def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture upload initiation, signed transfer, completion, and rejection cases."""
+    project = client.create("Project", {"name": f"synthetic rest uploads {uuid4().hex}"})
+    asset = None
+    try:
+        asset = client.create("Asset", {"project": project, "code": f"synthetic uploads {uuid4().hex}"})
+        cases = CaptureCases()
+        for label, field, filename, content in (
+            ("attachment", "sg_creative_brief", "synthetic.txt", b"synthetic REST upload"),
+            ("image", "image", "synthetic.png", base64.b64decode(PIXEL_PNG)),
+            ("filmstrip", "filmstrip_image", "synthetic.png", base64.b64decode(PIXEL_PNG)),
+        ):
+            endpoint = f"/entity/assets/{asset['id']}/{field}/_upload"
+            started = client.raw("GET", endpoint, query=[("filename", filename)])
+            if started.status != 200:
+                client._raise_rest_error(started)
+            info = started.json()["data"]
+            upload_url = urlsplit(started.json()["links"]["upload"])
+            signed_path = upload_url.path + ("?" + upload_url.query if upload_url.query else "")
+            cases.append({"label": f"{label}/start"})
+            if label == "attachment":
+                query = parse_qsl(upload_url.query, keep_blank_values=True)
+                for case, key, value in (
+                    ("bad_signature", "signature", "fake_sg_invalid"),
+                    ("expired", "expiration", "1"),
+                ):
+                    if not any(name.lower() == key for name, _ in query):
+                        raise RuntimeError(f"Upload URL is missing {key}")
+                    changed = [(name, value if name.lower() == key else item) for name, item in query]
+                    client.raw("PUT", upload_url.path + "?" + urlencode(changed), body=content,
+                               headers={"Content-Type": "application/octet-stream"})
+                    cases.append({"label": case})
+                client.raw("PUT", signed_path, body=b"--synthetic--\r\n", headers={
+                    "Content-Type": "multipart/form-data; boundary=synthetic",
+                })
+                cases.append({"label": "multipart"})
+                for missing_label, missing in (
+                    ("empty", {}), ("upload_info_only", {"upload_info": {}}),
+                    ("upload_data_only", {"upload_data": {}}),
+                ):
+                    client.raw("POST", endpoint, json_body=missing)
+                    cases.append({"label": f"missing_completion_{missing_label}"})
+            transferred = client.raw(
+                "PUT", signed_path, body=content, headers={"Content-Type": "application/octet-stream"},
+            )
+            if transferred.status != 200:
+                client._raise_rest_error(transferred)
+            info.update(transferred.json()["data"])
+            cases.append({"label": f"{label}/transfer"})
+            completed = client.raw("POST", endpoint, json_body={"upload_info": info, "upload_data": {}})
+            if not 200 <= completed.status < 300:
+                client._raise_rest_error(completed)
+            cases.append({"label": f"{label}/complete"})
+        check_public_data(cases, private_values)
+        return cases
+    finally:
+        if asset is not None:
+            attachments = client.find("Attachment", [["attachment_links", "is", entity_link(asset)]], ["id"])
+            for attachment in attachments:
+                client.delete("Attachment", attachment["id"])
+            client.delete("Asset", asset["id"])
+        client.delete("Project", project["id"])
+
+
 class CaptureRequestTrace:
     """Keep the most recent top-level Shotgun call while one capture runs."""
 
@@ -7480,7 +7544,8 @@ STANDALONE_SECTIONS = {
 }
 
 REST_ONLY_SECTIONS = {
-    "rest_protocol": capture_rest_protocol, "rest_auth": capture_rest_auth, "rest_records": capture_rest_records,
+    "rest_protocol": capture_rest_protocol, "rest_auth": capture_rest_auth,
+    "rest_records": capture_rest_records, "rest_uploads": capture_rest_uploads,
 }
 
 REST_SECTIONS = (
@@ -7493,7 +7558,7 @@ REST_SECTIONS = (
     "summarize_queries", "text_search_queries", "page_settings_queries",
     "uploaded_attachment", "thumbnail_mutations", "web_url_attachments", "local_url_attachments",
     "activity_queries", "navigation_queries", "export_page_queries", "follow_queries",
-    "work_schedule_api", "rest_protocol", "rest_simple_filters", "rest_auth", "rest_records",
+    "work_schedule_api", "rest_protocol", "rest_simple_filters", "rest_auth", "rest_records", "rest_uploads",
 )
 
 

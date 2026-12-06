@@ -392,7 +392,7 @@ uv run --script scripts/capture_shotgun_queries.py --api rpc --section task_depe
 The capture script also accepts `--api rest` or `--api both` (the default).
 REST capture integration is still in progress; individual supported sections
 can be captured separately with `--api rest --section <name>`, including the
-REST-only `rest_protocol`, `rest_auth`, and `rest_records` sections. The
+REST-only `rest_protocol`, `rest_auth`, `rest_records`, and `rest_uploads` sections. The
 authentication capture requires login/password credentials and records claim
 shapes, not claim values.
 

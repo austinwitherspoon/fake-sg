@@ -820,6 +820,25 @@ def test_rest_records_capture_rejects_unscoped_list() -> None:
     assert delete.call_count == 2
 
 
+def test_rest_upload_capture_requires_signed_parameters() -> None:
+    """Do not treat an unsigned upload URL as a signature-expiry test."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    response = RestResponse(200, Message(), b'{"data":{},"links":{"upload":"/api/v1/upload"}}')
+    with (
+        patch.object(client, "create", side_effect=[
+            {"type": "Project", "id": 1}, {"type": "Asset", "id": 2},
+        ]),
+        patch.object(client, "raw", return_value=response),
+        patch.object(client, "find", return_value=[]),
+        patch.object(client, "delete") as delete,
+    ):
+        with pytest.raises(RuntimeError, match="missing signature"):
+            capture_shotgun_queries.capture_rest_uploads(client, [])
+    assert delete.call_count == 2
+
+
 def test_rest_auth_capture_keeps_only_claim_shapes_and_retires_once() -> None:
     """Capture claim structure without token contents and avoid a second user retirement."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
