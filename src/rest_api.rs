@@ -71,7 +71,15 @@ async fn dispatch(
     let accept = headers
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok());
-    if accept.is_some_and(|value| value.contains("application/vnd+shotgun.api3_hash+json")) {
+    if accept.is_some_and(|value| {
+        value.split(',').all(|part| {
+            matches!(
+                part.split(';').next().unwrap_or("").trim(),
+                "application/vnd+shotgun.api3_array+json"
+                    | "application/vnd+shotgun.api3_hash+json"
+            )
+        })
+    }) {
         return (
             StatusCode::NOT_ACCEPTABLE,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
@@ -489,17 +497,36 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::FOUND);
         assert_eq!(response.headers()[header::LOCATION], "/user/login");
+        for accept in [
+            "application/vnd+shotgun.api3_hash+json",
+            "application/vnd+shotgun.api3_array+json",
+        ] {
+            let response = app()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/missing")
+                        .header(header::ACCEPT, accept)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
+        }
         let response = app()
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/missing")
-                    .header(header::ACCEPT, "application/vnd+shotgun.api3_hash+json")
+                    .header(
+                        header::ACCEPT,
+                        "application/vnd+shotgun.api3_hash+json,application/json",
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     /// Keep HEAD bodies empty and return the observed CORS preflight headers.

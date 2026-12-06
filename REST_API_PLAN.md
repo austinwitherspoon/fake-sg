@@ -107,9 +107,10 @@ version has no webhook endpoints. They return the generic 404 (§2.6).
   non-numeric record IDs return **404** with `Accept: application/json`:
   `{"errors":[{"id":"<32 hex>","status":404,"code":103,"title":"Not Found","source":null,"detail":null,"meta":null}]}`.
   With no `Accept` header or with `Accept: text/html`, the current reference
-  site instead returns 302 to `/user/login`; the api3 hash media type yields
-  406. The same negotiation applies to `/api/v2`; a valid entity GET also
-  returns 406 when that media type is requested.
+  site instead returns 302 to `/user/login`; the api3 hash and array media
+  types alone yield 406, but a supported alternative can be selected. The same
+  negotiation applies to `/api/v2`; a valid entity GET also returns 406 when
+  those media types alone are requested.
 - A trailing slash is accepted (`GET /entity/assets/` lists records).
 - `HEAD` works like `GET` with an empty body. `OPTIONS` returns 200 with an
   empty body and no content type. With an `Origin` and
