@@ -2091,6 +2091,15 @@ def capture_task_split_mutations(
     return cases
 
 
+def rpc_setup_client(client: Shotgun, setup_client: Shotgun | None) -> Shotgun:
+    """Use a separate RPC client for setup when a capture uses REST."""
+    if isinstance(client, RestShotgun):
+        if setup_client is None or isinstance(setup_client, RestShotgun):
+            raise ValueError("This REST capture requires a JSON-RPC setup client")
+        return setup_client
+    return client
+
+
 def retire_calendar_rules(client: Shotgun, owner_field: str, owner: dict[str, Any]) -> None:
     """Retire rules belonging to a disposable owner before retiring that owner."""
     for rule in client.find("WorkDayRule", [[owner_field, "is", owner]], ["id"]):
@@ -2098,9 +2107,10 @@ def retire_calendar_rules(client: Shotgun, owner_field: str, owner: dict[str, An
 
 
 def capture_project_calendar_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture schedules using a disposable project's dated workday exception."""
+    rules_client = rpc_setup_client(client, setup_client)
     project = client.create("Project", {"name": f"synthetic calendar {uuid4().hex}"})
     cases = CaptureCases()
     fields = ["start_date", "due_date", "duration", "splits", "split_durations"]
@@ -2136,15 +2146,16 @@ def capture_project_calendar_mutations(
             finally:
                 client.delete("Task", task["id"])
     finally:
-        retire_calendar_rules(client, "project", project)
+        retire_calendar_rules(rules_client, "project", project)
         client.delete("Project", project["id"])
     return cases
 
 
 def capture_user_calendar_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture disposable users' dated calendar overrides and reassignment effects."""
+    rules_client = rpc_setup_client(client, setup_client)
     project = client.create("Project", {"name": f"synthetic calendar {uuid4().hex}"})
     users = []
     cases = CaptureCases()
@@ -2203,9 +2214,9 @@ def capture_user_calendar_mutations(
             finally:
                 client.delete("Task", task["id"])
     finally:
-        retire_calendar_rules(client, "project", project)
+        retire_calendar_rules(rules_client, "project", project)
         for user in users:
-            retire_calendar_rules(client, "user", user)
+            retire_calendar_rules(rules_client, "user", user)
         client.delete("Project", project["id"])
         for user in users:
             client.delete("HumanUser", user["id"])
@@ -2213,9 +2224,10 @@ def capture_user_calendar_mutations(
 
 
 def capture_recurring_calendar_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture project and user weekly rules with optional inclusive date bounds."""
+    rules_client = rpc_setup_client(client, setup_client)
     project = client.create("Project", {"name": f"synthetic weekly calendar {uuid4().hex}"})
     user = None
     cases = CaptureCases()
@@ -2235,7 +2247,7 @@ def capture_recurring_calendar_mutations(
                     "day_of_week": 3, "working": False, "precedence": 1,
                     "start_date": start, "end_date": end,
                 }
-                rule = client.create("WorkDayRule", data)
+                rule = rules_client.create("WorkDayRule", data)
                 try:
                     task = client.create("Task", {
                         "project": project, "content": "synthetic weekly calendar",
@@ -2252,7 +2264,7 @@ def capture_recurring_calendar_mutations(
                     finally:
                         client.delete("Task", task["id"])
                 finally:
-                    client.delete("WorkDayRule", rule["id"])
+                    rules_client.delete("WorkDayRule", rule["id"])
     finally:
         if user is not None:
             client.delete("HumanUser", user["id"])
@@ -2261,9 +2273,10 @@ def capture_recurring_calendar_mutations(
 
 
 def capture_calendar_precedence_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture conflicting project and user rule precedence and equal-priority ties."""
+    rules_client = rpc_setup_client(client, setup_client)
     project = client.create("Project", {"name": f"synthetic rule priority {uuid4().hex}"})
     user = None
     cases = CaptureCases()
@@ -2286,7 +2299,7 @@ def capture_calendar_precedence_mutations(
             created = []
             try:
                 for owner, working, precedence in rules:
-                    created.append(client.create("WorkDayRule", {
+                    created.append(rules_client.create("WorkDayRule", {
                         owner: project if owner == "project" else user,
                         "day_of_week": 3, "working": working, "precedence": precedence,
                     }))
@@ -2304,7 +2317,7 @@ def capture_calendar_precedence_mutations(
                     client.delete("Task", task["id"])
             finally:
                 for rule in created:
-                    client.delete("WorkDayRule", rule["id"])
+                    rules_client.delete("WorkDayRule", rule["id"])
     finally:
         if user is not None:
             client.delete("HumanUser", user["id"])
@@ -2313,9 +2326,10 @@ def capture_calendar_precedence_mutations(
 
 
 def capture_workday_rule_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture how rule creation, retirement, and revival reschedule existing tasks."""
+    rules_client = rpc_setup_client(client, setup_client)
     project = client.create("Project", {"name": f"synthetic rule changes {uuid4().hex}"})
     user = None
     tasks = []
@@ -2353,10 +2367,39 @@ def capture_workday_rule_mutations(
             return result
 
         for owner in ("user", "project"):
-            rule = client.create("WorkDayRule", {
+            data = {
                 owner: user if owner == "user" else project,
                 "day_of_week": 3, "working": False, "precedence": 1,
-            })
+            }
+            if isinstance(client, RestShotgun):
+                def observe(operation: Any) -> tuple[dict[str, Any], Any]:
+                    """Record an actual REST rule operation or its explicit fault."""
+                    try:
+                        result = operation()
+                    except AuthenticationFault:
+                        raise
+                    except Fault as error:
+                        return {"outcome": "error", "type": type(error).__name__, "message": str(error)}, None
+                    return {"outcome": "result"}, result
+
+                created, rule = observe(lambda: client.create("WorkDayRule", data))
+                created["state"] = capture()
+                if rule is None:
+                    rule = rules_client.create("WorkDayRule", data)
+                try:
+                    deleted, _ = observe(lambda: client.delete("WorkDayRule", rule["id"]))
+                    deleted["state"] = capture()
+                    if deleted["outcome"] == "error":
+                        rules_client.delete("WorkDayRule", rule["id"])
+                    revived, _ = observe(lambda: client.revive("WorkDayRule", rule["id"]))
+                    revived["state"] = capture()
+                    case = {"owner": owner, "created": created, "deleted": deleted, "revived": revived}
+                    check_public_data(case, private_values)
+                    cases.append(case)
+                finally:
+                    rules_client.delete("WorkDayRule", rule["id"])
+                continue
+            rule = client.create("WorkDayRule", data)
             try:
                 created = capture()
                 client.delete("WorkDayRule", rule["id"])
@@ -2380,9 +2423,10 @@ def capture_workday_rule_mutations(
 
 
 def capture_work_schedule_api(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> dict[str, Any]:
     """Capture work_schedule_read, work_schedule_update, duration recalculation, and faults."""
+    rules_client = rpc_setup_client(client, setup_client)
     trace = _ACTIVE_REQUEST_TRACE.get()
     project = client.create("Project", {"name": f"synthetic ws api {uuid4().hex}"})
     user = None
@@ -2451,7 +2495,7 @@ def capture_work_schedule_api(
                 data["project"] = proj_ref
             if spec["owner"] in ("user", "both"):
                 data["user"] = user_ref
-            created_rules.append(client.create("WorkDayRule", data)["id"])
+            created_rules.append(rules_client.create("WorkDayRule", data)["id"])
 
         read_cases.extend([
             read_case("project_reasons_and_ties", "2026-12-07", "2026-12-12", use_project=True),
@@ -2461,7 +2505,7 @@ def capture_work_schedule_api(
 
         # Clean rules before testing work_schedule_update & duration recalculation.
         for rule_id in created_rules:
-            client.delete("WorkDayRule", rule_id)
+            rules_client.delete("WorkDayRule", rule_id)
         created_rules.clear()
 
         # Test work_schedule_update replacement & return payload.
@@ -2491,8 +2535,8 @@ def capture_work_schedule_api(
         record_case_requests(["after_updates_read"], after_updates_sequence)
 
         # Clean rules before duration recalculation scenarios.
-        retire_calendar_rules(client, "project", proj_ref)
-        retire_calendar_rules(client, "user", user_ref)
+        retire_calendar_rules(rules_client, "project", proj_ref)
+        retire_calendar_rules(rules_client, "user", user_ref)
 
         task_specs = [
             ("unsplit", {"start_date": "2026-12-07", "duration": 1440}, None),
@@ -2635,12 +2679,12 @@ def capture_work_schedule_api(
             except Fault:
                 pass
             client.delete("Task", tid)
-        retire_calendar_rules(client, "project", entity_link(project))
+        retire_calendar_rules(rules_client, "project", entity_link(project))
         if user is not None:
-            retire_calendar_rules(client, "user", entity_link(user))
+            retire_calendar_rules(rules_client, "user", entity_link(user))
         for rule_id in created_rules:
             try:
-                client.delete("WorkDayRule", rule_id)
+                rules_client.delete("WorkDayRule", rule_id)
             except Fault:
                 pass
         if user is not None:

@@ -860,6 +860,17 @@ def test_saved_filter_updates_record_rest_faults() -> None:
     assert update.call_count == 4
 
 
+def test_rest_calendar_capture_requires_rpc_setup() -> None:
+    """Reject REST calendar captures before creating records without a setup client."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    with patch.object(client, "create") as create:
+        with pytest.raises(ValueError, match="JSON-RPC setup client"):
+            capture_shotgun_queries.capture_project_calendar_mutations(client, [])
+    create.assert_not_called()
+
+
 def test_rest_section_capture_is_isolated_and_atomic(tmp_path: Path) -> None:
     """Create and refresh a REST-only fixture without writing partial failures."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
