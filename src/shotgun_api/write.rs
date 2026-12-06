@@ -2627,9 +2627,13 @@ fn update_with(
                 && matches!(field_name, "start_date" | "end_date")
                 && value.is_null()
             {
-                return Err(fault(format!(
-                    "API update() CRUD ERROR #5: Update failed for [Booking.{field_name}]: Invalid properties for new Booking: {field_name} is required."
-                )));
+                return Err(super::fault::crud_failure(
+                    "update",
+                    5,
+                    format!(
+                        "Update failed for [Booking.{field_name}]: Invalid properties for new Booking: {field_name} is required."
+                    ),
+                ));
             }
             if human_names.is_some()
                 && matches!(

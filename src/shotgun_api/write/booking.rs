@@ -267,9 +267,11 @@ pub(super) fn validate_booking_create(
         _ => None,
     };
     if let Some(message) = message {
-        return Err(fault(format!(
-            "API create() CRUD ERROR #6: Create failed for [Booking]: Invalid properties for new Booking: {message}."
-        )));
+        return Err(crate::shotgun_api::fault::crud_failure(
+            "create",
+            6,
+            format!("Create failed for [Booking]: Invalid properties for new Booking: {message}."),
+        ));
     }
     Ok(())
 }
@@ -451,4 +453,65 @@ pub(super) fn validate_contract_revival(
     Err(fault(format!(
         "API revive() CRUD ERROR #10: Revive failed for [Contract with id={id}]: {message}"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Check Booking validation retains both transports' fault details.
+
+    use super::*;
+
+    /// Validate a missing Booking start date through the actual create check.
+    #[test]
+    fn booking_create_date_fault_is_structured() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE Booking (id INTEGER PRIMARY KEY, project_id INTEGER, vacation INTEGER, start_date TEXT, end_date TEXT);
+                 INSERT INTO Booking VALUES (1, 1, 0, NULL, '2026-01-02');",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut entity = schema::Entity::default();
+        for (name, storage) in [
+            (
+                "project",
+                schema::FieldStorage::EntityRef {
+                    type_column: "project_type".into(),
+                    id_column: "project_id".into(),
+                },
+            ),
+            ("vacation", schema::FieldStorage::Scalar("vacation".into())),
+            (
+                "start_date",
+                schema::FieldStorage::Scalar("start_date".into()),
+            ),
+            ("end_date", schema::FieldStorage::Scalar("end_date".into())),
+        ] {
+            entity.fields.insert(
+                name.into(),
+                schema::Field {
+                    display_column_id: None,
+                    data_type: schema::FieldType::new("text", schema::Metadata::default()).unwrap(),
+                    display_name: None,
+                    description: None,
+                    storage,
+                },
+            );
+        }
+        let Err(ReadError::Structured(fault)) = validate_booking_create(&entity, &transaction, 1)
+        else {
+            panic!("expected structured Booking fault");
+        };
+        let title = "Create failed for [Booking]: Invalid properties for new Booking: start_date is required.";
+        assert_eq!(fault.summary.as_deref(), Some(title));
+        assert_eq!(
+            fault.message,
+            format!("API create() CRUD ERROR #6: {title}")
+        );
+        assert!(matches!(
+            fault.kind,
+            crate::shotgun_api::fault::FaultKind::Crud
+        ));
+    }
 }
