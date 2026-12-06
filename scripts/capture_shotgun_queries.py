@@ -1789,6 +1789,60 @@ class CaptureCases(list[Any]):
         self._request_sequence = trace.sequence
 
 
+def normalize_export_csv_ids(text: str, kind: str, identities: dict[tuple[str, int], str]) -> str:
+    """Replace known IDs only in CSV Id columns while preserving the original bytes as text."""
+    position = 1 if text.startswith("\ufeff") else 0
+    result = [text[:position]]
+    row, column = 0, 0
+    id_columns: set[int] = set()
+    while position < len(text):
+        start = position
+        quoted = text[position] == '"'
+        if quoted:
+            position += 1
+            value = []
+            while position < len(text):
+                if text[position] == '"':
+                    if position + 1 < len(text) and text[position + 1] == '"':
+                        value.append('"')
+                        position += 2
+                    else:
+                        position += 1
+                        break
+                else:
+                    value.append(text[position])
+                    position += 1
+            else:
+                raise ValueError("Unterminated quoted CSV field")
+            field = "".join(value)
+        else:
+            while position < len(text) and text[position] not in ",\r\n":
+                if text[position] == '"':
+                    raise ValueError("Unexpected quote in CSV field")
+                position += 1
+            field = text[start:position]
+        if position < len(text) and text[position] not in ",\r\n":
+            raise ValueError("Unexpected character after CSV field")
+        if row == 0 and field == "Id":
+            id_columns.add(column)
+        replacement = identities.get((kind, int(field))) if row and column in id_columns and field.isdecimal() else None
+        result.append(f'"{replacement}"' if quoted and replacement else replacement or text[start:position])
+        if position == len(text):
+            break
+        separator = text[position]
+        position += 1
+        if separator == "\r" and position < len(text) and text[position] == "\n":
+            separator += "\n"
+            position += 1
+        result.append(separator)
+        if separator == ",":
+            column += 1
+        else:
+            row += 1
+            column = 0
+    return "".join(result)
+
+
 class CaptureObservationTimeline:
     """Track ordered state changes between named dictionary observations."""
 
@@ -9041,6 +9095,7 @@ def capture_export_page_queries(
     web_client = rpc_setup_client(client, setup_client)
     trace = _ACTIVE_REQUEST_TRACE.get()
     setup_actions = []
+    export_layout_types: dict[tuple[Any, str], str] = {}
     in_case = False
     cleaning_up = False
     retired: set[tuple[str, int]] = set()
@@ -9069,6 +9124,21 @@ def capture_export_page_queries(
             result = recorder.run(label, action)
         finally:
             in_case = False
+        if isinstance(client, RestShotgun) and trace:
+            for exchange in recorder.steps[-1].get("rest_exchanges", []):
+                response = exchange["response"]
+                if response["status"] != 200 or not (response.get("content-type") or "").startswith("text/csv"):
+                    continue
+                path = exchange["request"]["path"]
+                match = re.fullmatch(r"/api/v1(?:\.1)?/exports/page/([^/]+)(?:/([^/]+))?\.csv", path)
+                if not match:
+                    raise ValueError("CSV export has an unexpected path")
+                layout = unquote(match.group(2)) if match.group(2) else ""
+                kind = export_layout_types.get((match.group(1), layout))
+                if not kind or not isinstance(response.get("body"), str):
+                    raise ValueError("CSV export has no known synthetic layout")
+                recorder.steps[-1]["csv_id_kind"] = kind
+                response["body"] = normalize_export_csv_ids(response["body"], kind, trace.dynamic_ids)
         if setup_actions and trace:
             recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
             setup_actions.clear()
@@ -9192,7 +9262,18 @@ def capture_export_page_queries(
                     "layout_display_name": display, "exportable": flag, "csrf_token": "ignored"}
             if csv_spec is not None:
                 form["csv_spec"] = json.dumps(csv_spec)
-            return web("/page/set_page_exportable", form)
+            result = web("/page/set_page_exportable", form)
+            if isinstance(client, RestShotgun) and trace and isinstance(csv_spec, dict) and 200 <= result["status"] < 300:
+                page_id = trace.dynamic_ids.get(("Page", target["id"]), str(target["id"]))
+                keys = [(page_id, display)]
+                if layout == "body":
+                    keys.append((page_id, ""))
+                for key in keys:
+                    if flag == "true":
+                        export_layout_types[key] = csv_spec["type"]
+                    else:
+                        export_layout_types.pop(key, None)
+            return result
 
         def export(params: Any) -> Any:
             """Call export_page with raw parameters and hide record IDs in the CSV."""

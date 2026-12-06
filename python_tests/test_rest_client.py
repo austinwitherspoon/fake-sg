@@ -1196,6 +1196,16 @@ def test_rest_trace_normalizes_activity_ids_and_boundaries() -> None:
     assert empty["earliest_update_id"] == 0
 
 
+def test_export_csv_ids_keep_formatting_and_other_numeric_columns() -> None:
+    """Normalize only typed Id cells, preserving quoted newlines and numeric data."""
+    text = '\ufeff"Name","Id","Cut In",\r\n"line\n""quoted""","42","42",\r\n"other","43","7",\r\n'
+    assert capture_shotgun_queries.normalize_export_csv_ids(text, "Shot", {("Shot", 42): "<Shot#1>"}) == (
+        '\ufeff"Name","Id","Cut In",\r\n"line\n""quoted""","<Shot#1>","42",\r\n"other","43","7",\r\n'
+    )
+    with pytest.raises(ValueError, match="Unterminated"):
+        capture_shotgun_queries.normalize_export_csv_ids('"Id"\n"42', "Shot", {})
+
+
 def test_rest_trace_normalizes_reused_upload_timestamp() -> None:
     """Replace server-generated upload timestamps when clients send them back."""
     trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)

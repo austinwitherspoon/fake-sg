@@ -1107,8 +1107,8 @@ error-body differences. So:
   schedule data, recalculated Task fields, and faults are checked.
   Export replay saves and restores the site flag even on failure, checks web
   forms on owned Pages, and cleans up URL attachments created with records.
-  The first 15 export cases replay; unknown-Page web mutations and CSV
-  comparisons still require safe replay handling.
+  Fifty-two export cases replay, including byte-preserving CSV Id-column
+  comparisons. The unknown-Page web mutation still needs safe replay handling.
   Site replay verifies redacted info/spec metadata and retires scoped workday
   rules on success or failure. Schema replay tracks its uniquely named
   synthetic field through retirement and revival and cleans it up on failure.

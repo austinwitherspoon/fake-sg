@@ -501,6 +501,19 @@ def test_activity_offset_in_self_link_is_checked() -> None:
         compare_rest_response(exchange, response, {"<ActivityUpdate#1>": 43})
 
 
+def test_export_csv_replay_checks_typed_id_cells_and_exact_content() -> None:
+    """Resolve CSV record IDs without masking changes in other numeric columns."""
+    headers = Message()
+    headers["Content-Type"] = "text/csv; charset=utf-8"
+    exchange = {"request": {"path": "/api/v1.1/exports/page/1.csv"},
+                "response": {"status": 200, "content-type": "text/csv; charset=utf-8",
+                             "body": '"Id","Count"\r\n"<Shot#1>","42"\r\n'}}
+    response = RestResponse(200, headers, b'"Id","Count"\r\n"42","42"\r\n')
+    compare_rest_response(exchange, response, {"<Shot#1>": 42}, csv_id_kind="Shot")
+    with pytest.raises(AssertionError, match="body differs"):
+        compare_rest_response(exchange, response, {"<Shot#1>": 42}, csv_id_kind="Asset")
+
+
 def test_activity_snapshot_binds_ids_for_later_paging() -> None:
     """Replay a scoped stream snapshot before using its update ID as a paging bound."""
     headers = Message()

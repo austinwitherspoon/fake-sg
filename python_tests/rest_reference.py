@@ -19,7 +19,9 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 from urllib.request import HTTPSHandler, Request, build_opener
 from uuid import uuid4
 
-from scripts.capture_shotgun_queries import CaptureRequestTrace, RawRpcRecorder, scope_navigation_children
+from scripts.capture_shotgun_queries import (
+    CaptureRequestTrace, RawRpcRecorder, normalize_export_csv_ids, scope_navigation_children,
+)
 from scripts.shotgun_rest_client import RestResponse, RestShotgun, RestUntranslatable, _NoRedirect, _capture_body, _entity_path
 from shotgun_api3 import Shotgun, ShotgunError
 
@@ -730,6 +732,7 @@ def bind_entity_results(expected: Any, actual: Any, entities: dict[str, int]) ->
 def compare_rest_response(
     exchange: dict[str, Any], response: RestResponse, entities: dict[str, int], *,
     caller_values: list[str] | None = None, substitutions: dict[str, str] | None = None,
+    csv_id_kind: str | None = None,
 ) -> None:
     """Compare a response and atomically bind identities after a complete match."""
     expected = exchange["response"]
@@ -763,6 +766,10 @@ def compare_rest_response(
         "request": exchange["request"], "response": {"body": actual_body},
     })
     actual_body = trace.normalize(trace.rest_exchanges[-1][1]["response"]["body"])
+    if csv_id_kind is not None:
+        if not isinstance(actual_body, str) or not (content_type or "").startswith("text/csv"):
+            raise ValueError("CSV identity normalization requires a CSV response")
+        actual_body = normalize_export_csv_ids(actual_body, csv_id_kind, trace.dynamic_ids)
     def resolve_arithmetic(value: Any) -> Any:
         """Evaluate recorded ID arithmetic without replacing ordinary identity tokens."""
         if isinstance(value, str) and (value.startswith("<sum:") or value.startswith("<offset:")):
@@ -798,6 +805,7 @@ def replay_rest_exchange(
     query_overrides: dict[str, str] | None = None,
     on_response: Callable[[RestResponse], None] | None = None,
     response_transform: Callable[[RestResponse], RestResponse] | None = None,
+    csv_id_kind: str | None = None,
 ) -> RestResponse:
     """Send and compare one recorded exchange, saving successful token bindings."""
     if bindings and bindings.get("response") and auth_values is None:
@@ -822,7 +830,10 @@ def replay_rest_exchange(
         on_response(response)
     if response_transform is not None:
         response = response_transform(response)
-    compare_rest_response(exchange, response, entities, caller_values=caller_values, substitutions=substitutions)
+    compare_rest_response(
+        exchange, response, entities, caller_values=caller_values, substitutions=substitutions,
+        csv_id_kind=csv_id_kind,
+    )
     if bindings and bindings.get("response"):
         assert auth_values is not None
         bind_auth_response(response.json(), bindings, auth_values)
@@ -1722,6 +1733,7 @@ def replay_rest_cases(
                         query_overrides=upload_binding.get("query_overrides"),
                         on_response=record_schema_field,
                         response_transform=scope_navigation,
+                        csv_id_kind=case.get("csv_id_kind"),
                     )
                     responses.append(response)
                     if "scoped_search_matches" in case and request["path"].endswith("/_text_search"):
