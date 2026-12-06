@@ -659,7 +659,7 @@ def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) 
             info = started.json()["data"]
             upload_url = urlsplit(started.json()["links"]["upload"])
             signed_path = upload_url.path + ("?" + upload_url.query if upload_url.query else "")
-            cases.append({"label": f"{label}/start"})
+            cases.append({"label": f"{label}/start", "upload_binding": {"capture": "start"}})
             if label == "attachment":
                 query = parse_qsl(upload_url.query, keep_blank_values=True)
                 for case, key, value in (
@@ -692,11 +692,14 @@ def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) 
             if transferred.status != 200:
                 client._raise_rest_error(transferred)
             info.update(transferred.json()["data"])
-            cases.append({"label": f"{label}/transfer", "body_bytes": content})
+            cases.append({
+                "label": f"{label}/transfer", "body_bytes": content,
+                "upload_binding": {"capture": "transfer"},
+            })
             completed = client.raw("POST", endpoint, json_body={"upload_info": info, "upload_data": {}})
             if not 200 <= completed.status < 300:
                 client._raise_rest_error(completed)
-            cases.append({"label": f"{label}/complete"})
+            cases.append({"label": f"{label}/complete", "upload_binding": {"apply_upload_info": True}})
         for label, method, suffix, kwargs in (
             ("default/start", "GET", "/_upload", {"query": [("filename", "synthetic.txt")]}),
             ("default/transfer", "PUT", "/_upload", {

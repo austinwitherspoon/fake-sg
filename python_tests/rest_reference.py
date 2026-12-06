@@ -12,7 +12,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from scripts.capture_shotgun_queries import CaptureRequestTrace
 from scripts.shotgun_rest_client import RestResponse, RestShotgun, _capture_body, _entity_path
@@ -200,11 +200,28 @@ def prepare_rest_request(
     request: dict[str, Any], entities: dict[str, int], *,
     bindings: dict[str, Any] | None = None, auth_values: dict[str, str] | None = None,
     request_headers: dict[str, str] | None = None, body_bytes: bytes | None = None,
-    substitutions: dict[str, str] | None = None,
+    substitutions: dict[str, str] | None = None, query_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Prepare a captured request for ``RestShotgun.raw`` without guessing missing data."""
     request, auth_headers = bound_auth_request(request, bindings or {}, auth_values or {})
     request = resolve_replay_input(request, entities, substitutions)
+    if query_overrides:
+        if not isinstance(query_overrides, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str) for key, value in query_overrides.items()
+        ):
+            raise ValueError("Invalid query override values")
+        query = request.get("query")
+        if not isinstance(query, list) or any(
+            not isinstance(pair, (list, tuple)) or len(pair) != 2 or not isinstance(pair[0], str)
+            for pair in query
+        ):
+            raise ValueError("Query overrides require recorded query pairs")
+        for key, value in query_overrides.items():
+            indexes = [index for index, pair in enumerate(query) if pair[0].lower() == key.lower()]
+            if len(indexes) != 1:
+                raise ValueError(f"Query override field must occur once: {key}")
+            index = indexes[0]
+            query[index] = (query[index][0], value)
     if not isinstance(request.get("authorization_present"), bool):
         raise ValueError("Captured request is missing authorization presence")
     headers = dict(request_headers or {})
@@ -372,6 +389,7 @@ def replay_rest_exchange(
     bindings: dict[str, Any] | None = None, auth_values: dict[str, str] | None = None,
     request_headers: dict[str, str] | None = None, body_bytes: bytes | None = None,
     substitutions: dict[str, str] | None = None, caller_values: list[str] | None = None,
+    query_overrides: dict[str, str] | None = None,
 ) -> RestResponse:
     """Send and compare one recorded exchange, saving successful token bindings."""
     if bindings and bindings.get("response") and auth_values is None:
@@ -379,6 +397,7 @@ def replay_rest_exchange(
     prepared = prepare_rest_request(
         exchange["request"], entities, bindings=bindings, auth_values=auth_values,
         request_headers=request_headers, body_bytes=body_bytes, substitutions=substitutions,
+        query_overrides=query_overrides,
     )
     response = client.raw(**prepared)
     compare_rest_response(exchange, response, entities, caller_values=caller_values)
@@ -396,12 +415,22 @@ def replay_rest_cases(
     """Replay ordered cases with create setup and REST teardown, retiring owned records on exit."""
     entities = entities if entities is not None else {}
     owned: set[tuple[str, int]] = set()
+    substitutions = dict(substitutions or {})
+    upload_info: dict[str, Any] | None = None
 
     with ExitStack() as cleanup:
         def retire_owned(target: Any, kind: str, entity_id: int) -> None:
             """Retire an owned record unless its recorded teardown already did so."""
             if (kind, entity_id) in owned:
                 target.delete(kind, entity_id)
+
+        def retire_uploaded_attachments(kind: str, entity_id: int) -> None:
+            """Retire attachments created on a replay-owned record after a failure."""
+            if (kind, entity_id) not in owned:
+                return
+            owner = {"type": kind, "id": entity_id}
+            for attachment in setup_client.find("Attachment", [["attachment_links", "is", owner]], ["id"]):
+                setup_client.delete("Attachment", attachment["id"])
 
         def action_step(action: dict[str, Any]) -> None:
             """Execute a supported setup or cleanup action in its recorded order."""
@@ -484,8 +513,6 @@ def replay_rest_cases(
                 case_exchanges = case.get("rest_exchanges", [])
                 if not case_exchanges:
                     raise ValueError("Replay case has no recorded exchange")
-                if case.get("upload_binding"):
-                    raise ValueError("Replay upload bindings are not yet supported")
                 if case.get("bindings", {}).get("wait_for_expiry"):
                     raise ValueError("Replay token expiry waits are not yet supported")
                 interventions = case.get("interventions", [])
@@ -506,12 +533,51 @@ def replay_rest_cases(
                     if index == len(case_exchanges):
                         break
                     exchange = case_exchanges[index]
+                    upload_binding = case.get("upload_binding", {})
+                    if not isinstance(upload_binding, dict) or set(upload_binding) - {
+                        "capture", "apply_upload_info", "query_overrides",
+                    }:
+                        raise ValueError("Invalid upload replay binding")
+                    if upload_binding.get("apply_upload_info"):
+                        if upload_info is None:
+                            raise ValueError("Upload completion has no preceding upload information")
+                        path = resolve_replay_input(exchange["request"]["path"], entities, substitutions)
+                        for kind, entity_id in tuple(owned):
+                            if re.search(rf"/entity/{re.escape(_entity_path(kind))}/{entity_id}/[^/]+/_upload$", path):
+                                cleanup.callback(retire_uploaded_attachments, kind, entity_id)
+                                break
+                        exchange = copy.deepcopy(exchange)
+                        body = exchange["request"].get("body")
+                        if not isinstance(body, dict) or "upload_info" not in body:
+                            raise ValueError("Upload completion has no recorded upload_info")
+                        body["upload_info"] = copy.deepcopy(upload_info)
                     response = replay_rest_exchange(
                         client, exchange, entities, bindings=case.get("bindings"), auth_values=auth_values,
                         request_headers=case.get("request_headers"),
                         body_bytes=case.get("body_bytes") if exchange["request"].get("body_encoding") == "bytes" else None,
                         substitutions=substitutions, caller_values=caller_values,
+                        query_overrides=upload_binding.get("query_overrides"),
                     )
+                    capture = upload_binding.get("capture")
+                    if capture == "start":
+                        document = response.json()
+                        data, link = document.get("data"), document.get("links", {}).get("upload")
+                        if not isinstance(data, dict) or not isinstance(link, str):
+                            raise ValueError("Upload initiation response is missing upload information")
+                        signed = parse_qsl(urlsplit(link).query, keep_blank_values=True)
+                        for key in ("signature", "expiration"):
+                            values = [value for name, value in signed if name.lower() == key]
+                            if len(values) != 1:
+                                raise ValueError(f"Upload initiation is missing signed {key}")
+                            substitutions[f"<{key}>"] = values[0]
+                        upload_info = copy.deepcopy(data)
+                    elif capture == "transfer":
+                        data = response.json().get("data")
+                        if upload_info is None or not isinstance(data, dict) or "upload_id" not in data:
+                            raise ValueError("Upload transfer has no preceding upload information or ID")
+                        upload_info.update(data)
+                    elif capture is not None:
+                        raise ValueError(f"Unknown upload capture binding: {capture}")
                 if "cors_headers" in case:
                     cors_headers = {
                         key.lower(): value for key, value in response.headers.items()

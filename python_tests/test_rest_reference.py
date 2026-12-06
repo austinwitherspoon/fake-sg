@@ -1,6 +1,7 @@
 """Check REST reference capture metadata without connecting to a server."""
 
 import base64
+import copy
 import hashlib
 import json
 from email.message import Message
@@ -155,6 +156,14 @@ def test_prepare_rest_request_preserves_encoding_and_auth_bindings() -> None:
     assert form["body"] == b"username=user&password=pw"
     assert form["authenticated"] is False
     assert request["body"]["id"] == "<Asset#1>"
+    signed = prepare_rest_request({
+        **request, "query": [("signature", "<signature>"), ("expiration", "<expiration>")],
+        "body_encoding": "none", "body": None,
+    }, {"<Asset#1>": 42}, substitutions={"<signature>": "valid", "<expiration>": "99"},
+        query_overrides={"signature": "invalid"})
+    assert signed["query"] == [("signature", "invalid"), ("expiration", "99")]
+    with pytest.raises(ValueError, match="occur once"):
+        prepare_rest_request({**request, "query": []}, {"<Asset#1>": 42}, query_overrides={"signature": "invalid"})
 
 
 def test_prepare_rest_request_rejects_missing_or_incorrect_inputs() -> None:
@@ -363,6 +372,81 @@ def test_replay_upload_uses_synthetic_bytes_and_removes_temporary_file() -> None
     replay_rest_cases(client, setup, cases, entities={"<Asset#1>": 9})
     assert not paths[0].exists()
     client.delete.assert_called_once_with("Attachment", 12)
+
+
+def test_replay_signed_upload_binds_actual_signature_and_upload_info() -> None:
+    """Use each initiation's live signature and transfer ID in later requests."""
+    base = {"query": [], "content-type": None, "accept": None, "authorization_present": True,
+            "body_encoding": "none", "body": None}
+    request = {"method": "GET", "path": "/api/v1.1/upload/_upload", **base}
+    start = {"request": request, "response": {"status": 200, "content-type": "application/json", "body": {
+        "data": {"timestamp": "<datetime:iso>", "upload_id": None},
+        "links": {"upload": "<origin>/api/v1.1/upload?signature=%3Csignature%3E&expiration=%3Cexpiration%3E"},
+    }}}
+    content = b"synthetic"
+    transfer_request = {**request, "method": "PUT", "path": "/api/v1.1/upload",
+                        "query": [("signature", "<signature>"), ("expiration", "<expiration>")],
+                        "content-type": "application/octet-stream", "body_encoding": "bytes",
+                        "body": {"bytes_sha256": hashlib.sha256(content).hexdigest(), "length": len(content)}}
+    invalid = {"request": transfer_request,
+               "response": {"status": 400, "content-type": "application/json", "body": {}}}
+    transfer = {"request": transfer_request, "response": {
+        "status": 200, "content-type": "application/json", "body": {"data": {"upload_id": "<uuid>"}},
+    }}
+    completion = {"request": {**request, "method": "POST", "content-type": "application/json",
+                               "body_encoding": "json", "body": {
+                                   "upload_info": {"timestamp": "<datetime:iso>", "upload_id": "<uuid>"},
+                               }},
+                  "response": {"status": 200, "content-type": "application/json", "body": {}}}
+    cases = [
+        {"label": "start", "rest_exchanges": [start], "upload_binding": {"capture": "start"}},
+        {"label": "invalid", "rest_exchanges": [invalid], "body_bytes": content,
+         "upload_binding": {"query_overrides": {"signature": "invalid"}}},
+        {"label": "transfer", "rest_exchanges": [transfer], "body_bytes": content,
+         "upload_binding": {"capture": "transfer"}},
+        {"label": "complete", "rest_exchanges": [completion], "upload_binding": {"apply_upload_info": True}},
+    ]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    timestamp = "2026-03-01T10:00:00Z"
+    upload_id = "12345678-1234-1234-1234-123456789abc"
+    client = MagicMock()
+    client.raw.side_effect = [
+        RestResponse(200, headers, json.dumps({"data": {"timestamp": timestamp, "upload_id": None},
+                     "links": {"upload": "https://example.invalid/api/v1.1/upload?signature=valid&expiration=42"}}).encode()),
+        RestResponse(400, headers, b"{}"),
+        RestResponse(200, headers, json.dumps({"data": {"upload_id": upload_id}}).encode()),
+        RestResponse(200, headers, b"{}"),
+    ]
+    replay_rest_cases(client, MagicMock(), cases)
+    assert client.raw.call_args_list[1].kwargs["query"] == [("signature", "invalid"), ("expiration", "42")]
+    assert client.raw.call_args_list[2].kwargs["query"] == [("signature", "valid"), ("expiration", "42")]
+    assert json.loads(client.raw.call_args_list[3].kwargs["body"])["upload_info"] == {
+        "timestamp": timestamp, "upload_id": upload_id,
+    }
+    retry = copy.deepcopy(cases)
+    retry[0]["setup"] = [{"method": "create", "kwargs": {"entity_type": "Asset", "data": {"code": "synthetic"}},
+                           "result": {"type": "Asset", "id": "<Asset#1>"}}]
+    retry[3]["rest_exchanges"][0]["request"]["path"] = (
+        "/api/v1.1/entity/assets/<Asset#1>/sg_creative_brief/_upload"
+    )
+    retry.append({"label": "failure", "rest_exchanges": [{
+        "request": request, "response": {"status": 201, "content-type": "application/json", "body": {}},
+    }]})
+    client.raw.side_effect = [
+        RestResponse(200, headers, json.dumps({"data": {"timestamp": timestamp, "upload_id": None},
+                     "links": {"upload": "https://example.invalid/api/v1.1/upload?signature=valid&expiration=42"}}).encode()),
+        RestResponse(400, headers, b"{}"),
+        RestResponse(200, headers, json.dumps({"data": {"upload_id": upload_id}}).encode()),
+        RestResponse(200, headers, b"{}"), RestResponse(400, headers, b"{}"),
+    ]
+    setup = MagicMock()
+    setup.create.return_value = {"type": "Asset", "id": 9}
+    setup.find.return_value = [{"type": "Attachment", "id": 123}]
+    with pytest.raises(AssertionError, match="failure: REST status differs"):
+        replay_rest_cases(client, setup, retry)
+    setup.delete.assert_any_call("Attachment", 123)
+    setup.delete.assert_any_call("Asset", 9)
 
 
 def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:
