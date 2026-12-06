@@ -47,12 +47,12 @@ reference sections replay green.
 
 ### Exchange recording (§5.3)
 
-- [ ] Append every HTTP exchange to the active `CaptureRequestTrace`: method,
+- [x] Append every HTTP exchange to the active `CaptureRequestTrace`: method,
   prefixed path, ordered query pairs, `content-type` and `accept`, and body
   (JSON, form fields with secrets replaced, or `{"bytes_sha256","length"}`).
-- [ ] Record response `status`, `content-type`, and body (JSON, text, or
+- [x] Record response `status`, `content-type`, and body (JSON, text, or
   bytes digest).
-- [ ] Attach `"rest_exchanges"` next to `"request"` in
+- [x] Attach `"rest_exchanges"` next to `"request"` in
   `CaptureCases.append` and `attach_captured_request`.
 - [ ] Add `--api rpc|rest|both` (default `both`); keep `--section` working
   per API.

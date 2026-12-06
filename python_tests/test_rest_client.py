@@ -14,7 +14,11 @@ from unittest.mock import patch
 import pytest
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
 
-from scripts.shotgun_rest_client import RestResponse, RestShotgun, RestUntranslatable, _entity_path
+from scripts import capture_shotgun_queries
+from scripts.shotgun_rest_client import (
+    REST_EXCHANGE_RECORDER, RestResponse, RestShotgun, RestUntranslatable, _entity_path,
+)
+from scripts.capture_shotgun_queries import CaptureCases, attach_captured_request, trace_capture_requests
 
 
 class TokenResponse(io.BytesIO):
@@ -528,3 +532,76 @@ def test_untranslatable_methods_do_not_call_other_endpoints() -> None:
             with pytest.raises(RestUntranslatable):
                 operation()
         raw.assert_not_called()
+
+
+def test_capture_records_exchanges_per_case_and_scrubs_secrets() -> None:
+    """Keep ordered exchanges with each case without exposing credential fields."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+
+    @trace_capture_requests
+    def capture(client: RestShotgun, private_values: list[str]) -> list:
+        """Capture a multipart call and a separate failing form request."""
+        cases = CaptureCases()
+        client.raw("POST", "/test?x=a&x=b", headers={"Accept": "application/json"},
+                   json_body={"password": "hidden", "value": "visible"})
+        cases.append({"label": "first"})
+        marker = capture_shotgun_queries._ACTIVE_REQUEST_TRACE.get().sequence
+        client.raw("POST", "/form?session_token=secret", query=[("password", "hidden")],
+                   headers={"Content-Type": "application/x-www-form-urlencoded", "Authorization": "Bearer secret"},
+                   body=b"password=hidden&grant_type=password")
+        cases.append(attach_captured_request({"label": "second"}, marker))
+        return cases
+
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    first = HTTPError("https://example.invalid", 400, "failure", headers,
+                      io.BytesIO(b'{"errors":[{"title":"bad"}]}'))
+    second = HTTPError("https://example.invalid", 401, "failure", headers,
+                       io.BytesIO(b'{"access_token":"hidden"}'))
+    with patch("scripts.shotgun_rest_client.build_opener") as build:
+        build.return_value.open.side_effect = [first, second]
+        cases = capture(client, [])
+    one = cases[0]["rest_exchanges"]
+    two = cases[1]["rest_exchanges"]
+    assert len(one) == len(two) == 1
+    assert one[0]["request"]["path"] == "/api/v1.1/test"
+    assert one[0]["request"]["query"] == [("x", "a"), ("x", "b")]
+    assert one[0]["request"]["body"] == {"password": "<private>", "value": "visible"}
+    assert one[0]["response"]["status"] == 400
+    assert two[0]["request"]["body"] == [["password", "<private>"], ["grant_type", "password"]]
+    assert two[0]["request"]["query"] == [("session_token", "<private>"), ("password", "<private>")]
+    assert two[0]["response"]["body"] == {"access_token": "<private>"}
+    assert "secret" not in repr(cases) and "hidden" not in repr(cases)
+
+
+def test_capture_token_grant_and_binary_body() -> None:
+    """Capture token grants and binary uploads without storing secrets or file bytes."""
+    token_response = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    token_response.status = 200
+    token_response.headers = Message()
+    token_response.headers["Content-Type"] = "application/json"
+    captured = []
+    marker = REST_EXCHANGE_RECORDER.set(captured.append)
+    try:
+        with patch("scripts.shotgun_rest_client.urlopen", return_value=token_response):
+            client = RestShotgun("https://example.invalid", login="user", password="pw")
+        error = HTTPError("https://example.invalid", 400, "failure", Message(), io.BytesIO(b"bad"))
+        with patch("scripts.shotgun_rest_client.build_opener") as build:
+            build.return_value.open.side_effect = error
+            client.raw("PUT", "/upload", body=b"binary")
+    finally:
+        REST_EXCHANGE_RECORDER.reset(marker)
+    assert captured[0]["request"]["body"] == [
+        ["grant_type", "password"], ["username", "user"], ["password", "<private>"],
+    ]
+    assert captured[0]["response"]["body"] == {
+        "access_token": "<private>", "refresh_token": "<private>",
+    }
+    assert captured[1]["request"]["body"] == {
+        "bytes_sha256": "9a3a45d01531a20e89ac6ae10b0b0beb0492acd7216a368aa062d1a5fecaf9cd",
+        "length": 6,
+    }
+    trace = capture_shotgun_queries.CaptureRequestTrace([])
+    assert trace.normalize(captured[1])["request"]["body"] == captured[1]["request"]["body"]

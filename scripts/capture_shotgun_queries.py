@@ -36,7 +36,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from textwrap import indent
 from time import perf_counter, sleep
 from typing import Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -44,6 +44,11 @@ from uuid import uuid4
 import shotgun_api3.shotgun as shotgun_module
 from dotenv import load_dotenv
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
+
+if __package__:
+    from .shotgun_rest_client import REST_EXCHANGE_RECORDER, _SECRET_KEYS, _capture_body
+else:
+    from shotgun_rest_client import REST_EXCHANGE_RECORDER, _SECRET_KEYS, _capture_body
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -66,6 +71,7 @@ class CaptureRequestTrace:
         self.dynamic_ids: dict[tuple[str, int], str] = {}
         self.entity_count = 0
         self.case_requests: dict[str, list[dict[str, Any]]] = {}
+        self.rest_exchanges: list[tuple[int, dict[str, Any]]] = []
 
     def profile(self, frame: Any, event: str, value: Any) -> None:
         """Capture arguments from public Shotgun methods and note created record IDs."""
@@ -112,6 +118,25 @@ class CaptureRequestTrace:
             if parameter.default is not inspect.Parameter.empty and value == parameter.default:
                 continue
             kwargs[parameter.name] = copy.deepcopy(value)
+        if method == "raw":
+            def redact_pairs(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+                """Remove credential values from ordered query parameters."""
+                return [(key, "<private>" if key.lower() in _SECRET_KEYS else value)
+                        for key, value in pairs]
+
+            if isinstance(kwargs.get("body"), bytes):
+                headers = kwargs.get("headers") or {}
+                content_type = next(
+                    (value for key, value in headers.items() if key.lower() == "content-type"), "",
+                )
+                kwargs["body"] = _capture_body(kwargs["body"], content_type)
+            if kwargs.get("query"):
+                kwargs["query"] = redact_pairs(kwargs["query"])
+            if "path" in kwargs:
+                parts = urlsplit(kwargs["path"])
+                if parts.query:
+                    query = urlencode(redact_pairs(parse_qsl(parts.query, keep_blank_values=True)))
+                    kwargs["path"] = urlunsplit(parts._replace(query=query))
         return {"method": method, "kwargs": kwargs}
 
     def remember_created(self, request: dict[str, Any], result: Any) -> None:
@@ -171,6 +196,17 @@ class CaptureRequestTrace:
         """Return requests recorded after one list or case began capturing."""
         return self.requests[sequence:]
 
+    def record_rest_exchange(self, exchange: dict[str, Any]) -> None:
+        """Associate a sanitized HTTP exchange with the active public call."""
+        self.rest_exchanges.append((self.sequence, exchange))
+
+    def exchanges_since(self, sequence: int) -> list[dict[str, Any]]:
+        """Normalize HTTP exchanges made after a case's request marker."""
+        return [
+            self.normalize(exchange)
+            for index, exchange in self.rest_exchanges if index > sequence
+        ]
+
     def record_case_requests(self, case_names: list[str], sequence: int) -> None:
         """Associate the calls since one marker with each derived observation."""
         requests = [
@@ -194,8 +230,13 @@ class CaptureRequestTrace:
             for key, item in value.items():
                 if key == "auth":
                     normalized[key] = "<auth>"
-                elif key.lower() in {"password", "api_key", "session_id", "session_token"}:
+                elif key.lower() in {
+                    "password", "api_key", "session_id", "session_token", "client_secret",
+                    "access_token", "refresh_token", "auth_token", "authorization",
+                }:
                     normalized[key] = "<private>"
+                elif key == "bytes_sha256":
+                    normalized[key] = item
                 elif (
                     key in {"created_by", "updated_by"}
                     and isinstance(item, dict)
@@ -280,6 +321,9 @@ def attach_captured_request(record: dict[str, Any], sequence: int) -> dict[str, 
     request = trace.latest_since(sequence) if trace else None
     if request:
         record["request"] = request
+        exchanges = trace.exchanges_since(sequence)
+        if exchanges:
+            record["rest_exchanges"] = exchanges
     return record
 
 
@@ -299,12 +343,15 @@ class CaptureCases(list[Any]):
             trace
             and trace.sequence > self._request_sequence
             and isinstance(item, dict)
-            and "request" not in item
             and not ("method" in item and "kwargs" in item)
         ):
-            requests = trace.requests_since(self._request_sequence)
-            normalized = [trace.normalize(request) for request in requests]
-            item["request"] = normalized[0] if len(normalized) == 1 else normalized
+            if "request" not in item:
+                requests = trace.requests_since(self._request_sequence)
+                normalized = [trace.normalize(request) for request in requests]
+                item["request"] = normalized[0] if len(normalized) == 1 else normalized
+            exchanges = trace.exchanges_since(self._request_sequence)
+            if exchanges:
+                item["rest_exchanges"] = exchanges
         if trace:
             self._request_sequence = trace.sequence
         super().append(item)
@@ -328,6 +375,7 @@ def trace_capture_requests(function: Any) -> Any:
             if isinstance(argument, dict) and isinstance(argument.get("entities"), dict):
                 trace.remember_seed_entities(argument)
         token = _ACTIVE_REQUEST_TRACE.set(trace)
+        rest_token = REST_EXCHANGE_RECORDER.set(trace.record_rest_exchange)
         previous_profile = sys.getprofile()
         sys.setprofile(trace.profile)
         try:
@@ -345,6 +393,7 @@ def trace_capture_requests(function: Any) -> Any:
                 section = function.__name__.removeprefix("capture_")
                 CAPTURED_REQUEST_METADATA[section] = trace.case_requests
             sys.setprofile(previous_profile)
+            REST_EXCHANGE_RECORDER.reset(rest_token)
             _ACTIVE_REQUEST_TRACE.reset(token)
 
     return traced
@@ -1645,6 +1694,8 @@ def capture_queries(
     queries = make_queries(shotgun_data_snapshot)
     for index, query in enumerate(queries, start=1):
         record = dict(query)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        sequence = trace.sequence if trace else 0
         record["started_at"] = datetime.now(timezone.utc).isoformat()
         start = perf_counter()
         try:
@@ -1666,6 +1717,10 @@ def capture_queries(
             record["result"] = result
             record["outcome"] = "result"
         record["finished_at"] = datetime.now(timezone.utc).isoformat()
+        if trace:
+            exchanges = trace.exchanges_since(sequence)
+            if exchanges:
+                record["rest_exchanges"] = exchanges
         check_public_data(record, private_values)
         query_results["queries"].append(record)
         if index % 100 == 0:

@@ -3,22 +3,91 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
 import ssl
 from dataclasses import dataclass
+from contextvars import ContextVar
 from datetime import datetime
 from email.message import Message
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError
-from urllib.parse import quote, unquote, urlencode, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, urlopen
 
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
 
 _SEARCH_PAGE_SIZE = 500
+REST_EXCHANGE_RECORDER: ContextVar[Callable[[dict], None] | None] = ContextVar(
+    "fake_sg_rest_exchange_recorder", default=None,
+)
+_SECRET_KEYS = {
+    "password", "client_secret", "api_key", "session_token", "session_id",
+    "access_token", "refresh_token", "auth_token",
+}
+
+
+def _redact_exchange(value: Any) -> Any:
+    """Remove credentials from captured JSON and form fields before storing them."""
+    if isinstance(value, dict):
+        return {
+            key: "<private>" if key.lower() in _SECRET_KEYS else _redact_exchange(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_exchange(item) for item in value]
+    return value
+
+
+def _capture_body(body: bytes | None, content_type: str) -> Any:
+    """Represent a body as safe structured data, text, or a binary digest."""
+    if body is None or not body:
+        return None if body is None else ""
+    media_type = content_type.partition(";")[0].strip().lower()
+    if media_type == "application/x-www-form-urlencoded":
+        return [
+            [key, "<private>" if key.lower() in _SECRET_KEYS else value]
+            for key, value in parse_qsl(body.decode("utf-8"), keep_blank_values=True)
+        ]
+    if "json" in media_type:
+        try:
+            return _redact_exchange(json.loads(body))
+        except (ValueError, UnicodeDecodeError):
+            return body.decode("utf-8", errors="replace")
+    if media_type.startswith("text/"):
+        return body.decode("utf-8", errors="replace")
+    return {"bytes_sha256": hashlib.sha256(body).hexdigest(), "length": len(body)}
+
+
+def _record_exchange(request: Request, response: RestResponse) -> None:
+    """Record an HTTP exchange without retaining authorization headers or secrets."""
+    recorder = REST_EXCHANGE_RECORDER.get()
+    if recorder is None:
+        return
+    url = urlsplit(request.full_url)
+    request_content_type = request.get_header("Content-type", "")
+    response_content_type = response.headers.get("Content-Type", "")
+    recorder({
+        "request": {
+            "method": request.get_method(),
+            "path": url.path,
+            "query": [
+                (key, "<private>" if key.lower() in _SECRET_KEYS else value)
+                for key, value in parse_qsl(url.query, keep_blank_values=True)
+            ],
+            "content-type": request_content_type or None,
+            "accept": request.get_header("Accept"),
+            "body": _capture_body(request.data, request_content_type),
+        },
+        "response": {
+            "status": response.status,
+            "content-type": response_content_type or None,
+            "body": _capture_body(response.body, response_content_type),
+        },
+    })
 
 
 def _entity_path(entity_type: str) -> str:
@@ -171,10 +240,14 @@ class RestShotgun(Shotgun):
         )
         try:
             with urlopen(request, context=self._ssl_context) as response:
-                token = json.load(response)
+                body = response.read()
+                if REST_EXCHANGE_RECORDER.get() is not None:
+                    _record_exchange(request, RestResponse(response.status, response.headers, body))
+                token = json.loads(body)
         except HTTPError as error:
-            body = json.load(error)
-            details = body["errors"][0]
+            body = error.read()
+            _record_exchange(request, RestResponse(error.code, error.headers, body))
+            details = json.loads(body)["errors"][0]
             fault_type = AuthenticationFault if error.code == 401 else Fault
             fault = fault_type(details["title"])
             fault.rest_error = details
@@ -223,7 +296,9 @@ class RestShotgun(Shotgun):
         except HTTPError as error:
             response = error
         with response:
-            return RestResponse(response.status, response.headers, response.read())
+            result = RestResponse(response.status, response.headers, response.read())
+        _record_exchange(request, result)
+        return result
 
     def _rest_checked(self, method: str, path: str, **kwargs: Any) -> RestResponse:
         """Return a successful REST response or raise its Shotgun fault."""
