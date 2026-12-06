@@ -6,7 +6,11 @@ use serde_json::{Value, json};
 
 use super::fault;
 use crate::schema::{self, FieldType, Schema};
-use crate::shotgun_api::read::ReadError;
+use crate::shotgun_api::{
+    fault::{Fault, FaultKind},
+    read::ReadError,
+    ruby,
+};
 
 /// Match source scalar input classes and date-format errors before writing any values.
 pub(super) fn validate_scalar_input(
@@ -83,11 +87,24 @@ pub(super) fn scalar_class(
         _ => None,
     };
     if let Some(expected) = expected {
-        return Err(fault(format!(
-            "API {method}() {entity}.{field} expected [{expected}] data type(s) but got {}:\n{}",
-            ruby_class(value),
-            crate::shotgun_api::read::ruby_value(value)
-        )));
+        let prefix = format!("API {method}() {entity}.{field} expected");
+        let class = ruby_class(value);
+        return Err(ReadError::Structured(Box::new(Fault {
+            code: 104,
+            omit_rpc_code: false,
+            message: format!(
+                "{prefix} [{expected}] data type(s) but got {class}:\n{}",
+                crate::shotgun_api::read::ruby_value(value)
+            ),
+            summary: Some(format!(
+                "{prefix} [{}] data type(s) but got {class}: {}",
+                expected.replace("\n ", " "),
+                ruby::inspect(value)
+            )),
+            field: None,
+            detail: None,
+            kind: FaultKind::Validation,
+        })));
     }
     Ok(())
 }
@@ -964,4 +981,32 @@ pub(super) fn web_url_value(
         })
         .to_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Check structured scalar validation faults.
+
+    use super::*;
+
+    /// Keep the reference REST title separate from the existing RPC message.
+    #[test]
+    fn invalid_scalar_type_has_transport_specific_text() {
+        let kind = FieldType::new("text", Default::default()).unwrap();
+        let ReadError::Structured(fault) =
+            scalar_class("create", "Asset", "sg_fake_sg_text", &kind, &json!(123)).unwrap_err()
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API create() Asset.sg_fake_sg_text expected [String, NilClass] data type(s) but got Integer:\n123"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API create() Asset.sg_fake_sg_text expected [String, NilClass] data type(s) but got Integer: 123"
+            )
+        );
+    }
 }

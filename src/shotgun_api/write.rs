@@ -1293,6 +1293,12 @@ fn batch(
                     "API batch() request with index {index} failed.  All requests rolled back.\n{message}"
                 )));
             }
+            Err(ReadError::Structured(error)) => {
+                return Err(fault(format!(
+                    "API batch() request with index {index} failed.  All requests rolled back.\n{}",
+                    error.message
+                )));
+            }
             Err(error) => return Err(error),
         }
     }

@@ -210,6 +210,26 @@ def test_batch_create_and_delete_rollback(client, snapshot):
     assert client.find_one("Asset", [["id", "is", entity_id]]) is not None
 
 
+def test_batch_scalar_type_fault_keeps_index_and_rolls_back(client, snapshot):
+    """Keep the batch fault wrapper and rollback when a scalar type is invalid."""
+    entity_id = snapshot["seed"]["entities"]["asset_beta"]["id"]
+    filters = [["id", "is", entity_id]]
+    before = client.find_one("Asset", filters, ["sg_fake_sg_text"])["sg_fake_sg_text"]
+    with pytest.raises(Fault) as error:
+        client.batch([
+            {"request_type": "update", "entity_type": "Asset", "entity_id": entity_id,
+             "data": {"sg_fake_sg_text": "must roll back"}},
+            {"request_type": "update", "entity_type": "Asset", "entity_id": entity_id,
+             "data": {"sg_fake_sg_text": 123}},
+        ])
+    assert str(error.value) == (
+        "API batch() request with index 1 failed.  All requests rolled back.\n"
+        "API update() Asset.sg_fake_sg_text expected [String, NilClass] data type(s) "
+        "but got Integer:\n123"
+    )
+    assert client.find_one("Asset", filters, ["sg_fake_sg_text"])["sg_fake_sg_text"] == before
+
+
 def test_failed_creates_consume_ids_without_committing_data(client, snapshot):
     """Keep source-style ID gaps after failed batches and individual creates."""
     project = snapshot["seed"]["project"]
