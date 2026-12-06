@@ -280,7 +280,7 @@ reference sections replay green.
   `revive is missing`, and `revive must be true`.
 - [x] `POST /entity/_batch`: exact CamelCase `entity` (code 104 otherwise),
   `request_type` and `data` checks, batch-specific field fault text.
-- [ ] Batch: one transaction, positional results, delete results with dashed
+- [x] Batch: one transaction, positional results, delete results with dashed
   event UUID and `did_delete`, `id=0` without `record_id`, empty list
   `{"data":[]}`.
 - [ ] Batch: roll back and return the failing request's single error.

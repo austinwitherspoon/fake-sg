@@ -580,10 +580,6 @@ pub(super) async fn revive(
 }
 
 /// Parsed REST batch subrequest ready for transactional execution.
-#[allow(
-    dead_code,
-    reason = "Batch execution will consume parsed items in the next commit"
-)]
 struct BatchItem {
     request_type: String,
     entity: String,
@@ -749,7 +745,7 @@ fn parse_batch_requests(
 
 /// Handle `POST /entity/_batch` validation and transactional execution.
 pub(super) async fn batch(
-    _prefix: &'static str,
+    prefix: &'static str,
     context: OpContext,
     body: &[u8],
     content_type: &'static str,
@@ -757,12 +753,65 @@ pub(super) async fn batch(
     let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(body) else {
         return super::error::server_error(content_type);
     };
-    let items = {
+    let (items, engine_requests, update_reads) = {
         let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-        match parse_batch_requests(&schema, &object, content_type) {
+        let items = match parse_batch_requests(&schema, &object, content_type) {
             Ok(items) => items,
             Err(response) => return response,
+        };
+        let mut engine_requests = Vec::with_capacity(items.len());
+        let mut update_reads: Vec<Option<Value>> = Vec::with_capacity(items.len());
+        for item in &items {
+            match item.request_type.as_str() {
+                "create" => {
+                    let return_fields = resolve_return_fields(
+                        &schema,
+                        &item.entity,
+                        item.requested_fields.as_deref(),
+                    );
+                    engine_requests.push(json!({
+                        "request_type": "create",
+                        "type": item.entity,
+                        "fields": body_to_field_entries(&item.data),
+                        "return_fields": return_fields,
+                    }));
+                    update_reads.push(None);
+                }
+                "update" => {
+                    let return_fields = resolve_return_fields(
+                        &schema,
+                        &item.entity,
+                        item.requested_fields.as_deref(),
+                    );
+                    engine_requests.push(json!({
+                        "request_type": "update",
+                        "type": item.entity,
+                        "id": item.record_id,
+                        "fields": body_to_field_entries(&item.data),
+                    }));
+                    update_reads.push(Some(json!({
+                        "type": item.entity,
+                        "return_fields": return_fields,
+                        "filters": {
+                            "logical_operator": "and",
+                            "conditions": [{"path": "id", "relation": "is", "values": [item.record_id]}],
+                        },
+                        "paging": {"entities_per_page": 1, "current_page": 1},
+                        "include_archived_projects": true,
+                    })));
+                }
+                "delete" => {
+                    engine_requests.push(json!({
+                        "request_type": "delete",
+                        "type": item.entity,
+                        "id": item.record_id,
+                    }));
+                    update_reads.push(None);
+                }
+                _ => unreachable!("validated request_type"),
+            }
         }
+        (items, engine_requests, update_reads)
     };
     if items.is_empty() {
         return (
@@ -772,7 +821,100 @@ pub(super) async fn batch(
         )
             .into_response();
     }
-    super::error::not_found(content_type, false)
+    let schema = context.schema.clone();
+    let batch_params = Value::Array(engine_requests);
+    let results = match run_op(context, content_type, false, move |ctx| {
+        let mut raw = op_write(ctx, "batch", Some(&batch_params), None)?;
+        if let Some(array) = raw.as_array_mut() {
+            for (entry, read_params) in array.iter_mut().zip(update_reads.iter()) {
+                if let Some(read_params) = read_params
+                    && let Ok(read) = op_read(ctx, Some(read_params))
+                    && let Some(record) = read
+                        .get("entities")
+                        .and_then(Value::as_array)
+                        .and_then(|entities| entities.first())
+                        .cloned()
+                {
+                    *entry = record;
+                }
+            }
+        }
+        Ok(raw)
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let Some(raw_results) = results.as_array() else {
+        return super::error::server_error(content_type);
+    };
+    let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+    let mut rendered = Vec::with_capacity(raw_results.len());
+    for (item, result) in items.iter().zip(raw_results.iter()) {
+        match item.request_type.as_str() {
+            "create" => {
+                let Some(record) = result.as_object() else {
+                    return super::error::server_error(content_type);
+                };
+                let mut envelope = Map::new();
+                envelope.insert(
+                    "data".into(),
+                    record_envelope(
+                        &schema,
+                        prefix,
+                        &item.entity,
+                        record,
+                        item.requested_fields.as_deref(),
+                        true,
+                    ),
+                );
+                rendered.push(Value::Object(envelope));
+            }
+            "update" => {
+                let Some(record) = result.as_object() else {
+                    return super::error::server_error(content_type);
+                };
+                let mut envelope = Map::new();
+                envelope.insert(
+                    "data".into(),
+                    record_envelope(
+                        &schema,
+                        prefix,
+                        &item.entity,
+                        record,
+                        item.requested_fields.as_deref(),
+                        false,
+                    ),
+                );
+                envelope.insert("links".into(), json!({}));
+                envelope.insert("status".into(), json!("successful"));
+                rendered.push(Value::Object(envelope));
+            }
+            "delete" => {
+                let Ok(uuid) = super::token::new_uuid() else {
+                    return super::error::server_error(content_type);
+                };
+                let mut entry = Map::new();
+                entry.insert("request_type".into(), json!("delete"));
+                entry.insert("type".into(), json!(item.entity));
+                entry.insert("id".into(), json!(item.record_id));
+                entry.insert("uuid".into(), json!(uuid));
+                entry.insert(
+                    "did_delete".into(),
+                    json!(result.as_bool().unwrap_or(false)),
+                );
+                rendered.push(Value::Object(entry));
+            }
+            _ => unreachable!("validated request_type"),
+        }
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, content_type)],
+        json!({"data": rendered}).to_string(),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -1680,5 +1822,104 @@ mod tests {
             "Invalid field name: field [Asset.nope] does not exist or user does not have access permission."
         );
         assert_eq!(body["errors"][0]["source"], Value::Null);
+    }
+
+    /// Execute positional batch creates/updates/deletes, empty batches, and missing `record_id` (`id=0`).
+    #[tokio::test]
+    async fn batch_executes_positional_results_and_handles_empty_and_missing_id() {
+        let (app, bearer, _file) = test_app().await;
+
+        let post = |payload: Value| {
+            let app = app.clone();
+            let bearer = bearer.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/api/v1.1/entity/_batch")
+                            .header(header::ACCEPT, "application/json")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::AUTHORIZATION, &bearer)
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        // Empty list returns `{"data": []}`.
+        let (status, empty) = post(json!({"requests": []})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty, json!({"data": []}));
+
+        // Seed two assets for update and delete in a combined batch.
+        let (status, seeded) = post(json!({
+            "requests": [
+                {"request_type": "create", "entity": "Asset", "data": {"code": "SeedA", "project": {"type": "Project", "id": 1}}},
+                {"request_type": "create", "entity": "Asset", "data": {"code": "SeedB", "project": {"type": "Project", "id": 1}}},
+            ]
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id_a = seeded["data"][0]["data"]["id"].as_i64().unwrap();
+        let id_b = seeded["data"][1]["data"]["id"].as_i64().unwrap();
+
+        // Positional create + update + delete in one transaction.
+        let (status, combined) = post(json!({
+            "requests": [
+                {"request_type": "create", "entity": "Asset", "data": {"code": "BatchNew", "project": {"type": "Project", "id": 1}}},
+                {"request_type": "update", "entity": "Asset", "record_id": id_a, "data": {"description": "BatchUpdated"}},
+                {"request_type": "delete", "entity": "Asset", "record_id": id_b},
+            ]
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let results = combined["data"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["data"]["attributes"]["code"], "BatchNew");
+        assert!(
+            results[0]["data"]["attributes"]["created_at"]
+                .as_str()
+                .unwrap()
+                .ends_with(" UTC")
+        );
+        assert_eq!(
+            results[1]["data"]["attributes"]["description"],
+            "BatchUpdated"
+        );
+        assert_eq!(results[1]["links"], json!({}));
+        assert_eq!(results[1]["status"], "successful");
+        assert!(
+            results[1]["data"]["attributes"]["created_at"]
+                .as_str()
+                .unwrap()
+                .ends_with('Z')
+        );
+        assert_eq!(results[2]["request_type"], "delete");
+        assert_eq!(results[2]["type"], "Asset");
+        assert_eq!(results[2]["id"], id_b);
+        assert_eq!(results[2]["did_delete"], true);
+        let uuid = results[2]["uuid"].as_str().unwrap();
+        assert_eq!(uuid.len(), 36);
+        assert_eq!(uuid.matches('-').count(), 4);
+
+        // Delete without `record_id` reports `id=0`.
+        let (status, missing_id) = post(json!({
+            "requests": [{"request_type": "delete", "entity": "Asset"}]
+        }))
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(missing_id["errors"][0]["code"], 104);
+        assert_eq!(
+            missing_id["errors"][0]["detail"],
+            "Entity of type [Asset] with id=0 does not exist."
+        );
     }
 }
