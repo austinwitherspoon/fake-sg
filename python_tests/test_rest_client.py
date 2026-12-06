@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import hashlib
 import json
+import pickle
 from datetime import datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
@@ -732,3 +733,24 @@ def test_raw_navigation_capture_translates_optional_nulls() -> None:
         "POST", "/hierarchy/_search",
         json_body={"root_path": "/", "search_criteria": {"nothing": 1}},
     )
+
+
+def test_rest_section_capture_is_isolated_and_atomic(tmp_path: Path) -> None:
+    """Create and refresh a REST-only fixture without writing partial failures."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    output = tmp_path / "rest.pkl"
+    sections = capture_shotgun_queries.STANDALONE_SECTIONS
+    with patch.object(capture_shotgun_queries, "capture_rest_spec", return_value={"sha256": "hash", "paths": {}}):
+        with patch.dict(sections, {"dotted_queries": lambda client, private_values: [{"label": "first"}]}):
+            capture_shotgun_queries.run_rest_sections(client, [], output, ["dotted_queries"], (8, 2, 1))
+    with output.open("rb") as stream:
+        results = pickle.load(stream)
+    assert results["rest_api_version"] == "1.1"
+    assert results["dotted_queries"] == [{"label": "first"}]
+    original = output.read_bytes()
+    with patch.dict(sections, {"dotted_queries": lambda client, private_values: [{"label": "private"}]}):
+        with pytest.raises(ValueError, match="private connection"):
+            capture_shotgun_queries.run_rest_sections(client, ["private"], output, ["dotted_queries"], (8, 2, 1))
+    assert output.read_bytes() == original

@@ -6883,6 +6883,50 @@ def preserve_previous_standalone_sections(
             query_results[section] = previous_results[section]
 
 
+def run_rest_sections(
+    client: RestShotgun, private_values: list[str | None], output: Path,
+    sections: list[str], server_version: tuple[int, ...],
+) -> None:
+    """Capture selected independent REST sections without modifying the RPC fixture.
+
+    An existing fixture retains its other sections. The output is written only
+    after every requested section succeeds and passes the privacy check.
+    """
+    unsupported = set(sections) - (set(REST_SECTIONS) & STANDALONE_SECTIONS.keys())
+    if unsupported:
+        raise ValueError(f"Sections are not standalone REST captures: {', '.join(sorted(unsupported))}")
+    if output.is_file():
+        with output.open("rb") as stream:
+            results = pickle.load(stream)
+        if results.get("rest_api_version") != "1.1":
+            raise ValueError("The output is not a REST 1.1 capture fixture")
+    else:
+        results = {
+            "format_version": 1,
+            "captured_at": datetime.now(timezone.utc).isoformat(),
+            "api_version": version("shotgun-api3"),
+            "server_version": tuple(server_version),
+            "datetime_policy": "UTC; convert_datetimes_to_utc=False",
+            "rest_api_version": "1.1",
+            "rest_spec": capture_rest_spec(client),
+        }
+    metadata = results.get("_request_metadata", {})
+    for section in sections:
+        CAPTURED_REQUEST_METADATA.pop(section, None)
+        results[section] = STANDALONE_SECTIONS[section](client, private_values)
+        if section in CAPTURED_REQUEST_METADATA:
+            metadata[section] = CAPTURED_REQUEST_METADATA[section]
+        else:
+            metadata.pop(section, None)
+        print(f"Captured {len(results[section])} {section} steps")
+    if metadata:
+        results["_request_metadata"] = metadata
+    else:
+        results.pop("_request_metadata", None)
+    check_public_data(results, private_values)
+    save_query_results(output, results)
+
+
 def run_rpc_capture(
     args: argparse.Namespace, server: str, settings: dict[str, Any],
     private_values: list[str | None],
