@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 
 use super::booking::validate_contract_revival;
 use super::{
-    fault, is_retired, recalculate_rule_tasks, request_entity, request_id, touch_updated_at,
-    validate_unique_name,
+    fault, is_retired, missing_record_fault, recalculate_rule_tasks, request_entity, request_id,
+    touch_updated_at, validate_unique_name,
 };
 use crate::shotgun_api::read::ReadError;
 use crate::{
@@ -32,9 +32,7 @@ pub(super) fn retire(
         )
         .optional()?;
     if exists.is_none() {
-        return Err(fault(format!(
-            "API {method}() CRUD ERROR #3: Entity of type [{name}] with id={id} does not exist."
-        )));
+        return Err(missing_record_fault(method, name, id));
     }
     if let Some(permissions) =
         crate::shotgun_api::permissions::ReadPermissions::load(schema, transaction)?

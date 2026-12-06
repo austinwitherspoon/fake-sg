@@ -63,6 +63,20 @@ fn unknown_field_fault(method: &str, name: &str, field_name: &str, entry: &Value
     }))
 }
 
+/// Report a missing mutation target with its RPC message and REST detail.
+fn missing_record_fault(method: &str, name: &str, id: i64) -> ReadError {
+    let detail = format!("Entity of type [{name}] with id={id} does not exist.");
+    ReadError::Structured(Box::new(super::fault::Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("API {method}() CRUD ERROR #3: {detail}"),
+        summary: Some("Not Found".into()),
+        field: None,
+        detail: Some(detail),
+        kind: super::fault::FaultKind::NotFound,
+    }))
+}
+
 /// Match the source fault for an entity reference that is not a legal live target.
 fn illegal_link(owner: &str, field_name: &str) -> ReadError {
     fault(format!(
@@ -1303,6 +1317,15 @@ fn batch(
                     "API batch() request with index {index} failed.  All requests rolled back.\n{message}"
                 )));
             }
+            Err(ReadError::Structured(mut error))
+                if matches!(error.kind, super::fault::FaultKind::NotFound) =>
+            {
+                error.message = format!(
+                    "API batch() request with index {index} failed.  All requests rolled back.\n{}",
+                    error.message
+                );
+                return Err(ReadError::Structured(error));
+            }
             Err(ReadError::Structured(error)) => {
                 return Err(fault(format!(
                     "API batch() request with index {index} failed.  All requests rolled back.\n{}",
@@ -2132,9 +2155,7 @@ fn update_with(
         |row| row.get(0),
     )?;
     if !exists {
-        return Err(fault(format!(
-            "API update() CRUD ERROR #3: Entity of type [{name}] with id={id} does not exist."
-        )));
+        return Err(missing_record_fault("update", name, id));
     }
     let permissions = if check_permissions && !scheduled {
         super::permissions::ReadPermissions::load(schema, transaction)?
@@ -3725,6 +3746,28 @@ mod tests {
     //! Check mutation validation fault formats.
 
     use super::*;
+
+    /// Keep a missing mutation target's REST detail and original RPC message.
+    #[test]
+    fn missing_record_has_reference_detail() {
+        let ReadError::Structured(fault) = missing_record_fault("update", "Note", 999_999_999)
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API update() CRUD ERROR #3: Entity of type [Note] with id=999999999 does not exist."
+        );
+        assert_eq!(fault.summary.as_deref(), Some("Not Found"));
+        assert_eq!(
+            fault.detail.as_deref(),
+            Some("Entity of type [Note] with id=999999999 does not exist.")
+        );
+        assert!(matches!(
+            fault.kind,
+            super::super::fault::FaultKind::NotFound
+        ));
+    }
 
     /// Preserve both observed formats for unknown mutation fields.
     #[test]
