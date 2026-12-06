@@ -7,11 +7,13 @@ import hashlib
 import json
 import re
 from collections.abc import Iterator
+from contextlib import ExitStack
 from typing import Any
 from urllib.parse import urlencode
 
 from scripts.capture_shotgun_queries import CaptureRequestTrace
 from scripts.shotgun_rest_client import RestResponse, RestShotgun, _capture_body, _entity_path
+from shotgun_api3 import Shotgun
 
 ENTITY_PLACEHOLDER = re.compile(r"<([A-Za-z][A-Za-z0-9_]*)#(?:seed:[A-Za-z0-9_]+|[0-9]+)>")
 REPLAY_ID_PLACEHOLDER = re.compile(r"(?:<caller_id>|" + ENTITY_PLACEHOLDER.pattern + r")")
@@ -158,16 +160,8 @@ def bind_auth_response(
     values.update(pending)
 
 
-def prepare_rest_request(
-    request: dict[str, Any], entities: dict[str, int], *,
-    bindings: dict[str, Any] | None = None, auth_values: dict[str, str] | None = None,
-    request_headers: dict[str, str] | None = None, body_bytes: bytes | None = None,
-    substitutions: dict[str, str] | None = None,
-) -> dict[str, Any]:
-    """Prepare a captured request for ``RestShotgun.raw`` without guessing missing data."""
-    request, auth_headers = bound_auth_request(request, bindings or {}, auth_values or {})
-    request = resolve_entity_placeholders(request, entities)
-
+def resolve_replay_input(value: Any, entities: dict[str, int], substitutions: dict[str, str] | None) -> Any:
+    """Resolve entity identities and explicit string substitutions in replay inputs."""
     def substitute(value: Any) -> Any:
         """Replace explicit string bindings in request values and query pairs."""
         if isinstance(value, str):
@@ -182,7 +176,32 @@ def prepare_rest_request(
             return tuple(substitute(item) for item in value)
         return value
 
-    request = substitute(request)
+    return substitute(resolve_entity_placeholders(value, entities))
+
+
+def reject_unresolved_replay_input(value: Any) -> None:
+    """Reject redactions that need an explicit replay binding."""
+    if isinstance(value, str) and re.search(
+        r"<(?:private|token|caller|uuid|origin|prefix|signature|expiration|datetime(?::[a-z]+)?)>", value,
+    ):
+        raise ValueError("Captured request contains an unresolved replay placeholder")
+    if isinstance(value, dict):
+        for item in value.values():
+            reject_unresolved_replay_input(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            reject_unresolved_replay_input(item)
+
+
+def prepare_rest_request(
+    request: dict[str, Any], entities: dict[str, int], *,
+    bindings: dict[str, Any] | None = None, auth_values: dict[str, str] | None = None,
+    request_headers: dict[str, str] | None = None, body_bytes: bytes | None = None,
+    substitutions: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Prepare a captured request for ``RestShotgun.raw`` without guessing missing data."""
+    request, auth_headers = bound_auth_request(request, bindings or {}, auth_values or {})
+    request = resolve_replay_input(request, entities, substitutions)
     if not isinstance(request.get("authorization_present"), bool):
         raise ValueError("Captured request is missing authorization presence")
     headers = dict(request_headers or {})
@@ -226,20 +245,7 @@ def prepare_rest_request(
     else:
         raise ValueError("Captured request is missing a valid body encoding")
 
-    def reject_unresolved(value: Any) -> None:
-        """Reject redactions that need an explicit replay binding."""
-        if isinstance(value, str) and re.search(
-            r"<(?:private|token|caller|uuid|origin|prefix|signature|expiration|datetime(?::[a-z]+)?)>", value,
-        ):
-            raise ValueError("Captured request contains an unresolved replay placeholder")
-        if isinstance(value, dict):
-            for item in value.values():
-                reject_unresolved(item)
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                reject_unresolved(item)
-
-    reject_unresolved((prepared["path"], prepared["query"], body, headers))
+    reject_unresolved_replay_input((prepared["path"], prepared["query"], body, headers))
     return prepared
 
 
@@ -363,7 +369,7 @@ def replay_rest_exchange(
     bindings: dict[str, Any] | None = None, auth_values: dict[str, str] | None = None,
     request_headers: dict[str, str] | None = None, body_bytes: bytes | None = None,
     substitutions: dict[str, str] | None = None, caller_values: list[str] | None = None,
-) -> None:
+) -> RestResponse:
     """Send and compare one recorded exchange, saving successful token bindings."""
     if bindings and bindings.get("response") and auth_values is None:
         raise ValueError("Authentication response bindings require a mutable value dictionary")
@@ -376,6 +382,84 @@ def replay_rest_exchange(
     if bindings and bindings.get("response"):
         assert auth_values is not None
         bind_auth_response(response.json(), bindings, auth_values)
+    return response
+
+
+def replay_rest_cases(
+    client: RestShotgun, setup_client: Shotgun, cases: list[dict[str, Any]], *,
+    entities: dict[str, int] | None = None, auth_values: dict[str, str] | None = None,
+    substitutions: dict[str, str] | None = None, caller_values: list[str] | None = None,
+) -> None:
+    """Replay ordered cases with create setup and REST teardown, retiring owned records on exit."""
+    entities = entities if entities is not None else {}
+    owned: set[tuple[str, int]] = set()
+
+    with ExitStack() as cleanup:
+        def retire_owned(target: Any, kind: str, entity_id: int) -> None:
+            """Retire an owned record unless its recorded teardown already did so."""
+            if (kind, entity_id) in owned:
+                target.delete(kind, entity_id)
+
+        def action_step(action: dict[str, Any]) -> None:
+            """Execute a supported setup or cleanup action in its recorded order."""
+            method = action["method"]
+            if method == "rest_exchanges":
+                for exchange in action.get("rest_exchanges", []):
+                    response = replay_rest_exchange(
+                        client, exchange, entities, auth_values=auth_values,
+                        substitutions=substitutions, caller_values=caller_values,
+                    )
+                    request = exchange["request"]
+                    if request["method"] == "DELETE" and 200 <= response.status < 300:
+                        path = resolve_replay_input(request["path"], entities, substitutions).rstrip("/")
+                        for kind, entity_id in tuple(owned):
+                            if path.endswith(f"/entity/{_entity_path(kind)}/{entity_id}"):
+                                owned.remove((kind, entity_id))
+                return
+            if method not in {"create", "rest_create"}:
+                raise ValueError(f"Unsupported replay action: {method}")
+            target = client if method == "rest_create" else setup_client
+            kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
+            reject_unresolved_replay_input(kwargs)
+            result = target.create(**kwargs)
+            if not isinstance(result, dict) or not isinstance(result.get("type"), str) or type(result.get("id")) is not int:
+                raise ValueError("Replay setup create returned an invalid entity")
+            owned.add((result["type"], result["id"]))
+            cleanup.callback(retire_owned, target, result["type"], result["id"])
+            bind_entity_results(action["result"], result, entities)
+
+        for case in cases:
+            try:
+                setup = case.get("setup", [])
+                if not isinstance(setup, list):
+                    raise ValueError("Invalid replay setup")
+                for action in setup:
+                    action_step(action)
+                if case.get("interventions"):
+                    raise ValueError("Replay interventions are not yet supported")
+                case_exchanges = case.get("rest_exchanges", [])
+                if not case_exchanges:
+                    raise ValueError("Replay case has no recorded exchange")
+                if case.get("upload_binding"):
+                    raise ValueError("Replay upload bindings are not yet supported")
+                for exchange in case_exchanges:
+                    response = replay_rest_exchange(
+                        client, exchange, entities, bindings=case.get("bindings"), auth_values=auth_values,
+                        request_headers=case.get("request_headers"),
+                        body_bytes=case.get("body_bytes") if exchange["request"].get("body_encoding") == "bytes" else None,
+                        substitutions=substitutions, caller_values=caller_values,
+                    )
+                if "cors_headers" in case:
+                    cors_headers = {
+                        key.lower(): value for key, value in response.headers.items()
+                        if key.lower().startswith("access-control-") or key.lower() == "vary"
+                    }
+                    if cors_headers != case["cors_headers"]:
+                        raise AssertionError("REST response CORS headers differ")
+                for action in case.get("teardown", []):
+                    action_step(action)
+            except (AssertionError, ValueError) as error:
+                raise type(error)(f"{case.get('label', '<unlabelled>')}: {error}") from error
 
 
 def validate_entity_dependencies(

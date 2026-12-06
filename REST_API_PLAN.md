@@ -1052,8 +1052,9 @@ error-body differences. So:
   Request preparation resolves explicit bindings and verifies binary payloads.
   Response comparison normalizes captured values and binds matching identities
   only after the whole response matches. Individual exchanges can be replayed
-  and compared, including token bindings; replay still needs to orchestrate
-  setup, substitutions, and cleanup. Custom
+  and compared, including token bindings. Ordered case replay supports create
+  setup and recorded REST teardown, with cleanup on failure; interventions,
+  upload bindings, and other setup actions still need implementation. Custom
   entity cases record preference changes and restoration; replay must restore
   the flags even if a case fails.
 - The capture runs as `--api rpc|rest|both` (default `both`). It writes the

@@ -9,7 +9,7 @@ import pytest
 
 from rest_reference import (
     bind_auth_response, bind_entity_results, bound_auth_request, compare_rest_response, exchanges, paired_query_results,
-    prepare_rest_request, replay_rest_exchange, resolve_entity_placeholders, spec_coverage,
+    prepare_rest_request, replay_rest_cases, replay_rest_exchange, resolve_entity_placeholders, spec_coverage,
     validate_entity_dependencies,
 )
 from scripts.shotgun_rest_client import RestResponse
@@ -224,6 +224,43 @@ def test_replay_exchange_saves_tokens_only_after_matching_response() -> None:
     with pytest.raises(ValueError, match="mutable value"):
         replay_rest_exchange(client, exchange, {}, bindings=bindings)
     assert client.raw.call_count == 1
+
+
+@pytest.mark.parametrize("match", [True, False])
+def test_replay_cases_retires_owned_setup_even_on_failure(match: bool) -> None:
+    """Always clean up replay-created records, including after a response mismatch."""
+    request = {"method": "GET", "path": "/api/v1.1/entity/projects/<Project#1>", "query": [],
+               "content-type": None, "accept": None, "authorization_present": True,
+               "body_encoding": "none", "body": None}
+    expected = {"status": 200, "content-type": "application/json",
+                "body": {"data": {"type": "Project", "id": "<Project#1>"}}}
+    cases = [{
+        "label": "project", "setup": [{"method": "create",
+            "kwargs": {"entity_type": "Project", "data": {"name": "synthetic-<uuid>"}},
+            "result": {"type": "Project", "id": "<Project#1>"}}],
+        "rest_exchanges": [{"request": request, "response": expected}],
+        "teardown": [{"method": "rest_exchanges", "kwargs": {}, "rest_exchanges": [{
+            "request": {**request, "method": "DELETE"},
+            "response": {"status": 200, "content-type": "application/json", "body": {}},
+        }]}],
+    }]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client = MagicMock()
+    client.raw.side_effect = [
+        RestResponse(200 if match else 404, headers, b'{"data":{"type":"Project","id":9}}'),
+        RestResponse(200, headers, b"{}"),
+    ]
+    setup = MagicMock()
+    setup.create.return_value = {"type": "Project", "id": 9}
+    if match:
+        replay_rest_cases(client, setup, cases, substitutions={"<uuid>": "synthetic"})
+        assert client.raw.call_args.kwargs["path"] == "/api/v1.1/entity/projects/9"
+        setup.delete.assert_not_called()
+    else:
+        with pytest.raises(AssertionError, match="project: REST status differs"):
+            replay_rest_cases(client, setup, cases, substitutions={"<uuid>": "synthetic"})
+        setup.delete.assert_called_once_with("Project", 9)
 
 
 def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:
