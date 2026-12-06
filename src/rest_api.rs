@@ -12,6 +12,8 @@ use serde_json::json;
 mod bearer;
 #[allow(dead_code, reason = "REST read routes call the read mapping")]
 mod entity;
+#[allow(dead_code, reason = "REST read routes wrap records in envelopes")]
+mod envelope;
 mod error;
 #[allow(
     dead_code,
