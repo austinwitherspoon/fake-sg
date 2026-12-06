@@ -1053,6 +1053,32 @@ def test_rest_trace_normalizes_event_id_range_boundaries() -> None:
     ]
 
 
+def test_rest_trace_normalizes_thumbnail_event_and_urls() -> None:
+    """Keep uploaded thumbnail identities portable without rewriting unknown IDs."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.remember_entity({"type": "Asset", "id": 41}, "Asset")
+    trace.sequence = 1
+    trace.record_rest_exchange({
+        "request": {"path": "/api/v1.1/entity/event_log_entries/_search"},
+        "response": {"body": {"data": [{
+            "type": "EventLogEntry", "id": 99,
+            "links": {"self": "/api/v1.1/entity/event_log_entries/99"},
+            "attributes": {"meta": {"type": "attribute_change", "field_data_type": "image",
+                                    "old_value": None, "new_value": 15}},
+        }]}},
+    })
+    event = trace.exchanges_since(0)[0]["response"]["body"]["data"][0]
+    thumbnail = event["attributes"]["meta"]["new_value"]
+    assert thumbnail == "<Thumbnail#2>"
+    assert trace.normalize("https://example.invalid/thumbnail/api_image/15?x=1") == (
+        "<origin>/thumbnail/api_image/<Thumbnail#2>?x=1"
+    )
+    assert trace.normalize("/thumbnail/filmstrip/Asset/41?15=") == (
+        "/thumbnail/filmstrip/Asset/<Asset#0>?<Thumbnail#2>="
+    )
+    assert trace.normalize("/thumbnail/filmstrip/Asset/77?18=") == "/thumbnail/filmstrip/Asset/77?18="
+
+
 def test_rest_trace_normalizes_file_serving_attachment_ids() -> None:
     """Keep uploaded file links portable without replacing unknown IDs."""
     trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)

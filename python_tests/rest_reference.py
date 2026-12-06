@@ -691,6 +691,17 @@ def bind_entity_results(expected: Any, actual: Any, entities: dict[str, int]) ->
     def visit(reference: Any, result: Any) -> None:
         """Walk matching response containers and collect their typed identities."""
         if isinstance(reference, dict) and isinstance(result, dict):
+            if reference.get("type") == "attribute_change" and reference.get("field_data_type") == "image":
+                for key in ("old_value", "new_value"):
+                    token = reference.get(key)
+                    match = ENTITY_PLACEHOLDER.fullmatch(token) if isinstance(token, str) else None
+                    if match and match.group(1) == "Thumbnail":
+                        result_id = result.get(key)
+                        if type(result_id) is not int:
+                            raise ValueError(f"Invalid response identity for {token}")
+                        if token in pending and pending[token] != result_id:
+                            raise ValueError(f"Conflicting response identity for {token}")
+                        pending[token] = result_id
             for key, kind in (
                 ("latest_update_id", "ActivityUpdate"), ("earliest_update_id", "ActivityUpdate"),
                 ("original_event_log_entry_id", "EventLogEntry"),

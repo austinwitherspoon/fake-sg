@@ -164,6 +164,27 @@ def test_replay_reports_malformed_json_with_case_label() -> None:
     assert isinstance(error.value.__cause__, json.JSONDecodeError)
 
 
+def test_replay_binds_thumbnail_event_identity() -> None:
+    """Bind the thumbnail from its event before comparing its image URLs."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    expected = {"data": [{"type": "EventLogEntry", "id": "<EventLogEntry#1>", "attributes": {
+        "meta": {"type": "attribute_change", "field_data_type": "image", "new_value": "<Thumbnail#2>"},
+    }}]}
+    actual = {"data": [{"type": "EventLogEntry", "id": 7, "attributes": {
+        "meta": {"type": "attribute_change", "field_data_type": "image", "new_value": 15},
+    }}]}
+    exchange = {"request": {"path": "/api/v1.1/entity/event_log_entries/_search"},
+                "response": {"status": 200, "content-type": "application/json", "body": expected}}
+    entities = {}
+    compare_rest_response(exchange, RestResponse(200, headers, json.dumps(actual).encode()), entities)
+    assert entities == {"<EventLogEntry#1>": 7, "<Thumbnail#2>": 15}
+    bad = copy.deepcopy(actual)
+    bad["data"][0]["attributes"]["meta"]["new_value"] = 16
+    with pytest.raises(ValueError, match="Conflicting response identity"):
+        compare_rest_response(exchange, RestResponse(200, headers, json.dumps(bad).encode()), entities)
+
+
 def test_work_schedule_cases_interleave_stages_and_local_faults() -> None:
     """Keep schedule setup and cleanup around their recorded observations."""
     names = ("update_payloads", "after_updates_read", "after_dur_off", "after_dur_on", "after_due_off")

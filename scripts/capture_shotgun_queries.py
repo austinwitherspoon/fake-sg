@@ -1288,6 +1288,11 @@ class CaptureRequestTrace:
                 kind = value.get("type")
                 links = value.get("links")
                 if (
+                    self.rest and kind == "attribute_change" and value.get("field_data_type") == "image"
+                    and type(value.get("new_value")) is int
+                ):
+                    self.remember_entity({"type": "Thumbnail", "id": value["new_value"]}, "Thumbnail")
+                if (
                     kind == "Attachment" and value.get("link_type") in {"web", "local"}
                     and type(value.get("id")) is int
                 ):
@@ -1445,6 +1450,11 @@ class CaptureRequestTrace:
                     normalized[key] = self.dynamic_ids.get(("ActivityUpdate", item), item)
                 elif self.rest and key == "original_event_log_entry_id" and type(item) is int:
                     normalized[key] = self.dynamic_ids.get(("EventLogEntry", item), item)
+                elif (
+                    self.rest and key in {"old_value", "new_value"} and type(item) is int
+                    and value.get("type") == "attribute_change" and value.get("field_data_type") == "image"
+                ):
+                    normalized[key] = self.dynamic_ids.get(("Thumbnail", item), item)
                 elif key == "entity_id" and type(item) is int and isinstance(value.get("entity_type"), str):
                     normalized[key] = self.dynamic_ids.get((value["entity_type"], item), item)
                 elif key == "id" and type(item) is int and isinstance(kind, str):
@@ -1639,6 +1649,26 @@ class CaptureRequestTrace:
 
                 value = re.sub(
                     r"(/file_serve/attachment/)(\d+)(?=[/?#]|$)", normalize_attachment_id, value,
+                )
+
+                def normalize_thumbnail_url(match: re.Match[str]) -> str:
+                    """Normalize a known Thumbnail ID in an image-serving URL."""
+                    replacement = self.dynamic_ids.get(("Thumbnail", int(match.group(2))), match.group(2))
+                    return match.group(1) + replacement
+
+                def normalize_filmstrip_url(match: re.Match[str]) -> str:
+                    """Normalize known owner and Thumbnail IDs in a filmstrip URL."""
+                    kind, entity_id, thumbnail_id = match.group(2), match.group(3), match.group(5)
+                    owner = self.dynamic_ids.get((kind, int(entity_id)), entity_id)
+                    thumbnail = self.dynamic_ids.get(("Thumbnail", int(thumbnail_id)), thumbnail_id)
+                    return match.group(1) + kind + "/" + owner + match.group(4) + thumbnail
+
+                value = re.sub(
+                    r"(/thumbnail/api_image/)(\d+)(?=[/?#]|$)", normalize_thumbnail_url, value,
+                )
+                value = re.sub(
+                    r"(/thumbnail/filmstrip/)([A-Za-z][A-Za-z0-9_]*)/(\d+)(\?)(\d+)(?==|&|#|$)",
+                    normalize_filmstrip_url, value,
                 )
 
                 def normalize_missing_entity(match: re.Match[str]) -> str:
