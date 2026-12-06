@@ -16,7 +16,9 @@ from pathlib import Path
 import pytest
 from shotgun_api3 import Shotgun
 
-from python_tests.test_standard_mutations import CALLER_LOGIN, TEST_DATA, build_database
+from python_tests.test_standard_mutations import (
+    CALLER_LOGIN, TEST_DATA, build_database, without_requests,
+)
 from scripts.capture_shotgun_queries import (
     capture_activity_queries, capture_export_page_queries, capture_follow_queries,
     capture_navigation_queries,
@@ -108,9 +110,12 @@ def client(tmp_path):
 
 
 def compare(actual: list[dict], expected: list[dict]) -> None:
-    """Compare captured steps label by label, naming the first one that differs."""
+    """Compare captured steps label by label, naming the first one that differs.
+
+    Recorded requests are ignored; see ``without_requests``.
+    """
     assert [step["label"] for step in actual] == [step["label"] for step in expected]
-    for observed, reference in zip(actual, expected):
+    for observed, reference in zip(without_requests(actual), without_requests(expected)):
         assert observed == reference, reference["label"]
 
 

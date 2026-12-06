@@ -32,6 +32,21 @@ INTEGER_TYPES = {"checkbox", "number", "duration", "timecode", "footage"}
 REAL_TYPES = {"float", "currency", "percent"}
 
 
+def without_requests(steps: list) -> list:
+    """Return captured steps without the ``request`` each one records.
+
+    The capture stores the call behind each step so ``TEST_QUERIES.md`` can show
+    it. Those inputs can hold the reference site's own record IDs, which a
+    replay against fake-sg cannot reproduce, so replays compare only what the
+    server returned.
+    """
+    return [
+        {key: value for key, value in step.items() if key != "request"}
+        if isinstance(step, dict) else step
+        for step in steps
+    ]
+
+
 def metadata(value):
     """Serialize optional schema metadata the way cloned databases store it."""
     return None if value is None else json.dumps(value)
