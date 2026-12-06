@@ -10,6 +10,8 @@ use axum::{
 use serde_json::json;
 
 mod bearer;
+#[allow(dead_code, reason = "REST read routes call the read mapping")]
+mod entity;
 mod error;
 #[allow(
     dead_code,
