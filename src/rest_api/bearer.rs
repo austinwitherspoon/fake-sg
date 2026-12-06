@@ -185,7 +185,7 @@ mod tests {
             .unwrap()
             .as_secs() as i64;
         let claims = json!({
-            "iss": "example.test", "aud": "example.test", "exp": now + 60,
+            "iss": "http://example.test", "aud": "http://example.test", "exp": now + 60,
             "fake_sg_name": "user", "user": {"type": "HumanUser"}, "sudo_as_login": null,
         });
         let access = jwt::sign(&key, &claims).unwrap();

@@ -141,6 +141,7 @@ fn issue(
         Ok(key) => key,
         Err(error) => return internal(error),
     };
+    let origin = format!("http://{host}");
     let (caller, user_type, user_id, auth_type, sudo_login) = if grant == "refresh_token" {
         let token = fields
             .get("refresh_token")
@@ -278,7 +279,7 @@ fn issue(
         Err(error) => return internal(error),
     };
     let mut claims = json!({
-        "iss": host, "aud": host, "iat": now, "exp": now + 600,
+        "iss": origin, "aud": origin, "iat": now, "exp": now + 600,
         "jti": jti, "user": {"type": user_type, "id": user_id},
         "fake_sg_name": name, "sudo_as_login": sudo_login,
         "auth_type": auth_type, "session_uuid": null,
@@ -299,7 +300,7 @@ fn issue(
     };
     claims["jti"] = json!(refresh_jti);
     claims["exp"] = json!(now + 86_400);
-    claims["aud"] = json!(format!("{host}/api/v1/auth/access_token"));
+    claims["aud"] = json!(format!("{origin}/api/v1/auth/access_token"));
     let refresh = match jwt::sign(&key, &claims) {
         Ok(token) => token,
         Err(error) => return internal(error),
@@ -376,6 +377,8 @@ mod tests {
         let claims = jwt::verify(&key, access, 0).unwrap();
         assert_eq!(claims["fake_sg_name"], "test");
         assert_eq!(claims["user"]["type"], "HumanUser");
+        assert_eq!(claims["iss"], "http://example.test");
+        assert_eq!(claims["aud"], "http://example.test");
         assert_eq!(claims["jti"].as_str().unwrap().chars().nth(14), Some('1'));
         let (_, _, script) = request(
             app.clone(),
