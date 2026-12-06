@@ -1377,6 +1377,9 @@ def test_rest_upload_capture_keeps_replay_setup_and_payloads() -> None:
     assert bodies["default/transfer"] == bodies["attachment/transfer"]
     assert bodies["multipart"] == b"--synthetic--\r\n"
     assert bodies["image/transfer"] == bodies["filmstrip/transfer"]
+    bindings = {case["label"]: case["upload_binding"] for case in cases if "upload_binding" in case}
+    assert bindings["bad_signature"] == {"query_overrides": {"signature": "fake_sg_invalid"}}
+    assert bindings["expired"] == {"query_overrides": {"expiration": "1"}}
     assert {
         "default/start", "default/complete", "default/multipart", "default/multipart_abort",
         "attachment/multipart", "attachment/multipart_abort",

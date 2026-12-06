@@ -631,6 +631,7 @@ def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) 
     project_data = {"name": f"synthetic rest uploads {uuid4().hex}"}
     project = client.create("Project", project_data)
     asset = None
+    cases = None
     try:
         asset_data = {"project": entity_link(project), "code": f"synthetic uploads {uuid4().hex}"}
         asset = client.create("Asset", asset_data)
@@ -659,7 +660,10 @@ def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) 
                     changed = [(name, value if name.lower() == key else item) for name, item in query]
                     client.raw("PUT", upload_url.path + "?" + urlencode(changed), body=content,
                                headers={"Content-Type": "application/octet-stream"})
-                    cases.append({"label": case, "body_bytes": content})
+                    cases.append({
+                        "label": case, "body_bytes": content,
+                        "upload_binding": {"query_overrides": {key: value}},
+                    })
                 multipart_body = b"--synthetic--\r\n"
                 client.raw("PUT", signed_path, body=multipart_body, headers={
                     "Content-Type": "multipart/form-data; boundary=synthetic",
@@ -717,6 +721,8 @@ def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) 
                 client.delete("Attachment", attachment["id"])
             client.delete("Asset", asset["id"])
         client.delete("Project", project["id"])
+        if cases is not None:
+            cases.finish_rest_teardown()
 
 
 def capture_rest_schema(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:

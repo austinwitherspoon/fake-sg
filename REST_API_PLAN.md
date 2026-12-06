@@ -1030,6 +1030,8 @@ error-body differences. So:
   calls, SavedFilter RPC setup and cleanup, and final REST cleanup.
   Mutation-default cases retain their create and delete exchanges, and the
   main mutation capture retains its final Asset and Shot cleanup.
+  Upload captures retain their final cleanup and explicit synthetic overrides
+  for the invalid-signature and expired-URL cases.
   Export capture records its seeded records, structured web forms, preference
   save/restore, interleaved retirements, and cleanup. Task setup uses REST to
   preserve the source's observed scheduling behavior.
