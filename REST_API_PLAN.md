@@ -998,6 +998,8 @@ error-body differences. So:
   and precedence cases also record each rule and their ordered Task/rule cleanup.
   Workday-rule cases record RPC fallback interventions at their exact exchange
   boundaries, because the reference REST rule writes fail.
+  The uploaded-attachment section keeps its Project/Asset setup in
+  `_rest_setup_metadata` and retains its known synthetic transfer bytes.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions

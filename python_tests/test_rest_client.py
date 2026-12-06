@@ -1971,3 +1971,19 @@ def test_independent_rest_section_can_be_recaptured(tmp_path: Path) -> None:
     with output.open("rb") as stream:
         results = pickle.load(stream)
     assert results["uploaded_attachment"] == {"name": "synthetic"}
+
+
+def test_synthetic_upload_bytes_are_kept_only_for_matching_transfers() -> None:
+    """Make known upload bytes replayable without retaining unrelated binary bodies."""
+    trace = capture_shotgun_queries.CaptureRequestTrace([], rest=True)
+    trace.sequence = 1
+    content = b"synthetic upload contents"
+    body = {"bytes_sha256": hashlib.sha256(content).hexdigest(), "length": len(content)}
+    trace.record_rest_exchange({
+        "request": {"method": "PUT", "path": "/api/v1.1/upload", "body": body},
+        "response": {"status": 200, "body": {}},
+    })
+    trace.retain_synthetic_upload(0, content)
+    assert trace.exchanges_since(0)[0]["request"]["body_bytes"] == content
+    with pytest.raises(RuntimeError, match="transfer was not recorded"):
+        trace.retain_synthetic_upload(0, b"different contents")

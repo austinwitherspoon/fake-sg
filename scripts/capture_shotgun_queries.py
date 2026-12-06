@@ -1081,6 +1081,7 @@ class CaptureRequestTrace:
         self.entity_count = 0
         self.case_requests: dict[str, list[dict[str, Any]]] = {}
         self.case_exchanges: dict[str, list[dict[str, Any]]] = {}
+        self.section_setup: list[dict[str, Any]] = []
         self.rest_exchanges: list[tuple[int, dict[str, Any]]] = []
         self.upload_timestamps: set[str] = set()
 
@@ -1285,6 +1286,21 @@ class CaptureRequestTrace:
             for index, exchange in self.rest_exchanges if index > sequence
         ]
 
+    def retain_synthetic_upload(self, sequence: int, content: bytes) -> None:
+        """Retain known synthetic upload bytes for replay, verifying the recorded digest."""
+        digest = hashlib.sha256(content).hexdigest()
+        found = False
+        for index, exchange in self.rest_exchanges:
+            request = exchange["request"]
+            if (
+                index > sequence and request.get("method") == "PUT"
+                and request.get("body") == {"bytes_sha256": digest, "length": len(content)}
+            ):
+                request["body_bytes"] = content
+                found = True
+        if not found:
+            raise RuntimeError("The synthetic upload transfer was not recorded")
+
     def record_case_requests(self, case_names: list[str], sequence: int) -> None:
         """Associate the calls since one marker with each derived observation."""
         requests = [
@@ -1481,6 +1497,7 @@ _ACTIVE_REQUEST_TRACE: ContextVar[CaptureRequestTrace | None] = ContextVar(
 )
 CAPTURED_REQUEST_METADATA: dict[str, dict[str, list[dict[str, Any]]]] = {}
 CAPTURED_EXCHANGE_METADATA: dict[str, dict[str, list[dict[str, Any]]]] = {}
+CAPTURED_SETUP_METADATA: dict[str, list[dict[str, Any]]] = {}
 
 
 def record_case_requests(case_names: list[str], sequence: int) -> None:
@@ -1574,6 +1591,9 @@ def trace_capture_requests(function: Any) -> Any:
             if trace.case_exchanges:
                 section = function.__name__.removeprefix("capture_")
                 CAPTURED_EXCHANGE_METADATA[section] = trace.case_exchanges
+            if trace.section_setup:
+                section = function.__name__.removeprefix("capture_")
+                CAPTURED_SETUP_METADATA[section] = trace.section_setup
             sys.setprofile(previous_profile)
             REST_EXCHANGE_RECORDER.reset(rest_token)
             _ACTIVE_REQUEST_TRACE.reset(token)
@@ -2015,7 +2035,7 @@ def captured_test_rows(
     excluded = {
         "format_version", "captured_at", "api_version", "server_version",
         "datetime_policy", "finished_at", "seed", "operator_matrix", "_request_metadata",
-        "_rest_exchange_metadata", "rest_api_version", "rest_spec",
+        "_rest_exchange_metadata", "_rest_setup_metadata", "rest_api_version", "rest_spec",
     }
     rows: list[tuple[str, str, dict[str, Any] | list[Any] | str, Any]] = []
     for section, captured in query_results.items():
@@ -4388,20 +4408,30 @@ def capture_thumbnail_sharing(
 
 
 def capture_uploaded_attachment(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> dict[str, Any]:
     """Capture uploaded file metadata without recording source URLs or identities."""
+    setup = rpc_setup_client(client, setup_client)
     trace = _ACTIVE_REQUEST_TRACE.get()
     suffix = uuid4().hex
     tag_prefix = f"synthetic_upload_{suffix}"
     project = asset = attachment_id = None
     tags = []
     try:
-        project = client.create("Project", {"name": f"synthetic upload {suffix}"})
-        asset = client.create("Asset", {"project": project, "code": "synthetic upload"})
+        project_data = {"name": f"synthetic upload {suffix}"}
+        project = setup.create("Project", project_data)
+        asset_data = {"project": entity_link(project), "code": "synthetic upload"}
+        asset = setup.create("Asset", asset_data)
+        if isinstance(client, RestShotgun) and trace:
+            trace.remember_entity(project, "Project")
+            trace.remember_entity(asset, "Asset")
+            trace.section_setup = trace.normalize([
+                rest_create_setup(project, project_data), rest_create_setup(asset, asset_data),
+            ])
         with TemporaryDirectory() as directory:
             path = Path(directory) / "synthetic.txt"
-            path.write_bytes(b"synthetic upload contents")
+            content = b"synthetic upload contents"
+            path.write_bytes(content)
             attachment_sequence = trace.sequence if trace else 0
             attachment_id = client.upload(
                 "Asset", asset["id"], str(path), field_name="sg_creative_brief",
@@ -4409,6 +4439,8 @@ def capture_uploaded_attachment(
                 created_at=datetime(2020, 1, 2, 3, 4, 5, 999999, tzinfo=timezone(timedelta(hours=3))),
                 tag_list=f"{tag_prefix}, {tag_prefix}, , {tag_prefix}_other",
             )
+            if isinstance(client, RestShotgun) and trace:
+                trace.retain_synthetic_upload(attachment_sequence, content)
         attachment = client.find_one("Attachment", [["id", "is", attachment_id]], [
             "this_file", "file_size", "created_at", "project", "attachment_links", "tags",
         ])
@@ -4440,11 +4472,11 @@ def capture_uploaded_attachment(
         if attachment_id is not None:
             client.delete("Attachment", attachment_id)
         if asset is not None:
-            client.delete("Asset", asset["id"])
+            setup.delete("Asset", asset["id"])
         for tag in tags:
             client.delete("Tag", tag["id"])
         if project is not None:
-            client.delete("Project", project["id"])
+            setup.delete("Project", project["id"])
 
 
 def capture_actor_mutations(
@@ -8583,9 +8615,11 @@ def run_rest_sections(
         }
     metadata = results.get("_request_metadata", {})
     exchange_metadata = results.get("_rest_exchange_metadata", {})
+    setup_metadata = results.get("_rest_setup_metadata", {})
     for section in sections:
         CAPTURED_REQUEST_METADATA.pop(section, None)
         CAPTURED_EXCHANGE_METADATA.pop(section, None)
+        CAPTURED_SETUP_METADATA.pop(section, None)
         function = available[section]
         arguments: dict[str, Any] = {"private_values": private_values}
         if "setup_client" in inspect.signature(function).parameters:
@@ -8601,6 +8635,10 @@ def run_rest_sections(
             exchange_metadata[section] = CAPTURED_EXCHANGE_METADATA[section]
         else:
             exchange_metadata.pop(section, None)
+        if section in CAPTURED_SETUP_METADATA:
+            setup_metadata[section] = CAPTURED_SETUP_METADATA[section]
+        else:
+            setup_metadata.pop(section, None)
         print(f"Captured {len(results[section])} {section} steps")
     if metadata:
         results["_request_metadata"] = metadata
@@ -8610,6 +8648,10 @@ def run_rest_sections(
         results["_rest_exchange_metadata"] = exchange_metadata
     else:
         results.pop("_rest_exchange_metadata", None)
+    if setup_metadata:
+        results["_rest_setup_metadata"] = setup_metadata
+    else:
+        results.pop("_rest_setup_metadata", None)
     check_rest_public_data(results, private_values)
     save_query_results(output, results)
 
@@ -8641,6 +8683,7 @@ def run_rest_capture(
             rest_private_values = [*private_values, *caller_values]
             CAPTURED_REQUEST_METADATA.clear()
             CAPTURED_EXCHANGE_METADATA.clear()
+            CAPTURED_SETUP_METADATA.clear()
             if args.section:
                 run_rest_sections(
                     client, rest_private_values, args.output, args.section, server_version, setup,
@@ -8672,6 +8715,8 @@ def run_rest_capture(
                 results["_request_metadata"] = copy.deepcopy(CAPTURED_REQUEST_METADATA)
             if CAPTURED_EXCHANGE_METADATA:
                 results["_rest_exchange_metadata"] = copy.deepcopy(CAPTURED_EXCHANGE_METADATA)
+            if CAPTURED_SETUP_METADATA:
+                results["_rest_setup_metadata"] = copy.deepcopy(CAPTURED_SETUP_METADATA)
             check_rest_public_data(results, rest_private_values)
             save_query_results(args.output, results)
             print(f"Saved REST capture to {args.output.name}")
