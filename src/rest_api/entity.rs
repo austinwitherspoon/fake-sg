@@ -24,21 +24,18 @@ pub(super) enum DefaultFields {
 
 /// Return every API-visible field of an entity type, as `fields=*` requests.
 ///
-/// Only fields with official metadata are listed, which leaves out the
-/// internal Connection fields fake-sg infers for hidden relationships.
+/// Fields come in the source's schema order. Only fields with official
+/// metadata are listed, which leaves out the internal Connection fields
+/// fake-sg infers for hidden relationships.
 pub(super) fn all_fields<'a>(schema: &'a Schema, entity_type: &str) -> Vec<&'a str> {
+    let Some(entity) = schema.entities.get(entity_type) else {
+        return Vec::new();
+    };
     schema
-        .entities
-        .get(entity_type)
-        .map(|entity| {
-            entity
-                .fields
-                .iter()
-                .filter(|(_, field)| field.official_schema().is_some())
-                .map(|(name, _)| name.as_str())
-                .collect()
-        })
-        .unwrap_or_default()
+        .ordered_fields(entity_type)
+        .into_iter()
+        .filter(|name| entity.fields[*name].official_schema().is_some())
+        .collect()
 }
 
 /// Return the engine filters for a list read's simple `filter[...]` parameters.

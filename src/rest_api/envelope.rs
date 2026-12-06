@@ -73,7 +73,8 @@ fn relationship(
 /// Wrap one engine record in the REST record envelope.
 ///
 /// `type` and `id` move to the top level; the remaining fields are split
-/// into `attributes` and `relationships`, and `links.self` points at the
+/// into `attributes` and `relationships`, each in the source's schema field
+/// order with dotted fields last, and `links.self` points at the
 /// record through its canonical plural (`/entity/assets/7`), whatever entity
 /// path the client used. `prefix` is the version prefix
 /// the client called (`/api/v1.1`), which every link repeats.
@@ -91,9 +92,17 @@ pub(super) fn record(
         "{prefix}/entity/{}/{id}",
         entity_segment(schema, entity_type)
     );
+    // Schema fields follow the source's field order; dotted and unknown fields follow them.
+    let mut ordered = Map::with_capacity(row.len());
+    for name in schema.ordered_fields(entity_type) {
+        if let Some(value) = row.remove(name) {
+            ordered.insert(name.to_owned(), value);
+        }
+    }
+    ordered.extend(row);
     let mut attributes = Map::new();
     let mut relationships = Map::new();
-    for (field, value) in row {
+    for (field, value) in ordered {
         if is_relationship(schema, entity_type, &field) {
             let value = relationship(schema, prefix, &record_path, &field, value);
             relationships.insert(field, value);
@@ -440,6 +449,50 @@ mod tests {
     #[test]
     fn query_components_escape_like_cgi() {
         assert_eq!(cgi_escape("a b,*[]~-._é"), "a+b%2C%2A%5B%5D~-._%C3%A9");
+    }
+
+    /// Emit fields in the recorded schema order, with dotted fields after them.
+    #[test]
+    fn fields_follow_schema_order() {
+        let mut schema = schema();
+        schema.field_order.insert(
+            "Asset".into(),
+            vec![
+                "shots".into(),
+                "image".into(),
+                "project".into(),
+                "code".into(),
+            ],
+        );
+        let Value::Object(row) = json!({
+            "type": "Asset",
+            "id": 7,
+            "project.Project.code": "P",
+            "code": "hero",
+            "project": null,
+            "open_notes": [],
+            "image": null,
+            "shots": [],
+        }) else {
+            unreachable!();
+        };
+        let record = record(&schema, "/api/v1.1", "Asset", row);
+        assert_eq!(
+            record["attributes"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["image", "code", "project.Project.code"]
+        );
+        assert_eq!(
+            record["relationships"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["shots", "project", "open_notes"]
+        );
     }
 
     /// Wrap a row with the default version prefix.

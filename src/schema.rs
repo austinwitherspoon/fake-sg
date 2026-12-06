@@ -22,6 +22,43 @@ pub struct Schema {
     /// Entity type names in the source JavaScript schema's order, which Shotgun
     /// uses when it lists valid entity types in faults.
     pub javascript_order: Vec<String>,
+    /// Field names per entity type in the source's own order.
+    ///
+    /// Shotgun lists fields (in `schema_read` and REST records) in an internal
+    /// order, not alphabetically. Clones record it here, and it survives
+    /// SQLite round trips as the catalog's row order. An entity type without
+    /// an entry, or fields missing from its entry, fall back to alphabetical
+    /// order; see [`Schema::ordered_fields`].
+    pub field_order: BTreeMap<String, Vec<String>>,
+}
+
+impl Schema {
+    /// Return an entity type's field names in the source's order.
+    ///
+    /// Fields recorded in [`Schema::field_order`] come first, in that order;
+    /// any other fields, such as ones created later, follow alphabetically.
+    /// Names in the recorded order that no longer exist are skipped. Unknown
+    /// entity types have no fields.
+    pub fn ordered_fields(&self, entity_type: &str) -> Vec<&str> {
+        let Some(entity) = self.entities.get(entity_type) else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut ordered = Vec::with_capacity(entity.fields.len());
+        for name in self.field_order.get(entity_type).into_iter().flatten() {
+            if let Some((name, _)) = entity.fields.get_key_value(name)
+                && seen.insert(name.as_str())
+            {
+                ordered.push(name.as_str());
+            }
+        }
+        for name in entity.fields.keys() {
+            if seen.insert(name.as_str()) {
+                ordered.push(name.as_str());
+            }
+        }
+        ordered
+    }
 }
 
 /// Entity metadata and fields, including any inferred Connection entities.
@@ -83,6 +120,37 @@ mod entity_tests {
             ..Entity::default()
         };
         assert_eq!(malformed.name_underscored(), None);
+    }
+
+    /// List recorded fields first, then unrecorded ones alphabetically, skipping stale names.
+    #[test]
+    fn ordered_fields_prefer_the_recorded_order() {
+        let field = || Field {
+            display_column_id: None,
+            data_type: FieldType::new("text", Metadata::default()).unwrap(),
+            display_name: None,
+            description: None,
+            storage: FieldStorage::None,
+        };
+        let mut entity = Entity::default();
+        for name in ["code", "id", "zeta", "alpha"] {
+            entity.fields.insert(name.into(), field());
+        }
+        let mut schema = Schema::default();
+        schema.entities.insert("Asset".into(), entity);
+        assert_eq!(
+            schema.ordered_fields("Asset"),
+            ["alpha", "code", "id", "zeta"]
+        );
+        schema.field_order.insert(
+            "Asset".into(),
+            vec!["zeta".into(), "gone".into(), "code".into(), "zeta".into()],
+        );
+        assert_eq!(
+            schema.ordered_fields("Asset"),
+            ["zeta", "code", "alpha", "id"]
+        );
+        assert!(schema.ordered_fields("Missing").is_empty());
     }
 }
 
@@ -346,7 +414,9 @@ impl Schema {
                 "INSERT INTO _fake_sg_entities (name, official_schema, javascript_schema, inferred_schema, javascript_position) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![name, entity.official_schema.as_ref().map(Value::to_string), entity.javascript_schema.as_ref().map(Value::to_string), entity.inferred_schema.as_ref().map(Value::to_string), positions.get(name.as_str()).map(|position| *position as i64)],
             )?;
-            for (field_name, field) in &entity.fields {
+            // Row order records the source's field order for `load`.
+            for field_name in self.ordered_fields(name) {
+                let field = &entity.fields[field_name];
                 let (value_column, entity_type_column, entity_id_column) =
                     field.storage.to_columns();
                 transaction.execute(
@@ -371,6 +441,7 @@ impl Schema {
         let transaction = database.transaction()?;
         let mut entities = BTreeMap::new();
         let mut javascript_order = Vec::new();
+        let mut field_order: BTreeMap<String, Vec<String>> = BTreeMap::new();
         {
             let mut statement = transaction.prepare("SELECT name, official_schema, javascript_schema, inferred_schema, javascript_position FROM _fake_sg_entities ORDER BY javascript_position, name")?;
             let rows = statement.query_map([], |row| {
@@ -403,7 +474,7 @@ impl Schema {
         }
         {
             let mut statement = transaction.prepare(
-                "SELECT entity_type, name, display_column_id, data_type, display_name, description, value_column, entity_type_column, entity_id_column, official_schema, javascript_schema, inferred_schema FROM _fake_sg_display_columns",
+                "SELECT entity_type, name, display_column_id, data_type, display_name, description, value_column, entity_type_column, entity_id_column, official_schema, javascript_schema, inferred_schema FROM _fake_sg_display_columns ORDER BY rowid",
             )?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
@@ -437,6 +508,7 @@ impl Schema {
                     ))
                     .into());
                 }
+                field_order.entry(entity_name).or_default().push(field_name);
             }
         }
         for (name, entity) in &entities {
@@ -474,6 +546,7 @@ impl Schema {
         Ok(Self {
             entities,
             javascript_order,
+            field_order,
         })
     }
 }

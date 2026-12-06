@@ -1130,11 +1130,34 @@ fn parse_schema(
             }
             entity_schema.fields.insert(name.to_owned(), field);
         }
+        // Record the source's field order: official fields as listed, then JavaScript-only ones.
+        let mut source_order: Vec<String> = official_fields.keys().cloned().collect();
+        source_order.extend(
+            js_entity_fields
+                .keys()
+                .filter(|name| !official_fields.contains_key(*name))
+                .cloned(),
+        );
+        schema.field_order.insert(entity.to_owned(), source_order);
         schema.entities.insert(entity.to_owned(), entity_schema);
     }
     schema.javascript_order = js_entities.keys().cloned().collect();
     connections::create_hidden_connections(&mut schema, &mut warnings)?;
     connections::route_exposed_connections(&mut schema)?;
+    // Complete each order with inferred fields so it matches what a reload reads back.
+    schema.field_order = schema
+        .entities
+        .iter()
+        .filter(|(_, entity)| !entity.fields.is_empty())
+        .map(|(name, _)| {
+            let order = schema
+                .ordered_fields(name)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            (name.clone(), order)
+        })
+        .collect();
     Ok((schema, warnings))
 }
 
