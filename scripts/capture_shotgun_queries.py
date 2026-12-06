@@ -549,8 +549,11 @@ def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) 
         client.delete("Project", project["id"])
 
 
-def capture_rest_site(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_rest_site(
+    client: RestShotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture site endpoint faults and synthetic project access without retaining site preferences."""
+    setup = rpc_setup_client(client, setup_client)
     project = client.create("Project", {"name": f"synthetic rest site {uuid4().hex}"})
     user = page = None
     page_retired = False
@@ -565,6 +568,20 @@ def capture_rest_site(client: RestShotgun, private_values: list[str | None]) -> 
         client.delete("Page", page["id"])
         page_retired = True
         cases = CaptureCases()
+        info = redacted_rest_raw(client, "GET", "/")
+        if info.status != 200:
+            client._raise_rest_error(info)
+        info_data = info.json()["data"]
+        cases.append({
+            "label": "info", "keys": sorted(info_data), "api_version": info_data["api_version"],
+        })
+        spec = redacted_rest_raw(client, "GET", "/spec.json", authenticated=False)
+        if spec.status != 200:
+            client._raise_rest_error(spec)
+        cases.append({
+            "label": "spec", "sha256": hashlib.sha256(spec.body).hexdigest(),
+            "paths": sorted(spec.json()["paths"]),
+        })
         requests: list[tuple[str, str, str, dict[str, Any]]] = [
             ("preferences_unknown", "GET", "/preferences", {"query": [("prefs", "fake_sg_unknown_preference")]}),
             ("preferences_update", "PUT", "/preferences/update", {"json_body": {}}),
@@ -581,6 +598,10 @@ def capture_rest_site(client: RestShotgun, private_values: list[str | None]) -> 
             }),
             ("schedule_missing_dates", "GET", "/schedule/work_day_rules", {}),
             ("schedule_invalid_update", "PUT", "/schedule/work_day_rules", {"json_body": {}}),
+            ("schedule_update", "PUT", "/schedule/work_day_rules", {"json_body": {
+                "date": "2026-12-09", "working": False, "description": "synthetic REST site",
+                "project_id": project["id"],
+            }}),
             ("hierarchy_expand_invalid", "POST", "/hierarchy/_expand", {"json_body": {}}),
             ("hierarchy_search_invalid", "POST", "/hierarchy/_search", {"json_body": {}}),
             ("follow_invalid", "POST", f"/entity/human_users/{user['id']}/follow", {"json_body": {}}),
@@ -594,6 +615,10 @@ def capture_rest_site(client: RestShotgun, private_values: list[str | None]) -> 
             if label == "preferences_unknown" and response.status == 200 and response.json().get("data"):
                 raise RuntimeError("Unknown preferences query returned site data")
             cases.append({"label": label})
+        redacted_rest_raw(client, "GET", "/schedule/work_day_rules", query=[
+            ("start_date", "2026-12-09"), ("end_date", "2026-12-09"), ("project_id", str(project["id"])),
+        ])
+        cases.append({"label": "schedule_read"})
         check_public_data(cases, private_values)
         return cases
     finally:
@@ -601,6 +626,7 @@ def capture_rest_site(client: RestShotgun, private_values: list[str | None]) -> 
             client.delete("Page", page["id"])
         if user is not None:
             client.delete("HumanUser", user["id"])
+        retire_calendar_rules(setup, "project", entity_link(project))
         client.delete("Project", project["id"])
 
 

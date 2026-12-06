@@ -864,16 +864,21 @@ def test_rest_site_capture_rejects_unexpected_preferences() -> None:
     with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
         client = RestShotgun("https://example.invalid", login="user", password="pw")
     response = RestResponse(200, Message(), b'{"data":{"unexpected":"value"}}')
+    info = RestResponse(200, Message(), b'{"data":{"api_version":"1.1"}}')
+    spec = RestResponse(200, Message(), b'{"paths":{}}')
+    setup = MagicMock(spec=Shotgun)
+    setup.find.return_value = []
     with (
         patch.object(client, "create", side_effect=[
             {"type": "Project", "id": 1}, {"type": "HumanUser", "id": 2},
             {"type": "Page", "id": 3},
         ]),
+        patch.object(capture_shotgun_queries, "redacted_rest_raw", side_effect=[info, spec]),
         patch.object(client, "raw", return_value=response),
         patch.object(client, "delete") as delete,
     ):
         with pytest.raises(RuntimeError, match="returned site data"):
-            capture_shotgun_queries.capture_rest_site(client, [])
+            capture_shotgun_queries.capture_rest_site(client, [], setup_client=setup)
     assert delete.call_count == 3
 
 
