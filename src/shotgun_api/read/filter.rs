@@ -844,11 +844,10 @@ fn image_filter(
         ));
     };
     if values != [Value::Null] {
-        return Err(fault(format!(
-            "API read() '{}' 'relation' expects a nil value for 'image' data type:\n{}",
+        return Err(super::validate::image_value_fault(
             relation.as_str(),
-            ruby_value(&Value::Array(values.to_vec()))
-        )));
+            values,
+        ));
     }
     Ok(SqlExpr::wrap(
         "(",
@@ -942,16 +941,10 @@ fn uuid_filter(
     let rel = relation.as_str();
     match known {
         Relation::Is | Relation::IsNot if values.len() != 1 => {
-            return Err(fault(format!(
-                "API read() '{rel}' 'relation' expects a 1-element array:\n{}",
-                ruby_value(&Value::Array(values.to_vec()))
-            )));
+            return Err(super::validate::arity(rel, "a 1-element", values));
         }
         Relation::In | Relation::NotIn if values.is_empty() => {
-            return Err(fault(format!(
-                "API read() '{rel}' 'relation' expects at least a 1-element array:\n{}",
-                ruby_value(&Value::Array(values.to_vec()))
-            )));
+            return Err(super::validate::arity(rel, "at least a 1-element", values));
         }
         _ => {}
     }
@@ -2651,6 +2644,50 @@ mod tests {
     //! Check faults produced by filter builders.
 
     use super::*;
+
+    /// Keep builder-side image and UUID operand failures structured like validation.
+    #[test]
+    fn image_and_uuid_operand_faults_are_structured() {
+        let Err(ReadError::Structured(image)) = image_filter(
+            "Asset",
+            "image",
+            ParsedRelation::Known(Relation::Is),
+            &[json!("not null")],
+            SqlExpr::raw("image"),
+        ) else {
+            panic!("expected structured image fault");
+        };
+        assert_eq!(
+            image.summary.as_deref(),
+            Some(
+                "API read() 'is' 'relation' expects a nil value for 'image' data type: [\"not null\"]"
+            )
+        );
+        for (relation, values, title) in [
+            (
+                Relation::Is,
+                vec![],
+                "API read() 'is' 'relation' expects a 1-element array: []",
+            ),
+            (
+                Relation::In,
+                vec![],
+                "API read() 'in' 'relation' expects at least a 1-element array: []",
+            ),
+        ] {
+            let Err(ReadError::Structured(error)) = uuid_filter(
+                "EventLogEntry",
+                "EventLogEntry",
+                "session_uuid",
+                ParsedRelation::Known(relation),
+                &values,
+                SqlExpr::raw("session_uuid"),
+            ) else {
+                panic!("expected structured UUID arity fault");
+            };
+            assert_eq!(error.summary.as_deref(), Some(title));
+        }
+    }
 
     /// Keep compiled UUID and link SQL failures in the CRUD REST envelope.
     #[test]

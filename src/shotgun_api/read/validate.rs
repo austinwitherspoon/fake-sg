@@ -809,7 +809,7 @@ pub(super) fn unfilterable_fault(
 }
 
 /// Keep image filter value faults in each transport's Ruby rendering.
-fn image_value_fault(relation: &str, values: &[Value]) -> super::ReadError {
+pub(super) fn image_value_fault(relation: &str, values: &[Value]) -> super::ReadError {
     let prefix =
         format!("API read() '{relation}' 'relation' expects a nil value for 'image' data type:");
     filter_values_fault(&prefix, values)
@@ -855,7 +855,7 @@ fn unrecognized_key(object: &Map<String, Value>, node: &Value, allowed: &[&str])
 }
 
 /// Describe a relation given the wrong number of values.
-fn arity(relation: &str, size: &str, values: &[Value]) -> super::ReadError {
+pub(super) fn arity(relation: &str, size: &str, values: &[Value]) -> super::ReadError {
     let prefix = format!("API read() '{relation}' 'relation' expects {size} array:");
     filter_values_fault(&prefix, values)
 }
