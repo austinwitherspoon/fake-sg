@@ -3607,21 +3607,29 @@ fn validate_unique_name(
         } else {
             existing == name
         } {
-            return Err(fault(match (kind, method) {
-                (_, "create") => format!(
-                    "API create() CRUD ERROR #61: Create failed for [{kind}]: The value for the {kind} Name field is required to be unique. <br> "
+            return Err(match (kind, method) {
+                (_, "create") => super::fault::crud_failure(
+                    "create",
+                    61,
+                    format!(
+                        "Create failed for [{kind}]: The value for the {kind} Name field is required to be unique. <br> "
+                    ),
                 ),
-                (_, "update") => format!(
-                    "API update() CRUD ERROR #51: Update failed for [{kind}.name]: The value for the {kind} Name field is required to be unique. <br> "
+                (_, "update") => super::fault::crud_failure(
+                    "update",
+                    51,
+                    format!(
+                        "Update failed for [{kind}.name]: The value for the {kind} Name field is required to be unique. <br> "
+                    ),
                 ),
-                ("Tag", "revive") => format!(
+                ("Tag", "revive") => fault(format!(
                     "API revive() CRUD ERROR #10: Revive failed for [Tag with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'Tag'"
-                ),
-                ("Project", "revive") => format!(
+                )),
+                ("Project", "revive") => fault(format!(
                     "API revive() CRUD ERROR #10: Revive failed for [Project with id={id}]: Can't revive the Project because the column 'Project Name' (name) has a non-unique value '{name}'."
-                ),
+                )),
                 _ => return Err(fault("Invalid unique-name operation")),
-            }));
+            });
         }
     }
     Ok(())
@@ -3859,6 +3867,52 @@ mod tests {
     //! Check mutation validation fault formats.
 
     use super::*;
+
+    /// Preserve duplicate Tag name faults for both mutation transports.
+    #[test]
+    fn duplicate_tag_name_faults_are_structured() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE Tag (id INTEGER, name TEXT); \
+                 CREATE TABLE _fake_sg_retired_entities (entity_type TEXT, entity_id INTEGER); \
+                 INSERT INTO Tag VALUES (1, 'Name'), (2, 'name');",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut entity = schema::Entity::default();
+        entity.fields.insert(
+            "name".into(),
+            schema::Field {
+                display_column_id: None,
+                data_type: FieldType::new("text", schema::Metadata::default()).unwrap(),
+                display_name: None,
+                description: None,
+                storage: schema::FieldStorage::Scalar("name".into()),
+            },
+        );
+        for (method, prefix, title) in [
+            (
+                "create",
+                "API create() CRUD ERROR #61: ",
+                "Create failed for [Tag]: The value for the Tag Name field is required to be unique. <br> ",
+            ),
+            (
+                "update",
+                "API update() CRUD ERROR #51: ",
+                "Update failed for [Tag.name]: The value for the Tag Name field is required to be unique. <br> ",
+            ),
+        ] {
+            let Err(ReadError::Structured(fault)) =
+                validate_unique_name(&entity, &transaction, "Tag", 2, method)
+            else {
+                panic!("expected structured duplicate Tag fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert_eq!(fault.message, format!("{prefix}{title}"));
+            assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
+        }
+    }
 
     /// Keep empty HumanUser name errors in the source's CRUD fault family.
     #[test]
