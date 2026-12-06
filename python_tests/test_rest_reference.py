@@ -311,6 +311,22 @@ def test_replay_checks_untranslatable_mutations_without_http() -> None:
         replay_rest_cases(client, MagicMock(), [missing_mode], entities={"<Asset#1>": 42})
 
 
+def test_replay_checks_untranslatable_text_search_without_http() -> None:
+    """Check project-scoped text search and raw RPC translation faults locally."""
+    client = object.__new__(RestShotgun)
+    cases = [{
+        "label": "scope", "outcome": "error", "fault_type": "RestUntranslatable",
+        "message": "project_ids has no REST text search translation",
+        "request": {"method": "text_search", "kwargs": {
+            "text": "synthetic", "entity_types": {"Asset": []}, "project_ids": ["<Project#1>"]}},
+    }, {
+        "label": "rpc", "outcome": "error", "fault_type": "RestUntranslatable",
+        "message": "This operation has no REST translation",
+        "request": {"method": "_call_rpc", "kwargs": {"method": "query_display_name_cache", "params": {}}},
+    }]
+    replay_rest_cases(client, MagicMock(), cases, entities={"<Project#1>": 9})
+
+
 @pytest.mark.parametrize("match", [True, False])
 def test_replay_embedded_rest_create_cleans_up_on_response_mismatch(match: bool) -> None:
     """Replay setup exchanges and retire the created record even if comparison fails."""

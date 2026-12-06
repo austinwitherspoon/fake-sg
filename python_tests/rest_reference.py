@@ -685,7 +685,8 @@ def replay_rest_cases(
                     request = case.get("request")
                     if (
                         case.get("outcome") != "error" or case.get("fault_type") != "RestUntranslatable"
-                        or not isinstance(request, dict) or request.get("method") not in {"update", "delete"}
+                        or not isinstance(request, dict)
+                        or request.get("method") not in {"update", "delete", "text_search", "_call_rpc"}
                         or not isinstance(request.get("kwargs"), dict)
                     ):
                         raise ValueError("Replay case has no recorded exchange")
