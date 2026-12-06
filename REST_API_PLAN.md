@@ -1060,6 +1060,7 @@ error-body differences. So:
   REST setup creates replay their exchanges with failure cleanup, and
   synthetic file and thumbnail uploads use temporary files and owned records.
   Known typed record IDs in echoed Ruby fault hashes are normalized for replay.
+  Summary comparisons evaluate recorded sums of freshly bound record IDs.
   Signed-upload replay carries
   forward the live URL signature, expiration, and transfer information.
   Site replay verifies redacted info/spec metadata and retires scoped workday

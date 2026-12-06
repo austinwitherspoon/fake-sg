@@ -213,6 +213,22 @@ def test_compare_rest_response_binds_only_after_full_match() -> None:
         compare_rest_response(exchange, RestResponse(400, headers, b"{}"), entities)
 
 
+def test_compare_rest_response_resolves_sums_and_preserves_entity_tokens() -> None:
+    """Compare calculated summaries against the IDs assigned during replay."""
+    exchange = {"request": {"method": "POST", "path": "/api/v1.1/entity/shots/_summarize"},
+                "response": {"status": 200, "content-type": "application/json",
+                             "body": {"data": {"summaries": {"id": "<sum:<Shot#1>+<Shot#2>>"},
+                                               "entity": {"type": "Shot", "id": "<Shot#1>"}}}}}
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    entities = {"<Shot#1>": 40, "<Shot#2>": 42}
+    actual = {"data": {"summaries": {"id": 82}, "entity": {"type": "Shot", "id": 40}}}
+    compare_rest_response(exchange, RestResponse(200, headers, json.dumps(actual).encode()), entities)
+    actual["data"]["summaries"]["id"] = 83
+    with pytest.raises(AssertionError, match="body differs"):
+        compare_rest_response(exchange, RestResponse(200, headers, json.dumps(actual).encode()), entities)
+
+
 def test_replay_exchange_saves_tokens_only_after_matching_response() -> None:
     """Replay a grant and retain its token only after validating the result."""
     exchange = {

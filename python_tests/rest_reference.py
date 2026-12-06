@@ -381,6 +381,17 @@ def compare_rest_response(
         "request": exchange["request"], "response": {"body": actual_body},
     })
     actual_body = trace.normalize(trace.rest_exchanges[-1][1]["response"]["body"])
+    def resolve_arithmetic(value: Any) -> Any:
+        """Evaluate recorded ID arithmetic without replacing ordinary identity tokens."""
+        if isinstance(value, str) and (value.startswith("<sum:") or value.startswith("<offset:")):
+            return resolve_entity_placeholders(value, pending)
+        if isinstance(value, list):
+            return [resolve_arithmetic(item) for item in value]
+        if isinstance(value, dict):
+            return {key: resolve_arithmetic(item) for key, item in value.items()}
+        return value
+
+    expected_body = resolve_arithmetic(expected_body)
     if actual_body != expected_body:
         raise AssertionError("REST response body differs")
     entities.update(pending)
