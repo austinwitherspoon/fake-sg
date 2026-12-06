@@ -272,7 +272,7 @@ reference sections replay green.
   field).
 - [x] `PUT /entity/{entity}/{id}`: write, re-read with `options[fields]` or
   all fields, add `links: {}` and `status: "successful"`; accept `{}`.
-- [ ] Update and delete of missing records (`Entity of type [...] with id=N
+- [x] Update and delete of missing records (`Entity of type [...] with id=N
   does not exist.`, 104).
 - [ ] `DELETE /entity/{entity}/{id}` returning 204; second delete uses code
   103.

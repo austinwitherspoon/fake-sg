@@ -203,6 +203,16 @@ async fn dispatch(
                     .await;
                 }
             }
+            ["entity", entity, id]
+                if method == Method::DELETE
+                    && !entity.is_empty()
+                    && !id.is_empty()
+                    && id.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                if let Ok(record_id) = id.parse::<i64>() {
+                    return write::delete(entity, record_id, context, content_type(accept)).await;
+                }
+            }
             _ => {}
         }
     }

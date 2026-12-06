@@ -470,6 +470,31 @@ pub(super) async fn update(
         .into_response()
 }
 
+/// Handle `DELETE /entity/{entity}/{id}` by retiring a record through the shared write engine.
+pub(super) async fn delete(
+    entity_path: &str,
+    record_id: i64,
+    context: OpContext,
+    content_type: &'static str,
+) -> Response {
+    let entity_type = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        let Some(entity_type) = resolve_entity(&schema, entity_path).map(str::to_owned) else {
+            return unknown_entity_error(entity_path, content_type);
+        };
+        entity_type
+    };
+    let params = json!({"type": entity_type, "id": record_id});
+    if let Err(response) = run_op(context, content_type, false, move |ctx| {
+        op_write(ctx, "delete", Some(&params), None)
+    })
+    .await
+    {
+        return response;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
 #[cfg(test)]
 mod tests {
     //! Verify REST entity write routes through the full application router.
@@ -1080,5 +1105,45 @@ mod tests {
         assert_eq!(body["data"]["relationships"], json!({}));
         assert_eq!(body["links"], json!({}));
         assert_eq!(body["status"], "successful");
+    }
+
+    /// Update and delete of missing records both return 404 code 104 with the reference detail.
+    #[tokio::test]
+    async fn update_and_delete_missing_records_return_404_code_104() {
+        let (app, bearer, _file) = test_app().await;
+        for (method, body) in [
+            (
+                Method::PUT,
+                Body::from(json!({"code": "Missing"}).to_string()),
+            ),
+            (Method::PUT, Body::from("{}")),
+            (Method::DELETE, Body::empty()),
+        ] {
+            let mut request = Request::builder()
+                .method(method.clone())
+                .uri("/api/v1.1/entity/assets/999999")
+                .header(header::ACCEPT, "application/json")
+                .header(header::AUTHORIZATION, &bearer);
+            if method == Method::PUT {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(body).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["errors"][0]["code"], 104);
+            assert_eq!(body["errors"][0]["title"], "Not Found");
+            assert_eq!(body["errors"][0]["source"], Value::Null);
+            assert_eq!(
+                body["errors"][0]["detail"],
+                "Entity of type [Asset] with id=999999 does not exist."
+            );
+        }
     }
 }
