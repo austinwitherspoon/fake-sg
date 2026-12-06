@@ -695,9 +695,13 @@ pub(super) fn entity_type_value(
             .map(|valid| format!("'{valid}'"))
             .collect::<Vec<_>>()
             .join(", ");
-        return Err(fault(format!(
-            "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: '{name}' is not a valid entity type. Valid entity types: {valid}."
-        )));
+        return Err(crate::shotgun_api::fault::crud_failure(
+            "update",
+            5,
+            format!(
+                "Update failed for [{entity}.{field}]: '{name}' is not a valid entity type. Valid entity types: {valid}."
+            ),
+        ));
     }
     Ok(SqlValue::Text(name.to_owned()))
 }
@@ -1051,6 +1055,35 @@ mod tests {
                 "API create() ActionMenuItem.entity_type expected [String, NilClass] data type(s) but got Integer: 1"
             )
         );
+    }
+
+    /// Preserve the source's entity order in an invalid entity-type choice fault.
+    #[test]
+    fn entity_type_choice_fault_has_reference_title() {
+        let schema = Schema {
+            javascript_order: vec!["Asset".into(), "Shot".into()],
+            ..Default::default()
+        };
+        let ReadError::Structured(fault) = entity_type_value(
+            &schema,
+            "update",
+            "ActionMenuItem",
+            "entity_type",
+            &json!("NoSuchEntity"),
+        )
+        .unwrap_err() else {
+            panic!("expected a structured fault");
+        };
+        let detail = "Update failed for [ActionMenuItem.entity_type]: 'NoSuchEntity' is not a valid entity type. Valid entity types: 'Asset', 'Shot'.";
+        assert_eq!(
+            fault.message,
+            format!("API update() CRUD ERROR #5: {detail}")
+        );
+        assert_eq!(fault.summary.as_deref(), Some(detail));
+        assert!(matches!(
+            fault.kind,
+            crate::shotgun_api::fault::FaultKind::Crud
+        ));
     }
 
     /// Report REST's additional accepted string class for float and currency values.
