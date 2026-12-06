@@ -994,7 +994,8 @@ error-body differences. So:
   alongside their digests. The web and local URL attachment sections also
   record their RPC-created Project, Asset, and, for local URLs, LocalStorage.
   The project- and user-calendar sections record their RPC-created Project
-  and assignees before the schedule and Task exchanges.
+  and assignees before the schedule and Task exchanges. Recurring calendar
+  cases also record each rule and its ordered Task/rule cleanup.
   Other standalone sections still need equivalent replayable setup metadata.
   `rest_auth` records the synthetic sudo user,
   session-token setup, the intervening retirement, and binding instructions

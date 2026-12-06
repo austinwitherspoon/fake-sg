@@ -1647,6 +1647,28 @@ def test_rest_user_calendar_capture_records_project_and_users() -> None:
     assert setup.delete.call_count == 3
 
 
+def test_rest_recurring_calendar_records_rule_lifecycle() -> None:
+    """Replay each disposable rule around its own Task and clean it up in order."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    setup.create.side_effect = [
+        {"type": "Project", "id": 1}, {"type": "HumanUser", "id": 2},
+        *[{"type": "WorkDayRule", "id": index + 10} for index in range(12)],
+    ]
+    task = {"type": "Task", "id": 3, "start_date": None, "due_date": None, "duration": None}
+    with patch.object(client, "create", return_value=task):
+        cases = capture_shotgun_queries.capture_recurring_calendar_mutations(client, [], setup_client=setup)
+    assert len(cases) == 12
+    assert [action["result"]["type"] for action in cases[0]["setup"]] == [
+        "Project", "HumanUser", "WorkDayRule",
+    ]
+    assert [action["result"]["type"] for action in cases[1]["setup"]] == ["WorkDayRule"]
+    assert [action["kwargs"]["entity_type"] for action in cases[0]["teardown"]] == ["Task", "WorkDayRule"]
+    assert setup.delete.call_count == 26
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [

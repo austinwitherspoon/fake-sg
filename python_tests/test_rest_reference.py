@@ -149,3 +149,7 @@ def test_static_entity_dependency_check() -> None:
                                  legacy_observations=True)
     with pytest.raises(ValueError, match="Invalid replay setup"):
         validate_entity_dependencies([{"label": "bad", "setup": "not a setup list"}])
+    with pytest.raises(ValueError, match="Missing entity binding"):
+        validate_entity_dependencies([{
+            "label": "teardown", "teardown": [{"kwargs": {"entity_id": "<Task#2>"}}],
+        }])

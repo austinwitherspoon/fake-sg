@@ -3501,14 +3501,20 @@ def capture_recurring_calendar_mutations(
 ) -> list[dict[str, Any]]:
     """Capture project and user weekly rules with optional inclusive date bounds."""
     rules_client = rpc_setup_client(client, setup_client)
-    project = client.create("Project", {"name": f"synthetic weekly calendar {uuid4().hex}"})
+    project_data = {"name": f"synthetic weekly calendar {uuid4().hex}"}
+    project = rules_client.create("Project", project_data)
     user = None
     cases = CaptureCases()
     try:
-        user = client.create("HumanUser", {
+        user_data = {
             "login": f"fake_sg_weekly_{uuid4().hex}", "firstname": "Weekly",
             "lastname": "Calendar", "sg_status_list": "dis",
-        })
+        }
+        user = rules_client.create("HumanUser", user_data)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(project, "Project")
+            trace.remember_entity(user, "HumanUser")
         for owner in ("project", "user"):
             for start, end in (
                 (None, None), ("2026-12-09", None), (None, "2026-12-09"),
@@ -3522,6 +3528,9 @@ def capture_recurring_calendar_mutations(
                 }
                 rule = rules_client.create("WorkDayRule", data)
                 try:
+                    if isinstance(client, RestShotgun) and trace:
+                        trace.remember_entity(rule, "WorkDayRule")
+                        cases._request_sequence = trace.sequence
                     task = client.create("Task", {
                         "project": project, "content": "synthetic weekly calendar",
                         "start_date": "2026-12-07", "duration": 1440,
@@ -3534,14 +3543,28 @@ def capture_recurring_calendar_mutations(
                         }
                         check_public_data(case, private_values)
                         cases.append(case)
+                        if isinstance(client, RestShotgun) and trace:
+                            trace.remember_entity(task, "Task")
+                            setup = []
+                            if len(cases) == 1:
+                                setup.extend([
+                                    rest_create_setup(project, project_data),
+                                    rest_create_setup(user, user_data),
+                                ])
+                            setup.append(rest_create_setup(rule, data))
+                            case["setup"] = trace.normalize(setup)
+                            case["teardown"] = trace.normalize([
+                                {"method": "delete", "kwargs": {"entity_type": "Task", "entity_id": task["id"]}},
+                                {"method": "delete", "kwargs": {"entity_type": "WorkDayRule", "entity_id": rule["id"]}},
+                            ])
                     finally:
-                        client.delete("Task", task["id"])
+                        rules_client.delete("Task", task["id"])
                 finally:
                     rules_client.delete("WorkDayRule", rule["id"])
     finally:
         if user is not None:
-            client.delete("HumanUser", user["id"])
-        client.delete("Project", project["id"])
+            rules_client.delete("HumanUser", user["id"])
+        rules_client.delete("Project", project["id"])
     return cases
 
 
