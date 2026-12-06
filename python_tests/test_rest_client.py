@@ -1196,6 +1196,9 @@ def test_rest_trace_normalizes_navigation_paths_and_prefixes() -> None:
     assert trace.normalize("/Project/10/Asset/id/999") == "/Project/<Project#0>/Asset/id/999"
     assert trace.normalize("fsgnavabc sample") == "<prefix> sample"
     assert trace.normalize("FSGNAVABC sample") == "<prefix:upper> sample"
+    trace.remember_entity({"type": "Task", "id": 13}, "Task")
+    assert trace.normalize("Scheduling failed. Task: 13.") == "Scheduling failed. Task: <Task#3>."
+    assert trace.normalize("Scheduling failed. Task: 99.") == "Scheduling failed. Task: 99."
 
 
 def test_rest_trace_normalizes_structured_id_filter_operands() -> None:

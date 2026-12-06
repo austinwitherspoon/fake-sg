@@ -1589,6 +1589,13 @@ class CaptureRequestTrace:
                     normalize_navigation_project, value,
                 )
 
+                def normalize_task_fault(match: re.Match[str]) -> str:
+                    """Normalize a synthetic Task ID in a scheduling fault."""
+                    replacement = self.dynamic_ids.get(("Task", int(match.group(2))), match.group(2))
+                    return match.group(1) + replacement
+
+                value = re.sub(r"(Task: )(\d+)(?!\d)", normalize_task_fault, value)
+
                 def normalize_attachment_id(match: re.Match[str]) -> str:
                     """Normalize a known Attachment ID in a file-serving URL."""
                     replacement = self.dynamic_ids.get(("Attachment", int(match.group(2))), match.group(2))

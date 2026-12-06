@@ -1069,6 +1069,8 @@ error-body differences. So:
   independent synthetic bindings so their uniqueness survives replay.
   Seeded case replay recreates the recorded seed operations with fresh names,
   resolves links and connection IDs, and retires its created records on exit.
+  Split-task captures retain their setup values as observations; replay checks
+  the recorded exchanges and normalizes Task IDs in scheduling faults.
   Successful single-record and batch REST creates are also registered for
   cleanup before their responses are compared.
   PageSettings cannot be retired on the reference server, so replay only

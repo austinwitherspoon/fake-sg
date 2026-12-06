@@ -856,6 +856,12 @@ def replay_rest_cases(
         for case in cases:
             try:
                 setup = case.get("setup", [])
+                if (
+                    "update" in case and "result" in case and case.get("rest_exchanges")
+                    and (isinstance(setup, dict) and "method" not in setup or isinstance(setup, list)
+                         and all(isinstance(item, dict) and "method" not in item for item in setup))
+                ):
+                    setup = []
                 if not isinstance(setup, list):
                     raise ValueError("Invalid replay setup")
                 for action in setup:

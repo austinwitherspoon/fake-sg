@@ -97,6 +97,26 @@ def test_replay_checks_client_validation_without_sending_http() -> None:
         replay_rest_cases(client, MagicMock(), [case])
 
 
+@pytest.mark.parametrize("setup", [{"splits": []}, [{"splits": []}, {"duration": 480}]])
+def test_replay_accepts_recorded_split_setup_observations(setup: object) -> None:
+    """Replay the recorded exchanges rather than interpreting split input data as actions."""
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client = MagicMock()
+    client.raw.return_value = RestResponse(200, headers, b'{"data":[]}')
+    case = {
+        "setup": setup, "update": {}, "result": {},
+        "rest_exchanges": [{
+            "request": {"method": "GET", "path": "/api/v1.1/example", "query": [],
+                        "content-type": None, "accept": None, "authorization_present": True,
+                        "body_encoding": "none", "body": None},
+            "response": {"status": 200, "content-type": "application/json", "body": {"data": []}},
+        }],
+    }
+    replay_rest_cases(client, MagicMock(), [case])
+    client.raw.assert_called_once()
+
+
 def test_spec_coverage_prefers_literal_routes() -> None:
     """Do not count a named route as its overlapping parameterized route."""
     snapshot = {
