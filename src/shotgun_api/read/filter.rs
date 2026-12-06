@@ -1484,11 +1484,10 @@ fn validate_entity_values(
                     continue;
                 }
                 if !multi && !value.is_object() {
-                    return Err(fault(format!(
-                        "API read() {owner}.{field} expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n NilClass] data type(s) but got {}:\n{}",
-                        crate::shotgun_api::write::ruby_class(value),
-                        ruby_value(value)
-                    )));
+                    let classes = "[Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n NilClass]";
+                    return Err(crate::shotgun_api::fault::invalid_field_type(
+                        "read", owner, field, classes, classes, value,
+                    ));
                 }
                 crate::shotgun_api::write::entity_hash(schema, "read", value)?;
             }
@@ -1501,11 +1500,9 @@ fn validate_entity_values(
             | EntityRelation::NameContains
             | EntityRelation::NameNotContains => {
                 if !value.is_string() {
-                    return Err(fault(format!(
-                        "API read() {owner}.{field} expected [String] data type(s) but got {}:\n{}",
-                        crate::shotgun_api::write::ruby_class(value),
-                        ruby_value(value)
-                    )));
+                    return Err(crate::shotgun_api::fault::invalid_field_type(
+                        "read", owner, field, "[String]", "[String]", value,
+                    ));
                 }
             }
         }
@@ -2648,6 +2645,58 @@ mod tests {
     //! Check faults produced by filter builders.
 
     use super::*;
+
+    /// Keep reference details when a single-link filter receives a string.
+    #[test]
+    fn invalid_link_value_has_reference_title() {
+        let error = validate_entity_values(
+            &Schema::default(),
+            "Task",
+            "entity",
+            EntityRelation::Is,
+            &[json!("x")],
+            false,
+        )
+        .unwrap_err();
+        let ReadError::Structured(fault) = error else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API read() Task.entity expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n NilClass] data type(s) but got String: \"x\""
+            )
+        );
+        assert_eq!(
+            fault.message,
+            "API read() Task.entity expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n NilClass] data type(s) but got String:\n\"x\""
+        );
+    }
+
+    /// Keep a link-name type fault structured even when compiling directly.
+    #[test]
+    fn invalid_link_name_has_structured_title() {
+        let error = validate_entity_values(
+            &Schema::default(),
+            "Task",
+            "entity",
+            EntityRelation::NameContains,
+            &[json!(42)],
+            false,
+        )
+        .unwrap_err();
+        let ReadError::Structured(fault) = error else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() Task.entity expected [String] data type(s) but got Integer:\n42"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("API read() Task.entity expected [String] data type(s) but got Integer: 42")
+        );
+    }
 
     /// Keep reference REST details for unsupported addressing relations.
     #[test]
