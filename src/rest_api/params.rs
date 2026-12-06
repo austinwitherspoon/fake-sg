@@ -180,6 +180,9 @@ pub(super) enum ReadKind {
     List,
     /// `POST /entity/{entity}/_search`: JSON body parameters over the query string.
     Search,
+    /// `GET /entity/{entity}/{id}`, through [`validate_record`]: its
+    /// `fields` follow the list rules.
+    Single,
 }
 
 /// One requested sort key: a field path and its direction.
@@ -301,6 +304,82 @@ pub(super) fn validate_read(
     }
 }
 
+/// Which record route's parameters are being validated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecordRoute {
+    /// `GET /entity/{entity}/{id}`: `fields` and `options`.
+    Single,
+    /// `GET /entity/{entity}/{id}/relationships/{field}`: `options` only.
+    Relationship,
+    /// `GET /entity/{entity}/{id}/{field}`: `alt` only.
+    File,
+}
+
+/// The `alt` parameter of the file-field endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FileAlt {
+    /// `alt=original`: the stored file's bytes.
+    Original,
+    /// `alt=thumbnail`: the file's thumbnail bytes.
+    Thumbnail,
+}
+
+/// Validated parameters of a record route.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct RecordParams {
+    /// The record ID from the path, without its leading zeros.
+    pub(super) id: i64,
+    /// `fields` and `options` where the route reads them.
+    pub(super) read: ReadParams,
+    /// `alt` on the file-field endpoint.
+    pub(super) alt: Option<FileAlt>,
+}
+
+/// Validate a record route's path ID and parameters in the reference's order.
+///
+/// `record_id` (the path's digits) must be greater than 0 and is checked
+/// first. Single-record reads then check `fields` and `options`,
+/// relationship reads only `options`, and file-field reads only `alt`;
+/// every other parameter is ignored. IDs too large for `i64` saturate, as
+/// no record has one.
+pub(super) fn validate_record(
+    params: &Map<String, Value>,
+    record_id: &str,
+    route: RecordRoute,
+) -> Result<RecordParams, ParamError> {
+    let mut failures = Failures::default();
+    let id = ruby_integer(record_id).unwrap_or(i64::MAX);
+    if id <= 0 {
+        failures.add(&["record_id"], "must be greater than 0");
+    }
+    let mut read = ReadParams::default();
+    let mut alt = None;
+    match route {
+        RecordRoute::Single => {
+            read.fields = name_list(params, "fields", ReadKind::Single, false, &mut failures);
+            read.fields_param = read.fields.as_ref().and(params.get("fields").cloned());
+            read_options(params, &mut read, &mut failures)?;
+        }
+        RecordRoute::Relationship => read_options(params, &mut read, &mut failures)?,
+        RecordRoute::File => {
+            alt = match params.get("alt").map(Value::as_str) {
+                None => None,
+                Some(Some("original")) => Some(FileAlt::Original),
+                Some(Some("thumbnail")) => Some(FileAlt::Thumbnail),
+                Some(_) => {
+                    failures.add(&["alt"], "must be one of: original, thumbnail");
+                    None
+                }
+            };
+        }
+    }
+    if failures.is_empty() {
+        Ok(RecordParams { id, read, alt })
+    } else {
+        Err(ParamError::Invalid(failures))
+    }
+}
+
 /// Validate `options[include_archived_projects]` and `options[return_only]`.
 ///
 /// An `options` value that is not a hash fails with the reference's 500.
@@ -416,7 +495,7 @@ fn name_list(
             }
             failures.add(&[name], "array is not valid");
         }
-        (_, ReadKind::List) => failures.add(&[name], "must be a string"),
+        (_, ReadKind::List | ReadKind::Single) => failures.add(&[name], "must be a string"),
         (_, ReadKind::Search) => failures.add_message(
             &[name],
             format!("{name} must be a string or {name} must be an array"),
@@ -933,6 +1012,98 @@ mod tests {
         assert_eq!(
             check(json!({"fields": null}), ReadKind::Search).unwrap_err(),
             json!({"fields": ["fields must be filled"]})
+        );
+    }
+
+    /// Validate one record route's parameters from a JSON object.
+    fn record(params: Value, record_id: &str, route: RecordRoute) -> Result<RecordParams, Value> {
+        let Value::Object(params) = params else {
+            panic!("parameters must be a hash");
+        };
+        validate_record(&params, record_id, route).map_err(|error| match error {
+            ParamError::Invalid(failures) => failures.into_error().source,
+            ParamError::ServerError => json!("server error"),
+        })
+    }
+
+    /// Single-record reads check `record_id`, fields, and options and ignore everything else.
+    #[test]
+    fn single_reads_validate_fields_and_options_only() {
+        let parsed = record(
+            json!({"fields": "code", "page": "x", "sort": "", "filter": "x", "alt": "x", "options": {"return_only": "retired"}}),
+            "0001226",
+            RecordRoute::Single,
+        )
+        .unwrap();
+        assert_eq!(parsed.id, 1226);
+        assert_eq!(parsed.read.fields.unwrap(), ["code"]);
+        assert_eq!(parsed.read.return_only.as_deref(), Some("retired"));
+        assert_eq!(
+            (parsed.read.sort, parsed.read.page_size, parsed.read.filter),
+            (None, None, None)
+        );
+        assert_eq!(
+            record(
+                json!({"fields": "", "options": {"return_only": "x"}, "sort": ""}),
+                "0",
+                RecordRoute::Single
+            )
+            .unwrap_err(),
+            json!({
+                "record_id": ["record_id must be greater than 0"],
+                "fields": ["fields must be filled"],
+                "options": {"return_only": ["return_only must be one of: active, retired"]},
+            })
+        );
+        assert_eq!(
+            record(json!({"options": "x"}), "1", RecordRoute::Single).unwrap_err(),
+            json!("server error")
+        );
+    }
+
+    /// Relationship reads ignore `fields`; file fields check `alt` and ignore options.
+    #[test]
+    fn record_routes_check_their_own_parameters() {
+        let parsed = record(
+            json!({"fields": "", "options": {"return_only": "retired"}}),
+            "5",
+            RecordRoute::Relationship,
+        )
+        .unwrap();
+        assert_eq!(
+            (parsed.read.fields, parsed.read.return_only.as_deref()),
+            (None, Some("retired"))
+        );
+        assert_eq!(
+            record(
+                json!({"options": {"return_only": "x"}}),
+                "5",
+                RecordRoute::Relationship
+            )
+            .unwrap_err(),
+            json!({"options": {"return_only": ["return_only must be one of: active, retired"]}})
+        );
+        assert_eq!(
+            record(
+                json!({"alt": "x", "options": {"return_only": "x"}}),
+                "0",
+                RecordRoute::File
+            )
+            .unwrap_err(),
+            json!({
+                "record_id": ["record_id must be greater than 0"],
+                "alt": ["alt must be one of: original, thumbnail"],
+            })
+        );
+        let parsed = record(
+            json!({"alt": "thumbnail", "fields": ""}),
+            "5",
+            RecordRoute::File,
+        )
+        .unwrap();
+        assert_eq!(
+            (parsed.alt, parsed.read.fields),
+            (Some(FileAlt::Thumbnail), None)
         );
     }
 

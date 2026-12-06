@@ -272,6 +272,18 @@ async fn dispatch(
         {
             return entity::list(context, read_request(segment), query).await;
         }
+        ["entity", segment, id]
+            if inflect::is_entity_segment(segment)
+                && is_record_id(id)
+                && (method == Method::GET || head) =>
+        {
+            let request = entity::RecordRequest {
+                read: read_request(segment),
+                id: (*id).to_owned(),
+                query,
+            };
+            return entity::single(context, request).await;
+        }
         ["entity", segment, "_search"]
             if inflect::is_entity_segment(segment) && method == Method::POST =>
         {
@@ -580,6 +592,13 @@ fn validate_json_hash_shape(body: &[u8], content_type: &'static str) -> Option<R
     )
 }
 
+/// Return whether a path segment is a record ID: one or more ASCII digits.
+///
+/// Other segments, such as negative IDs, never match a record route.
+fn is_record_id(segment: &str) -> bool {
+    !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Match only reference routes that authenticate before validating their parameters.
 fn requires_authentication(method: &Method, route: &str) -> bool {
     let parts: Vec<_> = route.split('/').collect();
@@ -587,7 +606,7 @@ fn requires_authentication(method: &Method, route: &str) -> bool {
     let post = *method == Method::POST;
     let put = *method == Method::PUT;
     let delete = *method == Method::DELETE;
-    let id = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    let id = is_record_id;
     let name = |value: &str| !value.is_empty();
     let entity_name = |value: &str| inflect::is_entity_segment(value);
     match parts.as_slice() {

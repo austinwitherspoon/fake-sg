@@ -16,13 +16,14 @@ use super::{
     error::{self, RestError},
     inflect,
     params::{
-        DEFAULT_PAGE_SIZE, ParamError, ReadKind, ReadParams, parse_query, simple_filters,
-        validate_read,
+        DEFAULT_PAGE_SIZE, ParamError, ReadKind, ReadParams, RecordParams, RecordRoute,
+        parse_query, simple_filters, validate_read, validate_record,
     },
     search::{self, FilterMedia},
 };
 use crate::{
     preferences::SitePreferences,
+    schema::FieldType,
     schema::Schema,
     shotgun_api::{OpContext, fault::OpError},
 };
@@ -253,6 +254,129 @@ where
         *response.body_mut() = axum::body::Body::empty();
     }
     response
+}
+
+/// The record route a request names: `/entity/{entity}/{id}[/...]`.
+pub(super) struct RecordRequest {
+    /// The entity path, response details, and called prefix.
+    pub read: ReadRequest,
+    /// The record ID digits exactly as sent, which links repeat.
+    pub id: String,
+    /// The URL query string.
+    pub query: String,
+}
+
+impl RecordRequest {
+    /// Return the record's path as called (`/api/v1.1/entity/assets/0012`).
+    fn path(&self) -> String {
+        format!(
+            "{}/entity/{}/{}",
+            self.read.prefix, self.read.segment, self.id
+        )
+    }
+}
+
+/// Return the 404 for a record that does not exist or that the options exclude.
+///
+/// Single-record and file-field reads use code 104; relationship reads use 103.
+fn record_not_found(entity_type: &str, id: i64, code: i64) -> ReadFailure {
+    RestError {
+        status: StatusCode::NOT_FOUND,
+        code,
+        title: "Not Found".into(),
+        source: Value::Null,
+        detail: json!(format!("{entity_type}: {id} not found")),
+        id: None,
+        crud_error_uuid: false,
+    }
+    .into()
+}
+
+/// Return the 404 for a field the entity type does not have.
+fn unknown_field(entity_type: &str, field: &str) -> ReadFailure {
+    RestError {
+        status: StatusCode::NOT_FOUND,
+        code: 103,
+        title: "Not Found".into(),
+        source: Value::Null,
+        detail: json!(format!("Field '{entity_type}.{field}' does not exist.")),
+        id: None,
+        crud_error_uuid: false,
+    }
+    .into()
+}
+
+/// Return an API-visible field's data type, or the unknown-field 404.
+fn field_type(
+    context: &OpContext,
+    entity_type: &str,
+    field: &str,
+) -> Result<FieldType, ReadFailure> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    schema
+        .entities
+        .get(entity_type)
+        .and_then(|entity| entity.fields.get(field))
+        .filter(|field| field.official_schema().is_some())
+        .map(|field| field.data_type.clone())
+        .ok_or_else(|| unknown_field(entity_type, field))
+}
+
+/// Return the engine read parameters for one record by ID.
+fn record_read(
+    context: &OpContext,
+    entity_type: &str,
+    params: &RecordParams,
+    default_fields: DefaultFields,
+) -> Value {
+    let filters = json!({"logical_operator": "and", "conditions": [
+        {"path": "id", "relation": "is", "values": [params.id]},
+    ]});
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    engine_read_params(&schema, entity_type, &params.read, filters, default_fields)
+}
+
+/// Read one record's returned fields with expanded file URLs, if it exists.
+fn read_row(
+    context: &OpContext,
+    read: &Value,
+) -> Result<Option<serde_json::Map<String, Value>>, ReadFailure> {
+    let mut result = crate::shotgun_api::op_rest_read(context, Some(read))?;
+    Ok(match result.get_mut("entities").map(Value::take) {
+        Some(Value::Array(rows)) => rows.into_iter().find_map(|row| match row {
+            Value::Object(row) => Some(row),
+            _ => None,
+        }),
+        _ => return Err(ReadFailure::Server),
+    })
+}
+
+/// Answer `GET /entity/{entity}/{id}` with one record.
+///
+/// All fields are returned unless `fields` names some; `options` choose
+/// active or retired records. The `self` link repeats the path as called,
+/// with `fields` and `options`.
+fn single_body(context: &OpContext, request: &RecordRequest) -> Result<Value, ReadFailure> {
+    let entity_type = entity_type(context, &request.read.segment)?;
+    let params = validate_record(
+        &parse_query(&request.query),
+        &request.id,
+        RecordRoute::Single,
+    )?;
+    let read = record_read(context, &entity_type, &params, DefaultFields::All);
+    let mut records = read_records(context, request.read.prefix, &entity_type, &read)?;
+    let Some(record) = std::mem::take(&mut records.data).into_iter().next() else {
+        return Err(record_not_found(&entity_type, params.id, 104));
+    };
+    let path = request.path();
+    let links = json!({"self": envelope::self_link(&path, &params.read)});
+    Ok(records.body(record, links))
+}
+
+/// Handle `GET` and `HEAD` on `/entity/{entity}/{id}`.
+pub(super) async fn single(context: OpContext, request: RecordRequest) -> Response {
+    let read = request.read.clone();
+    respond(read, move |_| single_body(&context, &request)).await
 }
 
 /// Handle `POST /entity/{entity}/_search`.
