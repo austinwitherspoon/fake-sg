@@ -867,7 +867,8 @@ def capture_rest_custom_entity_paths(
             raise RuntimeError(f"No unused {prefix} preference is available")
         selections.append((prefix, candidates))
 
-    project = client.create("Project", {"name": f"synthetic custom entity {uuid4().hex}"})
+    project_data = {"name": f"synthetic custom entity {uuid4().hex}"}
+    project = client.create("Project", project_data)
     cases = CaptureCases()
     try:
         for prefix, candidates in selections:
@@ -896,7 +897,10 @@ def capture_rest_custom_entity_paths(
                     retired = True
                     trace = _ACTIVE_REQUEST_TRACE.get()
                     if trace:
+                        trace.remember_entity(project, "Project")
+                        trace.remember_entity(entity, kind)
                         cases._request_sequence = trace.sequence
+                    first_case = len(cases)
                     singular = name.removeprefix("use_").removesuffix("s")
                     plural = name.removeprefix("use_")
                     for variant, form in (
@@ -906,6 +910,19 @@ def capture_rest_custom_entity_paths(
                     ):
                         response = redacted_rest_raw(client, "GET", f"/schema/{quote(form, safe='')}")
                         cases.append({"entity_type": kind, "form": form, "variant": variant, "status": response.status})
+                    if trace:
+                        initial_setup = [rest_create_setup(project, project_data)] if first_case == 0 else []
+                        cases[first_case]["setup"] = trace.normalize([
+                            *initial_setup,
+                            {"method": "set_site_preference", "kwargs": {"name": name, "value": "yes"}},
+                            rest_create_setup(entity, data),
+                            {"method": "delete", "kwargs": {"entity_type": kind, "entity_id": entity["id"]},
+                             "result": True},
+                        ])
+                        cases[-1]["teardown"] = [{
+                            "method": "set_site_preference",
+                            "kwargs": {"name": name, "value": original[name]["value"]},
+                        }]
                     captured = True
                 finally:
                     try:

@@ -1305,6 +1305,52 @@ def test_custom_entity_capture_restores_preference_on_failure() -> None:
     delete.assert_called_once_with("Project", 1)
 
 
+def test_custom_entity_capture_records_setup_and_restoration() -> None:
+    """Describe custom-type creation and preference restoration around each group."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    setup.get_session_token.return_value = "session-secret"
+    setup.find.return_value = []
+    setup.create.side_effect = [
+        {"type": "CustomEntity01", "id": 2},
+        {"type": "CustomNonProjectEntity01", "id": 3},
+    ]
+    setup.delete.return_value = True
+    preferences = {
+        "use_custom_entity01s": {"value": "no"},
+        "use_custom_non_project_entity01s": {"value": "no"},
+    }
+
+    def send(request: Request, **kwargs: object) -> TokenResponse:
+        """Simulate site preference reads and writes for both custom types."""
+        if request.data:
+            data = parse_qs(request.data.decode())
+            for name in preferences:
+                if name in data:
+                    preferences[name]["value"] = data[name][0]
+            return TokenResponse(b"{}")
+        return TokenResponse(json.dumps({"prefs": preferences}).encode())
+
+    with (
+        patch.object(client, "create", return_value={"type": "Project", "id": 1}),
+        patch.object(client, "delete"),
+        patch.object(client, "raw", return_value=RestResponse(200, Message(), b"{}")),
+        patch("scripts.capture_shotgun_queries.urlopen", side_effect=send),
+    ):
+        cases = capture_shotgun_queries.capture_rest_custom_entity_paths(client, [], setup_client=setup)
+    assert len(cases) == 14
+    project = cases[0]["setup"][0]["result"]
+    assert cases[0]["setup"][2]["kwargs"]["data"]["project"] == project
+    assert cases[0]["setup"][3]["kwargs"]["entity_id"] == cases[0]["setup"][2]["result"]["id"]
+    assert cases[7]["setup"][0]["kwargs"]["name"] == "use_custom_non_project_entity01s"
+    assert cases[7]["setup"][2]["kwargs"]["entity_id"] == cases[7]["setup"][1]["result"]["id"]
+    assert cases[6]["teardown"][0]["kwargs"]["value"] == "no"
+    assert cases[13]["teardown"][0]["kwargs"]["value"] == "no"
+    assert all(value["value"] == "no" for value in preferences.values())
+
+
 def test_rest_auth_capture_keeps_only_claim_shapes_and_retires_once() -> None:
     """Capture claim structure without token contents and avoid a second user retirement."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
