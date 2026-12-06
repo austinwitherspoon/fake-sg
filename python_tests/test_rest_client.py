@@ -1032,13 +1032,19 @@ def test_rest_protocol_content_type_probes_use_valid_payloads() -> None:
         patch.object(client, "raw", side_effect=[scoped, *([failure] * 43)]) as raw,
         patch.object(client, "delete"),
     ):
-        capture_shotgun_queries.capture_rest_protocol(client, [])
+        cases = capture_shotgun_queries.capture_rest_protocol(client, [])
     requests = [call for call in raw.call_args_list if call.args[:2] == ("POST", "/entity/assets/_search")]
     assert any(call.kwargs.get("json_body") == {"filters": [["id", "is", 2]]} for call in requests)
     assert any(json.loads(call.kwargs.get("body", b"null")) == {"filters": [["id", "is", 2]]}
                for call in requests)
     assert any(call.kwargs.get("json_body") == {"filters": [["id", "is", 2]]}
                and call.kwargs.get("authenticated") is False for call in requests)
+    setup = cases[0]["setup"]
+    assert [step["kwargs"]["entity_type"] for step in setup] == ["Project", "Asset", "Asset"]
+    project = setup[0]["result"]
+    assert project["id"].startswith("<Project#")
+    assert all(step["kwargs"]["data"]["project"] == project for step in setup[1:])
+    assert len({step["result"]["id"] for step in setup}) == 3
 
 
 def test_rest_records_capture_rejects_unscoped_list() -> None:
@@ -1057,6 +1063,46 @@ def test_rest_records_capture_rejects_unscoped_list() -> None:
         with pytest.raises(RuntimeError, match="escaped its synthetic Asset scope"):
             capture_shotgun_queries.capture_rest_records(client, [])
     assert delete.call_count == 2
+
+
+def test_rest_records_capture_records_interleaved_upload_setup() -> None:
+    """Make record and attachment setup available before their dependent cases."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    next_id = iter((3, 5))
+
+    def raw(method: str, path: str, **kwargs: object) -> RestResponse:
+        """Return synthetic success responses for the record capture workflow."""
+        body = kwargs.get("json_body")
+        status = 200
+        data: object = {}
+        if method == "GET" and path == "/entity/assets":
+            query = kwargs.get("query") or []
+            data = [] if any(pair[0] == "filter[code]" for pair in query) else [{"id": 2}]
+        elif method == "POST" and path == "/entity/assets" and isinstance(body, dict):
+            status, data = 201, {"type": "Asset", "id": next(next_id)}
+        elif method == "POST" and path == "/entity/_batch" and isinstance(body, dict):
+            requests = body["requests"]
+            if len(requests) == 1 and requests[0]["request_type"] == "create":
+                data = [{"data": {"type": "Asset", "id": 6}}]
+        return RestResponse(status, Message(), json.dumps({"data": data}).encode())
+
+    with (
+        patch.object(client, "create", side_effect=[
+            {"type": "Project", "id": 1}, {"type": "Asset", "id": 2},
+        ]),
+        patch.object(client, "raw", side_effect=raw),
+        patch.object(client, "upload", return_value=4),
+        patch.object(client, "delete"),
+    ):
+        cases = capture_shotgun_queries.capture_rest_records(client, [])
+    project, asset = (step["result"] for step in cases[0]["setup"])
+    assert cases[0]["setup"][1]["kwargs"]["data"]["project"] == project
+    upload = next(case for case in cases if case["label"] == "file_default")["setup"][0]
+    assert upload["kwargs"]["entity_id"] == asset["id"]
+    assert upload["result"]["id"].startswith("<Attachment#")
+    assert upload["file"] == {"name": "synthetic.txt", "bytes": b"synthetic REST record attachment"}
 
 
 def test_rest_upload_capture_requires_signed_parameters() -> None:

@@ -80,14 +80,24 @@ def capture_rest_spec(client: RestShotgun) -> dict[str, Any]:
     }
 
 
+def rest_create_setup(entity: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+    """Describe a synthetic create and its result for a later REST replay."""
+    return {
+        "method": "create", "kwargs": {"entity_type": entity["type"], "data": data},
+        "result": entity_link(entity),
+    }
+
+
 def capture_rest_protocol(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
     """Capture REST routing, negotiation, paging, and validation with disposable assets."""
-    project = client.create("Project", {"name": f"synthetic rest protocol {uuid4().hex}"})
+    project_data = {"name": f"synthetic rest protocol {uuid4().hex}"}
+    project = client.create("Project", project_data)
     assets = []
     try:
         code = f"synthetic_rest_protocol_{uuid4().hex}"
+        asset_data = {"project": entity_link(project), "code": code}
         for _ in range(2):
-            assets.append(client.create("Asset", {"project": project, "code": code}))
+            assets.append(client.create("Asset", asset_data))
         path = f"/entity/assets/{assets[0]['id']}"
         scoped = [("filter[code]", code)]
         scope_response = client.raw("GET", "/entity/assets", query=scoped)
@@ -179,6 +189,14 @@ def capture_rest_protocol(client: RestShotgun, private_values: list[str | None])
                     if key.lower().startswith("access-control-") or key.lower() == "vary"
                 },
             })
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace is not None:
+            for entity in [project, *assets]:
+                trace.remember_entity(entity, entity["type"])
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(project, project_data),
+                *[rest_create_setup(asset, asset_data) for asset in assets],
+            ])
         check_public_data(cases, private_values)
         return cases
     finally:
@@ -395,11 +413,13 @@ def capture_rest_auth(
 
 def capture_rest_records(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
     """Capture record envelopes, relationships, writes, and batch rollback on disposable records."""
-    project = client.create("Project", {"name": f"synthetic rest records {uuid4().hex}"})
+    project_data = {"name": f"synthetic rest records {uuid4().hex}"}
+    project = client.create("Project", project_data)
     active_assets: list[int] = []
     attachment_id = None
     try:
-        asset = client.create("Asset", {"project": project, "code": f"synthetic records {uuid4().hex}"})
+        asset_data = {"project": entity_link(project), "code": f"synthetic records {uuid4().hex}"}
+        asset = client.create("Asset", asset_data)
         active_assets.append(asset["id"])
         asset_path = f"/entity/assets/{asset['id']}"
         cases = CaptureCases()
@@ -426,9 +446,10 @@ def capture_rest_records(client: RestShotgun, private_values: list[str | None]) 
             request(f"relationship_{field}", "GET", f"{asset_path}/relationships/{field}")
         request("relationship_missing_record", "GET", "/entity/assets/999999999/relationships/project")
         request("file_non_file", "GET", f"{asset_path}/code")
+        file_bytes = b"synthetic REST record attachment"
         with TemporaryDirectory() as directory:
             path = Path(directory) / "synthetic.txt"
-            path.write_bytes(b"synthetic REST record attachment")
+            path.write_bytes(file_bytes)
             attachment_id = client.upload("Asset", asset["id"], str(path), field_name="sg_creative_brief")
         if trace:
             trace.remember_entity({"type": "Attachment", "id": attachment_id}, "Attachment")
@@ -504,6 +525,21 @@ def capture_rest_records(client: RestShotgun, private_values: list[str | None]) 
             client._raise_rest_error(revival)
         active_assets.append(asset["id"])
         request("revive_second", "POST", asset_path, query=[("revive", "true")])
+        if trace:
+            for entity in (project, asset):
+                trace.remember_entity(entity, entity["type"])
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(project, project_data),
+                rest_create_setup(asset, asset_data),
+            ])
+            file_case = next(case for case in cases if case["label"] == "file_default")
+            file_case["setup"] = trace.normalize([{
+                "method": "upload",
+                "kwargs": {"entity_type": "Asset", "entity_id": asset["id"],
+                           "field_name": "sg_creative_brief"},
+                "file": {"name": "synthetic.txt", "bytes": file_bytes},
+                "result": {"type": "Attachment", "id": attachment_id},
+            }])
         check_public_data(cases, private_values)
         return cases
     finally:

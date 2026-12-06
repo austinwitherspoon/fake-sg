@@ -982,6 +982,11 @@ error-body differences. So:
   same filter. Site-wide schema and info probes and HTML response documents
   replace response bodies with `<site-data>` rather than saving unrelated site
   data; JSON returned with a `text/html` content type is still captured.
+- The first `rest_protocol` and `rest_records` cases record ordered `setup`
+  creates and their placeholder results, so replay can create their disposable
+  Projects and Assets through JSON-RPC. The first file case in `rest_records`
+  also records the upload bytes and Attachment placeholder. Other standalone
+  sections still need equivalent replayable setup metadata.
 - The capture runs as `--api rpc|rest|both` (default `both`). It writes the
   existing `shotgun_queries.pkl` (unchanged layout) and a new
   `python_tests/test_data/shotgun_rest_queries.pkl`. That file has the same
