@@ -86,7 +86,7 @@ reference sections replay green.
   links; the relationships endpoint and faults; file-field GETs with `alt`;
   create, update, and batch shapes (create-format datetimes,
   `options[fields]=` empty, second-delete code, batch rollback).
-- [ ] `rest_uploads`: record attachment, image, and filmstrip flows;
+- [x] `rest_uploads`: record attachment, image, and filmstrip flows;
   signature and expiry faults; multipart rejection; missing completion keys.
 - [ ] `rest_site`: info, spec (hash and paths only), preferences GET and
   update, license, subscriptions, transcode, export 422, work day rules,

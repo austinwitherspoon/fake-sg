@@ -189,6 +189,25 @@ def test_rest_records_capture_covers_envelopes_and_mutations(rest_snapshot) -> N
     assert second_delete["status"] == 404 and second_delete["body"]["errors"][0]["code"] == 103
 
 
+def test_rest_upload_capture_covers_all_flows_and_rejections(rest_snapshot) -> None:
+    """Keep signed transfer, completion, and rejection observations for each upload kind."""
+    cases = {case["label"]: case for case in rest_snapshot["rest_uploads"]}
+    for kind in ("attachment", "image", "filmstrip"):
+        for operation, status in (("start", 200), ("transfer", 200), ("complete", 201)):
+            case = cases[f"{kind}/{operation}"]
+            assert case["rest_exchanges"][0]["response"]["status"] == status
+        assert cases[f"{kind}/transfer"]["body_bytes"]
+        assert cases[f"{kind}/complete"]["upload_binding"]["apply_upload_info"]
+    for label in (
+        "bad_signature", "expired", "multipart", "missing_completion_empty",
+        "missing_completion_upload_info_only", "missing_completion_upload_data_only",
+        "default/transfer", "default/complete", "default/multipart", "default/multipart_abort",
+        "attachment/multipart", "attachment/multipart_abort",
+    ):
+        assert cases[label]["rest_exchanges"][0]["response"]["status"] == 400
+    assert cases["default/start"]["rest_exchanges"][0]["response"]["status"] == 200
+
+
 def test_rest_snapshot_contains_only_synthetic_url_origins(rest_snapshot) -> None:
     """Reject reference-server origins while allowing the named synthetic URLs."""
     origins = set()
