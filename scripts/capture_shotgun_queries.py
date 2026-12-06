@@ -484,6 +484,10 @@ class CaptureRequestTrace:
         """Replace generated IDs, UUIDs, temporary paths, and private values."""
         if isinstance(value, dict):
             kind = value.get("type", value.get("entity_type", entity_type))
+            if self.rest and isinstance(value.get("path"), str):
+                match = re.search(r"/entity/([^/?#]+)", value["path"])
+                if match:
+                    kind = self.rest_entity_paths.get(match.group(1), kind)
             normalized = {}
             for key, item in value.items():
                 if key == "auth":
@@ -525,6 +529,19 @@ class CaptureRequestTrace:
                         else self.normalize(project_id, "Project")
                         for project_id in item
                     ]
+                elif self.rest and key == "query" and isinstance(item, list) and isinstance(kind, str):
+                    pairs = []
+                    for pair in item:
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] == "filter[id]":
+                            parts = str(pair[1]).split(",")
+                            ids = [
+                                self.dynamic_ids.get((kind, int(part)), part) if part.isdecimal() else part
+                                for part in parts
+                            ]
+                            pairs.append(type(pair)((pair[0], ",".join(ids))))
+                        else:
+                            pairs.append(self.normalize(pair, kind))
+                    normalized[key] = pairs
                 else:
                     normalized[key] = self.normalize(item, kind)
             return normalized

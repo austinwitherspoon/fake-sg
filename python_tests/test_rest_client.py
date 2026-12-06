@@ -746,7 +746,11 @@ def test_rest_trace_normalizes_known_link_ids_and_response_timestamps() -> None:
     trace.remember_entity({"type": "Project", "id": 9}, "Project")
     trace.sequence = 1
     trace.record_rest_exchange({
-        "request": {"path": "/api/v1.1/entity/assets/41", "body": {"created_at": "2020-01-02T03:04:05Z"}},
+        "request": {
+            "path": "/api/v1.1/entity/assets/41",
+            "query": [("filter[id]", "41,99"), ("other", "41")],
+            "body": {"created_at": "2020-01-02T03:04:05Z"},
+        },
         "response": {"body": {
             "type": "Asset", "id": 41, "links": {"self": "https://example.invalid/api/v1.1/entity/asset_items/41"},
             "created_at": "2026-01-02T03:04:05Z", "updated_at": "2026-01-02 03:04:05 +0000",
@@ -757,6 +761,7 @@ def test_rest_trace_normalizes_known_link_ids_and_response_timestamps() -> None:
     exchange = trace.exchanges_since(0)[0]
     assert exchange["request"] == {
         "path": "/api/v1.1/entity/assets/<Asset#0>",
+        "query": [("filter[id]", "<Asset#0>,99"), ("other", "41")],
         "body": {"created_at": "2020-01-02T03:04:05Z"},
     }
     body = exchange["response"]["body"]
