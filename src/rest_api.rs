@@ -476,6 +476,18 @@ mod tests {
                 "{\"a\":not}",
                 "invalid token (after a) at line 1, column 7 ",
             ),
+            (
+                "/api/v1/unknown",
+                "POST",
+                "{\"x\":NaNx}",
+                "unexpected character 'x' [0x78] (after ) at line 1, column 9 ",
+            ),
+            (
+                "/api/v1/unknown",
+                "POST",
+                "[nan,]",
+                "expected array element, not an array close (after ) at line 1, column 6 ",
+            ),
         ] {
             let response = app()
                 .oneshot(
@@ -503,7 +515,15 @@ mod tests {
     /// Leave empty and valid JSON bodies to route-specific authentication and handling.
     #[tokio::test]
     async fn valid_and_empty_json_skip_middleware_fault() {
-        for body in ["", "{}", "[1]", "{\"nested\":[true,null,\"x\"]}"] {
+        for body in [
+            "",
+            "{}",
+            "[1]",
+            "{\"nested\":[true,null,\"x\"]}",
+            "{\"value\":NaN}",
+            "[nan,1]",
+            "-Infinity",
+        ] {
             let response = app()
                 .oneshot(
                     Request::builder()

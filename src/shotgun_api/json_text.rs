@@ -297,6 +297,45 @@ fn scan(text: &str, request: bool) -> Option<ParseError> {
         let Some(&character) = chars.get(index) else {
             break;
         };
+        let lenient = request
+            .then(|| {
+                ["-Infinity", "Infinity", "NaN", "nan"]
+                    .into_iter()
+                    .find(|token| {
+                        chars[index..]
+                            .iter()
+                            .copied()
+                            .take(token.len())
+                            .eq(token.chars())
+                    })
+            })
+            .flatten();
+        if let Some(token) = lenient {
+            if stack.is_empty() && complete {
+                return Some(error(
+                    &stack,
+                    "unexpected characters after the JSON document",
+                    index.saturating_sub(1),
+                    696,
+                ));
+            }
+            if let Some(frame) = stack.last()
+                && !matches!(
+                    frame.expect,
+                    Expect::ArrayNew | Expect::ArrayElement | Expect::HashValue
+                )
+            {
+                return Some(error(
+                    &stack,
+                    &format!("expected {}", frame.expect.name()),
+                    index,
+                    595,
+                ));
+            }
+            index += token.len();
+            complete_value(&mut stack, &mut complete, request);
+            continue;
+        }
         match character {
             '{' | '[' | '"' | 't' | 'f' | 'n' | '-' | '0'..='9' => {
                 let string = character == '"';
@@ -462,7 +501,7 @@ fn scan(text: &str, request: bool) -> Option<ParseError> {
                         debug_assert!(index > start);
                     }
                 }
-                complete_value(&mut stack, &mut complete);
+                complete_value(&mut stack, &mut complete, request);
             }
             '}' | ']' => {
                 let hash = character == '}';
@@ -500,7 +539,7 @@ fn scan(text: &str, request: bool) -> Option<ParseError> {
                 }
                 stack.pop();
                 index += 1;
-                complete_value(&mut stack, &mut complete);
+                complete_value(&mut stack, &mut complete, request);
             }
             ',' | ':' => {
                 let next = match (stack.last().map(|frame| frame.expect), character) {
@@ -566,11 +605,16 @@ fn scan(text: &str, request: bool) -> Option<ParseError> {
 }
 
 /// Record a finished value in its parent container, or mark the document complete.
-fn complete_value(stack: &mut [Frame], complete: &mut bool) {
+fn complete_value(stack: &mut [Frame], complete: &mut bool, request: bool) {
     match stack.last_mut() {
         None => *complete = true,
         Some(frame) => match frame.expect {
-            Expect::HashValue => frame.expect = Expect::HashComma,
+            Expect::HashValue => {
+                frame.expect = Expect::HashComma;
+                if request {
+                    frame.key = None;
+                }
+            }
             _ => {
                 frame.length += 1;
                 frame.expect = Expect::ArrayComma;
