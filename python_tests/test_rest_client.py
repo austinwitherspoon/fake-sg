@@ -781,6 +781,12 @@ def test_rest_trace_normalizes_known_link_ids_and_response_timestamps() -> None:
     assert trace.normalize({"entity": "Asset", "record_id": 41}) == {
         "entity": "Asset", "record_id": "<Asset#0>",
     }
+    assert trace.normalize("https://example.invalid/entity/assets?filter%5Bid%5D=41%2C99") == (
+        "<origin>/entity/assets?filter%5Bid%5D=<Asset#0>%2C99"
+    )
+    assert trace.normalize({"decoded_claims": {"user": {"id": 17}, "iat": 123}}) == {
+        "decoded_claims": "<claims:iat,user>",
+    }
 
 
 def test_rest_trace_normalizes_caller_and_project_ids_in_urls() -> None:

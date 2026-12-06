@@ -1054,6 +1054,8 @@ class CaptureRequestTrace:
                     normalized[key] = "<auth>"
                 elif self.rest and key.lower() in {"access_token", "refresh_token"}:
                     normalized[key] = "<token>"
+                elif self.rest and key == "decoded_claims" and isinstance(item, dict):
+                    normalized[key] = f"<claims:{','.join(sorted(item))}>"
                 elif key.lower() in {
                     "password", "api_key", "session_id", "session_token", "client_secret",
                     "access_token", "refresh_token", "auth_token", "authorization",
@@ -1140,6 +1142,22 @@ class CaptureRequestTrace:
 
                 value = re.sub(r"(/entity/)([^/?#]+)/(\d+)(?=[/?#]|$)", normalize_link, value)
                 value = re.sub(r"(/)(projects)/(\d+)(?=[/?#]|$)", normalize_link, value)
+                entity_match = re.search(r"/entity/([^/?#]+)", value)
+                link_kind = self.rest_entity_paths.get(entity_match.group(1)) if entity_match else None
+                if link_kind:
+                    def normalize_filter_ids(match: re.Match[str]) -> str:
+                        """Replace known IDs in a URL's simple-filter parameter."""
+                        parts = re.split(r"(%2[cC]|,)", match.group(2))
+                        normalized = [
+                            self.dynamic_ids.get((link_kind, int(part)), part) if part.isdecimal() else part
+                            for part in parts
+                        ]
+                        return match.group(1) + "".join(normalized)
+
+                    value = re.sub(
+                        r"(?i)(filter(?:%5b|\[)id(?:%5d|\])=)([^&#]+)",
+                        normalize_filter_ids, value,
+                    )
                 def normalize_page_id(match: re.Match[str]) -> str:
                     """Normalize a synthetic Page ID in an export link or fault."""
                     replacement = self.dynamic_ids.get(("Page", int(match.group(2))), match.group(2))
