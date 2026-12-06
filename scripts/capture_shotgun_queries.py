@@ -3573,14 +3573,20 @@ def capture_calendar_precedence_mutations(
 ) -> list[dict[str, Any]]:
     """Capture conflicting project and user rule precedence and equal-priority ties."""
     rules_client = rpc_setup_client(client, setup_client)
-    project = client.create("Project", {"name": f"synthetic rule priority {uuid4().hex}"})
+    project_data = {"name": f"synthetic rule priority {uuid4().hex}"}
+    project = rules_client.create("Project", project_data)
     user = None
     cases = CaptureCases()
     try:
-        user = client.create("HumanUser", {
+        user_data = {
             "login": f"fake_sg_priority_{uuid4().hex}", "firstname": "Priority",
             "lastname": "Calendar", "sg_status_list": "dis",
-        })
+        }
+        user = rules_client.create("HumanUser", user_data)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(project, "Project")
+            trace.remember_entity(user, "HumanUser")
         scenarios = [
             [("project", False, 100), ("user", True, 1)],
             [("project", False, 1), ("user", True, 100)],
@@ -3593,12 +3599,19 @@ def capture_calendar_precedence_mutations(
         ]
         for rules in scenarios:
             created = []
+            rule_data = []
             try:
                 for owner, working, precedence in rules:
-                    created.append(rules_client.create("WorkDayRule", {
+                    data = {
                         owner: project if owner == "project" else user,
                         "day_of_week": 3, "working": working, "precedence": precedence,
-                    }))
+                    }
+                    rule_data.append(data)
+                    created.append(rules_client.create("WorkDayRule", data))
+                if isinstance(client, RestShotgun) and trace:
+                    for rule in created:
+                        trace.remember_entity(rule, "WorkDayRule")
+                    cases._request_sequence = trace.sequence
                 assigned = any(owner == "user" for owner, _, _ in rules)
                 task = client.create("Task", {
                     "project": project, "content": "synthetic priority calendar",
@@ -3609,15 +3622,32 @@ def capture_calendar_precedence_mutations(
                     case = {"rules": rules, "due_date": task["due_date"]}
                     check_public_data(case, private_values)
                     cases.append(case)
+                    if isinstance(client, RestShotgun) and trace:
+                        trace.remember_entity(task, "Task")
+                        setup = []
+                        if len(cases) == 1:
+                            setup.extend([
+                                rest_create_setup(project, project_data),
+                                rest_create_setup(user, user_data),
+                            ])
+                        setup.extend(rest_create_setup(rule, data) for rule, data in zip(created, rule_data))
+                        case["setup"] = trace.normalize(setup)
+                        case["teardown"] = trace.normalize([
+                            {"method": "delete", "kwargs": {"entity_type": "Task", "entity_id": task["id"]}},
+                            *[
+                                {"method": "delete", "kwargs": {"entity_type": "WorkDayRule", "entity_id": rule["id"]}}
+                                for rule in created
+                            ],
+                        ])
                 finally:
-                    client.delete("Task", task["id"])
+                    rules_client.delete("Task", task["id"])
             finally:
                 for rule in created:
                     rules_client.delete("WorkDayRule", rule["id"])
     finally:
         if user is not None:
-            client.delete("HumanUser", user["id"])
-        client.delete("Project", project["id"])
+            rules_client.delete("HumanUser", user["id"])
+        rules_client.delete("Project", project["id"])
     return cases
 
 

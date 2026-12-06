@@ -1669,6 +1669,31 @@ def test_rest_recurring_calendar_records_rule_lifecycle() -> None:
     assert setup.delete.call_count == 26
 
 
+def test_rest_calendar_precedence_records_rule_order() -> None:
+    """Keep ordered conflicting rules and cleanup for each precedence scenario."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    setup = MagicMock(spec=Shotgun)
+    setup.create.side_effect = [
+        {"type": "Project", "id": 1}, {"type": "HumanUser", "id": 2},
+        *[{"type": "WorkDayRule", "id": index + 10} for index in range(16)],
+    ]
+    with patch.object(client, "create", return_value={"type": "Task", "id": 3, "due_date": None}):
+        cases = capture_shotgun_queries.capture_calendar_precedence_mutations(client, [], setup_client=setup)
+    assert len(cases) == 8
+    assert [action["result"]["type"] for action in cases[0]["setup"]] == [
+        "Project", "HumanUser", "WorkDayRule", "WorkDayRule",
+    ]
+    rule_setup = cases[0]["setup"][-2:]
+    assert "project" in rule_setup[0]["kwargs"]["data"]
+    assert "user" in rule_setup[1]["kwargs"]["data"]
+    assert [action["kwargs"]["entity_type"] for action in cases[0]["teardown"]] == [
+        "Task", "WorkDayRule", "WorkDayRule",
+    ]
+    assert setup.delete.call_count == 26
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [
