@@ -980,15 +980,16 @@ def test_rest_protocol_capture_covers_routing_and_negotiation(rest_snapshot) -> 
         },
         302: {"version_2", "unknown_path", "unknown_method", "nonnumeric_id"},
         400: {"invalid_empty", "invalid_garbage", "invalid_array", "sort_empty",
-              "page_size_0", "page_size_5001", "page_size_abc"},
-        401: {"auth_before_validation", "auth_before_content_type"},
+              "page_size_0", "page_size_5001", "page_size_abc",
+              "search_validation_before_content_type", "search_bad_json", "create_bad_json_before_auth"},
+        401: {"auth_before_validation", "auth_before_content_type", "search_auth_before_bad_json"},
         404: {"version_2_json", "unknown_path_json", "unknown_method_json", "nonnumeric_id_json", "missing_id"},
         406: {"accept_api3_hash", "unknown_accept_api3_hash"},
         415: {
             "search_wrong_content_type", "summarize_wrong_content_type", "text_search_wrong_content_type",
             "search_text_content_type", "summarize_text_content_type", "text_search_text_content_type",
             "create_wrong_content_type", "update_wrong_content_type", "batch_wrong_content_type",
-            "token_wrong_content_type",
+            "token_wrong_content_type", "search_api3_charset",
         },
     }
     assert set(cases) >= set().union(*expected_statuses.values())
@@ -1003,6 +1004,32 @@ def test_rest_protocol_capture_covers_routing_and_negotiation(rest_snapshot) -> 
     link = cases["link_parameters"]["rest_exchanges"][0]["response"]["body"]["links"]["self"]
     assert "unknown" not in link and "fields=code%2Cdescription" in link
     assert "synthetic+rest+protocol+" in link
+
+
+def test_rest_protocol_parser_and_media_precedence(rest_snapshot) -> None:
+    """Keep distinct JSON middleware, authentication, and media-validation order."""
+    cases = {case["label"]: case["rest_exchanges"][0]["response"] for case in rest_snapshot["rest_protocol"]}
+    missing = cases["search_validation_before_content_type"]["body"]["errors"][0]
+    assert missing["title"] == "Request Parameters invalid."
+    assert missing["source"] == {"filters": ["filters is missing"]}
+    media = cases["search_api3_charset"]["body"]["errors"][0]
+    assert media["title"] == "Unsupported Content-Type 'application/vnd+shotgun.api3_array+json; charset=utf-8'"
+    assert media["source"] == {
+        "content_type": "Content-Type must be one of: 'application/vnd+shotgun.api3_array+json', "
+                        "'application/vnd+shotgun.api3_hash+json'.",
+    }
+    search = cases["search_bad_json"]
+    search_error = search["body"]["errors"][0]
+    assert search["content-type"] == "text/html; charset=utf-8"
+    assert search_error["id"] == "<uuid>" and search_error["title"] == "Invalid JSON body"
+    assert search_error["source"] == {"body": "unexpected character (after ) at line 1, column 1 in '{"}
+    unauthorized = cases["search_auth_before_bad_json"]["body"]["errors"][0]
+    assert unauthorized["title"] == "Unauthorized" and unauthorized["source"] is None
+    create = cases["create_bad_json_before_auth"]
+    create_error = create["body"]["errors"][0]
+    assert create["content-type"] == "application/json"
+    assert create_error["id"] is None and create_error["title"] == "Invalid JSON body"
+    assert create_error["source"] == {"body": "Hash/Object not terminated (after ) at line 1, column 1 "}
 
 
 def test_rest_simple_filter_capture_includes_untyped_scalar_cases(rest_snapshot) -> None:

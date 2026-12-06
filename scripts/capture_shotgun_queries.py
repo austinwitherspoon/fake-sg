@@ -200,6 +200,23 @@ def capture_rest_protocol(client: RestShotgun, private_values: list[str | None])
             ("auth_before_content_type", "POST", "/entity/assets/_search", {
                 "json_body": search_body, "authenticated": False,
             }),
+            ("search_validation_before_content_type", "POST", "/entity/assets/_search", {
+                "headers": {"Content-Type": "application/json"}, "body": b"{}",
+            }),
+            ("search_api3_charset", "POST", "/entity/assets/_search", {
+                "headers": {"Content-Type": "application/vnd+shotgun.api3_array+json; charset=utf-8"},
+                "body": json.dumps(search_body).encode(),
+            }),
+            ("search_bad_json", "POST", "/entity/assets/_search", {
+                "headers": {"Content-Type": "application/vnd+shotgun.api3_array+json"}, "body": b"{",
+            }),
+            ("search_auth_before_bad_json", "POST", "/entity/assets/_search", {
+                "headers": {"Content-Type": "application/vnd+shotgun.api3_array+json"}, "body": b"{",
+                "authenticated": False,
+            }),
+            ("create_bad_json_before_auth", "POST", "/entity/assets", {
+                "headers": {"Content-Type": "application/json"}, "body": b"{", "authenticated": False,
+            }),
         ]
         for size in ("0", "1", "4999", "5000", "5001", "abc"):
             requests.append((f"page_size_{size}", "GET", "/entity/assets", {
