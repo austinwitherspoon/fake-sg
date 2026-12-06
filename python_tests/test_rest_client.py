@@ -854,6 +854,27 @@ def test_rest_protocol_capture_rejects_unscoped_records() -> None:
     assert delete.call_count == 3
 
 
+def test_rest_protocol_content_type_probes_use_valid_payloads() -> None:
+    """Reach media-type validation rather than failing on missing request parameters."""
+    token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')
+    with patch("scripts.shotgun_rest_client.urlopen", return_value=token):
+        client = RestShotgun("https://example.invalid", login="user", password="pw")
+    scoped = RestResponse(200, Message(), b'{"data":[{"id":2},{"id":3}]}')
+    failure = RestResponse(415, Message(), b'{}')
+    with (
+        patch.object(client, "create", side_effect=[
+            {"type": "Project", "id": 1}, {"type": "Asset", "id": 2}, {"type": "Asset", "id": 3},
+        ]),
+        patch.object(client, "raw", side_effect=[scoped, *([failure] * 39)]) as raw,
+        patch.object(client, "delete"),
+    ):
+        capture_shotgun_queries.capture_rest_protocol(client, [])
+    requests = [call for call in raw.call_args_list if call.args[:2] == ("POST", "/entity/assets/_search")]
+    assert any(call.kwargs.get("json_body") == {"filters": [["id", "is", 2]]} for call in requests)
+    assert any(json.loads(call.kwargs.get("body", b"null")) == {"filters": [["id", "is", 2]]}
+               for call in requests)
+
+
 def test_rest_records_capture_rejects_unscoped_list() -> None:
     """Do not save a record-list response containing an unrelated asset."""
     token = TokenResponse(b'{"access_token":"access","refresh_token":"refresh"}')

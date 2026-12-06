@@ -96,6 +96,9 @@ def capture_rest_protocol(client: RestShotgun, private_values: list[str | None])
         } != {asset["id"] for asset in assets}:
             raise RuntimeError("REST protocol capture filter did not isolate its synthetic assets")
         cases = CaptureCases()
+        search_body = {"filters": [["id", "is", assets[0]["id"]]]}
+        summarize_body = {**search_body, "summary_fields": [{"field": "id", "type": "count"}]}
+        text_search_body = {"text": f"synthetic_missing_{uuid4().hex}", "entity_types": {"Asset": []}}
         requests: list[tuple[str, str, str, dict[str, Any]]] = [
             ("version_1", "GET", f"/api/v1{path}", {}),
             ("version_1_1", "GET", path, {}),
@@ -112,17 +115,17 @@ def capture_rest_protocol(client: RestShotgun, private_values: list[str | None])
             ("accept_html", "GET", path, {"headers": {"Accept": "text/html"}}),
             ("accept_json", "GET", path, {"headers": {"Accept": "application/json"}}),
             ("accept_any", "GET", path, {"headers": {"Accept": "*/*"}}),
-            ("search_wrong_content_type", "POST", "/entity/assets/_search", {"json_body": []}),
-            ("summarize_wrong_content_type", "POST", "/entity/assets/_summarize", {"json_body": {}}),
-            ("text_search_wrong_content_type", "POST", "/entity/_text_search", {"json_body": {}}),
+            ("search_wrong_content_type", "POST", "/entity/assets/_search", {"json_body": search_body}),
+            ("summarize_wrong_content_type", "POST", "/entity/assets/_summarize", {"json_body": summarize_body}),
+            ("text_search_wrong_content_type", "POST", "/entity/_text_search", {"json_body": text_search_body}),
             ("search_text_content_type", "POST", "/entity/assets/_search", {
-                "headers": {"Content-Type": "text/plain"}, "body": b"{}",
+                "headers": {"Content-Type": "text/plain"}, "body": json.dumps(search_body).encode(),
             }),
             ("summarize_text_content_type", "POST", "/entity/assets/_summarize", {
-                "headers": {"Content-Type": "text/plain"}, "body": b"{}",
+                "headers": {"Content-Type": "text/plain"}, "body": json.dumps(summarize_body).encode(),
             }),
             ("text_search_text_content_type", "POST", "/entity/_text_search", {
-                "headers": {"Content-Type": "text/plain"}, "body": b"{}",
+                "headers": {"Content-Type": "text/plain"}, "body": json.dumps(text_search_body).encode(),
             }),
             ("create_wrong_content_type", "POST", "/entity/assets", {
                 "headers": {"Content-Type": "text/plain"}, "body": b"{}",
