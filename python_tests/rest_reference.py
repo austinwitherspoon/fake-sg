@@ -9,6 +9,8 @@ import json
 import re
 from collections.abc import Iterator
 from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import urlencode
 
@@ -404,6 +406,8 @@ def replay_rest_cases(
         def action_step(action: dict[str, Any]) -> None:
             """Execute a supported setup or cleanup action in its recorded order."""
             method = action["method"]
+            if method != "rest_exchanges" and action.get("rest_exchanges"):
+                raise ValueError(f"Embedded exchanges for {method} are not yet supported")
             if method == "rest_exchanges":
                 for exchange in action.get("rest_exchanges", []):
                     response = replay_rest_exchange(
@@ -434,6 +438,25 @@ def replay_rest_cases(
                 if result:
                     owned.discard((kwargs["entity_type"], kwargs["entity_id"]))
                 return
+            if method == "upload":
+                file = action.get("file")
+                if (
+                    not isinstance(file, dict) or not isinstance(file.get("name"), str) or not file["name"]
+                    or Path(file["name"]).name != file["name"] or not isinstance(file.get("bytes"), bytes)
+                ):
+                    raise ValueError("Replay upload is missing a safe synthetic file")
+                kwargs = resolve_replay_input(action["kwargs"], entities, substitutions)
+                reject_unresolved_replay_input(kwargs)
+                with TemporaryDirectory() as directory:
+                    path = Path(directory) / file["name"]
+                    path.write_bytes(file["bytes"])
+                    entity_id = client.upload(path=str(path), **kwargs)
+                if type(entity_id) is not int:
+                    raise ValueError("Replay upload returned an invalid Attachment ID")
+                owned.add(("Attachment", entity_id))
+                cleanup.callback(retire_owned, client, "Attachment", entity_id)
+                bind_entity_results(action["result"], {"type": "Attachment", "id": entity_id}, entities)
+                return
             if method not in {"create", "rest_create"}:
                 raise ValueError(f"Unsupported replay action: {method}")
             target = client if method == "rest_create" else setup_client
@@ -458,8 +481,6 @@ def replay_rest_cases(
                     raise ValueError("Invalid replay setup")
                 for action in setup:
                     action_step(action)
-                if case.get("interventions"):
-                    raise ValueError("Replay interventions are not yet supported")
                 case_exchanges = case.get("rest_exchanges", [])
                 if not case_exchanges:
                     raise ValueError("Replay case has no recorded exchange")
@@ -467,7 +488,24 @@ def replay_rest_cases(
                     raise ValueError("Replay upload bindings are not yet supported")
                 if case.get("bindings", {}).get("wait_for_expiry"):
                     raise ValueError("Replay token expiry waits are not yet supported")
-                for exchange in case_exchanges:
+                interventions = case.get("interventions", [])
+                if not isinstance(interventions, list):
+                    raise ValueError("Invalid replay interventions")
+                previous = -1
+                for entry in interventions:
+                    if not isinstance(entry, dict) or not isinstance(entry.get("action"), dict):
+                        raise ValueError("Invalid replay intervention")
+                    index = entry.get("before_exchange")
+                    if type(index) is not int or index < previous or not 0 <= index <= len(case_exchanges):
+                        raise ValueError("Invalid replay intervention index")
+                    previous = index
+                for index in range(len(case_exchanges) + 1):
+                    for entry in interventions:
+                        if entry["before_exchange"] == index:
+                            action_step(entry["action"])
+                    if index == len(case_exchanges):
+                        break
+                    exchange = case_exchanges[index]
                     response = replay_rest_exchange(
                         client, exchange, entities, bindings=case.get("bindings"), auth_values=auth_values,
                         request_headers=case.get("request_headers"),

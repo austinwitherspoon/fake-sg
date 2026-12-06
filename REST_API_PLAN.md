@@ -1054,8 +1054,10 @@ error-body differences. So:
   only after the whole response matches. Individual exchanges can be replayed
   and compared, including token bindings. Ordered case replay supports create
   setup, session creation, retirement, and recorded REST teardown, with
-  cleanup on failure. Authentication replay checks claim shapes and rotation.
-  Interventions, upload bindings, and other setup actions still need implementation. Custom
+  cleanup on failure. Authentication replay checks claim shapes and rotation;
+  supported interventions run at their recorded exchange boundaries, and
+  synthetic file uploads use temporary files. Signed-upload bindings and other
+  setup actions still need implementation. Custom
   entity cases record preference changes and restoration; replay must restore
   the flags even if a case fails.
 - The capture runs as `--api rpc|rest|both` (default `both`). It writes the

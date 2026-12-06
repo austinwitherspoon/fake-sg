@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from email.message import Message
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -312,6 +313,56 @@ def test_jwt_claim_shapes_omit_claim_values() -> None:
         "claims": "<claims:exp,scope,sub>",
         "shape": {"exp": "int", "scope": ["str"], "sub": "str"},
     }
+
+
+def test_replay_interventions_run_between_exchanges() -> None:
+    """Apply state changes at the recorded exchange boundary."""
+    request = {"method": "GET", "path": "/test", "query": [], "content-type": None, "accept": None,
+               "authorization_present": True, "body_encoding": "none", "body": None}
+    exchange = {"request": request, "response": {"status": 200, "content-type": "application/json", "body": {}}}
+    cases = [{"label": "interleaved", "rest_exchanges": [exchange, exchange], "interventions": [{
+        "before_exchange": 1, "action": {"method": "create",
+            "kwargs": {"entity_type": "Asset", "data": {"code": "synthetic"}},
+            "result": {"type": "Asset", "id": "<Asset#1>"}},
+    }]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    events = []
+    client, setup = MagicMock(), MagicMock()
+    client.raw.side_effect = lambda **kwargs: (events.append("request"), RestResponse(200, headers, b"{}"))[1]
+    setup.create.side_effect = lambda **kwargs: (events.append("create"), {"type": "Asset", "id": 9})[1]
+    setup.delete.side_effect = lambda *args: events.append("cleanup")
+    replay_rest_cases(client, setup, cases)
+    assert events == ["request", "create", "request", "cleanup"]
+
+
+def test_replay_upload_uses_synthetic_bytes_and_removes_temporary_file() -> None:
+    """Upload only recorded synthetic bytes and clean their temporary file."""
+    request = {"method": "GET", "path": "/test", "query": [], "content-type": None, "accept": None,
+               "authorization_present": True, "body_encoding": "none", "body": None}
+    cases = [{"label": "upload", "setup": [{
+        "method": "upload", "kwargs": {"entity_type": "Asset", "entity_id": "<Asset#1>", "field_name": "image"},
+        "file": {"name": "synthetic.txt", "bytes": b"synthetic"},
+        "result": {"type": "Attachment", "id": "<Attachment#2>"},
+    }], "rest_exchanges": [{"request": request,
+                           "response": {"status": 200, "content-type": "application/json", "body": {}}}]}]
+    headers = Message()
+    headers["Content-Type"] = "application/json"
+    client, setup = MagicMock(), MagicMock()
+    client.raw.return_value = RestResponse(200, headers, b"{}")
+    paths = []
+
+    def upload(**kwargs: object) -> int:
+        """Check the temporary payload while the upload is active."""
+        path = Path(str(kwargs["path"]))
+        assert path.read_bytes() == b"synthetic"
+        paths.append(path)
+        return 12
+
+    client.upload.side_effect = upload
+    replay_rest_cases(client, setup, cases, entities={"<Asset#1>": 9})
+    assert not paths[0].exists()
+    client.delete.assert_called_once_with("Attachment", 12)
 
 
 def test_entity_response_bindings_support_batch_and_reject_conflicts() -> None:
