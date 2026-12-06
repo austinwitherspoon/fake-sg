@@ -399,9 +399,11 @@ pub(super) fn validate_contract_write(
         return Ok(());
     };
     if creating {
-        return Err(fault(format!(
-            "API create() CRUD ERROR #6: Create failed for [Contract]: Validation failed: {message}"
-        )));
+        return Err(crate::shotgun_api::fault::crud_failure(
+            "create",
+            6,
+            format!("Create failed for [Contract]: Validation failed: {message}"),
+        ));
     }
     let field = fields
         .iter()
@@ -420,9 +422,11 @@ pub(super) fn validate_contract_write(
                 .and_then(Value::as_str)
         })
         .ok_or_else(|| fault("Contract validation failed without an updated field"))?;
-    Err(fault(format!(
-        "API update() CRUD ERROR #5: Update failed for [Contract.{field}]: {message}"
-    )))
+    Err(crate::shotgun_api::fault::crud_failure(
+        "update",
+        5,
+        format!("Update failed for [Contract.{field}]: {message}"),
+    ))
 }
 
 /// Match the source's Contract revival checks before restoring dependent records.
@@ -460,6 +464,70 @@ mod tests {
     //! Check Booking validation retains both transports' fault details.
 
     use super::*;
+
+    /// Validate Contract date errors through both write paths.
+    #[test]
+    fn contract_date_faults_are_structured() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE Contract (id INTEGER, user_type TEXT, user_id INTEGER, start_date TEXT, end_date TEXT); INSERT INTO Contract VALUES (1, NULL, NULL, '2026-03-01', '2026-02-01');").unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut entity = schema::Entity::default();
+        for (name, storage) in [
+            (
+                "user",
+                schema::FieldStorage::EntityRef {
+                    type_column: "user_type".into(),
+                    id_column: "user_id".into(),
+                },
+            ),
+            (
+                "start_date",
+                schema::FieldStorage::Scalar("start_date".into()),
+            ),
+            ("end_date", schema::FieldStorage::Scalar("end_date".into())),
+        ] {
+            entity.fields.insert(
+                name.into(),
+                schema::Field {
+                    display_column_id: None,
+                    data_type: schema::FieldType::new("text", schema::Metadata::default()).unwrap(),
+                    display_name: None,
+                    description: None,
+                    storage,
+                },
+            );
+        }
+        let before = ContractValues {
+            owner: None,
+            start: Some("2026-01-01".into()),
+            end: Some("2026-02-01".into()),
+        };
+        let fields = [serde_json::json!({"field_name": "start_date", "value": "2026-03-01"})];
+        for (creating, prefix, title) in [
+            (
+                true,
+                "API create() CRUD ERROR #6: ",
+                "Create failed for [Contract]: Validation failed: Start date must be before End date.",
+            ),
+            (
+                false,
+                "API update() CRUD ERROR #5: ",
+                "Update failed for [Contract.start_date]: Start date must be before End date.",
+            ),
+        ] {
+            let Err(ReadError::Structured(fault)) =
+                validate_contract_write(&entity, &transaction, 1, &fields, &before, creating)
+            else {
+                panic!("expected structured Contract fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert_eq!(fault.message, format!("{prefix}{title}"));
+            assert!(matches!(
+                fault.kind,
+                crate::shotgun_api::fault::FaultKind::Crud
+            ));
+        }
+    }
 
     /// Validate a missing Booking start date through the actual create check.
     #[test]
