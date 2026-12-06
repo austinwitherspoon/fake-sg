@@ -1301,30 +1301,27 @@ fn batch(
         }
         match mutate(schema, transaction, method, &request, origin) {
             Ok(result) => results.push(result),
-            Err(ReadError::Fault(message)) => {
-                return Err(fault(format!(
-                    "API batch() request with index {index} failed.  All requests rolled back.\n{message}"
-                )));
-            }
-            Err(ReadError::Structured(mut error))
-                if matches!(error.kind, super::fault::FaultKind::NotFound) =>
-            {
-                error.message = format!(
-                    "API batch() request with index {index} failed.  All requests rolled back.\n{}",
-                    error.message
-                );
-                return Err(ReadError::Structured(error));
-            }
-            Err(ReadError::Structured(error)) => {
-                return Err(fault(format!(
-                    "API batch() request with index {index} failed.  All requests rolled back.\n{}",
-                    error.message
-                )));
-            }
-            Err(error) => return Err(error),
+            Err(error) => return Err(batch_fault(index, error)),
         }
     }
     Ok(Value::Array(results))
+}
+
+/// Wrap a subrequest's RPC message without changing its REST details or internal errors.
+fn batch_fault(index: usize, error: ReadError) -> ReadError {
+    let wrap = |message: &str| {
+        format!(
+            "API batch() request with index {index} failed.  All requests rolled back.\n{message}"
+        )
+    };
+    match error {
+        ReadError::Fault(message) => fault(wrap(&message)),
+        ReadError::Structured(mut error) => {
+            error.message = wrap(&error.message);
+            ReadError::Structured(error)
+        }
+        error => error,
+    }
 }
 
 /// Create a record and project the requested fields before committing its transaction.
@@ -3779,5 +3776,26 @@ mod tests {
             Some("API create() Asset.sg_does_not_exist doesn't exist.")
         );
         assert!(fault.field.is_none());
+    }
+
+    /// Keep a subrequest's structured REST fault while wrapping its RPC text.
+    #[test]
+    fn batch_preserves_structured_validation_fault() {
+        let entry = json!({"field_name": "missing", "value": "x"});
+        let error = unknown_field_fault("create", "Asset", "missing", &entry);
+        let ReadError::Structured(error) = batch_fault(2, error) else {
+            panic!("expected a structured fault");
+        };
+        assert!(error.message.starts_with(
+            "API batch() request with index 2 failed.  All requests rolled back.\nAPI create()"
+        ));
+        assert_eq!(
+            error.summary.as_deref(),
+            Some("API create() Asset.missing doesn't exist.")
+        );
+        assert!(matches!(
+            error.kind,
+            super::super::fault::FaultKind::Validation
+        ));
     }
 }
