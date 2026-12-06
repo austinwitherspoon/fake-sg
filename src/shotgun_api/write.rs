@@ -63,6 +63,26 @@ fn unknown_field_fault(method: &str, name: &str, field_name: &str, entry: &Value
     }))
 }
 
+/// Preserve field editability faults in both RPC and REST formats.
+fn readonly_field_fault(
+    method: &str,
+    name: &str,
+    field_name: &str,
+    reason: &str,
+    entry: &Value,
+) -> ReadError {
+    let title = format!("API {method}() {name}.{field_name} {reason}");
+    ReadError::Structured(Box::new(super::fault::Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("{title}:\n{}", super::read::ruby_value(entry)),
+        summary: Some(format!("{title}.")),
+        field: None,
+        detail: None,
+        kind: super::fault::FaultKind::Validation,
+    }))
+}
+
 /// Report a missing mutation target with its RPC message and REST detail.
 fn missing_record_fault(method: &str, name: &str, id: i64) -> ReadError {
     let detail = format!("Entity of type [{name}] with id={id} does not exist.");
@@ -216,10 +236,13 @@ fn validate_fields(
             == Some(true)
             || (name, field_name) == ("Note", "meta");
         if create_only && !creating {
-            return Err(fault(format!(
-                "API update() {name}.{field_name} is editable on create only:\n{}",
-                super::read::ruby_value(entry)
-            )));
+            return Err(readonly_field_fault(
+                "update",
+                name,
+                field_name,
+                "is editable on create only",
+                entry,
+            ));
         }
         if !(creating && create_only)
             && !writable_despite_schema_read_only(name, field_name)
@@ -230,10 +253,13 @@ fn validate_fields(
                 .and_then(Value::as_bool)
                 == Some(false)
         {
-            return Err(fault(format!(
-                "API {method}() {name}.{field_name} is read only:\n{}",
-                super::read::ruby_value(entry)
-            )));
+            return Err(readonly_field_fault(
+                method,
+                name,
+                field_name,
+                "is read only",
+                entry,
+            ));
         }
         if let Some(mode) = entry.get("multi_entity_update_mode") {
             if !matches!(field.data_type, FieldType::MultiEntity(_)) {
@@ -3781,6 +3807,25 @@ mod tests {
             Some("API create() Asset.sg_does_not_exist doesn't exist.")
         );
         assert!(fault.field.is_none());
+    }
+
+    /// Keep reference punctuation for read-only and create-only fields.
+    #[test]
+    fn readonly_field_has_transport_specific_text() {
+        let entry = json!({"field_name": "admin", "value": true});
+        let ReadError::Structured(error) =
+            readonly_field_fault("create", "Page", "admin", "is read only", &entry)
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            error.message,
+            "API create() Page.admin is read only:\n{\"field_name\" => \"admin\", \"value\" => true}"
+        );
+        assert_eq!(
+            error.summary.as_deref(),
+            Some("API create() Page.admin is read only.")
+        );
     }
 
     /// Keep a subrequest's structured REST fault while wrapping its RPC text.
