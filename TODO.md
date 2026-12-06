@@ -59,7 +59,7 @@ reference sections replay green.
 - [x] Write `python_tests/test_data/shotgun_rest_queries.pkl` with the
   existing top-level layout plus `rest_api_version`,
   `rest_spec: {"sha256","paths"}`, and REST-only sections.
-- [ ] Seed a separate project for each REST run; pair cases with the RPC
+- [x] Seed a separate project for each REST run; pair cases with the RPC
   pickle by section and case ID.
 - [x] Add `REST_SECTIONS` listing which standalone sections run through the
   adapter (all phase exit sections, not `authentication_queries`,
