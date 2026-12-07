@@ -24,7 +24,7 @@ use super::{
 /// Return whether a method and path belong to one of this module's endpoints.
 pub(super) fn is_route(method: &Method, route: &str) -> bool {
     let parts: Vec<_> = route.split('/').collect();
-    let read = *method == Method::GET;
+    let read = *method == Method::GET || *method == Method::HEAD;
     let post = *method == Method::POST;
     let put = *method == Method::PUT;
     match parts.as_slice() {
@@ -88,7 +88,7 @@ pub(super) async fn dispatch(
         }
         ["preferences"] => preferences(prefix, query, context, content_type).await,
         ["preferences", "update"] => preferences_update(content_type),
-        ["schedule", "work_day_rules"] if *method == Method::GET => {
+        ["schedule", "work_day_rules"] if *method == Method::GET || *method == Method::HEAD => {
             work_schedule_read(prefix, query, context, content_type).await
         }
         ["schedule", "work_day_rules"] => {

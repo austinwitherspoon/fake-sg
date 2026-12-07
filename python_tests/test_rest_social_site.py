@@ -152,6 +152,9 @@ def test_rest_preferences_license_schedule_and_project_access(rest_site):
 
     unfiltered = rest.raw("GET", "/preferences").json()
     assert "links" not in unfiltered
+    head = rest.raw("HEAD", "/preferences")
+    assert head.status == 200
+    assert head.body == b""
     filtered = rest.raw("GET", "/preferences", query=[("prefs", "fake_sg_unknown_preference")]).json()
     assert filtered["data"] == {}
     assert filtered["links"]["self"].endswith(

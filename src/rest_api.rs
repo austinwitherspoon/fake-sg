@@ -147,6 +147,7 @@ async fn dispatch(
             .into_response();
     }
     let route = route.unwrap_or_default();
+    let head = method == Method::HEAD;
     let claim = if requires_authentication(&method, route) {
         match bearer::authenticate(
             schema.clone(),
@@ -177,7 +178,7 @@ async fn dispatch(
         return response;
     }
     if site::is_route(&method, route) {
-        return site::dispatch(
+        let mut response = site::dispatch(
             &method,
             route,
             rest_path.map_or("/api/v1.1", |path| path.prefix),
@@ -188,6 +189,10 @@ async fn dispatch(
             accept,
         )
         .await;
+        if head {
+            *response.body_mut() = axum::body::Body::empty();
+        }
+        return response;
     }
     if let Some(rest_path) = rest_path {
         let parts: Vec<_> = rest_path.route.split('/').collect();
@@ -266,7 +271,6 @@ async fn dispatch(
     {
         return response;
     }
-    let head = method == Method::HEAD;
     let prefix = rest_path.map_or("/api/v1.1", |path| path.prefix);
     let query = uri.query().unwrap_or_default().to_owned();
     let read_request = |segment: &str| entity::ReadRequest {
