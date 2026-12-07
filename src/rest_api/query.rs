@@ -1,0 +1,505 @@
+//! REST `_summarize` and `_text_search` query endpoints.
+
+use axum::{
+    body::Bytes,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Map, Value, json};
+
+use crate::{
+    preferences::SitePreferences,
+    shotgun_api::{OpContext, op_summarize},
+};
+
+use super::{
+    entity::ReadFailure,
+    error::RestError,
+    inflect, run_op,
+    search::{self, FilterMedia},
+};
+
+/// Summary types accepted by `POST /entity/{entity}/_summarize`.
+const SUMMARY_TYPES: &[&str] = &[
+    "record_count",
+    "count",
+    "sum",
+    "maximum",
+    "minimum",
+    "average",
+    "earliest",
+    "latest",
+    "percentage",
+    "status_percentage",
+    "status_percentage_as_float",
+    "status_list",
+    "checked",
+    "unchecked",
+];
+
+/// Grouping types accepted by `POST /entity/{entity}/_summarize`.
+const GROUPING_TYPES: &[&str] = &[
+    "exact",
+    "tens",
+    "hundreds",
+    "thousands",
+    "tensofthousands",
+    "hundredsofthousands",
+    "millions",
+    "day",
+    "week",
+    "month",
+    "quarter",
+    "year",
+    "clustered_date",
+    "oneday",
+    "fivedays",
+    "entitytype",
+    "firstletter",
+];
+
+/// Render a dry-validation-style parameter error (`400`, code `103`).
+fn parameter_invalid(source: Value, content_type: &'static str) -> Response {
+    RestError {
+        status: StatusCode::BAD_REQUEST,
+        code: 103,
+        title: "Request Parameters invalid.".into(),
+        source,
+        detail: Value::Null,
+        id: None,
+        crud_error_uuid: false,
+    }
+    .render(content_type, false)
+}
+
+/// Render a `ReadFailure` produced during filter translation.
+fn render_failure(failure: ReadFailure, content_type: &'static str) -> Response {
+    match failure {
+        ReadFailure::Rest(error) => error.render(content_type, false),
+        ReadFailure::Rendered(response) => response,
+        ReadFailure::Server => super::error::server_error(content_type),
+    }
+}
+
+/// Validated parameters extracted from a REST `_summarize` request body.
+struct SummarizeInput<'a> {
+    summary_fields: Vec<Value>,
+    grouping: Option<Vec<Value>>,
+    filters: &'a Value,
+    include_archived: bool,
+}
+
+/// Validate `summary_fields`, `grouping`, and `filters` presence before media checks.
+fn validate_summarize_body<'a>(
+    body: &'a Map<String, Value>,
+    entity_valid: bool,
+) -> Result<SummarizeInput<'a>, Value> {
+    let mut errors = Map::new();
+    if !entity_valid {
+        errors.insert("entity".into(), json!(["entity is not valid"]));
+    }
+    let filters = match body.get("filters") {
+        Some(filters) => Some(filters),
+        None => {
+            errors.insert("filters".into(), json!(["filters is missing"]));
+            None
+        }
+    };
+    let mut summary_fields = Vec::new();
+    match body.get("summary_fields") {
+        None => {
+            errors.insert(
+                "summary_fields".into(),
+                json!(["summary_fields is missing"]),
+            );
+        }
+        Some(Value::Array(items)) => {
+            let mut item_errors = Map::new();
+            for (index, item) in items.iter().enumerate() {
+                let mut field_errors = Map::new();
+                let Some(obj) = item.as_object() else {
+                    field_errors.insert("field".into(), json!(["field is missing"]));
+                    field_errors.insert("type".into(), json!(["type is missing"]));
+                    item_errors.insert(index.to_string(), Value::Object(field_errors));
+                    continue;
+                };
+                if obj
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    field_errors.insert("field".into(), json!(["field is missing"]));
+                }
+                match obj.get("type").and_then(Value::as_str) {
+                    None => {
+                        field_errors.insert("type".into(), json!(["type is missing"]));
+                    }
+                    Some(kind) if SUMMARY_TYPES.contains(&kind) => {}
+                    Some(_) => {
+                        field_errors.insert(
+                            "type".into(),
+                            json!([format!("type must be one of: {}", SUMMARY_TYPES.join(", "))]),
+                        );
+                    }
+                }
+                if !field_errors.is_empty() {
+                    item_errors.insert(index.to_string(), Value::Object(field_errors));
+                } else {
+                    summary_fields.push(item.clone());
+                }
+            }
+            if !item_errors.is_empty() {
+                errors.insert("summary_fields".into(), Value::Object(item_errors));
+            }
+        }
+        Some(_) => {
+            errors.insert(
+                "summary_fields".into(),
+                json!(["summary_fields must be an array"]),
+            );
+        }
+    }
+
+    let mut grouping = None;
+    if let Some(raw_grouping) = body.get("grouping")
+        && !raw_grouping.is_null()
+    {
+        match raw_grouping.as_array() {
+            Some(items) => {
+                let mut item_errors = Map::new();
+                let mut normalized = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let mut group_errors = Map::new();
+                    let Some(obj) = item.as_object() else {
+                        group_errors.insert("field".into(), json!(["field is missing"]));
+                        group_errors.insert("type".into(), json!(["type is missing"]));
+                        item_errors.insert(index.to_string(), Value::Object(group_errors));
+                        continue;
+                    };
+                    if obj
+                        .get("field")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                    {
+                        group_errors.insert("field".into(), json!(["field is missing"]));
+                    }
+                    match obj.get("type").and_then(Value::as_str) {
+                        None => {
+                            group_errors.insert("type".into(), json!(["type is missing"]));
+                        }
+                        Some(kind) if GROUPING_TYPES.contains(&kind) => {}
+                        Some(_) => {
+                            group_errors.insert(
+                                "type".into(),
+                                json!([format!(
+                                    "type must be one of: {}",
+                                    GROUPING_TYPES.join(", ")
+                                )]),
+                            );
+                        }
+                    }
+                    let direction = match obj.get("direction") {
+                        None | Some(Value::Null) => "asc",
+                        Some(Value::String(dir)) if matches!(dir.as_str(), "asc" | "desc") => {
+                            dir.as_str()
+                        }
+                        Some(_) => {
+                            group_errors.insert(
+                                "direction".into(),
+                                json!(["direction must be one of: asc, desc"]),
+                            );
+                            "asc"
+                        }
+                    };
+                    if !group_errors.is_empty() {
+                        item_errors.insert(index.to_string(), Value::Object(group_errors));
+                    } else {
+                        let mut entry = obj.clone();
+                        entry.insert("direction".into(), json!(direction));
+                        normalized.push(Value::Object(entry));
+                    }
+                }
+                if !item_errors.is_empty() {
+                    errors.insert("grouping".into(), Value::Object(item_errors));
+                } else {
+                    grouping = Some(normalized);
+                }
+            }
+            None => {
+                errors.insert("grouping".into(), json!(["grouping must be an array"]));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(Value::Object(errors));
+    }
+
+    let include_archived = body
+        .get("options")
+        .and_then(Value::as_object)
+        .and_then(|options| options.get("include_archived_projects"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    Ok(SummarizeInput {
+        summary_fields,
+        grouping,
+        filters: filters.expect("filters validated"),
+        include_archived,
+    })
+}
+
+/// Handle `POST /entity/{entity}/_summarize` through the shared summarize engine.
+pub(super) async fn summarize(
+    context: OpContext,
+    segment: &str,
+    body: Bytes,
+    media: Result<FilterMedia, Response>,
+    content_type: &'static str,
+) -> Response {
+    let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(&body) else {
+        return super::error::server_error(content_type);
+    };
+    let resolved_entity = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        let prefs = context
+            .database
+            .open_read_only()
+            .ok()
+            .and_then(|conn| SitePreferences::load(&conn).ok())
+            .unwrap_or_default();
+        inflect::resolve_entity_type(&schema, &prefs, segment).map(str::to_owned)
+    };
+    let input = match validate_summarize_body(&object, resolved_entity.is_some()) {
+        Ok(input) => input,
+        Err(source) => return parameter_invalid(source, content_type),
+    };
+    let media = match media {
+        Ok(media) => media,
+        Err(response) => return response,
+    };
+    let engine_filters = match search::engine_filters(input.filters, media) {
+        Ok(filters) => filters,
+        Err(failure) => return render_failure(failure, content_type),
+    };
+    let entity_type = resolved_entity.expect("validated entity");
+    let mut params = Map::new();
+    params.insert("type".into(), json!(entity_type));
+    params.insert("filters".into(), engine_filters);
+    params.insert("summaries".into(), Value::Array(input.summary_fields));
+    if let Some(grouping) = input.grouping {
+        params.insert("grouping".into(), Value::Array(grouping));
+    }
+    params.insert(
+        "include_archived_projects".into(),
+        json!(input.include_archived),
+    );
+    let params = Value::Object(params);
+
+    let result = match run_op(context, content_type, false, move |ctx| {
+        op_summarize(ctx, Some(&params))
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, content_type)],
+        json!({"data": result}).to_string(),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    //! Verify REST `_summarize` validation, grouping, and aggregation through the router.
+
+    use axum::{
+        body::Body,
+        http::{Method, Request, StatusCode, header},
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use crate::{
+        ServerOptions,
+        database::Database,
+        schema::{Entity, Field, FieldStorage, FieldType, Metadata, Schema},
+    };
+
+    /// Build a minimal scalar field for query tests.
+    fn field(data_type: &str, column: &str) -> Field {
+        Field {
+            display_column_id: None,
+            data_type: FieldType::new(data_type, Metadata::default()).unwrap(),
+            display_name: None,
+            description: None,
+            storage: FieldStorage::Scalar(column.into()),
+        }
+    }
+
+    /// Create a temporary site with Shots and return an authenticated router.
+    async fn test_app() -> (axum::Router, String, tempfile::NamedTempFile) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let connection = rusqlite::Connection::open(file.path()).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE \"Shot\" (
+                     id INTEGER PRIMARY KEY,
+                     code TEXT,
+                     sg_cut_duration INTEGER,
+                     sg_status_list TEXT
+                 );
+                 INSERT INTO \"Shot\" VALUES (1, 'sh010', 10, 'ip');
+                 INSERT INTO \"Shot\" VALUES (2, 'sh020', 25, 'ip');
+                 INSERT INTO \"Shot\" VALUES (3, 'sh030', 15, 'fin');",
+            )
+            .unwrap();
+        drop(connection);
+
+        let mut schema = Schema::default();
+        let mut shot = Entity {
+            official_schema: Some(json!({"name": {"value": "Shot"}})),
+            javascript_schema: Some(json!({
+                "name_underscored": "shot",
+                "name_pluralized_underscored": "shots"
+            })),
+            ..Default::default()
+        };
+        shot.fields.insert("id".into(), field("number", "id"));
+        shot.fields.insert("code".into(), field("text", "code"));
+        shot.fields
+            .insert("sg_cut_duration".into(), field("number", "sg_cut_duration"));
+        shot.fields.insert(
+            "sg_status_list".into(),
+            field("status_list", "sg_status_list"),
+        );
+        schema.entities.insert("Shot".into(), shot);
+
+        let app = crate::app(
+            std::sync::Arc::new(std::sync::RwLock::new(schema)),
+            Database::file(file.path().to_owned()),
+            ServerOptions::default(),
+        );
+        let token_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/auth/access_token")
+                    .header(header::HOST, "example.test")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(
+                        "grant_type=password&username=user&password=test",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(token_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let bearer = format!("Bearer {}", body["access_token"].as_str().unwrap());
+        (app, bearer, file)
+    }
+
+    /// Summarize returns `{"data": {summaries, groups}}` and validates enum trees.
+    #[tokio::test]
+    async fn summarize_aggregates_groups_and_validates_enums() {
+        let (app, bearer, _file) = test_app().await;
+        let post = |path: &str, payload: Value| {
+            let app = app.clone();
+            let bearer = bearer.clone();
+            let path = path.to_owned();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri(path)
+                            .header(header::ACCEPT, "application/json")
+                            .header(
+                                header::CONTENT_TYPE,
+                                "application/vnd+shotgun.api3_array+json",
+                            )
+                            .header(header::AUTHORIZATION, &bearer)
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        let (status, body) = post(
+            "/api/v1.1/entity/shots/_summarize",
+            json!({
+                "filters": [],
+                "summary_fields": [
+                    {"field": "id", "type": "record_count"},
+                    {"field": "sg_cut_duration", "type": "sum"},
+                ],
+                "grouping": [{"field": "sg_status_list", "type": "exact"}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["summaries"]["id"], 3);
+        assert_eq!(body["data"]["summaries"]["sg_cut_duration"], 50);
+        assert_eq!(body["data"]["groups"].as_array().unwrap().len(), 2);
+
+        // Unknown entity reports `entity is not valid`.
+        let (status, body) = post(
+            "/api/v1.1/entity/no_such_entities/_summarize",
+            json!({
+                "filters": [],
+                "summary_fields": [{"field": "id", "type": "record_count"}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errors"][0]["code"], 103);
+        assert_eq!(
+            body["errors"][0]["source"],
+            json!({"entity": ["entity is not valid"]})
+        );
+
+        // Invalid summary type, grouping type, and direction report full enum lists.
+        let (status, body) = post(
+            "/api/v1.1/entity/shots/_summarize",
+            json!({
+                "filters": [],
+                "summary_fields": [{"field": "id", "type": "bogus"}],
+                "grouping": [{"field": "code", "type": "bogus", "direction": "sideways"}],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errors"][0]["code"], 103);
+        assert_eq!(body["errors"][0]["title"], "Request Parameters invalid.");
+        assert!(
+            body["errors"][0]["source"]["summary_fields"]["0"]["type"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("type must be one of: record_count, count, sum,")
+        );
+        assert!(
+            body["errors"][0]["source"]["grouping"]["0"]["type"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("type must be one of: exact, tens, hundreds,")
+        );
+        assert_eq!(
+            body["errors"][0]["source"]["grouping"]["0"]["direction"],
+            json!(["direction must be one of: asc, desc"])
+        );
+    }
+}

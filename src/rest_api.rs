@@ -16,6 +16,7 @@ mod error;
 mod inflect;
 mod jwt;
 mod params;
+mod query;
 mod search;
 mod secrets;
 mod token;
@@ -309,6 +310,12 @@ async fn dispatch(
         {
             let media = query_media(&headers, content_type(accept));
             return entity::search(context, read_request(segment), query, body, media).await;
+        }
+        ["entity", segment, "_summarize"]
+            if inflect::is_entity_segment(segment) && method == Method::POST =>
+        {
+            let media = query_media(&headers, content_type(accept));
+            return query::summarize(context, segment, body, media, content_type(accept)).await;
         }
         _ => {}
     }

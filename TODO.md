@@ -294,7 +294,7 @@ reference sections replay green.
 
 ## Phase 5: Summaries, text search, schema
 
-- [ ] `POST /entity/{entity}/_summarize`: `filters`, `summary_fields`,
+- [x] `POST /entity/{entity}/_summarize`: `filters`, `summary_fields`,
   `grouping`, `options`; enum validation tree; `{"data":{summaries, groups}}`.
 - [ ] `POST /entity/_text_search`: `text`, `entity_types`, `sort`, `page`;
   map engine output to `{"id","type","attributes":{"name","links","status"},
