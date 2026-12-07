@@ -10,10 +10,15 @@ use axum::{
 use serde_json::{Map, Value, json};
 
 use crate::{
-    file_storage::{PendingUpload, SQLITE_FILE_LIMIT},
+    file_storage::{Contents, PendingUpload, SQLITE_FILE_LIMIT},
     preferences::SitePreferences,
     schema::{self, FieldType, Schema},
-    shotgun_api::{OpContext, identity},
+    shotgun_api::{
+        OpContext, identity,
+        read::ReadError,
+        upload::{Thumbnail, Upload},
+        write,
+    },
 };
 
 use super::{
@@ -537,6 +542,277 @@ pub(super) async fn transfer(
         }
         Err(error) => {
             eprintln!("REST upload transfer task failed: {error}");
+            error::server_error(content_type)
+        }
+    }
+}
+
+/// Handle `POST /entity/{entity}/{id}[/{field}]/_upload`.
+///
+/// Validates `upload_info` and `upload_data`, consumes the pending upload from
+/// `_fake_sg_pending_uploads`, runs the shared Attachment or thumbnail upload
+/// engine, and returns `201 Created` with body `" "`.
+pub(super) async fn complete(
+    segment: &str,
+    record_id: i64,
+    field_name: Option<&str>,
+    body: &[u8],
+    context: OpContext,
+    content_type: &'static str,
+) -> Response {
+    let payload: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            Ok(Value::Array(_)) => {
+                return RestError {
+                    status: StatusCode::BAD_REQUEST,
+                    code: 103,
+                    title: "Invalid JSON body. Expected Hash but received Array.".into(),
+                    source: json!({}),
+                    detail: Value::Null,
+                    id: None,
+                    crud_error_uuid: false,
+                }
+                .render(content_type, false);
+            }
+            _ => {
+                return RestError {
+                    status: StatusCode::BAD_REQUEST,
+                    code: 103,
+                    title: "Invalid JSON body".into(),
+                    source: json!({}),
+                    detail: Value::Null,
+                    id: None,
+                    crud_error_uuid: false,
+                }
+                .render(content_type, false);
+            }
+        }
+    };
+
+    let map = payload.as_object().expect("validated JSON object");
+    let mut errors = Map::new();
+    match map.get("upload_info") {
+        None | Some(Value::Null) => {
+            errors.insert("upload_info".into(), json!(["upload_info is missing"]));
+        }
+        Some(Value::Object(info)) => {
+            let mut info_errors = Map::new();
+            for key in [
+                "timestamp",
+                "upload_type",
+                "upload_id",
+                "storage_service",
+                "original_filename",
+                "multipart_upload",
+            ] {
+                if !info.contains_key(key) || info.get(key).is_some_and(Value::is_null) {
+                    info_errors.insert(key.into(), json!([format!("{key} is missing")]));
+                }
+            }
+            if !info_errors.is_empty() {
+                errors.insert("upload_info".into(), Value::Object(info_errors));
+            }
+        }
+        Some(_) => {
+            errors.insert("upload_info".into(), json!(["upload_info must be a hash"]));
+        }
+    }
+    match map.get("upload_data") {
+        None | Some(Value::Null) => {
+            errors.insert("upload_data".into(), json!(["upload_data is missing"]));
+        }
+        Some(Value::Object(_)) => {}
+        Some(_) => {
+            errors.insert("upload_data".into(), json!(["upload_data must be a hash"]));
+        }
+    }
+    if !errors.is_empty() {
+        return invalid_params(errors).render(content_type, false);
+    }
+
+    let info = map["upload_info"]
+        .as_object()
+        .expect("validated upload_info");
+    let data = map["upload_data"]
+        .as_object()
+        .expect("validated upload_data");
+    let upload_id = info["upload_id"].as_str().unwrap_or_default().to_owned();
+    let original_filename = info["original_filename"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let display_name = data
+        .get("display_name")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let created_at = data
+        .get("created_at")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let tag_list = data
+        .get("tag_list")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let tags = data.get("tags").and_then(Value::as_array).cloned();
+
+    let segment = segment.to_owned();
+    let field_name = field_name.map(str::to_owned);
+    let result =
+        tokio::task::spawn_blocking(move || -> Result<(), Result<Box<RestError>, String>> {
+            let schema = context
+                .schema
+                .read()
+                .map_err(|error| Err(error.to_string()))?;
+            let conn = context
+                .database
+                .open_read_only()
+                .map_err(|error| Err(error.to_string()))?;
+            let preferences =
+                SitePreferences::load(&conn).map_err(|error| Err(error.to_string()))?;
+            drop(conn);
+            let (entity_type, _canonical_plural, upload_type) =
+                resolve_upload_target(&schema, &preferences, &segment, field_name.as_deref())
+                    .map_err(Ok)?;
+
+            let now = now_unix_secs().map_err(Err)?;
+            let pending = {
+                let conn = context
+                    .database
+                    .open_read_write()
+                    .map_err(|error| Err(error.to_string()))?;
+                conn.busy_timeout(Duration::from_secs(5))
+                    .map_err(|error| Err(error.to_string()))?;
+                context
+                    .options
+                    .file_storage
+                    .prune_expired_pending(&conn, now.saturating_sub(PENDING_UPLOAD_TTL_SECONDS))
+                    .map_err(|error| Err(error.to_string()))?;
+                context
+                    .options
+                    .file_storage
+                    .take_pending(&conn, &upload_id)
+                    .map_err(|error| Err(error.to_string()))?
+            };
+            let Some(pending) = pending else {
+                return Err(Ok(Box::new(RestError {
+                    status: StatusCode::BAD_REQUEST,
+                    code: 103,
+                    title: "No attachment found with provided upload_id.".into(),
+                    source: json!({}),
+                    detail: Value::Null,
+                    id: None,
+                    crud_error_uuid: false,
+                })));
+            };
+
+            if upload_type == "Thumbnail" {
+                let filmstrip = field_name.as_deref() == Some("filmstrip_image");
+                if let Err(message) = crate::thumbnail::check_type(&pending.bytes) {
+                    return Err(Ok(Box::new(RestError {
+                        status: StatusCode::BAD_REQUEST,
+                        code: 103,
+                        title: format!("Error(s) in creating thumbnail: {message}"),
+                        source: json!({}),
+                        detail: Value::Null,
+                        id: None,
+                        crud_error_uuid: false,
+                    })));
+                }
+                let bytes = if filmstrip {
+                    Some(pending.bytes)
+                } else {
+                    crate::thumbnail::render(&pending.bytes)
+                };
+                write::upload_thumbnail(
+                    &schema,
+                    &context.database,
+                    Thumbnail {
+                        entity_type,
+                        entity_id: record_id,
+                        filmstrip,
+                        content_type: "image/jpeg".to_owned(),
+                        bytes,
+                    },
+                    context.claim.as_ref(),
+                    &context.options.file_storage,
+                )
+                .map(|_| ())
+                .map_err(|error| match error {
+                    ReadError::Structured(fault) => Ok(Box::new(RestError::from(*fault))),
+                    ReadError::Fault(message) => Ok(Box::new(RestError {
+                        status: StatusCode::BAD_REQUEST,
+                        code: 103,
+                        title: message,
+                        source: json!({}),
+                        detail: Value::Null,
+                        id: None,
+                        crud_error_uuid: false,
+                    })),
+                    ReadError::Internal(error) => Err(error.to_string()),
+                })?;
+            } else {
+                let final_name = display_name.unwrap_or(if !original_filename.is_empty() {
+                    original_filename
+                } else {
+                    pending.filename
+                });
+                write::upload(
+                    &schema,
+                    &context.database,
+                    Upload {
+                        entity_type,
+                        entity_id: record_id,
+                        field_name,
+                        display_name: final_name,
+                        content_type: pending.content_type,
+                        created_at,
+                        tag_list,
+                        tags,
+                        contents: Contents::Bytes(pending.bytes),
+                    },
+                    context.claim.as_ref(),
+                    &context.options.file_storage,
+                )
+                .map(|_| ())
+                .map_err(|error| match error {
+                    ReadError::Structured(fault) => Ok(Box::new(RestError::from(*fault))),
+                    ReadError::Fault(message) => Ok(Box::new(RestError {
+                        status: StatusCode::BAD_REQUEST,
+                        code: 103,
+                        title: message,
+                        source: json!({}),
+                        detail: Value::Null,
+                        id: None,
+                        crud_error_uuid: false,
+                    })),
+                    ReadError::Internal(error) => Err(error.to_string()),
+                })?;
+            }
+
+            Ok(())
+        })
+        .await;
+
+    match result {
+        Ok(Ok(())) => (
+            StatusCode::CREATED,
+            [(header::CONTENT_TYPE, content_type)],
+            " ",
+        )
+            .into_response(),
+        Ok(Err(Ok(rest_error))) => rest_error.render(content_type, false),
+        Ok(Err(Err(error))) => {
+            eprintln!("REST upload completion failed: {error}");
+            error::server_error(content_type)
+        }
+        Err(error) => {
+            eprintln!("REST upload completion task failed: {error}");
             error::server_error(content_type)
         }
     }
@@ -1133,5 +1409,163 @@ mod tests {
         assert_eq!(pending.bytes, b"synthetic REST upload");
         assert_eq!(pending.content_type, "text/plain");
         assert!(storage.take_pending(&conn, upload_id).unwrap().is_none());
+    }
+
+    /// Verify completion validation faults and end-to-end image and filmstrip uploads.
+    #[tokio::test]
+    async fn complete_upload_validates_payload_and_stores_thumbnails() {
+        let (app, dir, token) = test_app();
+
+        // Missing upload_info and upload_data
+        let empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/entity/assets/1/image/_upload")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(empty.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            body["errors"][0]["source"],
+            json!({
+                "upload_info": ["upload_info is missing"],
+                "upload_data": ["upload_data is missing"],
+            })
+        );
+
+        // Missing upload_info subkeys
+        let partial = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/entity/assets/1/image/_upload")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from(json!({"upload_info": {}}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(partial.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(partial.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            body["errors"][0]["source"]["upload_info"]["upload_id"],
+            json!(["upload_id is missing"])
+        );
+        assert_eq!(
+            body["errors"][0]["source"]["upload_data"],
+            json!(["upload_data is missing"])
+        );
+
+        // End-to-end 1x1 PNG upload to both image and filmstrip_image
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x04\x00\x00\x00\xb5\x1c\x0c\x02\x00\x00\x00\x0bIDATx\xdacd\xf8\x0f\x00\x01\x05\x01\x01'\x18\xe3f\x00\x00\x00\x00IEND\xaeB`\x82";
+        for field in ["image", "filmstrip_image"] {
+            let start = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!(
+                            "/api/v1.1/entity/assets/1/{field}/_upload?filename=synthetic.png"
+                        ))
+                        .header(header::HOST, "127.0.0.1:8080")
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(header::ACCEPT, "application/json")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(start.status(), StatusCode::OK);
+            let start_body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(start.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let signed_path = start_body["links"]["upload"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("http://127.0.0.1:8080")
+                .unwrap()
+                .to_owned();
+
+            let put = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri(&signed_path)
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .header(header::ACCEPT, "application/json")
+                        .body(Body::from(png))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(put.status(), StatusCode::OK);
+            let put_body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(put.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut upload_info = start_body["data"].clone();
+            upload_info["upload_id"] = put_body["data"]["upload_id"].clone();
+
+            let done = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/v1.1/entity/assets/1/{field}/_upload"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::ACCEPT, "application/json")
+                        .body(Body::from(
+                            json!({"upload_info": upload_info, "upload_data": {}}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(done.status(), StatusCode::CREATED);
+            let body_bytes = axum::body::to_bytes(done.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&body_bytes[..], b" ");
+        }
+
+        // Verify both image and filmstrip_image columns were populated on Asset 1
+        let conn = rusqlite::Connection::open(dir.path().join("test.sqlite")).unwrap();
+        let (image, filmstrip): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT image, filmstrip_image FROM \"Asset\" WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(image.unwrap().starts_with("/_fake_sg/thumbnail/api_image/"));
+        assert_eq!(filmstrip.unwrap(), "/_fake_sg/thumbnail/filmstrip/Asset/1");
     }
 }

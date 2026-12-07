@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// Create an uploaded Attachment and its optional owner field atomically.
-pub(in crate::shotgun_api) fn upload(
+pub(crate) fn upload(
     schema: &Schema,
     database: &Database,
     upload: crate::shotgun_api::upload::Upload,
@@ -81,7 +81,9 @@ pub(in crate::shotgun_api) fn upload(
     if let Some(project) = project {
         fields.push(json!({"field_name": "project", "value": project}));
     }
-    if let Some(tag_list) = &upload.tag_list {
+    if let Some(tags) = &upload.tags {
+        fields.push(json!({"field_name": "tags", "value": tags}));
+    } else if let Some(tag_list) = &upload.tag_list {
         let tags = upload_tags(schema, &transaction, tag_list)?;
         fields.push(json!({"field_name": "tags", "value": tags}));
     }
@@ -186,7 +188,7 @@ pub(in crate::shotgun_api) fn upload(
 }
 
 /// Store a thumbnail and atomically set its entity image field.
-pub(in crate::shotgun_api) fn upload_thumbnail(
+pub(crate) fn upload_thumbnail(
     schema: &Schema,
     database: &Database,
     thumbnail: crate::shotgun_api::upload::Thumbnail,

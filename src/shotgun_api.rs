@@ -40,11 +40,11 @@ mod smart_cut;
 mod subscriptions;
 mod summarize;
 mod text_search;
-mod upload;
+pub(crate) mod upload;
 mod url;
 mod user_state;
 mod web;
-mod write;
+pub(crate) mod write;
 
 /// Register the client's fixed server routes so both server entry points share them.
 ///

@@ -32,7 +32,8 @@ use links::update_multi;
 pub(super) use retire::mark_retired;
 use retire::retire;
 use upload::reject_uploaded_urls;
-pub(super) use upload::{share_thumbnail, upload, upload_thumbnail};
+pub(super) use upload::share_thumbnail;
+pub(crate) use upload::{upload, upload_thumbnail};
 use values::{
     color_value, datetime_value, entity_type_value, footage_value, invalid_choice, jsonb_value,
     normalized_text, password_value, scalar_class, scalar_value, script_key_value,

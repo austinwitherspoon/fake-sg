@@ -92,7 +92,7 @@ fn sign_thumbnail_path(path: &str, expires: i64) -> String {
 }
 
 /// The metadata and bytes submitted by a direct, non-thumbnail upload.
-pub(super) struct Upload {
+pub(crate) struct Upload {
     pub entity_type: String,
     pub entity_id: i64,
     pub field_name: Option<String>,
@@ -100,11 +100,12 @@ pub(super) struct Upload {
     pub content_type: String,
     pub created_at: Option<String>,
     pub tag_list: Option<String>,
+    pub tags: Option<Vec<Value>>,
     pub contents: Contents,
 }
 
 /// A checked thumbnail upload and its target entity.
-pub(super) struct Thumbnail {
+pub(crate) struct Thumbnail {
     pub entity_type: String,
     pub entity_id: i64,
     pub filmstrip: bool,
@@ -409,6 +410,7 @@ pub(super) async fn upload_file(
             content_type: form.content_type,
             created_at: form.fields.get("created_at").cloned(),
             tag_list: form.fields.get("tag_list").cloned(),
+            tags: None,
             contents: form.contents,
         })
     };

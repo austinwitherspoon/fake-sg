@@ -346,6 +346,23 @@ async fn dispatch(
                 .await;
             }
         }
+        ["entity", segment, id, "_upload"]
+            if inflect::is_entity_segment(segment)
+                && is_record_id(id)
+                && method == Method::POST =>
+        {
+            if let Ok(record_id) = id.parse::<i64>() {
+                return upload::complete(
+                    segment,
+                    record_id,
+                    None,
+                    &body,
+                    context,
+                    content_type(accept),
+                )
+                .await;
+            }
+        }
         ["entity", segment, id, "_upload", "multipart"]
             if inflect::is_entity_segment(segment)
                 && is_record_id(id)
@@ -395,6 +412,24 @@ async fn dispatch(
                     uri.query(),
                     &headers,
                     body,
+                    context,
+                    content_type(accept),
+                )
+                .await;
+            }
+        }
+        ["entity", segment, id, field, "_upload"]
+            if inflect::is_entity_segment(segment)
+                && is_record_id(id)
+                && !field.is_empty()
+                && method == Method::POST =>
+        {
+            if let Ok(record_id) = id.parse::<i64>() {
+                return upload::complete(
+                    segment,
+                    record_id,
+                    Some(field),
+                    &body,
                     context,
                     content_type(accept),
                 )

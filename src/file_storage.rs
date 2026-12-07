@@ -324,10 +324,6 @@ impl FileStorage {
     }
 
     /// Look up and remove a pending REST upload by `upload_id`.
-    #[allow(
-        dead_code,
-        reason = "Used by REST upload completion in the next commit"
-    )]
     pub fn take_pending(
         &self,
         connection: &Connection,
