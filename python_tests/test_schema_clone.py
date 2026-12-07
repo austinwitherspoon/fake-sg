@@ -1383,6 +1383,58 @@ def test_clone_preserves_retired_and_active_duplicate_connections(shotgun_site, 
         ).fetchall() == [(2,)]
 
 
+def test_duplicate_active_non_unique_connections_are_preserved(shotgun_site, tmp_path):
+    """Clone duplicate active rows on connection tables without a unique index."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["official"]["HumanUser"]["app_welcomes"] = api_field("multi_entity")
+    state["official"]["HumanUser"]["app_welcomes"]["properties"]["valid_types"]["value"] = ["AppWelcome"]
+    state["official"]["AppWelcomeUserConnection"] = {
+        "app_welcome": api_field("entity"),
+        "user": api_field("entity"),
+    }
+    state["official"]["AppWelcomeUserConnection"]["app_welcome"]["properties"]["valid_types"]["value"] = ["AppWelcome"]
+    state["official"]["AppWelcomeUserConnection"]["user"]["properties"]["valid_types"]["value"] = ["HumanUser"]
+    state["javascript"]["HumanUser"]["app_welcomes"] = {
+        "id": 108,
+        "data_type": "multi_entity",
+        "through_join_entity_type": "AppWelcomeUserConnection",
+        "through_join_field": "user",
+    }
+    state["javascript"]["AppWelcomeUserConnection"] = {
+        "app_welcome": {"data_type": "entity", "allowed_entity_types": ["AppWelcome"]},
+        "user": {
+            "data_type": "entity",
+            "inverse_association": "HumanUser.app_welcomes",
+            "allowed_entity_types": ["HumanUser"],
+        },
+    }
+    pair = {
+        "type": "AppWelcomeUserConnection",
+        "app_welcome": {"type": "AppWelcome", "id": 8},
+        "user": {"type": "HumanUser", "id": 295},
+    }
+    state["records"] = {
+        ("HumanUser", "active"): [{
+            "type": "HumanUser",
+            "id": 295,
+            "projects": [],
+            "app_welcomes": [
+                {"type": "AppWelcome", "id": 8},
+                {"type": "AppWelcome", "id": 8},
+            ],
+        }],
+        ("AppWelcomeUserConnection", "active"): [{**pair, "id": 320}, {**pair, "id": 321}],
+    }
+    output = tmp_path / "non-unique-duplicate.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    with sqlite3.connect(output) as db:
+        assert db.execute(
+            'SELECT id FROM "AppWelcomeUserConnection" ORDER BY id'
+        ).fetchall() == [(320,), (321,)]
+
+
 def test_unresolved_relationship_aborts_without_losing_links(shotgun_site, tmp_path):
     """Reject a nonempty relationship when its connection endpoints are unknown."""
     import fake_sg

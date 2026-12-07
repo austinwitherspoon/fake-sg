@@ -753,7 +753,8 @@ pub(super) fn copy(
 pub(crate) fn has_unique_connection_constraint(join: &str) -> bool {
     !matches!(
         join,
-        "AssetEpisodeConnection"
+        "AppWelcomeUserConnection"
+            | "AssetEpisodeConnection"
             | "AssetLevelConnection"
             | "ProjectTaskTemplateConnection"
             | "PipelineConfigurationUserConnection"
@@ -768,7 +769,7 @@ pub(crate) fn ensure_connection_constraints(
     database: &Transaction<'_>,
 ) -> schema::Result<()> {
     let installed: bool = database.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_connection_constraints_v3')",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_connection_constraints_v4')",
         [],
         |row| row.get(0),
     )?;
@@ -894,7 +895,7 @@ pub(crate) fn ensure_connection_constraints(
         ))?;
     }
     database.execute_batch(
-        "CREATE TABLE _fake_sg_connection_constraints_v3 (version INTEGER NOT NULL)",
+        "CREATE TABLE _fake_sg_connection_constraints_v4 (version INTEGER NOT NULL)",
     )?;
     Ok(())
 }
@@ -991,6 +992,7 @@ impl Edges<'_> {
                     .or_default()
                     .insert(key, id)
                     .is_some()
+                    && has_unique_connection_constraint(entity)
                 {
                     return Err(io::Error::other(format!(
                         "read {entity}: multiple connection records have the same endpoints"
@@ -1392,6 +1394,139 @@ mod tests {
             "DELETE FROM _fake_sg_retired_entities WHERE entity_type = 'AssetLink' AND entity_id = 1",
             [],
         ).is_err());
+    }
+
+    /// Non-unique connection tables such as AppWelcomeUserConnection allow duplicate active pairs.
+    #[test]
+    fn non_unique_connection_allows_duplicate_active_endpoints() {
+        let endpoint = |name: &str| Field {
+            display_column_id: None,
+            data_type: FieldType::new("entity", Metadata::default()).unwrap(),
+            display_name: None,
+            description: None,
+            storage: FieldStorage::EntityRef {
+                type_column: format!("{name}_type"),
+                id_column: format!("{name}_id"),
+            },
+        };
+        let mut schema = Schema::default();
+        schema.entities.insert(
+            "AppWelcomeUserConnection".into(),
+            Entity {
+                fields: BTreeMap::from([
+                    ("app_welcome".into(), endpoint("app_welcome")),
+                    ("user".into(), endpoint("user")),
+                ]),
+                ..Entity::default()
+            },
+        );
+        schema.entities.insert(
+            "HumanUser".into(),
+            Entity {
+                fields: BTreeMap::from([(
+                    "app_welcomes".into(),
+                    Field {
+                        display_column_id: None,
+                        data_type: FieldType::new(
+                            "multi_entity",
+                            Metadata::new(
+                                Some(json!({})),
+                                Some(json!({})),
+                                Some(json!({
+                                    "through_join_entity_type": "AppWelcomeUserConnection",
+                                    "fake_sg_source_field": "user",
+                                    "fake_sg_target_field": "app_welcome"
+                                })),
+                            ),
+                        )
+                        .unwrap(),
+                        display_name: None,
+                        description: None,
+                        storage: FieldStorage::None,
+                    },
+                )]),
+                ..Entity::default()
+            },
+        );
+        let parsed_routes = routes(&schema).unwrap();
+        let parsed_layouts = layouts(&parsed_routes);
+        let single_reverses = BTreeSet::new();
+        let mut edges = Edges {
+            routes: &parsed_routes,
+            layouts: &parsed_layouts,
+            single_reverses: &single_reverses,
+            inferred: BTreeMap::new(),
+            direct: BTreeMap::new(),
+            unresolved: BTreeMap::new(),
+        };
+        let connection_entity = &schema.entities["AppWelcomeUserConnection"];
+        let first = json!({
+            "type": "AppWelcomeUserConnection",
+            "id": 320,
+            "app_welcome": {"type": "AppWelcome", "id": 8},
+            "user": {"type": "HumanUser", "id": 295}
+        });
+        let second = json!({
+            "type": "AppWelcomeUserConnection",
+            "id": 321,
+            "app_welcome": {"type": "AppWelcome", "id": 8},
+            "user": {"type": "HumanUser", "id": 295}
+        });
+        let first_fields = first.as_object().unwrap();
+        let second_fields = second.as_object().unwrap();
+        edges
+            .collect(
+                "AppWelcomeUserConnection",
+                connection_entity,
+                &ValidatedRecord {
+                    id: 320,
+                    fields: first_fields,
+                },
+            )
+            .unwrap();
+        edges
+            .collect(
+                "AppWelcomeUserConnection",
+                connection_entity,
+                &ValidatedRecord {
+                    id: 321,
+                    fields: second_fields,
+                },
+            )
+            .unwrap();
+
+        let mut database = rusqlite::Connection::open_in_memory().unwrap();
+        let transaction = database.transaction().unwrap();
+        transaction
+            .execute_batch(
+                "CREATE TABLE AppWelcomeUserConnection (
+                    id INTEGER PRIMARY KEY,
+                    app_welcome_type TEXT,
+                    app_welcome_id INTEGER,
+                    user_type TEXT,
+                    user_id INTEGER
+                )",
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO AppWelcomeUserConnection VALUES (320, 'AppWelcome', 8, 'HumanUser', 295)",
+                [],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO AppWelcomeUserConnection VALUES (321, 'AppWelcome', 8, 'HumanUser', 295)",
+                [],
+            )
+            .unwrap();
+        ensure_connection_constraints(&schema, &transaction).unwrap();
+        transaction
+            .execute(
+                "INSERT INTO AppWelcomeUserConnection VALUES (322, 'AppWelcome', 8, 'HumanUser', 295)",
+                [],
+            )
+            .unwrap();
     }
 
     /// Reject non-finite floating-point values that SQLite cannot round-trip cleanly.
