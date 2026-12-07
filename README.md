@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/austinwitherspoon/fake-sg/main/.github/assets/banner.png" width="100%" alt="fake-sg: a better mockgun. 100% API compatibility with Shotgun for more accurate unit tests.">
+</p>
+
 # fake-sg
 
 A better mockgun: a local test server for Shotgun / ShotGrid / Flow Production
