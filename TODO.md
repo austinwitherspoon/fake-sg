@@ -199,67 +199,73 @@ reference sections replay green.
 
 ### Entity names (§2.5)
 
-- [ ] Add `schema::Entity` accessors for `name_underscored` and
+- [x] Add `schema::Entity` accessors for `name_underscored` and
   `name_pluralized_underscored` from `javascript_schema`.
-- [ ] `rest_api/inflect.rs`: port ActiveSupport `underscore`, `camelize`, and
+- [x] `rest_api/inflect.rs`: port ActiveSupport `underscore`, `camelize`, and
   `singularize` with the default English rules (singulars, irregulars,
   uncountables).
-- [ ] Resolve paths by comparing `camelize(singularize(underscore(path)))`
+- [x] Resolve paths by comparing `camelize(singularize(underscore(path)))`
   with `camelize(underscore(Type))` over types `GET /schema` lists; 404 with
   `Entity type '<x>' does not exist.` otherwise.
-- [ ] Unit tests with the §2.5 accept/reject matrix.
+- [x] Unit tests with the §2.5 accept/reject matrix.
 
 ### Parameters (§2.5, §2.6)
 
-- [ ] `rest_api/params.rs`: bracket query parsing (`filter[a.b]`,
+- [x] `rest_api/params.rs`: bracket query parsing (`filter[a.b]`,
   `page[size]`, `options[x]`, `entity_fields[T]`) keeping raw strings.
-- [ ] Dry-validation-style checks building the `source` tree, listing all
+- [x] Dry-validation-style checks building the `source` tree, listing all
   failures together, with string array index keys and the §2.6 messages.
-- [ ] `fields` (`*` for all), `sort` with `-` and `sort must be filled`.
-- [ ] `page[size]` and `page[number]` limits (default 500; settle the 5000
+- [x] `fields` (`*` for all), `sort` with `-` and `sort must be filled`.
+- [x] `page[size]` and `page[number]` limits (default 500; settle the 5000
   boundary).
-- [ ] `options[return_only]` and `options[include_archived_projects]` (reference
+- [x] `options[return_only]` and `options[include_archived_projects]` (reference
   boolean coercion).
-- [ ] Simple `filter[...]`: comma split to `in`, AND combination,
+- [x] Simple `filter[...]`: comma split to `in`, AND combination,
   `filter must be a hash`.
 
 ### Read mapping and `_search` (§2.7)
 
-- [ ] Map `fields`, `sort`, `page`, and `return_only` to `read::read`; list
+- [x] Map `fields`, `sort`, `page`, and `return_only` to `read::read`; list
   default no fields, single-record default all fields.
-- [ ] Send simple filters as string values so the engine produces the
+- [x] Send simple filters as string values so the engine produces the
   observed coercion faults.
-- [ ] `GET /entity/{entity}` list.
-- [ ] `POST /entity/{entity}/_search` with array and nested hash filters,
+- [x] `GET /entity/{entity}` list.
+- [x] `POST /entity/{entity}/_search` with array and nested hash filters,
   `Query is not an Array/Hash`, `Invalid condition`, `filters is missing`, and
   `fields`/`sort`/`page`/`options` in the body.
-- [ ] Translate engine read faults to REST titles and `source` (unknown
+- [x] Translate engine read faults to REST titles and `source` (unknown
   fields, unsupported operators, simple-filter link values via `ruby.rs`).
 
 ### Envelope (§2.4, §2.5)
 
-- [ ] `rest_api/envelope.rs`: record envelope key order; split attributes and
+- [x] `rest_api/envelope.rs`: record envelope key order; split attributes and
   relationships by data type (dotted paths always in attributes).
-- [ ] Relationship `self` links and `related` links for non-null single
+- [x] Relationship `self` links and `related` links for non-null single
   links only; keep extra link-item keys.
-- [ ] Record `self` links with `name_pluralized_underscored`.
-- [ ] Canonical collection links: sorted form-encoded query, unknown params
+- [x] Record `self` links with `name_pluralized_underscored`.
+- [x] Canonical collection links: sorted form-encoded query, unknown params
   dropped, `page` only when sent, always-present `next`, `prev` when
   `page[number] > 1`, `_search` links from URL query only.
-- [ ] Emit attributes and relationships in schema field order.
-- [ ] Unit tests for envelope splitting and query canonicalization.
+- [x] Emit attributes and relationships in schema field order.
+- [x] Unit tests for envelope splitting and query canonicalization.
 
 ### Single records and field endpoints (§2.6, §2.7)
 
-- [ ] `GET /entity/{entity}/{id}` with `Asset: N not found` (404, 104).
-- [ ] `GET /entity/{entity}/{id}/relationships/{field}` with non-link (400,
+- [x] `GET /entity/{entity}/{id}` with `Asset: N not found` (404, 104).
+- [x] `GET /entity/{entity}/{id}/relationships/{field}` with non-link (400,
   103) and unknown-field (404) faults.
-- [ ] `GET /entity/{entity}/{id}/{field}` for `image`, `filmstrip_image`, and
+- [x] `GET /entity/{entity}/{id}/{field}` for `image`, `filmstrip_image`, and
   url/attachment fields, returning the URL, hash, or null.
-- [ ] `alt=original` streaming (images as `image/jpeg`, attachments with
+- [x] `alt=original` streaming (images as `image/jpeg`, attachments with
   stored content type) through existing `upload` download code.
-- [ ] `alt=thumbnail` 404 code 104 with `text/html` content type; bad `alt`
-  and non-file field faults.
+- [x] `alt=thumbnail` 404 code 104 with `text/html` content type; bad `alt`
+  and non-file field faults. (The reference actually serves an attachment's
+  own bytes for `alt=thumbnail` and an image's rendered JPEG; fake-sg does
+  the same. For images `alt=original` serves the uploaded original on the
+  reference, but fake-sg keeps only the rendered JPEG.)
+- Not done in Phase 3: dotted relationship field names (406 on the
+  reference); IDs and number filters outside int32 (reference: 400 code 104
+  `Read failed for entity type [Asset]`, JSON-RPC CRUD ERROR #10).
 
 ## Phase 4: Writes (§2.4, §2.8)
 
