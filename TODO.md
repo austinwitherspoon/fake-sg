@@ -313,23 +313,23 @@ reference sections replay green.
 
 ## Phase 6: Files (§2.9 uploads)
 
-- [ ] `GET …/_upload?filename=x`: `timestamp`, `upload_type` by field,
+- [x] `GET …/_upload?filename=x`: `timestamp`, `upload_type` by field,
   signed absolute `upload` link, `complete_upload` link.
-- [ ] Faults: `filename is missing`, non-file field, and multipart rejection
+- [x] Faults: `filename is missing`, non-file field, and multipart rejection
   with the `sg` storage source text.
-- [ ] Reject `GET …/_upload/multipart` and `POST …/multipart_abort` on `sg`
+- [x] Reject `GET …/_upload/multipart` and `POST …/multipart_abort` on `sg`
   storage.
-- [ ] Signed `PUT`: check signature and expiry (`id: 1`, `Signature did not
+- [x] Signed `PUT`: check signature and expiry (`id: 1`, `Signature did not
   match`), store bytes through `file_storage` with the 64 MiB SQLite limit,
   return a v1 `upload_id`.
-- [ ] Add `_fake_sg_pending_uploads` and clean it up on completion or expiry.
-- [ ] `POST …/_upload` completion: validate `upload_info` and `upload_data`
+- [x] Add `_fake_sg_pending_uploads` and clean it up on completion or expiry.
+- [x] `POST …/_upload` completion: validate `upload_info` and `upload_data`
   (listing every missing key), call existing `write::upload` /
   `upload_thumbnail`, return 201 with body `" "`.
-- [ ] `filmstrip_image` uploads (settle their `upload_type`).
-- [ ] `POST /transcode/attachment_metadata/{id}` with the
+- [x] `filmstrip_image` uploads (settle their `upload_type`).
+- [x] `POST /transcode/attachment_metadata/{id}` with the
   `{"error": "Attachment N not found"}` 404 (settle the success body).
-- [ ] Unit test the upload signature round trip.
+- [x] Unit test the upload signature round trip.
 
 ## Phase 7: Social, navigation, site endpoints (§2.9)
 
@@ -398,7 +398,7 @@ reference sections replay green.
 - [ ] Default list ordering with no `sort`.
 - [x] Whether `_text_search` honors `sort` and `page`.
 - [x] `multi_entity_update_modes` in `PUT` (§2.8).
-- [ ] Filmstrip upload type, transcode success body, and upload URL
+- [x] Filmstrip upload type, transcode success body, and upload URL
   `expiration` window.
 - [ ] CORS headers on `OPTIONS` and normal responses.
 - [ ] `PUT /preferences/update` on a site that allows it.

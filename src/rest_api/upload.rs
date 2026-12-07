@@ -489,17 +489,18 @@ pub(super) async fn transfer(
             }
 
             let upload_id = super::token::new_uuid().map_err(|error| Err(error.to_string()))?;
-            let inferred_type = mime_guess::from_path(&filename)
-                .first_or_octet_stream()
-                .essence_str()
-                .to_owned();
+            let stored_type = if media_type.is_empty() {
+                "application/octet-stream".to_owned()
+            } else {
+                media_type
+            };
             let pending = PendingUpload {
                 upload_id: upload_id.clone(),
                 user_type,
                 user_id,
                 path: complete_upload.clone(),
                 filename: filename.clone(),
-                content_type: inferred_type,
+                content_type: stored_type,
                 bytes: body.to_vec(),
                 created_at: now,
             };
@@ -1473,7 +1474,7 @@ mod tests {
         let storage = crate::file_storage::FileStorage::Sqlite;
         let pending = storage.take_pending(&conn, upload_id).unwrap().unwrap();
         assert_eq!(pending.bytes, b"synthetic REST upload");
-        assert_eq!(pending.content_type, "text/plain");
+        assert_eq!(pending.content_type, "application/octet-stream");
         assert!(storage.take_pending(&conn, upload_id).unwrap().is_none());
     }
 

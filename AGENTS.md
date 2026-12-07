@@ -118,12 +118,16 @@ planned features as already implemented.
   first link target). Entity write endpoints (`POST /entity/{e}`,
   `PUT /entity/{e}/{id}`, `DELETE /entity/{e}/{id}`, revive, and
   `POST /entity/_batch`) are implemented in `src/rest_api/write.rs`,
-  `_summarize` and `_text_search` in `src/rest_api/query.rs`, and schema read,
-  create, update, delete, and field revive endpoints in `src/rest_api/schema.rs`.
+  `_summarize` and `_text_search` in `src/rest_api/query.rs`, schema read,
+  create, update, delete, and field revive endpoints in `src/rest_api/schema.rs`,
+  and file/thumbnail/filmstrip uploads, multipart rejections, pending upload
+  storage (`_fake_sg_pending_uploads`), and `POST /transcode/attachment_metadata/{id}`
+  in `src/rest_api/upload.rs`.
   Other REST data endpoints are not yet implemented; see `TODO.md` and
   `REST_API_PLAN.md`. `python_tests/test_rest_protocol.py` replays the
-  captured `rest_protocol` cases that do not need record reads, and
-  `python_tests/test_rest_reads.py` replays the captured read cases.
+  captured `rest_protocol` cases that do not need record reads,
+  `python_tests/test_rest_reads.py` replays the captured read cases, and
+  `python_tests/test_rest_uploads.py` replays the captured upload and transcode cases.
 - `src/shotgun_api.rs` and `src/shotgun_api/`: Shotgun HTTP endpoints. `activity.rs` records and reads activity streams,
   `note_thread.rs` reads Note conversations, `nav.rs` implements project
   navigation, and `export_page.rs` exports configured Page layouts.

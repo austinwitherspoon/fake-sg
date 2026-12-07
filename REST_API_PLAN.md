@@ -643,8 +643,8 @@ input, which pins down the mapping.
   - Both subscription routes return 404 code **-1** `Not Found`,
     `detail: "Not available in non-identity context"`.
 - **Transcode:** a missing attachment returns 404 with a different body
-  shape: `{"error":"Attachment 999999 not found"}`. **To verify:** the
-  success shape (needs an Attachment).
+  shape: `{"error":"Attachment 999999 not found"}`. An existing attachment
+  (active or retired) returns 200 with body `" "` (one space).
 - **Exports:**
   - For a retired page the response is 422 with `text/csv` content type and
     body `Trying to perform export for retired Page id=1`.
@@ -671,7 +671,9 @@ input, which pins down the mapping.
      "Thumbnail" for image fields), upload_id: null, storage_service:"sg",
      original_filename, multipart_upload:false}, "links":{"upload":
      "<origin>/api/v1.1/…/_upload?expiration=<unix>&filename=x&signature=<b64 HMAC>&user_id=N&user_type=HumanUser",
-     "complete_upload":"/api/v1.1/…/_upload"}}`.
+     "complete_upload":"/api/v1.1/…/_upload"}}`. The `expiration` timestamp is
+     15 seconds after `timestamp`, and the signed `PUT` URL does not require a
+     Bearer token.
   2. `PUT <upload>` with the raw body returns 200
      `{"data":{"upload_id":"<v1 uuid>","original_filename"},"links":{"complete_upload"}}`.
      A bad signature returns 400 with `"id": 1` and
