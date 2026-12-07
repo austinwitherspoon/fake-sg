@@ -468,6 +468,16 @@ async fn dispatch(
             let media = query_media(&headers, content_type(accept));
             return query::summarize(context, segment, body, media, content_type(accept)).await;
         }
+        ["transcode", "attachment_metadata", id] if is_record_id(id) && method == Method::POST => {
+            if let Ok(record_id) = id.parse::<i64>() {
+                return upload::transcode_attachment_metadata(
+                    record_id,
+                    context,
+                    content_type(accept),
+                )
+                .await;
+            }
+        }
         ["schema"] if method == Method::GET || head => {
             return schema::list_entities(prefix, uri.query(), context, content_type(accept), head)
                 .await;

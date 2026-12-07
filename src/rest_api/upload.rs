@@ -818,6 +818,57 @@ pub(super) async fn complete(
     }
 }
 
+/// Handle `POST /transcode/attachment_metadata/{id}`.
+///
+/// Returns `200 OK` with `" "` when the Attachment record exists (active or
+/// retired), or the reference's `404 {"error": "Attachment N not found"}` body
+/// when absent.
+pub(super) async fn transcode_attachment_metadata(
+    record_id: i64,
+    context: OpContext,
+    content_type: &'static str,
+) -> Response {
+    let result = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let schema = context.schema.read().map_err(|error| error.to_string())?;
+        if !schema.entities.contains_key("Attachment") {
+            return Ok(false);
+        }
+        let conn = context
+            .database
+            .open_read_only()
+            .map_err(|error| error.to_string())?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|error| error.to_string())?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM \"Attachment\" WHERE id = ?1)",
+            [record_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await;
+
+    match result {
+        Ok(Ok(true)) => {
+            (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], " ").into_response()
+        }
+        Ok(Ok(false)) => (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, content_type)],
+            json!({"error": format!("Attachment {record_id} not found")}).to_string(),
+        )
+            .into_response(),
+        Ok(Err(error)) => {
+            eprintln!("REST transcode metadata lookup failed: {error}");
+            error::server_error(content_type)
+        }
+        Err(error) => {
+            eprintln!("REST transcode metadata task failed: {error}");
+            error::server_error(content_type)
+        }
+    }
+}
+
 /// Handle `GET /entity/{entity}/{id}[/{field}]/_upload/multipart`.
 ///
 /// Always rejects on `sg` storage with the reference's `S3 uploads are not enabled.` fault.
@@ -987,12 +1038,27 @@ mod tests {
         );
         schema.entities.insert("HumanUser".into(), user);
 
+        let mut attachment = Entity {
+            official_schema: Some(json!({"name": {"value": "Attachment", "editable": false}})),
+            javascript_schema: Some(json!({
+                "name_underscored": "attachment",
+                "name_pluralized_underscored": "attachments",
+            })),
+            ..Default::default()
+        };
+        attachment.fields.insert(
+            "id".into(),
+            scalar_field("id", "number", json!({"data_type": {"value": "number"}})),
+        );
+        schema.entities.insert("Attachment".into(), attachment);
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.sqlite");
         schema.write(&path).unwrap();
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
             "INSERT INTO \"Asset\" (id, code) VALUES (1, 'hero');
+             INSERT INTO \"Attachment\" (id) VALUES (42);
              INSERT INTO \"HumanUser\" (id, login, sg_status_list) VALUES (7, 'alice', 'act');",
         )
         .unwrap();
@@ -1567,5 +1633,53 @@ mod tests {
             .unwrap();
         assert!(image.unwrap().starts_with("/_fake_sg/thumbnail/api_image/"));
         assert_eq!(filmstrip.unwrap(), "/_fake_sg/thumbnail/filmstrip/Asset/1");
+    }
+
+    /// Verify `POST /transcode/attachment_metadata/{id}` for missing and existing Attachments.
+    #[tokio::test]
+    async fn transcode_attachment_metadata_returns_404_or_200_space() {
+        let (app, _dir, token) = test_app();
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/transcode/attachment_metadata/999999999")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(missing.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body, json!({"error": "Attachment 999999999 not found"}));
+
+        let found = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/transcode/attachment_metadata/42")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(found.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b" ");
     }
 }
