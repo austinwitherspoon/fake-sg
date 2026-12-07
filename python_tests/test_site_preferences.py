@@ -1473,3 +1473,29 @@ def test_enabled_custom_types_generate_names(enablement_env) -> None:
     assert plain["cached_display_name"] is None
     with pytest.raises(Fault, match="Cannot set identifier field to empty"):
         sg.update("CustomNonProjectEntity01", plain["id"], {"code": ""})
+
+
+def test_links_to_unnamed_records_have_empty_names(enablement_env) -> None:
+    """Links to a record with a null cached display name are named ``""``.
+
+    The reference names a ``Task.entity`` link to a custom non-project record
+    this way, while summarize still groups it under an empty name and a null
+    value.
+    """
+    url, sg, _ = enablement_env
+    _update_prefs(url, use_custom_non_project_entity01s="yes")
+    project = sg.create("Project", {"name": "Unnamed links"})
+    record = sg.create("CustomNonProjectEntity01", {"code": "plain"})
+    task = sg.create(
+        "Task",
+        {"project": project, "content": "linked", "entity": {"type": "CustomNonProjectEntity01", "id": record["id"]}},
+        ["entity"],
+    )
+    expected = {"type": "CustomNonProjectEntity01", "id": record["id"], "name": ""}
+    assert task["entity"] == expected
+    assert sg.find_one("Task", [["id", "is", task["id"]]], ["entity"])["entity"] == expected
+    grouped = sg.summarize(
+        "Task", [["id", "is", task["id"]]], [{"field": "id", "type": "count"}],
+        grouping=[{"field": "entity", "type": "exact", "direction": "asc"}],
+    )
+    assert [(group["group_name"], group["group_value"]) for group in grouped["groups"]] == [("", None)]
