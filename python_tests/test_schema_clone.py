@@ -1002,7 +1002,7 @@ def test_clone_selected_records_from_fake_server(shotgun_site, tmp_path):
 
 
 def test_python_clone_preserves_schema_and_relationships(shotgun_site, tmp_path, capfd):
-    """Verify metadata, relationships, computed warnings, and empty entity tables."""
+    """Verify metadata, relationships, silent computed fields, and empty entity tables."""
     import fake_sg
 
     server, requests, state = shotgun_site
@@ -1026,7 +1026,7 @@ def test_python_clone_preserves_schema_and_relationships(shotgun_site, tmp_path,
     assert requests[0][1]["params"] == [{"user_login": "tester", "user_password": "secret"}]
     assert requests[3][1] == "_session_id=test-token"
     warnings = capfd.readouterr().err
-    assert "Project.step_0 is computed" in warnings
+    assert "Project.step_0" not in warnings
     assert "HiddenEntity.future has unknown type future_type" in warnings
     with sqlite3.connect(output) as db:
         db.row_factory = sqlite3.Row

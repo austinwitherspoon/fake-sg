@@ -1127,7 +1127,6 @@ fn parse_schema(
             let storage = if name.eq_ignore_ascii_case("id") {
                 FieldStorage::Scalar("id".to_owned())
             } else if computed {
-                warnings.push(format!("{entity}.{name} is computed; its metadata is preserved but it has no stored column"));
                 FieldStorage::None
             } else {
                 match &field_type {

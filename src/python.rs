@@ -180,7 +180,7 @@ fn start_server(
 /// scripts, and PermissionRuleSet records with them.
 /// If the source denies permission catalog access, cloning warns and skips it.
 /// Field-permission page summaries are cloned separately when available.
-/// Computed or unreadable fields emit warnings. Nonempty relationships without
+/// Unreadable fields emit warnings; computed fields keep their metadata silently. Nonempty relationships without
 /// unambiguous routing fail the clone rather than discarding links.
 /// Real passwords and script keys can't be cloned, so copied accounts have none
 /// and can't log in when the server checks credentials. account_passwords maps
