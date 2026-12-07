@@ -92,7 +92,7 @@ fn sign_thumbnail_path(path: &str, expires: i64) -> String {
 }
 
 /// The metadata and bytes submitted by a direct, non-thumbnail upload.
-pub(super) struct Upload {
+pub(crate) struct Upload {
     pub entity_type: String,
     pub entity_id: i64,
     pub field_name: Option<String>,
@@ -100,11 +100,12 @@ pub(super) struct Upload {
     pub content_type: String,
     pub created_at: Option<String>,
     pub tag_list: Option<String>,
+    pub tags: Option<Vec<Value>>,
     pub contents: Contents,
 }
 
 /// A checked thumbnail upload and its target entity.
-pub(super) struct Thumbnail {
+pub(crate) struct Thumbnail {
     pub entity_type: String,
     pub entity_id: i64,
     pub filmstrip: bool,
@@ -409,6 +410,7 @@ pub(super) async fn upload_file(
             content_type: form.content_type,
             created_at: form.fields.get("created_at").cloned(),
             tag_list: form.fields.get("tag_list").cloned(),
+            tags: None,
             contents: form.contents,
         })
     };
@@ -430,6 +432,7 @@ pub(super) async fn upload_file(
     {
         Ok(Ok(id)) => format!("1:{id}").into_response(),
         Ok(Err(ReadError::Fault(message))) => format!("0:{message}").into_response(),
+        Ok(Err(ReadError::Structured(fault))) => format!("0:{}", fault.message).into_response(),
         Ok(Err(ReadError::Internal(error))) => {
             eprintln!("Shotgun upload internal error: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -608,6 +611,7 @@ Error(s) in creating thumbnail: {message}
         )
         .into_response(),
         Ok(Err(ReadError::Fault(message))) => format!("0:{message}").into_response(),
+        Ok(Err(ReadError::Structured(fault))) => format!("0:{}", fault.message).into_response(),
         Ok(Err(ReadError::Internal(error))) => {
             eprintln!("Shotgun thumbnail internal error: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -669,6 +673,7 @@ pub(super) async fn share_thumbnail(
         Ok(Ok(Some(id))) => format!("1:{id}").into_response(),
         Ok(Ok(None)) => "1:".into_response(),
         Ok(Err(ReadError::Fault(message))) => format!("0:{message}").into_response(),
+        Ok(Err(ReadError::Structured(fault))) => format!("0:{}", fault.message).into_response(),
         Ok(Err(ReadError::Internal(error))) => {
             eprintln!("Shotgun thumbnail sharing internal error: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -813,8 +818,54 @@ fn file_not_found() -> Response {
         .into_response()
 }
 
+/// Find the stored bytes behind a server-owned file reference.
+///
+/// `reference` is an unexpanded value as the engine reads it: an upload URL
+/// (`/_fake_sg/upload/{attachment}`) gives the Attachment's bytes and stored
+/// content type, and a thumbnail URL (`api_image/{id}` or
+/// `filmstrip/{type}/{id}`) gives its latest bytes as `image/jpeg`, which the
+/// source reports for every image. Other references, such as links to
+/// external files, and files without stored bytes give `None`.
+pub(super) fn stored_file(
+    database: &Database,
+    storage: &FileStorage,
+    reference: &str,
+) -> Result<Option<(String, StoredFile)>, ReadError> {
+    let connection = database.open_read_only()?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    if let Some(id) = reference
+        .strip_prefix(STORED_URL_PREFIX)
+        .and_then(|id| id.parse::<i64>().ok())
+    {
+        return Ok(storage.attachment(&connection, id)?);
+    }
+    let Some(path) = reference.strip_prefix(THUMBNAIL_PREFIX) else {
+        return Ok(None);
+    };
+    if !crate::file_storage::table_exists(&connection, "_fake_sg_thumbnails")? {
+        return Ok(None);
+    }
+    let thumbnail: Option<i64> = match path.split('/').collect::<Vec<_>>().as_slice() {
+        ["api_image", id] => id.parse::<i64>().ok(),
+        ["filmstrip", entity_type, id] => connection
+            .query_row(
+                "SELECT id FROM _fake_sg_thumbnails WHERE entity_type = ?1 AND entity_id = ?2                  AND filmstrip = 1 ORDER BY id DESC LIMIT 1",
+                (entity_type, id.parse::<i64>().unwrap_or_default()),
+                |row| row.get(0),
+            )
+            .optional()?,
+        _ => None,
+    };
+    let Some(thumbnail) = thumbnail else {
+        return Ok(None);
+    };
+    Ok(storage
+        .thumbnail(&connection, thumbnail)?
+        .map(|file| ("image/jpeg".to_owned(), file)))
+}
+
 /// Return stored bytes with their content type, streaming files from a storage directory.
-async fn file_response(content_type: &str, file: StoredFile) -> Response {
+pub(super) async fn file_response(content_type: &str, file: StoredFile) -> Response {
     let content_type = match header::HeaderValue::from_str(content_type) {
         Ok(content_type) => content_type,
         Err(error) => {

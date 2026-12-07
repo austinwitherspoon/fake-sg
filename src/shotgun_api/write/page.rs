@@ -13,7 +13,6 @@ use std::collections::BTreeSet;
 use rusqlite::{OptionalExtension, Transaction, types::Value as SqlValue};
 use serde_json::{Value, json};
 
-use super::fault;
 use crate::schema::{self, Entity, FieldType, Schema};
 use crate::shotgun_api::read::{ReadError, VisibilityMode, read_in_transaction};
 
@@ -48,8 +47,10 @@ pub(super) fn finish_create(
         None => None,
     };
     let Some(entity_type) = entity_type.filter(|kind| !kind.is_empty()) else {
-        return Err(fault(
-            "API create() CRUD ERROR #6: Create failed for [Page]: The entity type [] does not have a default entity query page to use as a template. Please contact Shotgun Support.",
+        return Err(crate::shotgun_api::fault::crud_failure(
+            "create",
+            6,
+            "Create failed for [Page]: The entity type [] does not have a default entity query page to use as a template. Please contact Shotgun Support.".to_owned(),
         ));
     };
     let project_id: Option<i64> = match page
@@ -288,5 +289,36 @@ fn scope_queries(schema: &Schema, node: &mut Value, condition: &Value) {
         for child in children.values_mut() {
             scope_queries(schema, child, condition);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Check Page creation faults across transports.
+
+    use super::*;
+
+    /// Keep a missing template's REST title separate from the RPC prefix.
+    #[test]
+    fn missing_entity_type_has_structured_fault() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        let transaction = connection.transaction().unwrap();
+        let error = finish_create(
+            &Schema::default(),
+            &transaction,
+            &Entity::default(),
+            1,
+            &BTreeSet::new(),
+        )
+        .unwrap_err();
+        let ReadError::Structured(error) = error else {
+            panic!("expected a structured fault");
+        };
+        let summary = "Create failed for [Page]: The entity type [] does not have a default entity query page to use as a template. Please contact Shotgun Support.";
+        assert_eq!(
+            error.message,
+            format!("API create() CRUD ERROR #6: {summary}")
+        );
+        assert_eq!(error.summary.as_deref(), Some(summary));
     }
 }

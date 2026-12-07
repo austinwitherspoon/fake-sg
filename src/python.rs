@@ -36,6 +36,9 @@ Session tokens are always checked and expire. Like a site without subscription
 management, user subscription calls fail with "Not Found" unless
 user_subscriptions=True stores them locally. See COMPATIBILITY.md for the
 limitations.
+The REST API is served on the same port under /api/v1.1; use an HTTP client
+with a bearer token from /auth/access_token to call supported REST routes.
+Available cloned OpenAPI documents are served at /spec.json and /spec.yaml.
 
 Usage:
     from fake_sg import start_server

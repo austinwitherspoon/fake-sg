@@ -282,25 +282,35 @@ impl ReadPermissions {
     /// events, and Toolkit events without that rule, follow `create_entity`.
     pub(super) fn check_create(&self, entity: &str, toolkit_event: bool) -> ReadResult<()> {
         if let Some(rule) = self.entity_rule(entity)? {
-            return Err(fault(format!(
-                "API create() CRUD ERROR #9: Entity of type {entity} can not be accessed by this user. {}",
-                self.rule_description("see_entity", rule)?
-            )));
+            return Err(super::fault::crud_failure(
+                "create",
+                9,
+                format!(
+                    "Entity of type {entity} can not be accessed by this user. {}",
+                    self.rule_description("see_entity", rule)?
+                ),
+            ));
         }
         if toolkit_event && self.allows("create_toolkit_events")? {
             return Ok(());
         }
         let Some(rule) = self.rule("create_entity", entity, None)? else {
-            return Err(fault(format!(
-                "API create() CRUD ERROR #7: Entity of type {entity} cannot be created by this user."
-            )));
+            return Err(super::fault::crud_failure(
+                "create",
+                7,
+                format!("Entity of type {entity} cannot be created by this user."),
+            ));
         };
         match rule.get("allow").and_then(Value::as_bool) {
             Some(true) => Ok(()),
-            Some(false) => Err(fault(format!(
-                "API create() CRUD ERROR #7: Entity of type {entity} cannot be created by this user. {}",
-                self.rule_description("create_entity", rule)?
-            ))),
+            Some(false) => Err(super::fault::crud_failure(
+                "create",
+                7,
+                format!(
+                    "Entity of type {entity} cannot be created by this user. {}",
+                    self.rule_description("create_entity", rule)?
+                ),
+            )),
             None => Err(fault("Cannot evaluate permissions: invalid create rule")),
         }
     }
@@ -318,17 +328,21 @@ impl ReadPermissions {
             |row| row.get(0),
         )?;
         if !exists {
-            return Err(fault(format!(
-                "API create() CRUD ERROR #3: Invalid project: project [{id}] does not exist."
-            )));
+            return Err(super::fault::crud_failure(
+                "create",
+                3,
+                format!("Invalid project: project [{id}] does not exist."),
+            ));
         }
         super::read::register_read_functions(database)?;
         let has_retired_table = super::read::has_retired_table(database)?;
         let clock: String = database.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
         if !self.record_visible(schema, database, "Project", id, &clock, has_retired_table)? {
-            return Err(fault(format!(
-                "API create() CRUD ERROR #13: Invalid project: project [{id}] can not be accessed by this user."
-            )));
+            return Err(super::fault::crud_failure(
+                "create",
+                13,
+                format!("Invalid project: project [{id}] can not be accessed by this user."),
+            ));
         }
         Ok(())
     }
@@ -343,17 +357,23 @@ impl ReadPermissions {
         fields: &[Value],
     ) -> ReadResult<()> {
         if let Some(rule) = self.entity_rule(entity)? {
-            return Err(fault(format!(
-                "API update() CRUD ERROR #12: Entity of type {entity} can not be accessed by this user. {}",
-                self.rule_description("see_entity", rule)?
-            )));
+            return Err(super::fault::crud_failure(
+                "update",
+                12,
+                format!(
+                    "Entity of type {entity} can not be accessed by this user. {}",
+                    self.rule_description("see_entity", rule)?
+                ),
+            ));
         }
         super::read::register_read_functions(database)?;
         let has_retired_table = super::read::has_retired_table(database)?;
         let clock: String = database.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
         if !self.record_visible(schema, database, entity, id, &clock, has_retired_table)? {
-            return Err(fault(
-                "API update() CRUD ERROR #18: Entity can not be accessed by this user.",
+            return Err(super::fault::crud_failure(
+                "update",
+                18,
+                "Entity can not be accessed by this user.".to_owned(),
             ));
         }
         for entry in fields {
@@ -365,9 +385,13 @@ impl ReadPermissions {
                 .get("value")
                 .ok_or_else(|| fault("Mutation field value is missing"))?;
             if !self.field_visible(entity, field)? {
-                return Err(fault(format!(
-                    "API update() CRUD ERROR #2: Invalid field name: field [{entity}.{field}] does not exist or user does not have access permission."
-                )));
+                return Err(super::fault::crud_failure(
+                    "update",
+                    2,
+                    format!(
+                        "Invalid field name: field [{entity}.{field}] does not exist or user does not have access permission."
+                    ),
+                ));
             }
             let rule = self.update_rule("update_field", entity, field, value)?;
             match rule
@@ -380,14 +404,20 @@ impl ReadPermissions {
                         "DENY update_field",
                         rule.expect("matched a rule"),
                     )?;
-                    return Err(fault(format!(
-                        "API update() CRUD ERROR #4: The field is not editable for this user: [{entity}.{field}]. {description}"
-                    )));
+                    return Err(super::fault::crud_failure(
+                        "update",
+                        4,
+                        format!(
+                            "The field is not editable for this user: [{entity}.{field}]. {description}"
+                        ),
+                    ));
                 }
                 None if rule.is_none() => {
-                    return Err(fault(format!(
-                        "API update() CRUD ERROR #4: The field is not editable for this user: [{entity}.{field}]."
-                    )));
+                    return Err(super::fault::crud_failure(
+                        "update",
+                        4,
+                        format!("The field is not editable for this user: [{entity}.{field}]."),
+                    ));
                 }
                 None => return Err(fault("Cannot evaluate permissions: invalid update rule")),
             }
@@ -456,9 +486,13 @@ impl ReadPermissions {
         )?;
         if !Self::record_matches(database, entity, id, condition)? {
             let description = self.update_rule_description("update_field_condition", rule)?;
-            return Err(fault(format!(
-                "API update() CRUD ERROR #4: The field is not editable for this user: [{entity}.{field}]. {description}.  RULE: {raw}"
-            )));
+            return Err(super::fault::crud_failure(
+                "update",
+                4,
+                format!(
+                    "The field is not editable for this user: [{entity}.{field}]. {description}.  RULE: {raw}"
+                ),
+            ));
         }
         Ok(())
     }
@@ -478,19 +512,25 @@ impl ReadPermissions {
             "revived"
         };
         if let Some(rule) = self.entity_rule(entity)? {
-            return Err(fault(format!(
-                "API {method}() CRUD ERROR #7: Entity of type {entity} can not be accessed by this user. {}",
-                self.rule_description("see_entity", rule)?
-            )));
+            return Err(super::fault::crud_failure(
+                method,
+                7,
+                format!(
+                    "Entity of type {entity} can not be accessed by this user. {}",
+                    self.rule_description("see_entity", rule)?
+                ),
+            ));
         }
         super::read::register_read_functions(database)?;
         let has_retired_table = super::read::has_retired_table(database)?;
         let clock: String = database.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
         if !self.record_visible(schema, database, entity, id, &clock, has_retired_table)? {
             let code = if method == "delete" { 181 } else { 1801 };
-            return Err(fault(format!(
-                "API {method}() CRUD ERROR #{code}: Entity can not be accessed by this user."
-            )));
+            return Err(super::fault::crud_failure(
+                method,
+                code,
+                "Entity can not be accessed by this user.".to_owned(),
+            ));
         }
         let rule = self.rule("retire_entity", entity, None)?;
         match rule
@@ -501,14 +541,20 @@ impl ReadPermissions {
             Some(false) => {
                 let description =
                     self.rule_description("retire_entity", rule.expect("matched a rule"))?;
-                return Err(fault(format!(
-                    "API {method}() CRUD ERROR #4: Entity of type {entity} can not be {verb} by this user. {description}"
-                )));
+                return Err(super::fault::crud_failure(
+                    method,
+                    4,
+                    format!(
+                        "Entity of type {entity} can not be {verb} by this user. {description}"
+                    ),
+                ));
             }
             None if rule.is_none() => {
-                return Err(fault(format!(
-                    "API {method}() CRUD ERROR #4: Entity of type {entity} can not be {verb} by this user."
-                )));
+                return Err(super::fault::crud_failure(
+                    method,
+                    4,
+                    format!("Entity of type {entity} can not be {verb} by this user."),
+                ));
             }
             None => {
                 return Err(fault(
@@ -557,8 +603,19 @@ impl ReadPermissions {
                     .get("parameter_1")
                     .and_then(Value::as_str)
                     .unwrap_or("nil");
-                return Err(fault(format!(
-                    "API {method}() CRUD ERROR #4.1: Entity {entity} {id} can not be {verb} by this user. Rule: {role} -- PermissionRule {rule_id}: retire_entity_condition FOR entity_type => {parameter}.  RULE: {raw}"
+                let detail = format!(
+                    "Entity {entity} {id} can not be {verb} by this user. Rule: {role} -- PermissionRule {rule_id}: retire_entity_condition FOR entity_type => {parameter}.  RULE: {raw}"
+                );
+                return Err(super::read::ReadError::Structured(Box::new(
+                    super::fault::Fault {
+                        code: 104,
+                        omit_rpc_code: false,
+                        message: format!("API {method}() CRUD ERROR #4.1: {detail}"),
+                        summary: Some(detail),
+                        field: None,
+                        detail: None,
+                        kind: super::fault::FaultKind::Crud,
+                    },
                 )));
             }
         }
@@ -955,19 +1012,42 @@ impl ReadPermissions {
     }
 
     /// Format the source server's direct entity-read denial.
-    pub(super) fn entity_fault(&self, entity: &str, rule: &Value) -> ReadResult<String> {
-        Ok(format!(
-            "API read() CRUD ERROR #1: Entity of type {entity} can not be accessed by this user. {}",
-            self.rule_description("see_entity", rule)?
+    pub(super) fn entity_fault(
+        &self,
+        entity: &str,
+        rule: &Value,
+    ) -> ReadResult<super::read::ReadError> {
+        Ok(super::fault::crud_failure(
+            "read",
+            1,
+            format!(
+                "Entity of type {entity} can not be accessed by this user. {}",
+                self.rule_description("see_entity", rule)?
+            ),
         ))
     }
 
     /// Format the entity visibility denial returned by a summary request.
-    pub(super) fn summary_entity_fault(&self, entity: &str, rule: &Value) -> ReadResult<String> {
-        Ok(format!(
+    pub(super) fn summary_entity_fault(
+        &self,
+        entity: &str,
+        rule: &Value,
+    ) -> ReadResult<super::read::ReadError> {
+        let message = format!(
             "Entity of type {entity} can not be accessed by this user. {}",
             self.rule_description("see_entity", rule)?
-        ))
+        );
+        Ok(super::read::ReadError::Structured(Box::new(
+            super::fault::Fault {
+                code: 104,
+                omit_rpc_code: false,
+                message: message.clone(),
+                summary: Some(message),
+                field: None,
+                detail: None,
+                kind: super::fault::FaultKind::Crud,
+            },
+        )))
     }
 
     /// Format the matching entity rule included in an access-denial fault.

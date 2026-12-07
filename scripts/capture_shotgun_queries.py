@@ -19,6 +19,7 @@ import argparse
 import base64
 import copy
 import functools
+import hashlib
 import html
 import inspect
 import json
@@ -27,16 +28,17 @@ import pickle
 import re
 import sys
 from collections import OrderedDict
+from contextlib import ExitStack
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from importlib.metadata import version
 from pathlib import Path
 from pprint import pformat
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from textwrap import indent
 from time import perf_counter, sleep
-from typing import Any
-from urllib.parse import urlencode, urlsplit
+from typing import Any, Callable
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -45,18 +47,1107 @@ import shotgun_api3.shotgun as shotgun_module
 from dotenv import load_dotenv
 from shotgun_api3.shotgun import AuthenticationFault, Fault, Shotgun, ShotgunError
 
+if __package__:
+    from .shotgun_rest_client import (
+        REST_EXCHANGE_RECORDER, RestShotgun, RestUntranslatable,
+        _capture_body, _entity_path, _redact_exchange, _redact_query,
+    )
+else:
+    from shotgun_rest_client import (
+        REST_EXCHANGE_RECORDER, RestShotgun, RestUntranslatable,
+        _capture_body, _entity_path, _redact_exchange, _redact_query,
+    )
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_QUERY_FILE = ROOT / "python_tests" / "test_data" / "shotgun_queries.pkl"
+DEFAULT_REST_QUERY_FILE = ROOT / "python_tests" / "test_data" / "shotgun_rest_queries.pkl"
 _SHOTGUN_CLIENT_TYPE = Shotgun
+
+
+def capture_rest_spec(client: RestShotgun) -> dict[str, Any]:
+    """Keep the reference spec's digest and endpoint methods, not its site metadata."""
+    response = client.raw("GET", "/spec.json", authenticated=False)
+    if not 200 <= response.status < 300:
+        client._raise_rest_error(response)
+    paths = response.json()["paths"]
+    methods = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
+    return {
+        "sha256": hashlib.sha256(response.body).hexdigest(),
+        "paths": {
+            path: sorted(key.upper() for key in definition if key.lower() in methods)
+            for path, definition in paths.items()
+        },
+    }
+
+
+def rest_create_setup(entity: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+    """Describe a synthetic create, preserving fixed dates in RPC wire format."""
+    def wire_value(value: Any) -> Any:
+        """Serialize fixed date inputs like the capture's non-converting RPC client."""
+        if isinstance(value, datetime):
+            return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, dict):
+            return {key: wire_value(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [wire_value(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(wire_value(item) for item in value)
+        return value
+
+    return {
+        "method": "create", "kwargs": {"entity_type": entity["type"], "data": wire_value(data)},
+        "result": entity_link(entity),
+    }
+
+
+def string_id_placeholder(token: str, value: str) -> str:
+    """Keep a decimal ID's string type and leading zeros in a replay binding."""
+    zeros = len(value) - len(str(int(value)))
+    return f"<string:{token}:{zeros}>" if zeros else f"<string:{token}>"
+
+
+def capture_rest_protocol(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture REST routing, negotiation, paging, and validation with disposable assets."""
+    project_data = {"name": f"synthetic rest protocol {uuid4().hex}"}
+    project = client.create("Project", project_data)
+    assets = []
+    cases = None
+    try:
+        code = f"synthetic rest protocol {uuid4().hex}"
+        asset_data = {"project": entity_link(project), "code": code}
+        for _ in range(2):
+            assets.append(client.create("Asset", asset_data))
+        path = f"/entity/assets/{assets[0]['id']}"
+        scoped = [("filter[code]", code)]
+        scope_response = client.raw("GET", "/entity/assets", query=scoped)
+        if scope_response.status != 200 or {
+            row["id"] for row in scope_response.json()["data"]
+        } != {asset["id"] for asset in assets}:
+            raise RuntimeError("REST protocol capture filter did not isolate its synthetic assets")
+        cases = CaptureCases()
+        search_body = {"filters": [["id", "is", assets[0]["id"]]]}
+        summarize_body = {**search_body, "summary_fields": [{"field": "id", "type": "count"}]}
+        text_search_body = {"text": f"synthetic_missing_{uuid4().hex}", "entity_types": {"Asset": []}}
+        requests: list[tuple[str, str, str, dict[str, Any]]] = [
+            ("version_1", "GET", f"/api/v1{path}", {}),
+            ("version_1_1", "GET", path, {}),
+            ("version_2", "GET", f"/api/v2{path}", {}),
+            ("unknown_path", "GET", "/unknown_fake_sg_route", {}),
+            ("unknown_method", "PATCH", path, {}),
+            ("nonnumeric_id", "GET", "/entity/assets/not-an-id", {}),
+            ("version_2_json", "GET", f"/api/v2{path}", {"headers": {"Accept": "application/json"}}),
+            ("unknown_path_json", "GET", "/unknown_fake_sg_route", {"headers": {"Accept": "application/json"}}),
+            ("unknown_method_json", "PATCH", path, {"headers": {"Accept": "application/json"}}),
+            ("nonnumeric_id_json", "GET", "/entity/assets/not-an-id", {"headers": {"Accept": "application/json"}}),
+            ("missing_id", "GET", "/entity/assets/999999999", {}),
+            ("trailing_slash", "GET", "/entity/assets/", {"query": scoped}),
+            ("head", "HEAD", path, {}),
+            ("options", "OPTIONS", path, {
+                "headers": {"Origin": "https://example.invalid", "Access-Control-Request-Method": "GET"},
+            }),
+            ("accept_html", "GET", path, {"headers": {"Accept": "text/html"}}),
+            ("accept_json", "GET", path, {"headers": {"Accept": "application/json"}}),
+            ("accept_any", "GET", path, {"headers": {"Accept": "*/*"}}),
+            ("accept_api3_hash", "GET", path, {
+                "headers": {"Accept": "application/vnd+shotgun.api3_hash+json"},
+            }),
+            ("unknown_accept_api3_hash", "GET", "/unknown_fake_sg_route", {
+                "headers": {"Accept": "application/vnd+shotgun.api3_hash+json"},
+            }),
+            ("search_wrong_content_type", "POST", "/entity/assets/_search", {"json_body": search_body}),
+            ("summarize_wrong_content_type", "POST", "/entity/assets/_summarize", {"json_body": summarize_body}),
+            ("text_search_wrong_content_type", "POST", "/entity/_text_search", {"json_body": text_search_body}),
+            ("search_text_content_type", "POST", "/entity/assets/_search", {
+                "headers": {"Content-Type": "text/plain"}, "body": json.dumps(search_body).encode(),
+            }),
+            ("summarize_text_content_type", "POST", "/entity/assets/_summarize", {
+                "headers": {"Content-Type": "text/plain"}, "body": json.dumps(summarize_body).encode(),
+            }),
+            ("text_search_text_content_type", "POST", "/entity/_text_search", {
+                "headers": {"Content-Type": "text/plain"}, "body": json.dumps(text_search_body).encode(),
+            }),
+            ("create_wrong_content_type", "POST", "/entity/assets", {
+                "headers": {"Content-Type": "text/plain"}, "body": b"{}",
+            }),
+            ("update_wrong_content_type", "PUT", path, {
+                "headers": {"Content-Type": "text/plain"}, "body": b"{}",
+            }),
+            ("batch_wrong_content_type", "POST", "/entity/_batch", {
+                "headers": {"Content-Type": "text/plain"}, "body": b"{}",
+            }),
+            ("token_wrong_content_type", "POST", "/auth/access_token", {
+                "json_body": {}, "authenticated": False,
+            }),
+            ("invalid_empty", "POST", "/entity/assets", {
+                "headers": {"Content-Type": "application/json"}, "body": b"",
+            }),
+            ("invalid_garbage", "POST", "/entity/assets", {
+                "headers": {"Content-Type": "application/json"}, "body": b"{",
+            }),
+            ("invalid_array", "POST", "/entity/assets", {"json_body": []}),
+            ("sort_empty", "GET", "/entity/assets", {"query": [*scoped, ("sort", "")]}),
+            ("default_order", "GET", "/entity/assets", {"query": scoped}),
+            ("link_parameters", "GET", "/entity/assets", {"query": [
+                *scoped, ("unknown", "a b"), ("fields", "code,description"), ("sort", "code"),
+            ]}),
+            ("link_wildcard", "GET", "/entity/assets", {"query": [*scoped, ("fields", "*")]}),
+            ("auth_before_validation", "GET", "/entity/assets", {
+                "query": [("page[size]", "abc")], "authenticated": False,
+            }),
+            ("auth_before_content_type", "POST", "/entity/assets/_search", {
+                "json_body": search_body, "authenticated": False,
+            }),
+            ("search_validation_before_content_type", "POST", "/entity/assets/_search", {
+                "headers": {"Content-Type": "application/json"}, "body": b"{}",
+            }),
+            ("search_api3_charset", "POST", "/entity/assets/_search", {
+                "headers": {"Content-Type": "application/vnd+shotgun.api3_array+json; charset=utf-8"},
+                "body": json.dumps(search_body).encode(),
+            }),
+            ("search_bad_json", "POST", "/entity/assets/_search", {
+                "headers": {"Content-Type": "application/vnd+shotgun.api3_array+json"}, "body": b"{",
+            }),
+            ("search_auth_before_bad_json", "POST", "/entity/assets/_search", {
+                "headers": {"Content-Type": "application/vnd+shotgun.api3_array+json"}, "body": b"{",
+                "authenticated": False,
+            }),
+            ("create_bad_json_before_auth", "POST", "/entity/assets", {
+                "headers": {"Content-Type": "application/json"}, "body": b"{", "authenticated": False,
+            }),
+        ]
+        for size in ("0", "1", "4999", "5000", "5001", "abc"):
+            requests.append((f"page_size_{size}", "GET", "/entity/assets", {
+                "query": [*scoped, ("page[size]", size)],
+            }))
+        requests.append(("page_past_end", "GET", "/entity/assets", {
+            "query": [*scoped, ("page[size]", "1"), ("page[number]", "999999")],
+        }))
+        for label, method, request_path, kwargs in requests:
+            response = client.raw(method, request_path, **kwargs)
+            case = {
+                "label": label,
+                "cors_headers": {
+                    key.lower(): value for key, value in response.headers.items()
+                    if key.lower().startswith("access-control-") or key.lower() == "vary"
+                },
+            }
+            if label == "options":
+                case["request_headers"] = {
+                    "Origin": "https://example.invalid", "Access-Control-Request-Method": "GET",
+                }
+            cases.append(case)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace is not None:
+            for entity in [project, *assets]:
+                trace.remember_entity(entity, entity["type"])
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(project, project_data),
+                *[rest_create_setup(asset, asset_data) for asset in assets],
+            ])
+        check_public_data(cases, private_values)
+        return cases
+    finally:
+        for asset in assets:
+            client.delete("Asset", asset["id"])
+        client.delete("Project", project["id"])
+        if cases is not None:
+            cases.finish_rest_teardown()
+
+
+def simple_filter_value(values: list[Any]) -> str:
+    """Encode an RPC is/in operand as the REST simple-filter string."""
+    if len(values) == 1 and isinstance(values[0], list):
+        values = values[0]
+
+    def encode(value: Any) -> str:
+        """Encode one filter operand without inventing an RPC null representation."""
+        if value is None:
+            return ""
+        if isinstance(value, bool):
+            return str(value).lower()
+        if isinstance(value, datetime):
+            return value.isoformat()
+        if isinstance(value, dict):
+            return json.dumps(value, separators=(",", ":"), sort_keys=True)
+        return str(value)
+
+    return ",".join(encode(value) for value in values)
+
+
+def capture_rest_simple_filters(
+    client: RestShotgun, seed: dict[str, Any], private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Reissue seeded scalar and dotted is/in filters through scoped REST GET requests."""
+    ids_by_type: dict[str, set[int]] = {}
+    for entity in [seed["project"], *seed["entities"].values()]:
+        if isinstance(entity, dict) and isinstance(entity.get("type"), str) and isinstance(entity.get("id"), int):
+            ids_by_type.setdefault(entity["type"], set()).add(entity["id"])
+
+    selected = []
+    link_types = {"entity", "multi_entity", "tag_list", "addressing"}
+    field_types = {
+        (definition["entity_type"], definition["field"]): kind
+        for kind, definition in seed.get("fields", {}).items()
+    }
+    for query in make_queries(seed):
+        if query["method"] not in {"find", "find_one"}:
+            continue
+        conditions = query["kwargs"]["filters"]
+        if len(conditions) != 2 or not isinstance(conditions[1], list):
+            continue
+        field, operator, *values = conditions[1]
+        if operator not in {"is", "in"}:
+            continue
+        entity_type = query["kwargs"]["entity_type"]
+        kind = query.get("field_type") or field_types.get((entity_type, field))
+        if kind is None and "." not in field and field != "id":
+            continue
+        if kind == "image":
+            continue
+        if entity_type not in ids_by_type:
+            raise RuntimeError(f"No synthetic IDs available for {entity_type} simple filters")
+        selected.append((query, field, values, kind in link_types))
+
+    def validate_response(response: Any, entity_type: str) -> None:
+        """Prevent unrelated records from being retained if the scope is ignored."""
+        if response.status != 200:
+            return
+        data = response.json().get("data")
+        if not isinstance(data, list) or any(row["id"] not in ids_by_type[entity_type] for row in data):
+            raise RuntimeError(f"REST simple filter escaped its synthetic {entity_type} scope")
+
+    for entity_type in {item[0]["kwargs"]["entity_type"] for item in selected}:
+        ids = ",".join(str(item) for item in sorted(ids_by_type[entity_type]))
+        response = client.raw("GET", f"/entity/{_entity_path(entity_type)}", query=[
+            ("filter[id]", ids), ("fields", "id"),
+        ])
+        if response.status != 200:
+            raise RuntimeError(f"Could not verify the synthetic {entity_type} filter scope")
+        validate_response(response, entity_type)
+
+    cases = CaptureCases()
+    for query, field, values, is_link in selected:
+        entity_type = query["kwargs"]["entity_type"]
+        ids = ",".join(str(item) for item in sorted(ids_by_type[entity_type]))
+        response = client.raw("GET", f"/entity/{_entity_path(entity_type)}", query=[
+            ("filter[id]", ids), (f"filter[{field}]", simple_filter_value(values)), ("fields", "id"),
+        ])
+        validate_response(response, entity_type)
+        cases.append({
+            "query_id": query["query_id"],
+            "field_type": query.get("field_type"),
+            "operator": query.get("operator") or query["kwargs"]["filters"][1][1],
+            "link_field": is_link,
+        })
+    check_public_data(cases, private_values)
+    return cases
+
+
+def capture_rest_auth(
+    client: RestShotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+    *, slow: bool = False,
+) -> list[dict[str, Any]]:
+    """Capture grants and bearer validation; optionally wait for a token to expire."""
+    setup = rpc_setup_client(client, setup_client)
+    login, password = client.config.user_login, client.config.user_password
+    if not login or not password:
+        raise ValueError("REST authentication capture requires login and password credentials")
+    suffix = uuid4().hex
+    user_login = f"fake_sg_rest_sudo_{suffix}"
+    user_data = {
+        "login": user_login, "firstname": "Synthetic", "lastname": "REST Sudo", "sg_status_list": "act",
+    }
+    user = setup.create("HumanUser", user_data)
+    retired = False
+    try:
+        session_token = setup.get_session_token()
+        if not session_token:
+            raise RuntimeError("The reference did not issue an RPC session token")
+        cases = CaptureCases()
+
+        def claim_shapes(token: str) -> dict[str, Any]:
+            """Record JWT claim names and types, never their potentially private values."""
+            payload = token.split(".")[1]
+            claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+            def shape(value: Any) -> Any:
+                """Describe nested claim types without retaining claim contents."""
+                if isinstance(value, dict):
+                    return {key: shape(item) for key, item in sorted(value.items())}
+                if isinstance(value, list):
+                    return [shape(item) for item in value]
+                return type(value).__name__
+
+            return {"claims": f"<claims:{','.join(sorted(claims))}>", "shape": shape(claims)}
+
+        def grant(
+            label: str, values: dict[str, str], *, expect_success: bool = False,
+            form_bindings: dict[str, str] | None = None,
+            response_bindings: dict[str, str] | None = None,
+        ) -> dict[str, Any]:
+            """Record a token grant and return its decoded response for dependent grants."""
+            response = client.raw(
+                "POST", "/auth/access_token", authenticated=False,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                body=urlencode(values).encode("utf-8"),
+            )
+            body = response.json()
+            case: dict[str, Any] = {"label": label}
+            if expect_success:
+                if response.status != 200:
+                    client._raise_rest_error(response)
+                case["access_claims"] = claim_shapes(body["access_token"])
+                case["refresh_claims"] = claim_shapes(body["refresh_token"])
+            if form_bindings or response_bindings:
+                case["bindings"] = {}
+                if form_bindings:
+                    case["bindings"]["form"] = form_bindings
+                if response_bindings:
+                    case["bindings"]["response"] = response_bindings
+            cases.append(case)
+            return body
+
+        password_grant = {"grant_type": "password", "username": login, "password": password}
+        password_bindings = {"username": "<login>", "password": "<password>"}
+        grant("password", password_grant, expect_success=True, form_bindings=password_bindings)
+        refreshed = grant("refresh", {
+            "grant_type": "refresh_token", "refresh_token": client.refresh_token,
+        }, expect_success=True, form_bindings={"refresh_token": "<client_refresh_token>"},
+            response_bindings={"refresh_token": "<rotated_refresh_token>"})
+        cases[-1]["refresh_changed"] = refreshed["refresh_token"] != client.refresh_token
+        cases[-1]["access_changed"] = refreshed["access_token"] != client.access_token
+        grant("refresh_reuse", {
+            "grant_type": "refresh_token", "refresh_token": client.refresh_token,
+        }, form_bindings={"refresh_token": "<client_refresh_token>"})
+        grant("refresh_rotation", {
+            "grant_type": "refresh_token", "refresh_token": refreshed["refresh_token"],
+        }, expect_success=True, form_bindings={"refresh_token": "<rotated_refresh_token>"})
+        grant("session_token", {"grant_type": "session_token", "session_token": session_token},
+              expect_success=True, form_bindings={"session_token": "<session_token>"})
+        sudo_bindings = {**password_bindings, "scope": "sudo_as_login:<sudo_login>"}
+        grant("sudo_valid", {**password_grant, "scope": f"sudo_as_login:{user_login}"},
+              expect_success=True, form_bindings=sudo_bindings)
+        retirement_result = setup.delete("HumanUser", user["id"])
+        retired = True
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace is not None:
+            cases._request_sequence = trace.sequence
+        grant("sudo_retired", {**password_grant, "scope": f"sudo_as_login:{user_login}"},
+              form_bindings=sudo_bindings)
+        grant("sudo_unknown", {**password_grant, "scope": f"sudo_as_login:fake_sg_missing_{suffix}"},
+              form_bindings=password_bindings)
+        for label, values in (
+            ("missing_grant", {}),
+            ("unknown_grant", {"grant_type": "fake_sg_unknown"}),
+            ("invalid_scope", {"grant_type": "password", "scope": "fake_sg_unknown"}),
+            ("missing_username", {"grant_type": "password", "password": "synthetic"}),
+            ("missing_password", {"grant_type": "password", "username": "fake_sg_missing"}),
+            ("bad_password", {"grant_type": "password", "username": "fake_sg_missing", "password": "synthetic"}),
+            ("bad_script", {"grant_type": "client_credentials", "client_id": "fake_sg_missing", "client_secret": "synthetic"}),
+            ("bad_session", {"grant_type": "session_token", "session_token": "fake_sg_invalid"}),
+            ("bad_refresh", {"grant_type": "refresh_token", "refresh_token": "fake_sg_invalid"}),
+        ):
+            form_bindings = {
+                key: value for key, value in values.items()
+                if key in {"password", "client_id", "client_secret", "session_token", "refresh_token"}
+            }
+            grant(label, values, form_bindings=form_bindings)
+        script_name = os.environ.get("SHOTGUN_SCRIPT_NAME")
+        api_key = os.environ.get("SHOTGUN_API_KEY")
+        if script_name and api_key:
+            grant("script", {
+                "grant_type": "client_credentials", "client_id": script_name, "client_secret": api_key,
+            }, expect_success=True, form_bindings={"client_id": "<script_name>", "client_secret": "<api_key>"})
+        for label, authorization in (
+            ("bearer_missing", None),
+            ("bearer_invalid", "Bearer fake_sg_invalid"),
+            ("bearer_basic", "Basic fake_sg_invalid"),
+            ("bearer_lowercase", f"bearer {client.access_token}"),
+            ("bearer_extra", f"Bearer {client.access_token} extra"),
+            ("bearer_valid", f"Bearer {client.access_token}"),
+        ):
+            headers = {"Authorization": authorization} if authorization is not None else {}
+            client.raw("GET", "/entity/assets/999999999", headers=headers, authenticated=False)
+            case = {"label": label}
+            if authorization is not None:
+                replay_authorization = {
+                    "bearer_invalid": "Bearer fake_sg_invalid",
+                    "bearer_basic": "Basic fake_sg_invalid",
+                    "bearer_lowercase": "bearer <client_access_token>",
+                    "bearer_extra": "Bearer <client_access_token> extra",
+                    "bearer_valid": "Bearer <client_access_token>",
+                }[label]
+                case["bindings"] = {"headers": {"Authorization": replay_authorization}}
+            cases.append(case)
+        if slow:
+            expiring = grant(
+                "expired_token_grant", password_grant, expect_success=True, form_bindings=password_bindings,
+                response_bindings={"access_token": "<expired_access_token>"},
+            )
+            lifetime = expiring["expires_in"]
+            if not isinstance(lifetime, int) or isinstance(lifetime, bool) or lifetime < 1:
+                raise ValueError("Reference token grant returned an invalid expires_in")
+            sleep(lifetime + 1)
+            response = client.raw(
+                "GET", "/entity/assets/999999999",
+                headers={"Authorization": f"Bearer {expiring['access_token']}"},
+                authenticated=False,
+            )
+            if response.status != 401:
+                raise RuntimeError(f"Expired bearer token returned HTTP {response.status}, not 401")
+            cases.append({"label": "bearer_expired", "bindings": {
+                "headers": {"Authorization": "Bearer <expired_access_token>"},
+                "wait_for_expiry": "expired_token_grant",
+            }})
+        if trace is not None:
+            trace.remember_entity(user, "HumanUser")
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(user, user_data),
+                {"method": "get_session_token", "kwargs": {}, "result": "<session_token>"},
+            ])
+            cases[0]["setup"][0]["bindings"] = {"login": "<sudo_login>"}
+            retired_case = next(case for case in cases if case["label"] == "sudo_retired")
+            retired_case["setup"] = trace.normalize([{
+                "method": "delete", "kwargs": {"entity_type": "HumanUser", "entity_id": user["id"]},
+                "result": retirement_result,
+            }])
+        check_public_data(cases, [*private_values, session_token, user_login, api_key, script_name])
+        return cases
+    finally:
+        if not retired:
+            setup.delete("HumanUser", user["id"])
+
+
+def capture_rest_records(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture record envelopes, relationships, writes, and batch rollback on disposable records."""
+    project_data = {"name": f"synthetic rest records {uuid4().hex}"}
+    project = client.create("Project", project_data)
+    active_assets: list[int] = []
+    attachment_id = None
+    cases = None
+    try:
+        asset_data = {"project": entity_link(project), "code": f"synthetic records {uuid4().hex}"}
+        asset = client.create("Asset", asset_data)
+        active_assets.append(asset["id"])
+        asset_path = f"/entity/assets/{asset['id']}"
+        cases = CaptureCases()
+        trace = _ACTIVE_REQUEST_TRACE.get()
+
+        def request(label: str, method: str, path: str, **kwargs: Any) -> Any:
+            """Record one HTTP exchange and its protocol outcome."""
+            response = client.raw(method, path, **kwargs)
+            if label in {"list_default", "list_all_fields"} and response.status == 200:
+                if any(row["id"] != asset["id"] for row in response.json()["data"]):
+                    raise RuntimeError("REST record list escaped its synthetic Asset scope")
+            cases.append({"label": label})
+            return response
+
+        scope = [("filter[id]", str(asset["id"]))]
+        request("list_default", "GET", "/entity/assets", query=scope)
+        request("list_all_fields", "GET", "/entity/assets", query=[*scope, ("fields", "*")])
+        request("single_default", "GET", asset_path)
+        request("single_all_fields", "GET", asset_path, query=[("fields", "*")])
+        request("direct_and_dotted", "GET", asset_path, query=[
+            ("fields", "code,project,shots,project.Project.code,project.Project.created_by,shots.Shot.code"),
+        ])
+        for field in ("project", "shots", "code", "sg_fake_sg_no_such_field"):
+            request(f"relationship_{field}", "GET", f"{asset_path}/relationships/{field}")
+        request("relationship_missing_record", "GET", "/entity/assets/999999999/relationships/project")
+        request("file_non_file", "GET", f"{asset_path}/code")
+        file_bytes = b"synthetic REST record attachment"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "synthetic.txt"
+            path.write_bytes(file_bytes)
+            attachment_id = client.upload("Asset", asset["id"], str(path), field_name="sg_creative_brief")
+        if trace:
+            trace.remember_entity({"type": "Attachment", "id": attachment_id}, "Attachment")
+            cases._request_sequence = trace.sequence
+        for alt in (None, "original", "thumbnail", "invalid"):
+            query = [("alt", alt)] if alt else None
+            request(f"file_{alt or 'default'}", "GET", f"{asset_path}/sg_creative_brief", query=query)
+
+        for label, query in (("create_default", None), ("create_empty_fields", [("options[fields]", "")])):
+            response = client.raw("POST", "/entity/assets", query=query, json_body={
+                "code": f"synthetic rest create {uuid4().hex}", "project": entity_link(project),
+            })
+            if response.status != 201:
+                client._raise_rest_error(response)
+            created = response.json()["data"]
+            active_assets.append(created["id"])
+            if trace:
+                trace.remember_entity(created, "Asset")
+            cases.append({"label": label})
+        request("update_default", "PUT", asset_path, json_body={"description": "synthetic update"})
+        request("update_empty", "PUT", asset_path, json_body={})
+        request("update_empty_fields", "PUT", asset_path, query=[("options[fields]", "")], json_body={
+            "description": "synthetic empty fields",
+        })
+        batch_create = client.raw("POST", "/entity/_batch", json_body={"requests": [{
+            "request_type": "create", "entity": "Asset",
+            "data": {"project": entity_link(project), "code": f"synthetic batch {uuid4().hex}"},
+        }]})
+        if not 200 <= batch_create.status < 300:
+            client._raise_rest_error(batch_create)
+        batch_asset = batch_create.json()["data"][0]["data"]
+        active_assets.append(batch_asset["id"])
+        if trace:
+            trace.remember_entity(batch_asset, "Asset")
+        cases.append({"label": "batch_create"})
+        request("batch_update", "POST", "/entity/_batch", json_body={"requests": [{
+            "request_type": "update", "entity": "Asset", "record_id": batch_asset["id"],
+            "data": {"description": "synthetic batch update"},
+        }]})
+        batch_delete = request("batch_delete", "POST", "/entity/_batch", json_body={"requests": [{
+            "request_type": "delete", "entity": "Asset", "record_id": batch_asset["id"],
+        }]})
+        if not 200 <= batch_delete.status < 300:
+            client._raise_rest_error(batch_delete)
+        active_assets.remove(batch_asset["id"])
+        rollback_code = f"synthetic_rollback_{uuid4().hex}"
+        request("batch_rollback", "POST", "/entity/_batch", json_body={"requests": [
+            {"request_type": "create", "entity": "Asset", "data": {
+                "project": entity_link(project), "code": rollback_code,
+            }},
+            {"request_type": "update", "entity": "Asset", "record_id": 999999999,
+             "data": {"code": "synthetic invalid update"}},
+        ]})
+        rollback_read = client.raw("GET", "/entity/assets", query=[
+            ("filter[code]", rollback_code), ("fields", "code"),
+        ])
+        if rollback_read.status != 200:
+            client._raise_rest_error(rollback_read)
+        for row in rollback_read.json()["data"]:
+            if row["attributes"]["code"] != rollback_code:
+                raise RuntimeError("Rollback verification returned an unrelated Asset")
+            active_assets.append(row["id"])
+        cases.append({"label": "batch_rollback_read"})
+        deletion = request("delete_first", "DELETE", asset_path)
+        if not 200 <= deletion.status < 300:
+            client._raise_rest_error(deletion)
+        active_assets.remove(asset["id"])
+        request("delete_second", "DELETE", asset_path)
+        request("revive_missing", "POST", asset_path)
+        request("revive_false", "POST", asset_path, query=[("revive", "false")])
+        revival = request("revive_first", "POST", asset_path, query=[("revive", "true")])
+        if not 200 <= revival.status < 300:
+            client._raise_rest_error(revival)
+        active_assets.append(asset["id"])
+        request("revive_second", "POST", asset_path, query=[("revive", "true")])
+        if trace:
+            for entity in (project, asset):
+                trace.remember_entity(entity, entity["type"])
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(project, project_data),
+                rest_create_setup(asset, asset_data),
+            ])
+            file_case = next(case for case in cases if case["label"] == "file_default")
+            file_case["setup"] = trace.normalize([{
+                "method": "upload",
+                "kwargs": {"entity_type": "Asset", "entity_id": asset["id"],
+                           "field_name": "sg_creative_brief"},
+                "file": {"name": "synthetic.txt", "bytes": file_bytes},
+                "result": {"type": "Attachment", "id": attachment_id},
+            }])
+        check_public_data(cases, private_values)
+        return cases
+    finally:
+        if attachment_id is not None:
+            client.delete("Attachment", attachment_id)
+        for entity_id in active_assets:
+            client.delete("Asset", entity_id)
+        client.delete("Project", project["id"])
+        if cases is not None:
+            cases.finish_rest_teardown()
+
+
+def capture_rest_uploads(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture upload initiation, signed transfer, completion, and rejection cases."""
+    project_data = {"name": f"synthetic rest uploads {uuid4().hex}"}
+    project = client.create("Project", project_data)
+    asset = None
+    cases = None
+    try:
+        asset_data = {"project": entity_link(project), "code": f"synthetic uploads {uuid4().hex}"}
+        asset = client.create("Asset", asset_data)
+        cases = CaptureCases()
+        for label, field, filename, content in (
+            ("attachment", "sg_creative_brief", "synthetic.txt", b"synthetic REST upload"),
+            ("image", "image", "synthetic.png", base64.b64decode(PIXEL_PNG)),
+            ("filmstrip", "filmstrip_image", "synthetic.png", base64.b64decode(PIXEL_PNG)),
+        ):
+            endpoint = f"/entity/assets/{asset['id']}/{field}/_upload"
+            started = client.raw("GET", endpoint, query=[("filename", filename)])
+            if started.status != 200:
+                client._raise_rest_error(started)
+            info = started.json()["data"]
+            upload_url = urlsplit(started.json()["links"]["upload"])
+            signed_path = upload_url.path + ("?" + upload_url.query if upload_url.query else "")
+            cases.append({"label": f"{label}/start", "upload_binding": {"capture": "start"}})
+            if label == "attachment":
+                query = parse_qsl(upload_url.query, keep_blank_values=True)
+                for case, key, value in (
+                    ("bad_signature", "signature", "fake_sg_invalid"),
+                    ("expired", "expiration", "1"),
+                ):
+                    if not any(name.lower() == key for name, _ in query):
+                        raise RuntimeError(f"Upload URL is missing {key}")
+                    changed = [(name, value if name.lower() == key else item) for name, item in query]
+                    client.raw("PUT", upload_url.path + "?" + urlencode(changed), body=content,
+                               headers={"Content-Type": "application/octet-stream"})
+                    cases.append({
+                        "label": case, "body_bytes": content,
+                        "upload_binding": {"query_overrides": {key: value}},
+                    })
+                multipart_body = b"--synthetic--\r\n"
+                client.raw("PUT", signed_path, body=multipart_body, headers={
+                    "Content-Type": "multipart/form-data; boundary=synthetic",
+                })
+                cases.append({"label": "multipart", "body_bytes": multipart_body})
+                for missing_label, missing in (
+                    ("empty", {}), ("upload_info_only", {"upload_info": {}}),
+                    ("upload_data_only", {"upload_data": {}}),
+                ):
+                    client.raw("POST", endpoint, json_body=missing)
+                    cases.append({"label": f"missing_completion_{missing_label}"})
+            transferred = client.raw(
+                "PUT", signed_path, body=content, headers={"Content-Type": "application/octet-stream"},
+            )
+            if transferred.status != 200:
+                client._raise_rest_error(transferred)
+            info.update(transferred.json()["data"])
+            cases.append({
+                "label": f"{label}/transfer", "body_bytes": content,
+                "upload_binding": {"capture": "transfer"},
+            })
+            completed = client.raw("POST", endpoint, json_body={"upload_info": info, "upload_data": {}})
+            if not 200 <= completed.status < 300:
+                client._raise_rest_error(completed)
+            cases.append({"label": f"{label}/complete", "upload_binding": {"apply_upload_info": True}})
+        for label, method, suffix, kwargs in (
+            ("default/start", "GET", "/_upload", {"query": [("filename", "synthetic.txt")]}),
+            ("default/transfer", "PUT", "/_upload", {
+                "body": b"synthetic REST upload", "headers": {"Content-Type": "application/octet-stream"},
+            }),
+            ("default/complete", "POST", "/_upload", {"json_body": {}}),
+            ("default/multipart", "GET", "/_upload/multipart", {}),
+            ("default/multipart_abort", "POST", "/_upload/multipart_abort", {"json_body": {}}),
+            ("attachment/multipart", "GET", "/sg_creative_brief/_upload/multipart", {}),
+            ("attachment/multipart_abort", "POST", "/sg_creative_brief/_upload/multipart_abort", {
+                "json_body": {},
+            }),
+        ):
+            client.raw(method, f"/entity/assets/{asset['id']}{suffix}", **kwargs)
+            case = {"label": label}
+            if "body" in kwargs:
+                case["body_bytes"] = kwargs["body"]
+            cases.append(case)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace is not None:
+            for entity in (project, asset):
+                trace.remember_entity(entity, entity["type"])
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(project, project_data),
+                rest_create_setup(asset, asset_data),
+            ])
+        check_public_data(cases, private_values)
+        return cases
+    finally:
+        if asset is not None:
+            attachments = client.find("Attachment", [["attachment_links", "is", entity_link(asset)]], ["id"])
+            for attachment in attachments:
+                client.delete("Attachment", attachment["id"])
+            client.delete("Asset", asset["id"])
+        client.delete("Project", project["id"])
+        if cases is not None:
+            cases.finish_rest_teardown()
+
+
+def capture_rest_schema(client: RestShotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture schema reads and the lifecycle of a disposable custom Asset field."""
+    cases = CaptureCases()
+    field_name = None
+    retired = False
+    try:
+        for label, path in (("entity", "/schema/assets"), ("fields", "/schema/assets/fields")):
+            response = redacted_rest_raw(client, "GET", path)
+            if response.status != 200:
+                client._raise_rest_error(response)
+            cases.append({"label": label})
+        suffix = uuid4().hex[:12]
+        response = client.raw("POST", "/schema/assets/fields", json_body={
+            "data_type": "text",
+            "properties": [{"property_name": "name", "value": f"synthetic REST schema fsg{suffix}"}],
+        })
+        if not 200 <= response.status < 300:
+            client._raise_rest_error(response)
+        candidate = unquote(urlsplit(response.json()["links"]["self"]).path.rsplit("/", 1)[-1])
+        if not candidate.startswith("sg_synthetic_rest_schema_") or suffix not in candidate:
+            raise RuntimeError("The created schema field did not have the expected synthetic name")
+        field_name = candidate
+        cases.append({
+            "label": "create",
+            "schema_binding": {"entity_type": "Asset", "name_prefix": "sg_synthetic_rest_schema_fsg"},
+        })
+        path = f"/schema/assets/fields/{quote(field_name, safe='')}"
+        response = client.raw("GET", path)
+        if response.status != 200:
+            client._raise_rest_error(response)
+        cases.append({"label": "read"})
+        response = client.raw("PUT", path, json_body={
+            "properties": [{"property_name": "description", "value": "synthetic REST schema update"}],
+        })
+        if not 200 <= response.status < 300:
+            client._raise_rest_error(response)
+        cases.append({"label": "update"})
+        response = client.raw("DELETE", path)
+        if not 200 <= response.status < 300:
+            client._raise_rest_error(response)
+        retired = True
+        cases.append({"label": "delete"})
+        response = client.raw("POST", path, query=[("revive", "true")])
+        if not 200 <= response.status < 300:
+            client._raise_rest_error(response)
+        retired = False
+        cases.append({"label": "revive"})
+        check_public_data(cases, private_values)
+        return cases
+    finally:
+        if field_name is not None and not retired:
+            client.schema_field_delete("Asset", field_name)
+        cases.finish_rest_teardown()
+
+
+def capture_rest_site(
+    client: RestShotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
+    """Capture site endpoint faults and synthetic project access without retaining site preferences."""
+    setup = rpc_setup_client(client, setup_client)
+    project_data = {"name": f"synthetic rest site {uuid4().hex}"}
+    project = client.create("Project", project_data)
+    user = page = None
+    page_retired = False
+    cases = None
+    try:
+        user_data = {
+            "login": f"fake_sg_rest_site_{uuid4().hex}", "firstname": "Synthetic",
+            "lastname": "REST Site", "sg_status_list": "dis",
+        }
+        user = client.create("HumanUser", user_data)
+        page_data = {
+            "project": entity_link(project), "name": f"synthetic rest page {uuid4().hex}", "entity_type": "Shot",
+        }
+        page = client.create("Page", page_data)
+        retired = client.delete("Page", page["id"])
+        page_retired = True
+        cases = CaptureCases()
+        info = redacted_rest_raw(client, "GET", "/")
+        if info.status != 200:
+            client._raise_rest_error(info)
+        info_data = info.json()["data"]
+        cases.append({
+            "label": "info", "keys": sorted(info_data), "api_version": info_data["api_version"],
+        })
+        spec = redacted_rest_raw(client, "GET", "/spec.json", authenticated=False)
+        if spec.status != 200:
+            client._raise_rest_error(spec)
+        cases.append({
+            "label": "spec", "sha256": hashlib.sha256(spec.body).hexdigest(),
+            "paths": sorted(spec.json()["paths"]),
+        })
+        schema = redacted_rest_raw(client, "GET", "/schema")
+        if schema.status != 200:
+            client._raise_rest_error(schema)
+        cases.append({"label": "schema"})
+        requests: list[tuple[str, str, str, dict[str, Any]]] = [
+            ("preferences_unknown", "GET", "/preferences", {"query": [("prefs", "fake_sg_unknown_preference")]}),
+            ("preferences_update", "PUT", "/preferences/update", {"json_body": {}}),
+            ("license", "GET", "/license_info", {}),
+            ("subscriptions_read", "GET", "/subscription_seat/user_subscriptions", {}),
+            ("subscriptions_create", "POST", "/subscription_seat/user_subscriptions", {"json_body": {}}),
+            ("transcode_missing", "POST", "/transcode/attachment_metadata/999999999", {"json_body": {}}),
+            ("retired_page_export", "GET", f"/exports/page/{page['id']}.csv", {}),
+            ("project_last_accessed", "PUT", f"/entity/projects/{project['id']}/_update_last_accessed", {
+                "json_body": {"user_id": user["id"]},
+            }),
+            ("project_last_accessed_missing_user", "PUT", f"/entity/projects/{project['id']}/_update_last_accessed", {
+                "json_body": {},
+            }),
+            ("schedule_missing_dates", "GET", "/schedule/work_day_rules", {}),
+            ("schedule_invalid_update", "PUT", "/schedule/work_day_rules", {"json_body": {}}),
+            ("schedule_update", "PUT", "/schedule/work_day_rules", {"json_body": {
+                "date": "2026-12-09", "working": False, "description": "synthetic REST site",
+                "project_id": project["id"],
+            }}),
+            ("hierarchy_expand_invalid", "POST", "/hierarchy/_expand", {"json_body": {}}),
+            ("hierarchy_search_invalid", "POST", "/hierarchy/_search", {"json_body": {}}),
+            ("follow_invalid", "POST", f"/entity/human_users/{user['id']}/follow", {"json_body": {}}),
+            ("unfollow_invalid", "PUT", f"/entity/projects/{project['id']}/unfollow", {"json_body": {}}),
+            ("following_invalid", "GET", f"/entity/human_users/{user['id']}/following", {
+                "query": [("project_id", "not-an-id")],
+            }),
+        ]
+        for label, method, path, kwargs in requests:
+            response = client.raw(method, path, **kwargs)
+            if label == "preferences_unknown" and response.status == 200 and response.json().get("data"):
+                raise RuntimeError("Unknown preferences query returned site data")
+            cases.append({"label": label})
+        redacted_rest_raw(client, "GET", "/schedule/work_day_rules", query=[
+            ("start_date", "2026-12-09"), ("end_date", "2026-12-09"), ("project_id", str(project["id"])),
+        ])
+        cases.append({"label": "schedule_read"})
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace is not None:
+            for entity in (project, user, page):
+                trace.remember_entity(entity, entity["type"])
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(project, project_data),
+                rest_create_setup(user, user_data),
+                rest_create_setup(page, page_data),
+                {"method": "delete", "kwargs": {"entity_type": "Page", "entity_id": page["id"]},
+                 "result": retired},
+            ])
+        check_public_data(cases, private_values)
+        return cases
+    finally:
+        if page is not None and not page_retired:
+            client.delete("Page", page["id"])
+        if user is not None:
+            client.delete("HumanUser", user["id"])
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if cases is not None:
+            cases.finish_rest_teardown()
+        retire_calendar_rules(setup, "project", entity_link(project))
+        if cases and trace is not None and trace.rest:
+            cases[-1].setdefault("teardown", []).append(trace.normalize({
+                "method": "retire_calendar_rules",
+                "kwargs": {"owner_field": "project", "owner": entity_link(project)},
+            }))
+        client.delete("Project", project["id"])
+        if cases is not None:
+            cases.finish_rest_teardown()
+
+
+def rest_entity_metadata(client: RestShotgun, setup_client: Shotgun | None) -> tuple[dict, dict]:
+    """Fetch routable types and canonical JavaScript names without persisting site schema data."""
+    setup = rpc_setup_client(client, setup_client)
+    token = setup.get_session_token()
+    if not token:
+        raise RuntimeError("The reference did not issue an RPC session token")
+    request = Request(client.base_url.rstrip("/") + "/page/reload_schema", headers={
+        "Cookie": f"_session_id={token}",
+    })
+    with urlopen(request, context=client._ssl_context) as response:
+        javascript = json.load(response)["schema"]["entity_types"]
+    response = redacted_rest_raw(client, "GET", "/schema")
+    if response.status != 200:
+        client._raise_rest_error(response)
+    return response.json()["data"], javascript
+
+
+def redacted_rest_raw(client: RestShotgun, method: str, path: str, **kwargs: Any) -> Any:
+    """Record a request's status while discarding unrelated source schema or record values."""
+    recorder = REST_EXCHANGE_RECORDER.get()
+    if recorder is None:
+        return client.raw(method, path, **kwargs)
+
+    def redact(exchange: dict[str, Any]) -> None:
+        """Retain protocol metadata but not the source response body."""
+        exchange["response"]["body"] = "<site-data>"
+        recorder(exchange)
+
+    token = REST_EXCHANGE_RECORDER.set(redact)
+    try:
+        return client.raw(method, path, **kwargs)
+    finally:
+        REST_EXCHANGE_RECORDER.reset(token)
+
+
+def capture_rest_entity_path_forms(
+    client: RestShotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
+    """Capture accepted and rejected entity path spellings without storing source schema."""
+    routable, javascript = rest_entity_metadata(client, setup_client)
+    cases = CaptureCases()
+    for kind in sorted(routable):
+        metadata = javascript[kind]
+        singular = metadata["name_underscored"]
+        plural = metadata["name_pluralized_underscored"]
+        forms = (
+            ("exact", kind), ("singular", singular), ("plural", plural),
+            ("upper", plural.upper()), ("lower_camel", kind[0].lower() + kind[1:]),
+            ("spaced", plural.replace("_", " ")), ("dashed", plural.replace("_", "-")),
+        )
+        for label, form in forms:
+            response = redacted_rest_raw(client, "GET", f"/schema/{quote(form, safe='')}")
+            cases.append({"entity_type": kind, "form": form, "variant": label, "status": response.status})
+    for form in (
+        "event_log_entrys", "event_log_entry_s", "softwares", "statuss", "human_userses",
+        "workdayrule", "AppWelcome", "Banner", "CustomEntity01",
+    ):
+        response = redacted_rest_raw(client, "GET", f"/schema/{quote(form, safe='')}")
+        cases.append({"entity_type": None, "form": form, "variant": "edge", "status": response.status})
+    check_public_data(cases, private_values)
+    return cases
+
+
+def capture_rest_entity_link_mismatches(
+    client: RestShotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> dict[str, Any]:
+    """Check record link plurals while discarding every source record's data and ID."""
+    routable, javascript = rest_entity_metadata(client, setup_client)
+    checked = CaptureCases()
+    mismatches = []
+    for kind in sorted(routable):
+        plural = javascript[kind]["name_pluralized_underscored"]
+        response = redacted_rest_raw(client, "GET", f"/entity/{quote(plural, safe='')}", query=[
+            ("page[size]", "1"),
+        ])
+        if response.status != 200:
+            raise RuntimeError(f"Could not inspect {kind} record links: HTTP {response.status}")
+        records = response.json()["data"]
+        actual = None
+        if records:
+            path = urlsplit(records[0]["links"]["self"]).path
+            match = re.search(r"/entity/([^/]+)/\d+$", path)
+            if not match:
+                raise ValueError(f"Unexpected self link for {kind}")
+            actual = match.group(1)
+            if actual != plural:
+                mismatches.append({"entity_type": kind, "expected": plural, "actual": actual})
+        checked.append({"entity_type": kind, "has_record": bool(records), "matches": actual == plural if records else None})
+    result = {"checked": checked, "mismatches": mismatches}
+    check_public_data(result, private_values)
+    return result
+
+
+def capture_rest_custom_entity_paths(
+    client: RestShotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
+    """Temporarily enable unused custom entities and capture their REST path forms."""
+    setup = rpc_setup_client(client, setup_client)
+    session = setup.get_session_token()
+    if not session:
+        raise RuntimeError("The reference did not issue an RPC session token")
+    cookie = {"Cookie": f"_session_id={session}"}
+
+    def preferences() -> dict[str, Any]:
+        """Read current preferences solely to choose and restore custom-entity flags."""
+        request = Request(client.base_url.rstrip("/") + "/preferences/get_prefs", headers=cookie)
+        with urlopen(request, context=client._ssl_context) as response:
+            return json.load(response)["prefs"]
+
+    def set_preference(name: str, value: str) -> None:
+        """Change one custom-entity flag and confirm its actual saved value."""
+        request = Request(
+            client.base_url.rstrip("/") + "/preferences/update_prefs",
+            data=urlencode({"pref_type": "site", name: value}).encode("utf-8"),
+            headers=cookie, method="POST",
+        )
+        with urlopen(request, context=client._ssl_context) as response:
+            response.read()
+        if preferences()[name]["value"] != value:
+            raise RuntimeError(f"Could not set custom entity preference {name}")
+
+    original = preferences()
+    selections = []
+    for prefix in ("custom_entity", "custom_non_project_entity"):
+        candidates = [
+            f"use_{prefix}{index:02d}s" for index in range(1, 100)
+            if f"use_{prefix}{index:02d}s" in original
+            and original[f"use_{prefix}{index:02d}s"]["value"] == "no"
+        ]
+        if not candidates:
+            raise RuntimeError(f"No unused {prefix} preference is available")
+        selections.append((prefix, candidates))
+
+    project_data = {"name": f"synthetic custom entity {uuid4().hex}"}
+    project = client.create("Project", project_data)
+    cases = CaptureCases()
+    try:
+        for prefix, candidates in selections:
+            captured = False
+            for name in candidates:
+                index = name.removeprefix(f"use_{prefix}").removesuffix("s")
+                kind = ("CustomEntity" if prefix == "custom_entity" else "CustomNonProjectEntity") + index
+                entity = None
+                retired = False
+                try:
+                    set_preference(name, "yes")
+                    active = setup.find(kind, [], ["id"], limit=1)
+                    retired_records = setup.find(kind, [], ["code"], retired_only=True)
+                    if active or any(
+                        not isinstance(record.get("code"), str)
+                        or not record["code"].startswith("synthetic custom ")
+                        for record in retired_records
+                    ):
+                        continue
+                    data: dict[str, Any] = {"code": f"synthetic custom {uuid4().hex}"}
+                    if prefix == "custom_entity":
+                        data["project"] = entity_link(project)
+                    entity = setup.create(kind, data)
+                    if not setup.delete(kind, entity["id"]):
+                        raise RuntimeError(f"Could not retire synthetic {kind} record")
+                    retired = True
+                    trace = _ACTIVE_REQUEST_TRACE.get()
+                    if trace:
+                        trace.remember_entity(project, "Project")
+                        trace.remember_entity(entity, kind)
+                        cases._request_sequence = trace.sequence
+                    first_case = len(cases)
+                    singular = name.removeprefix("use_").removesuffix("s")
+                    plural = name.removeprefix("use_")
+                    for variant, form in (
+                        ("exact", kind), ("singular", singular), ("plural", plural),
+                        ("upper", plural.upper()), ("lower_camel", kind[0].lower() + kind[1:]),
+                        ("spaced", plural.replace("_", " ")), ("dashed", plural.replace("_", "-")),
+                    ):
+                        response = redacted_rest_raw(client, "GET", f"/schema/{quote(form, safe='')}")
+                        cases.append({"entity_type": kind, "form": form, "variant": variant, "status": response.status})
+                    if trace:
+                        initial_setup = [rest_create_setup(project, project_data)] if first_case == 0 else []
+                        cases[first_case]["setup"] = trace.normalize([
+                            *initial_setup,
+                            {"method": "set_site_preference", "kwargs": {"name": name, "value": "yes"}},
+                            rest_create_setup(entity, data),
+                            {"method": "delete", "kwargs": {"entity_type": kind, "entity_id": entity["id"]},
+                             "result": True},
+                        ])
+                        cases[-1]["teardown"] = [{
+                            "method": "set_site_preference",
+                            "kwargs": {"name": name, "value": original[name]["value"]},
+                        }]
+                    captured = True
+                finally:
+                    try:
+                        if entity is not None and not retired:
+                            setup.delete(kind, entity["id"])
+                    finally:
+                        set_preference(name, original[name]["value"])
+                if captured:
+                    break
+            if not captured:
+                raise RuntimeError(f"No empty {prefix} entity type is available")
+        check_public_data(cases, private_values)
+        return cases
+    finally:
+        client.delete("Project", project["id"])
+        cases.finish_rest_teardown()
 
 
 class CaptureRequestTrace:
     """Keep the most recent top-level Shotgun call while one capture runs."""
 
-    def __init__(self, private_values: list[str | None]) -> None:
+    def __init__(
+        self, private_values: list[str | None], *, rest: bool = False,
+        caller_values: list[str] | None = None, caller_id: int | None = None,
+    ) -> None:
         """Start a trace and remember secrets that must not enter the fixture."""
         self.private_values = [value for value in private_values if value]
+        self.rest = rest
+        self.caller_values = [value for value in (caller_values or []) if value]
         self.sequence = 0
         self.latest_request: dict[str, Any] | None = None
         self.requests: list[dict[str, Any]] = []
@@ -64,8 +1155,19 @@ class CaptureRequestTrace:
         self.root_frame: int | None = None
         self.root_request: dict[str, Any] | None = None
         self.dynamic_ids: dict[tuple[str, int], str] = {}
+        self.synthetic_values: dict[str, str] = {}
+        self.rest_entity_paths: dict[str, str] = {"projects": "Project"}
+        if rest and caller_id is not None:
+            self.dynamic_ids[("HumanUser", caller_id)] = "<caller_id>"
+            self.rest_entity_paths["human_users"] = "HumanUser"
+            self.rest_entity_paths["HumanUser"] = "HumanUser"
         self.entity_count = 0
         self.case_requests: dict[str, list[dict[str, Any]]] = {}
+        self.case_exchanges: dict[str, list[dict[str, Any]]] = {}
+        self.section_setup: list[dict[str, Any]] = []
+        self.rest_exchanges: list[tuple[int, dict[str, Any]]] = []
+        self.upload_timestamps: set[str] = set()
+        self.synthetic_prefixes: set[str] = set()
 
     def profile(self, frame: Any, event: str, value: Any) -> None:
         """Capture arguments from public Shotgun methods and note created record IDs."""
@@ -112,6 +1214,22 @@ class CaptureRequestTrace:
             if parameter.default is not inspect.Parameter.empty and value == parameter.default:
                 continue
             kwargs[parameter.name] = copy.deepcopy(value)
+        if method == "raw":
+            if isinstance(kwargs.get("body"), bytes):
+                headers = kwargs.get("headers") or {}
+                content_type = next(
+                    (value for key, value in headers.items() if key.lower() == "content-type"), "",
+                )
+                kwargs["body"] = _capture_body(kwargs["body"], content_type)
+            if kwargs.get("query"):
+                kwargs["query"] = _redact_query(kwargs["query"])
+            if "json_body" in kwargs:
+                kwargs["json_body"] = _redact_exchange(kwargs["json_body"])
+            if "path" in kwargs:
+                parts = urlsplit(kwargs["path"])
+                if parts.query:
+                    query = urlencode(_redact_query(parse_qsl(parts.query, keep_blank_values=True)))
+                    kwargs["path"] = urlunsplit(parts._replace(query=query))
         return {"method": method, "kwargs": kwargs}
 
     def remember_created(self, request: dict[str, Any], result: Any) -> None:
@@ -131,11 +1249,24 @@ class CaptureRequestTrace:
         """Assign one placeholder to a newly created entity."""
         kind = entity.get("type", entity_type)
         entity_id = entity.get("id")
-        if isinstance(kind, str) and isinstance(entity_id, int):
+        if isinstance(kind, str) and type(entity_id) is int:
+            if self.rest:
+                self.rest_entity_paths[_entity_path(kind)] = kind
+                self.rest_entity_paths[kind] = kind
             key = (kind, entity_id)
             if key not in self.dynamic_ids:
                 self.dynamic_ids[key] = f"<{kind}#{self.entity_count}>"
                 self.entity_count += 1
+
+    def remember_synthetic_value(self, value: str, kind: str) -> None:
+        """Assign a distinct portable placeholder to a synthetic unique value."""
+        if kind not in {"uuid", "code"} or not re.fullmatch(
+            r"[0-9a-f]{32}" if kind == "uuid" else r"[0-9a-f]{6}", value,
+        ):
+            raise ValueError("Invalid synthetic unique value")
+        if value not in self.synthetic_values:
+            index = sum(token.startswith(f"<{kind}:") for token in self.synthetic_values.values())
+            self.synthetic_values[value] = f"<{kind}:{index}>"
 
     def remember_seed_entities(self, seed: dict[str, Any]) -> None:
         """Replace source-site IDs in requests with stable seed-entity placeholders."""
@@ -145,6 +1276,9 @@ class CaptureRequestTrace:
                 kind = value.get("type")
                 entity_id = value.get("id")
                 if isinstance(kind, str) and isinstance(entity_id, int):
+                    if self.rest:
+                        self.rest_entity_paths[_entity_path(kind)] = kind
+                        self.rest_entity_paths[kind] = kind
                     self.dynamic_ids.setdefault(
                         (kind, entity_id), f"<{kind}#seed:{label}>",
                     )
@@ -171,14 +1305,124 @@ class CaptureRequestTrace:
         """Return requests recorded after one list or case began capturing."""
         return self.requests[sequence:]
 
+    def record_rest_exchange(self, exchange: dict[str, Any]) -> None:
+        """Associate a sanitized HTTP exchange with the active public call."""
+        def remember_paths(value: Any) -> None:
+            """Learn REST plural names and IDs from typed response records."""
+            if isinstance(value, dict):
+                kind = value.get("type")
+                links = value.get("links")
+                if (
+                    self.rest and kind == "attribute_change" and value.get("field_data_type") == "image"
+                    and type(value.get("new_value")) is int
+                ):
+                    self.remember_entity({"type": "Thumbnail", "id": value["new_value"]}, "Thumbnail")
+                if (
+                    kind == "Attachment" and value.get("link_type") in {"web", "local"}
+                    and type(value.get("id")) is int
+                ):
+                    self.remember_entity(value, kind)
+                if isinstance(kind, str) and isinstance(links, dict):
+                    link = links.get("self")
+                    if isinstance(link, str):
+                        match = re.search(r"/entity/([^/]+)/(\d+)(?:[/?#]|$)", link)
+                        if match and value.get("id") == int(match.group(2)):
+                            self.rest_entity_paths[match.group(1)] = kind
+                            self.rest_entity_paths[kind] = kind
+                            self.remember_entity(value, kind)
+                for item in value.values():
+                    remember_paths(item)
+            elif isinstance(value, list):
+                for item in value:
+                    remember_paths(item)
+
+        def normalize_timestamps(value: Any) -> Any:
+            """Hide server-generated response timestamps while preserving their formats."""
+            if isinstance(value, dict):
+                result = {}
+                for key, item in value.items():
+                    if key in {"created_at", "updated_at", "timestamp", "last_accessed_by_current_user"} and isinstance(item, str):
+                        if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", item):
+                            result[key] = "<datetime:iso>"
+                            continue
+                        if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d (?:UTC|[+-]\d{4})", item):
+                            result[key] = "<datetime:ruby>"
+                            continue
+                    result[key] = normalize_timestamps(item)
+                return result
+            if isinstance(value, list):
+                return [normalize_timestamps(item) for item in value]
+            return value
+
+        remember_paths(exchange.get("response", {}).get("body"))
+        request_path = exchange.get("request", {}).get("path", "")
+        body = exchange.get("response", {}).get("body")
+        if (
+            self.rest and request_path.endswith("/_upload")
+            and exchange.get("request", {}).get("method") == "GET"
+            and isinstance(body, dict) and isinstance(body.get("data"), dict)
+        ):
+            timestamp = body["data"].get("timestamp")
+            if isinstance(timestamp, str) and re.fullmatch(
+                r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)", timestamp,
+            ):
+                self.upload_timestamps.add(timestamp)
+        if self.rest and request_path.endswith("/activity_stream") and isinstance(body, dict):
+            data = body.get("data")
+            if isinstance(data, dict):
+                for key in ("latest_update_id", "earliest_update_id"):
+                    boundary = data.get(key)
+                    if isinstance(boundary, int) and boundary > 0:
+                        self.remember_entity({"type": "ActivityUpdate", "id": boundary}, "ActivityUpdate")
+                if isinstance(data.get("updates"), list):
+                    for update in data["updates"]:
+                        if isinstance(update, dict) and isinstance(update.get("id"), int):
+                            self.remember_entity({"type": "ActivityUpdate", "id": update["id"]}, "ActivityUpdate")
+                            meta = update.get("meta")
+                            if isinstance(meta, dict) and type(meta.get("original_event_log_entry_id")) is int:
+                                self.remember_entity(
+                                    {"type": "EventLogEntry", "id": meta["original_event_log_entry_id"]},
+                                    "EventLogEntry",
+                                )
+        exchange = copy.deepcopy(exchange)
+        if "response" in exchange and "body" in exchange["response"]:
+            exchange["response"]["body"] = normalize_timestamps(exchange["response"]["body"])
+        self.rest_exchanges.append((self.sequence, exchange))
+
+    def exchanges_since(self, sequence: int) -> list[dict[str, Any]]:
+        """Normalize HTTP exchanges made after a case's request marker."""
+        return [
+            self.normalize(exchange)
+            for index, exchange in self.rest_exchanges if index > sequence
+        ]
+
+    def retain_synthetic_upload(self, sequence: int, content: bytes, *, expected_count: int = 1) -> None:
+        """Retain known synthetic upload bytes and reject missing or extra transfers."""
+        digest = hashlib.sha256(content).hexdigest()
+        matching = []
+        for index, exchange in self.rest_exchanges:
+            request = exchange["request"]
+            if (
+                index > sequence and request.get("method") == "PUT"
+                and request.get("body") == {"bytes_sha256": digest, "length": len(content)}
+            ):
+                matching.append(request)
+        if len(matching) != expected_count:
+            raise RuntimeError(f"Expected {expected_count} synthetic upload transfers, recorded {len(matching)}")
+        for request in matching:
+            request["body_bytes"] = content
+
     def record_case_requests(self, case_names: list[str], sequence: int) -> None:
         """Associate the calls since one marker with each derived observation."""
         requests = [
             self.normalize(request) for request in self.requests_since(sequence)
         ]
+        exchanges = self.exchanges_since(sequence)
         for case_name in case_names:
             if requests:
                 self.case_requests[case_name] = copy.deepcopy(requests)
+            if exchanges:
+                self.case_exchanges[case_name] = copy.deepcopy(exchanges)
 
     def latest_since(self, sequence: int) -> dict[str, Any] | None:
         """Return the latest normalized request if a call occurred since the marker."""
@@ -190,52 +1434,126 @@ class CaptureRequestTrace:
         """Replace generated IDs, UUIDs, temporary paths, and private values."""
         if isinstance(value, dict):
             kind = value.get("type", value.get("entity_type", entity_type))
+            if self.rest and isinstance(value.get("entity"), str):
+                kind = value["entity"]
+            if self.rest and isinstance(value.get("path"), str):
+                match = re.search(r"/entity/([^/?#]+)", value["path"])
+                if match:
+                    kind = self.rest_entity_paths.get(match.group(1), kind)
             normalized = {}
             for key, item in value.items():
                 if key == "auth":
                     normalized[key] = "<auth>"
-                elif key.lower() in {"password", "api_key", "session_id", "session_token"}:
+                elif self.rest and key.lower() in {"access_token", "refresh_token"}:
+                    normalized[key] = "<token>"
+                elif self.rest and key == "decoded_claims" and isinstance(item, dict):
+                    normalized[key] = f"<claims:{','.join(sorted(item))}>"
+                elif key.lower() in {
+                    "password", "api_key", "session_id", "session_token", "client_secret",
+                    "access_token", "refresh_token", "auth_token", "authorization",
+                }:
                     normalized[key] = "<private>"
+                elif key == "bytes_sha256":
+                    normalized[key] = item
                 elif (
                     key in {"created_by", "updated_by"}
                     and isinstance(item, dict)
                     and item.get("type") == "HumanUser"
                 ):
-                    normalized[key] = "<caller>"
+                    if self.rest and (
+                        item.get("id") == "<caller_id>"
+                        or self.dynamic_ids.get(("HumanUser", item.get("id"))) == "<caller_id>"
+                    ):
+                        normalized[key] = self.normalize(item)
+                    else:
+                        normalized[key] = "<caller>"
                 elif key == "code" and isinstance(item, str) and re.fullmatch(r"[0-9a-f]{6}", item):
-                    normalized[key] = "<code>"
-                elif key == "id" and isinstance(item, int) and isinstance(kind, str):
-                    normalized[key] = self.dynamic_ids.get((kind, item), item)
-                elif key == "entity_id" and isinstance(item, int) and isinstance(kind, str):
-                    normalized[key] = self.dynamic_ids.get((kind, item), item)
+                    normalized[key] = self.synthetic_values.get(item, "<code>")
+                elif self.rest and key == "id" and type(item) is int and "update_type" in value:
+                    normalized[key] = self.dynamic_ids.get(("ActivityUpdate", item), item)
+                elif self.rest and key in {"latest_update_id", "earliest_update_id", "min_id", "max_id"} and type(item) is int:
+                    normalized[key] = self.dynamic_ids.get(("ActivityUpdate", item), item)
+                elif self.rest and key == "original_event_log_entry_id" and type(item) is int:
+                    normalized[key] = self.dynamic_ids.get(("EventLogEntry", item), item)
                 elif (
-                    key in {"id", "entity_id"}
+                    self.rest and key in {"old_value", "new_value"} and type(item) is int
+                    and value.get("type") == "attribute_change" and value.get("field_data_type") == "image"
+                ):
+                    normalized[key] = self.dynamic_ids.get(("Thumbnail", item), item)
+                elif key == "entity_id" and type(item) is int and isinstance(value.get("entity_type"), str):
+                    normalized[key] = self.dynamic_ids.get((value["entity_type"], item), item)
+                elif key == "id" and type(item) is int and isinstance(kind, str):
+                    normalized[key] = self.dynamic_ids.get((kind, item), item)
+                elif key in {"entity_id", "record_id"} and type(item) is int and isinstance(kind, str):
+                    normalized[key] = self.dynamic_ids.get((kind, item), item)
+                elif self.rest and key in {"user_id", "project_id"} and type(item) is int:
+                    target = "HumanUser" if key == "user_id" else "Project"
+                    normalized[key] = self.dynamic_ids.get((target, item), item)
+                elif self.rest and key in {"user_id", "project_id"} and isinstance(item, str) and item.isdecimal():
+                    target = "HumanUser" if key == "user_id" else "Project"
+                    token = self.dynamic_ids.get((target, int(item)))
+                    normalized[key] = string_id_placeholder(token, item) if token else item
+                elif (
+                    key in {"id", "entity_id", "record_id"}
                     and isinstance(item, str)
                     and item.isdecimal()
                     and isinstance(kind, str)
                 ):
-                    normalized[key] = self.dynamic_ids.get((kind, int(item)), item)
+                    token = self.dynamic_ids.get((kind, int(item)))
+                    normalized[key] = string_id_placeholder(token, item) if self.rest and token else token or item
                 elif key == "project_ids" and isinstance(item, list):
                     normalized[key] = [
                         self.dynamic_ids.get(("Project", project_id), project_id)
-                        if isinstance(project_id, int)
-                        else self.dynamic_ids.get(("Project", int(project_id)), project_id)
+                        if type(project_id) is int
+                        else (
+                            string_id_placeholder(self.dynamic_ids[("Project", int(project_id))], project_id)
+                            if self.rest and ("Project", int(project_id)) in self.dynamic_ids
+                            else self.dynamic_ids.get(("Project", int(project_id)), project_id)
+                        )
                         if isinstance(project_id, str) and project_id.isdecimal()
                         else self.normalize(project_id, "Project")
                         for project_id in item
                     ]
+                elif key == "values" and value.get("path") == "id" and isinstance(kind, str) and isinstance(item, list):
+                    normalized[key] = [
+                        self.dynamic_ids.get((kind, record_id), record_id)
+                        if isinstance(record_id, int) and not isinstance(record_id, bool) else record_id
+                        for record_id in item
+                    ]
+                elif self.rest and key == "query" and isinstance(item, list):
+                    pairs = []
+                    for pair in item:
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2 and pair[0] in {
+                            "filter[id]", "user_id", "project_id", "min_id", "max_id",
+                        }:
+                            target = {
+                                "user_id": "HumanUser", "project_id": "Project",
+                                "min_id": "ActivityUpdate", "max_id": "ActivityUpdate",
+                            }.get(pair[0], kind)
+                            parts = str(pair[1]).split(",")
+                            ids = [
+                                self.dynamic_ids.get((target, int(part)), part) if part.isdecimal() else part
+                                for part in parts
+                            ]
+                            pairs.append(type(pair)((pair[0], ",".join(ids))))
+                        else:
+                            pairs.append(self.normalize(pair, kind))
+                    normalized[key] = pairs
                 else:
                     normalized[key] = self.normalize(item, kind)
             return normalized
         if isinstance(value, list):
             if len(value) >= 3 and value[0] == "id" and isinstance(entity_type, str):
                 operator, operands = value[1], value[2]
-                if operator == "is" and isinstance(operands, int):
+                if (
+                    (operator == "is" or self.rest and operator in {"is_not", "greater_than", "less_than"})
+                    and type(operands) is int
+                ):
                     operands = self.dynamic_ids.get((entity_type, operands), operands)
                 elif operator in {"in", "not_in"} and isinstance(operands, list):
                     operands = [
                         self.dynamic_ids.get((entity_type, item), item)
-                        if isinstance(item, int) else item
+                        if type(item) is int else item
                         for item in operands
                     ]
                 return [value[0], operator, operands, *[
@@ -247,6 +1565,196 @@ class CaptureRequestTrace:
         if isinstance(value, datetime):
             return "<datetime>"
         if isinstance(value, str):
+            if self.rest:
+                for original, token in self.synthetic_values.items():
+                    value = re.sub(
+                        rf"(?<![0-9a-f]){re.escape(original)}(?![0-9a-f])", token, value,
+                        flags=re.IGNORECASE,
+                    )
+            if self.rest:
+                if value in self.upload_timestamps:
+                    return "<datetime:iso>"
+                generated_name = re.fullmatch(r"(Booking|New Published File Type|New Asset) (\d+)", value)
+                if generated_name:
+                    kind = {
+                        "Booking": "Booking", "New Published File Type": "PublishedFileType", "New Asset": "Asset",
+                    }[generated_name.group(1)]
+                    replacement = self.dynamic_ids.get((kind, int(generated_name.group(2))))
+                    if replacement:
+                        value = f"{generated_name.group(1)} {replacement}"
+                page_setting_name = re.fullmatch(r"PageSetting_(\d+)", value)
+                if page_setting_name:
+                    replacement = self.dynamic_ids.get(("PageSetting", int(page_setting_name.group(1))))
+                    if replacement:
+                        value = f"PageSetting_{replacement}"
+                dependency_name = re.fullmatch(r"Task (\d+) dependent on Task (\d+)", value)
+                if dependency_name:
+                    first, second = (
+                        self.dynamic_ids.get(("Task", int(item)), item)
+                        for item in dependency_name.groups()
+                    )
+                    value = f"Task {first} dependent on Task {second}"
+                def normalize_link(match: re.Match[str]) -> str:
+                    """Replace known IDs in entity links without altering unknown IDs."""
+                    kind = self.rest_entity_paths.get(match.group(2))
+                    replacement = self.dynamic_ids.get((kind, int(match.group(3)))) if kind else None
+                    return match.group(1) + match.group(2) + "/" + (replacement or match.group(3))
+
+                value = re.sub(r"(/entity/)([^/?#]+)/(\d+)(?=[/?#]|$)", normalize_link, value)
+                value = re.sub(r"(/)(projects)/(\d+)(?=[/?#]|$)", normalize_link, value)
+                if "/activity_stream" in value:
+                    def normalize_stream_bound(match: re.Match[str]) -> str:
+                        """Replace known activity IDs in pagination links."""
+                        replacement = self.dynamic_ids.get(("ActivityUpdate", int(match.group(2))), match.group(2))
+                        return match.group(1) + replacement
+
+                    value = re.sub(r"([?&](?:min_id|max_id)=)(\d+)(?=[&#]|$)", normalize_stream_bound, value)
+                if re.match(r"^/Project/\d+(?:/|$)", value):
+                    category = value.split("/")[3] if len(value.split("/")) > 3 else None
+
+                    def normalize_hierarchy_id(match: re.Match[str]) -> str:
+                        """Replace typed hierarchy IDs and category leaf IDs when known."""
+                        kind = category if match.group(1) == "id" else match.group(1)
+                        replacement = self.dynamic_ids.get((kind, int(match.group(2))), match.group(2))
+                        return "/" + match.group(1) + "/" + replacement
+
+                    value = re.sub(r"/([A-Za-z][A-Za-z0-9_]*)/(\d+)(?=/|$)", normalize_hierarchy_id, value)
+                entity_match = re.search(r"/entity/([^/?#]+)", value)
+                link_kind = self.rest_entity_paths.get(entity_match.group(1)) if entity_match else None
+                if link_kind:
+                    def normalize_filter_ids(match: re.Match[str]) -> str:
+                        """Replace known IDs in a URL's simple-filter parameter."""
+                        parts = re.split(r"(%2[cC]|,)", match.group(2))
+                        normalized = [
+                            self.dynamic_ids.get((link_kind, int(part)), part) if part.isdecimal() else part
+                            for part in parts
+                        ]
+                        return match.group(1) + "".join(normalized)
+
+                    value = re.sub(
+                        r"(?i)(filter(?:%5b|\[)id(?:%5d|\])=)([^&#]+)",
+                        normalize_filter_ids, value,
+                    )
+                def normalize_page_id(match: re.Match[str]) -> str:
+                    """Normalize a synthetic Page ID in an export link or fault."""
+                    replacement = self.dynamic_ids.get(("Page", int(match.group(2))), match.group(2))
+                    return match.group(1) + replacement
+
+                value = re.sub(r"(/exports/page/)(\d+)(?=[./?#]|$)", normalize_page_id, value)
+                value = re.sub(r"(Page id=)(\d+)(?=\D|$)", normalize_page_id, value)
+
+                def normalize_navigation_project(match: re.Match[str]) -> str:
+                    """Normalize a synthetic Project ID in a navigation fault."""
+                    replacement = self.dynamic_ids.get(("Project", int(match.group(2))), match.group(2))
+                    return match.group(1) + replacement
+
+                value = re.sub(
+                    r"(Unexpected result looking for project: )(\d+)(?=:)",
+                    normalize_navigation_project, value,
+                )
+
+                def normalize_task_fault(match: re.Match[str]) -> str:
+                    """Normalize a synthetic Task ID in a scheduling fault."""
+                    replacement = self.dynamic_ids.get(("Task", int(match.group(2))), match.group(2))
+                    return match.group(1) + replacement
+
+                value = re.sub(r"(Task: )(\d+)(?!\d)", normalize_task_fault, value)
+
+                def normalize_note_fault(match: re.Match[str]) -> str:
+                    """Normalize a synthetic Note ID in a thread lookup fault."""
+                    replacement = self.dynamic_ids.get(("Note", int(match.group(2))), match.group(2))
+                    return match.group(1) + replacement
+
+                value = re.sub(r"(Note: )(\d+)(?= not found\b)", normalize_note_fault, value)
+
+                def normalize_attachment_id(match: re.Match[str]) -> str:
+                    """Normalize a known Attachment ID in a file-serving URL."""
+                    replacement = self.dynamic_ids.get(("Attachment", int(match.group(2))), match.group(2))
+                    return match.group(1) + replacement
+
+                value = re.sub(
+                    r"(/file_serve/attachment/)(\d+)(?=[/?#]|$)", normalize_attachment_id, value,
+                )
+
+                def normalize_thumbnail_url(match: re.Match[str]) -> str:
+                    """Normalize a known Thumbnail ID in an image-serving URL."""
+                    replacement = self.dynamic_ids.get(("Thumbnail", int(match.group(2))), match.group(2))
+                    return match.group(1) + replacement
+
+                def normalize_filmstrip_url(match: re.Match[str]) -> str:
+                    """Normalize known owner and Thumbnail IDs in a filmstrip URL."""
+                    kind, entity_id, thumbnail_id = match.group(2), match.group(3), match.group(5)
+                    owner = self.dynamic_ids.get((kind, int(entity_id)), entity_id)
+                    thumbnail = self.dynamic_ids.get(("Thumbnail", int(thumbnail_id)), thumbnail_id)
+                    return match.group(1) + kind + "/" + owner + match.group(4) + thumbnail
+
+                value = re.sub(
+                    r"(/thumbnail/api_image/)(\d+)(?=[/?#]|$)", normalize_thumbnail_url, value,
+                )
+                value = re.sub(
+                    r"(/thumbnail/filmstrip/)([A-Za-z][A-Za-z0-9_]*)/(\d+)(\?)(\d+)(?==|&|#|$)",
+                    normalize_filmstrip_url, value,
+                )
+
+                def normalize_missing_entity(match: re.Match[str]) -> str:
+                    """Normalize a known ID in a typed missing-record fault."""
+                    replacement = self.dynamic_ids.get((match.group(2), int(match.group(3))), match.group(3))
+                    return match.group(1) + replacement
+
+                value = re.sub(
+                    r"(Entity of type \[([A-Za-z][A-Za-z0-9_]*)\] with id=)(\d+)(?=\D|$)",
+                    normalize_missing_entity, value,
+                )
+
+                def normalize_crud_entity(match: re.Match[str]) -> str:
+                    """Normalize a known typed ID in a CRUD failure."""
+                    replacement = self.dynamic_ids.get((match.group(2), int(match.group(3))), match.group(3))
+                    return match.group(1) + replacement
+
+                value = re.sub(
+                    r"(\[([A-Za-z][A-Za-z0-9_]*) with id=)(\d+)(?=\])",
+                    normalize_crud_entity, value,
+                )
+
+                def normalize_ruby_reference(match: re.Match[str]) -> str:
+                    """Normalize a known typed entity ID inside an echoed Ruby hash."""
+                    reference = match.group()
+                    kind = re.search(r'"type"\s*=>\s*"([A-Za-z][A-Za-z0-9_]*)"', reference)
+                    entity_id = re.search(r'"id"\s*=>\s*("?)(\d+)\1(?=\s*[,}])', reference)
+                    if kind is None or entity_id is None:
+                        return reference
+                    replacement = self.dynamic_ids.get((kind.group(1), int(entity_id.group(2))))
+                    if replacement is None:
+                        return reference
+                    if entity_id.group(1):
+                        replacement = string_id_placeholder(replacement, entity_id.group(2))
+                    return reference[:entity_id.start(2)] + replacement + reference[entity_id.end(2):]
+
+                value = re.sub(r"\{[^{}]*\}", normalize_ruby_reference, value)
+                def normalize_query_id(match: re.Match[str]) -> str:
+                    """Normalize known user or project IDs embedded in URL queries."""
+                    kind = "HumanUser" if match.group(2) == "user_id" else "Project"
+                    replacement = self.dynamic_ids.get((kind, int(match.group(3))), match.group(3))
+                    return match.group(1) + match.group(2) + "=" + replacement
+
+                value = re.sub(r"([?&])(user_id|project_id)=(\d+)(?=&|$)", normalize_query_id, value)
+                for caller_value in self.caller_values:
+                    value = re.sub(
+                        rf"(?<!\w){re.escape(caller_value)}(?!\w)", "<caller>", value,
+                    )
+                for prefix in self.synthetic_prefixes:
+                    value = value.replace(prefix.upper(), "<prefix:upper>")
+                    value = value.replace(prefix, "<prefix>")
+                value = re.sub(
+                    r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
+                    "<token>", value,
+                )
+                value = re.sub(
+                    r"(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+                    r"[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])",
+                    "<uuid>", value, flags=re.IGNORECASE,
+                )
+                value = re.sub(r"https?://[^/?#\s\"'<>]+", "<origin>", value)
             for private_value in self.private_values:
                 value = value.replace(private_value, "<private>")
             value = re.sub(r"[0-9a-f]{32}", "<uuid>", value, flags=re.IGNORECASE)
@@ -265,6 +1773,8 @@ _ACTIVE_REQUEST_TRACE: ContextVar[CaptureRequestTrace | None] = ContextVar(
     default=None,
 )
 CAPTURED_REQUEST_METADATA: dict[str, dict[str, list[dict[str, Any]]]] = {}
+CAPTURED_EXCHANGE_METADATA: dict[str, dict[str, list[dict[str, Any]]]] = {}
+CAPTURED_SETUP_METADATA: dict[str, list[dict[str, Any]]] = {}
 
 
 def record_case_requests(case_names: list[str], sequence: int) -> None:
@@ -280,6 +1790,9 @@ def attach_captured_request(record: dict[str, Any], sequence: int) -> dict[str, 
     request = trace.latest_since(sequence) if trace else None
     if request:
         record["request"] = request
+        exchanges = trace.exchanges_since(sequence)
+        if exchanges:
+            record["rest_exchanges"] = exchanges
     return record
 
 
@@ -299,12 +1812,21 @@ class CaptureCases(list[Any]):
             trace
             and trace.sequence > self._request_sequence
             and isinstance(item, dict)
-            and "request" not in item
-            and not ("method" in item and "kwargs" in item)
         ):
-            requests = trace.requests_since(self._request_sequence)
-            normalized = [trace.normalize(request) for request in requests]
-            item["request"] = normalized[0] if len(normalized) == 1 else normalized
+            if "request" not in item and not ("method" in item and "kwargs" in item):
+                requests = trace.requests_since(self._request_sequence)
+                normalized = [trace.normalize(request) for request in requests]
+                item["request"] = normalized[0] if len(normalized) == 1 else normalized
+            if "rest_exchanges" not in item:
+                exchanges = trace.exchanges_since(self._request_sequence)
+                if exchanges:
+                    item["rest_exchanges"] = exchanges
+            if (
+                trace.rest and "request" not in item and not item.get("rest_exchanges")
+                and isinstance(item.get("error"), dict) and item["error"].get("type") == "RestUntranslatable"
+                and "method" in item and "kwargs" in item
+            ):
+                item["request"] = trace.normalize({"method": item["method"], "kwargs": item["kwargs"]})
         if trace:
             self._request_sequence = trace.sequence
         super().append(item)
@@ -312,6 +1834,124 @@ class CaptureCases(list[Any]):
     def __reduce__(self) -> tuple[type[list[Any]], tuple[list[Any]]]:
         """Serialize recorded cases as a built-in list for portable fixtures."""
         return list, (list(self),)
+
+    def finish_rest_teardown(self) -> None:
+        """Attach final REST cleanup exchanges to the last case for replay."""
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if not trace or not trace.rest or not self:
+            return
+        exchanges = trace.exchanges_since(self._request_sequence)
+        if exchanges:
+            self[-1].setdefault("teardown", []).append({
+                "method": "rest_exchanges", "kwargs": {}, "rest_exchanges": exchanges,
+            })
+        self._request_sequence = trace.sequence
+
+
+def normalize_export_csv_ids(text: str, kind: str, identities: dict[tuple[str, int], str]) -> str:
+    """Replace known IDs only in CSV Id columns while preserving the original bytes as text."""
+    position = 1 if text.startswith("\ufeff") else 0
+    result = [text[:position]]
+    row, column = 0, 0
+    id_columns: set[int] = set()
+    while position < len(text):
+        start = position
+        quoted = text[position] == '"'
+        if quoted:
+            position += 1
+            value = []
+            while position < len(text):
+                if text[position] == '"':
+                    if position + 1 < len(text) and text[position + 1] == '"':
+                        value.append('"')
+                        position += 2
+                    else:
+                        position += 1
+                        break
+                else:
+                    value.append(text[position])
+                    position += 1
+            else:
+                raise ValueError("Unterminated quoted CSV field")
+            field = "".join(value)
+        else:
+            while position < len(text) and text[position] not in ",\r\n":
+                if text[position] == '"':
+                    raise ValueError("Unexpected quote in CSV field")
+                position += 1
+            field = text[start:position]
+        if position < len(text) and text[position] not in ",\r\n":
+            raise ValueError("Unexpected character after CSV field")
+        if row == 0 and field == "Id":
+            id_columns.add(column)
+        replacement = identities.get((kind, int(field))) if row and column in id_columns and field.isdecimal() else None
+        result.append(f'"{replacement}"' if quoted and replacement else replacement or text[start:position])
+        if position == len(text):
+            break
+        separator = text[position]
+        position += 1
+        if separator == "\r" and position < len(text) and text[position] == "\n":
+            separator += "\n"
+            position += 1
+        result.append(separator)
+        if separator == ",":
+            column += 1
+        else:
+            row += 1
+            column = 0
+    return "".join(result)
+
+
+class CaptureObservationTimeline:
+    """Track ordered state changes between named dictionary observations."""
+
+    def __init__(self, trace: CaptureRequestTrace | None) -> None:
+        """Start recording at the current trace position."""
+        self.trace = trace
+        self.boundary = trace.sequence if trace else 0
+        self.pending: list[dict[str, Any]] = []
+
+    def collect_gap(self, sequence: int) -> None:
+        """Retain REST calls before the next observation or RPC action."""
+        trace = self.trace
+        if trace is None or not trace.rest:
+            return
+        if sequence < self.boundary:
+            raise ValueError("Observation overlaps an earlier observation")
+        exchanges = [
+            trace.normalize(exchange)
+            for index, exchange in trace.rest_exchanges if self.boundary < index <= sequence
+        ]
+        if exchanges:
+            self.pending.append({"method": "rest_exchanges", "kwargs": {}, "rest_exchanges": exchanges})
+        self.boundary = sequence
+
+    def record_case(self, names: list[str], sequence: int) -> None:
+        """Record one observation's exchanges and its preceding setup."""
+        trace = self.trace
+        if trace is None:
+            return
+        if trace.rest:
+            self.collect_gap(sequence)
+            trace.section_setup.append({"before": names[0], "actions": self.pending.copy()})
+            self.pending.clear()
+        trace.record_case_requests(names, sequence)
+        self.boundary = trace.sequence
+
+    def record_rpc(self, action: dict[str, Any]) -> None:
+        """Append a completed RPC action after collecting earlier REST calls."""
+        trace = self.trace
+        if trace and trace.rest:
+            self.pending.append(trace.normalize(action))
+            self.collect_gap(trace.sequence)
+
+    def finish(self, after: str) -> None:
+        """Record remaining cleanup after the final observation."""
+        trace = self.trace
+        if trace and trace.rest:
+            self.collect_gap(trace.sequence)
+            trace.section_setup.append({"after": after, "actions": self.pending.copy()})
+            self.pending.clear()
 
 
 def trace_capture_requests(function: Any) -> Any:
@@ -323,11 +1963,16 @@ def trace_capture_requests(function: Any) -> Any:
             return function(client, *args, **kwargs)
         bound = inspect.signature(function).bind_partial(client, *args, **kwargs)
         private_values = bound.arguments.get("private_values", [])
-        trace = CaptureRequestTrace(private_values)
+        trace = CaptureRequestTrace(
+            private_values, rest=isinstance(client, RestShotgun),
+            caller_values=getattr(client, "_capture_caller_values", None),
+            caller_id=getattr(client, "_capture_caller_id", None),
+        )
         for argument in bound.arguments.values():
             if isinstance(argument, dict) and isinstance(argument.get("entities"), dict):
                 trace.remember_seed_entities(argument)
         token = _ACTIVE_REQUEST_TRACE.set(trace)
+        rest_token = REST_EXCHANGE_RECORDER.set(trace.record_rest_exchange)
         previous_profile = sys.getprofile()
         sys.setprofile(trace.profile)
         try:
@@ -344,7 +1989,14 @@ def trace_capture_requests(function: Any) -> Any:
             if trace.case_requests:
                 section = function.__name__.removeprefix("capture_")
                 CAPTURED_REQUEST_METADATA[section] = trace.case_requests
+            if trace.case_exchanges:
+                section = function.__name__.removeprefix("capture_")
+                CAPTURED_EXCHANGE_METADATA[section] = trace.case_exchanges
+            if trace.section_setup:
+                section = function.__name__.removeprefix("capture_")
+                CAPTURED_SETUP_METADATA[section] = trace.section_setup
             sys.setprofile(previous_profile)
+            REST_EXCHANGE_RECORDER.reset(rest_token)
             _ACTIVE_REQUEST_TRACE.reset(token)
 
     return traced
@@ -543,6 +2195,26 @@ def check_public_data(value: Any, private_values: list[str | None]) -> None:
     elif isinstance(value, (list, tuple)):
         for item in value:
             check_public_data(item, private_values)
+
+
+def check_rest_public_data(value: Any, private_values: list[str | None]) -> None:
+    """Reject connection secrets and unredacted JWTs before writing REST fixtures."""
+    check_public_data(value, private_values)
+
+    def check_tokens(item: Any) -> None:
+        """Check nested keys and values without printing a potentially sensitive token."""
+        if isinstance(item, str):
+            if re.search(r"\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b", item):
+                raise ValueError("REST reference data contains an unredacted token")
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                check_tokens(key)
+                check_tokens(child)
+        elif isinstance(item, (list, tuple)):
+            for child in item:
+                check_tokens(child)
+
+    check_tokens(value)
 
 
 def private_connection_values(
@@ -764,6 +2436,7 @@ def captured_test_rows(
     excluded = {
         "format_version", "captured_at", "api_version", "server_version",
         "datetime_policy", "finished_at", "seed", "operator_matrix", "_request_metadata",
+        "_rest_exchange_metadata", "_rest_setup_metadata", "rest_api_version", "rest_spec",
     }
     rows: list[tuple[str, str, dict[str, Any] | list[Any] | str, Any]] = []
     for section, captured in query_results.items():
@@ -811,7 +2484,93 @@ def captured_test_rows(
     return rows
 
 
-def render_query_matrix(query_results: dict[str, Any]) -> str:
+def rest_test_rows(
+    results: dict[str, Any],
+) -> list[tuple[str, str, dict[str, Any], list[dict[str, Any]]]]:
+    """Collect REST cases and their HTTP exchanges, including named observations."""
+    rows = []
+    exchange_metadata = results.get("_rest_exchange_metadata", {})
+    for section in REST_SECTIONS:
+        if section not in results:
+            continue
+        captured = results[section]
+
+        def append(case: str, record: Any) -> None:
+            """Keep one case and use named exchange metadata when needed."""
+            data = record if isinstance(record, dict) else {"result": record}
+            exchanges = data.get("rest_exchanges", exchange_metadata.get(section, {}).get(case, []))
+            rows.append((section, case, data, exchanges))
+
+        def case_name(record: Any, index: int) -> str:
+            """Use stable query IDs, labels, or entity-name variants where available."""
+            if isinstance(record, dict):
+                if record.get("query_id") or record.get("label"):
+                    return str(record.get("query_id") or record["label"])
+                if record.get("variant"):
+                    return f"{record.get('entity_type') or record.get('form')}/{record['variant']}"
+                if record.get("entity_type"):
+                    return str(record["entity_type"])
+            return f"case-{index:03d}"
+
+        if isinstance(captured, list):
+            for index, record in enumerate(captured, 1):
+                append(case_name(record, index), record)
+        elif isinstance(captured, dict):
+            for name, value in captured.items():
+                if isinstance(value, list) and value and all(isinstance(item, dict) for item in value):
+                    for index, record in enumerate(value, 1):
+                        append(f"{name}/{case_name(record, index)}", record)
+                else:
+                    append(name, value)
+        else:
+            append(section, captured)
+    return rows
+
+
+def render_rest_query_matrix(
+    rpc_results: dict[str, Any], rest_results: dict[str, Any],
+) -> list[str]:
+    """Render paired RPC calls and the actual REST exchanges for every captured case."""
+    rpc_requests = {
+        (section, case): request
+        for section, case, request, _ in captured_test_rows(rpc_results)
+    }
+    rows = rest_test_rows(rest_results)
+    lines = ["", "## REST captures", ""]
+    current = None
+    for section, case, record, exchanges in rows:
+        if section != current:
+            current = section
+            lines.extend([
+                f"### REST `{section}`", "",
+                "| Case | Shotgun call | REST request | Status / response |",
+                "| --- | --- | --- | --- |",
+            ])
+        request = rpc_requests.get((section, case), record.get("request"))
+        if request is None and "method" in record and "kwargs" in record:
+            request = {"method": record["method"], "kwargs": record["kwargs"]}
+        rpc_call = format_request(section, case, request) if request is not None else "REST-only case"
+        request_parts = []
+        response_parts = []
+        for exchange in exchanges:
+            sent, received = exchange["request"], exchange["response"]
+            query = urlencode(sent.get("query") or [])
+            path = sent["path"] + ("?" + query if query else "")
+            body = "" if sent.get("body") is None else f" {python_repr(sent['body'])}"
+            request_parts.append(f"{sent['method']} {path}{body}")
+            response_parts.append(f"{received['status']} {python_repr(received.get('body'))}")
+        lines.append(
+            f"| `{case}` | {python_cell(rpc_call)} | "
+            f"{python_cell('; '.join(request_parts) or 'No HTTP exchange captured')} | "
+            f"{python_cell('; '.join(response_parts) or format_result(record))} |"
+        )
+    lines.append("")
+    return lines
+
+
+def render_query_matrix(
+    query_results: dict[str, Any], rest_results: dict[str, Any] | None = None,
+) -> str:
     """Render the operator matrix and every captured test with its recorded result."""
     operator_matrix = query_results["operator_matrix"]
     rows = captured_test_rows(query_results)
@@ -861,18 +2620,25 @@ def render_query_matrix(query_results: dict[str, Any]) -> str:
                 f"{python_cell(format_result(result))} |"
             )
         lines.append("")
+    if rest_results is not None:
+        lines.extend(render_rest_query_matrix(query_results, rest_results))
     return "\n".join(lines)
 
 
 def write_query_matrix(
     path: Path = DEFAULT_QUERY_MATRIX_FILE,
     query_file: Path = DEFAULT_QUERY_FILE,
+    rest_query_file: Path = DEFAULT_REST_QUERY_FILE,
 ) -> None:
-    """Overwrite the generated document from the trusted captured query fixture."""
+    """Overwrite the generated document from the trusted RPC and optional REST fixtures."""
     with query_file.open("rb") as stream:
         query_results = pickle.load(stream)
+    rest_results = None
+    if rest_query_file.is_file():
+        with rest_query_file.open("rb") as stream:
+            rest_results = pickle.load(stream)
     with path.open("w", encoding="utf-8", newline="\n") as stream:
-        stream.write(render_query_matrix(query_results))
+        stream.write(render_query_matrix(query_results, rest_results))
 
 
 def filter_arguments(
@@ -1375,8 +3141,11 @@ def find_test_fields(
 def seed_project(
     client: Shotgun,
     project_name: str | None,
+    on_create: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Create a project covering filter values and return its replay inputs."""
+    """Create filter seed records and optionally register each one immediately for cleanup."""
+    if isinstance(client, RestShotgun):
+        raise ValueError("Seed projects must be created with a JSON-RPC client")
     fields, definitions = find_test_fields(client)
     anchor = datetime.now(timezone.utc).replace(microsecond=0)
     suffix = uuid4().hex[:12]
@@ -1402,6 +3171,8 @@ def seed_project(
     def create(key: str, entity: str, data: dict[str, Any]) -> dict[str, Any]:
         """Remember replay inputs without persisting server-added or private fields."""
         result = entity_link(client.create(entity, data))
+        if on_create is not None:
+            on_create(result)
         shotgun_data_snapshot["entities"][key] = result
         shotgun_data_snapshot["entity_names"][key] = (
             data.get("code")
@@ -1607,8 +3378,9 @@ def capture_queries(
     client: Shotgun,
     shotgun_data_snapshot: dict[str, Any],
     private_values: list[str | None],
+    server_version: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
-    """Run each query against the new seed and keep faults separate from empty results."""
+    """Capture query outcomes, using an RPC-provided server version when supplied."""
     project = client.find_one(
         "Project",
         [["id", "is", shotgun_data_snapshot["project"]["id"]]],
@@ -1616,7 +3388,8 @@ def capture_queries(
     )
     if project is None or project.get("code") != shotgun_data_snapshot["project_code"]:
         raise ValueError("The synthetic project was not found on the server")
-    server_version = client.server_caps.version
+    if server_version is None:
+        server_version = client.server_caps.version
     if server_version is None:
         raise RuntimeError("The server did not report its version")
     entity_types = {
@@ -1645,6 +3418,8 @@ def capture_queries(
     queries = make_queries(shotgun_data_snapshot)
     for index, query in enumerate(queries, start=1):
         record = dict(query)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        sequence = trace.sequence if trace else 0
         record["started_at"] = datetime.now(timezone.utc).isoformat()
         start = perf_counter()
         try:
@@ -1666,6 +3441,10 @@ def capture_queries(
             record["result"] = result
             record["outcome"] = "result"
         record["finished_at"] = datetime.now(timezone.utc).isoformat()
+        if trace:
+            exchanges = trace.exchanges_since(sequence)
+            if exchanges:
+                record["rest_exchanges"] = exchanges
         check_public_data(record, private_values)
         query_results["queries"].append(record)
         if index % 100 == 0:
@@ -1716,6 +3495,7 @@ def capture_parent_retirement_mutations(
                 client.revive(kind, parent["id"])
             for record in reversed(records):
                 client.delete(record["type"], record["id"])
+    cases.finish_rest_teardown()
     check_public_data(cases, private_values)
     return cases
 
@@ -1775,6 +3555,7 @@ def capture_booking_mutations(
                 })
     finally:
         client.delete("Booking", booking["id"])
+    cases.finish_rest_teardown()
     check_public_data(cases, private_values)
     return cases
 
@@ -1817,6 +3598,7 @@ def capture_task_schedule_mutations(
                 cases.append(case)
             finally:
                 client.delete("Task", task["id"])
+    cases.finish_rest_teardown()
     return cases
 
 
@@ -1847,6 +3629,7 @@ def capture_task_create_mutations(
             cases.append(case)
         finally:
             client.delete("Task", task["id"])
+    cases.finish_rest_teardown()
     return cases
 
 
@@ -1984,7 +3767,17 @@ def capture_task_split_mutations(
             cases.append(case)
         finally:
             client.delete("Task", task["id"])
+    cases.finish_rest_teardown()
     return cases
+
+
+def rpc_setup_client(client: Shotgun, setup_client: Shotgun | None) -> Shotgun:
+    """Use a separate RPC client for setup when a capture uses REST."""
+    if isinstance(client, RestShotgun):
+        if setup_client is None or isinstance(setup_client, RestShotgun):
+            raise ValueError("This REST capture requires a JSON-RPC setup client")
+        return setup_client
+    return client
 
 
 def retire_calendar_rules(client: Shotgun, owner_field: str, owner: dict[str, Any]) -> None:
@@ -1994,13 +3787,18 @@ def retire_calendar_rules(client: Shotgun, owner_field: str, owner: dict[str, An
 
 
 def capture_project_calendar_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture schedules using a disposable project's dated workday exception."""
-    project = client.create("Project", {"name": f"synthetic calendar {uuid4().hex}"})
+    rules_client = rpc_setup_client(client, setup_client)
+    project_data = {"name": f"synthetic calendar {uuid4().hex}"}
+    project = rules_client.create("Project", project_data)
     cases = CaptureCases()
     fields = ["start_date", "due_date", "duration", "splits", "split_durations"]
     try:
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(project, "Project")
         client.work_schedule_update(
             "2026-12-09", False, description="synthetic holiday",
             project=project, recalculate_field="due_date",
@@ -2031,26 +3829,40 @@ def capture_project_calendar_mutations(
                 cases.append(case)
             finally:
                 client.delete("Task", task["id"])
+        if isinstance(client, RestShotgun) and trace:
+            cases[0]["setup"] = trace.normalize([rest_create_setup(project, project_data)])
     finally:
-        retire_calendar_rules(client, "project", project)
-        client.delete("Project", project["id"])
+        retire_calendar_rules(rules_client, "project", project)
+        rules_client.delete("Project", project["id"])
     return cases
 
 
 def capture_user_calendar_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture disposable users' dated calendar overrides and reassignment effects."""
-    project = client.create("Project", {"name": f"synthetic calendar {uuid4().hex}"})
+    rules_client = rpc_setup_client(client, setup_client)
+    project_data = {"name": f"synthetic calendar {uuid4().hex}"}
+    project = rules_client.create("Project", project_data)
     users = []
+    user_data = []
     cases = CaptureCases()
     fields = ["start_date", "due_date", "duration", "splits", "split_durations"]
     try:
         for name in ("first", "second"):
-            users.append(client.create("HumanUser", {
+            data = {
                 "login": f"fake_sg_calendar_{name}_{uuid4().hex}",
                 "firstname": name, "lastname": "Calendar", "sg_status_list": "dis",
-            }))
+            }
+            user_data.append(data)
+            users.append(rules_client.create("HumanUser", data))
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(project, "Project")
+            for user in users:
+                trace.remember_entity(user, "HumanUser")
+            if isinstance(client, RestShotgun):
+                cases._request_sequence = trace.sequence
         client.work_schedule_update(
             "2026-12-09", False, description="synthetic project holiday",
             project=project, recalculate_field="due_date",
@@ -2098,28 +3910,40 @@ def capture_user_calendar_mutations(
                 cases.append(case)
             finally:
                 client.delete("Task", task["id"])
+        if isinstance(client, RestShotgun) and trace:
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(project, project_data),
+                *[rest_create_setup(user, data) for user, data in zip(users, user_data)],
+            ])
     finally:
-        retire_calendar_rules(client, "project", project)
+        retire_calendar_rules(rules_client, "project", project)
         for user in users:
-            retire_calendar_rules(client, "user", user)
-        client.delete("Project", project["id"])
+            retire_calendar_rules(rules_client, "user", user)
+        rules_client.delete("Project", project["id"])
         for user in users:
-            client.delete("HumanUser", user["id"])
+            rules_client.delete("HumanUser", user["id"])
     return cases
 
 
 def capture_recurring_calendar_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture project and user weekly rules with optional inclusive date bounds."""
-    project = client.create("Project", {"name": f"synthetic weekly calendar {uuid4().hex}"})
+    rules_client = rpc_setup_client(client, setup_client)
+    project_data = {"name": f"synthetic weekly calendar {uuid4().hex}"}
+    project = rules_client.create("Project", project_data)
     user = None
     cases = CaptureCases()
     try:
-        user = client.create("HumanUser", {
+        user_data = {
             "login": f"fake_sg_weekly_{uuid4().hex}", "firstname": "Weekly",
             "lastname": "Calendar", "sg_status_list": "dis",
-        })
+        }
+        user = rules_client.create("HumanUser", user_data)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(project, "Project")
+            trace.remember_entity(user, "HumanUser")
         for owner in ("project", "user"):
             for start, end in (
                 (None, None), ("2026-12-09", None), (None, "2026-12-09"),
@@ -2131,8 +3955,11 @@ def capture_recurring_calendar_mutations(
                     "day_of_week": 3, "working": False, "precedence": 1,
                     "start_date": start, "end_date": end,
                 }
-                rule = client.create("WorkDayRule", data)
+                rule = rules_client.create("WorkDayRule", data)
                 try:
+                    if isinstance(client, RestShotgun) and trace:
+                        trace.remember_entity(rule, "WorkDayRule")
+                        cases._request_sequence = trace.sequence
                     task = client.create("Task", {
                         "project": project, "content": "synthetic weekly calendar",
                         "start_date": "2026-12-07", "duration": 1440,
@@ -2145,29 +3972,50 @@ def capture_recurring_calendar_mutations(
                         }
                         check_public_data(case, private_values)
                         cases.append(case)
+                        if isinstance(client, RestShotgun) and trace:
+                            trace.remember_entity(task, "Task")
+                            setup = []
+                            if len(cases) == 1:
+                                setup.extend([
+                                    rest_create_setup(project, project_data),
+                                    rest_create_setup(user, user_data),
+                                ])
+                            setup.append(rest_create_setup(rule, data))
+                            case["setup"] = trace.normalize(setup)
+                            case["teardown"] = trace.normalize([
+                                {"method": "delete", "kwargs": {"entity_type": "Task", "entity_id": task["id"]}},
+                                {"method": "delete", "kwargs": {"entity_type": "WorkDayRule", "entity_id": rule["id"]}},
+                            ])
                     finally:
-                        client.delete("Task", task["id"])
+                        rules_client.delete("Task", task["id"])
                 finally:
-                    client.delete("WorkDayRule", rule["id"])
+                    rules_client.delete("WorkDayRule", rule["id"])
     finally:
         if user is not None:
-            client.delete("HumanUser", user["id"])
-        client.delete("Project", project["id"])
+            rules_client.delete("HumanUser", user["id"])
+        rules_client.delete("Project", project["id"])
     return cases
 
 
 def capture_calendar_precedence_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture conflicting project and user rule precedence and equal-priority ties."""
-    project = client.create("Project", {"name": f"synthetic rule priority {uuid4().hex}"})
+    rules_client = rpc_setup_client(client, setup_client)
+    project_data = {"name": f"synthetic rule priority {uuid4().hex}"}
+    project = rules_client.create("Project", project_data)
     user = None
     cases = CaptureCases()
     try:
-        user = client.create("HumanUser", {
+        user_data = {
             "login": f"fake_sg_priority_{uuid4().hex}", "firstname": "Priority",
             "lastname": "Calendar", "sg_status_list": "dis",
-        })
+        }
+        user = rules_client.create("HumanUser", user_data)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(project, "Project")
+            trace.remember_entity(user, "HumanUser")
         scenarios = [
             [("project", False, 100), ("user", True, 1)],
             [("project", False, 1), ("user", True, 100)],
@@ -2180,12 +4028,19 @@ def capture_calendar_precedence_mutations(
         ]
         for rules in scenarios:
             created = []
+            rule_data = []
             try:
                 for owner, working, precedence in rules:
-                    created.append(client.create("WorkDayRule", {
+                    data = {
                         owner: project if owner == "project" else user,
                         "day_of_week": 3, "working": working, "precedence": precedence,
-                    }))
+                    }
+                    rule_data.append(data)
+                    created.append(rules_client.create("WorkDayRule", data))
+                if isinstance(client, RestShotgun) and trace:
+                    for rule in created:
+                        trace.remember_entity(rule, "WorkDayRule")
+                    cases._request_sequence = trace.sequence
                 assigned = any(owner == "user" for owner, _, _ in rules)
                 task = client.create("Task", {
                     "project": project, "content": "synthetic priority calendar",
@@ -2196,28 +4051,50 @@ def capture_calendar_precedence_mutations(
                     case = {"rules": rules, "due_date": task["due_date"]}
                     check_public_data(case, private_values)
                     cases.append(case)
+                    if isinstance(client, RestShotgun) and trace:
+                        trace.remember_entity(task, "Task")
+                        setup = []
+                        if len(cases) == 1:
+                            setup.extend([
+                                rest_create_setup(project, project_data),
+                                rest_create_setup(user, user_data),
+                            ])
+                        setup.extend(rest_create_setup(rule, data) for rule, data in zip(created, rule_data))
+                        case["setup"] = trace.normalize(setup)
+                        case["teardown"] = trace.normalize([
+                            {"method": "delete", "kwargs": {"entity_type": "Task", "entity_id": task["id"]}},
+                            *[
+                                {"method": "delete", "kwargs": {"entity_type": "WorkDayRule", "entity_id": rule["id"]}}
+                                for rule in created
+                            ],
+                        ])
                 finally:
-                    client.delete("Task", task["id"])
+                    rules_client.delete("Task", task["id"])
             finally:
                 for rule in created:
-                    client.delete("WorkDayRule", rule["id"])
+                    rules_client.delete("WorkDayRule", rule["id"])
     finally:
         if user is not None:
-            client.delete("HumanUser", user["id"])
-        client.delete("Project", project["id"])
+            rules_client.delete("HumanUser", user["id"])
+        rules_client.delete("Project", project["id"])
     return cases
 
 
 def capture_workday_rule_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture how rule creation, retirement, and revival reschedule existing tasks."""
-    project = client.create("Project", {"name": f"synthetic rule changes {uuid4().hex}"})
+    rules_client = rpc_setup_client(client, setup_client)
+    project_data = {"name": f"synthetic rule changes {uuid4().hex}"}
+    project = rules_client.create("Project", project_data)
     user = None
     tasks = []
     cases = CaptureCases()
     fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
     try:
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(project, "Project")
         user = client.create("HumanUser", {
             "login": f"fake_sg_rule_{uuid4().hex}", "firstname": "Rule",
             "lastname": "Calendar", "sg_status_list": "dis",
@@ -2249,10 +4126,68 @@ def capture_workday_rule_mutations(
             return result
 
         for owner in ("user", "project"):
-            rule = client.create("WorkDayRule", {
+            data = {
                 owner: user if owner == "user" else project,
                 "day_of_week": 3, "working": False, "precedence": 1,
-            })
+            }
+            if isinstance(client, RestShotgun):
+                interventions = []
+
+                def observe(operation: Any) -> tuple[dict[str, Any], Any]:
+                    """Record an actual REST rule operation or its explicit fault."""
+                    try:
+                        result = operation()
+                    except AuthenticationFault:
+                        raise
+                    except Fault as error:
+                        return {"outcome": "error", "type": type(error).__name__, "message": str(error)}, None
+                    return {"outcome": "result"}, result
+
+                created, rule = observe(lambda: client.create("WorkDayRule", data))
+                created["state"] = capture()
+                if rule is None:
+                    before_exchange = len(trace.exchanges_since(cases._request_sequence)) if trace else 0
+                    rule = rules_client.create("WorkDayRule", data)
+                    if trace:
+                        trace.remember_entity(rule, "WorkDayRule")
+                        interventions.append({
+                            "before_exchange": before_exchange, "action": rest_create_setup(rule, data),
+                        })
+                recorded_case = None
+                try:
+                    deleted, _ = observe(lambda: client.delete("WorkDayRule", rule["id"]))
+                    deleted["state"] = capture()
+                    if deleted["outcome"] == "error":
+                        before_exchange = len(trace.exchanges_since(cases._request_sequence)) if trace else 0
+                        deletion = rules_client.delete("WorkDayRule", rule["id"])
+                        interventions.append({
+                            "before_exchange": before_exchange,
+                            "action": {
+                                "method": "delete",
+                                "kwargs": {"entity_type": "WorkDayRule", "entity_id": rule["id"]},
+                                "result": deletion,
+                            },
+                        })
+                    revived, _ = observe(lambda: client.revive("WorkDayRule", rule["id"]))
+                    revived["state"] = capture()
+                    case = {"owner": owner, "created": created, "deleted": deleted, "revived": revived}
+                    check_public_data(case, private_values)
+                    cases.append(case)
+                    if trace:
+                        if len(cases) == 1:
+                            case["setup"] = trace.normalize([rest_create_setup(project, project_data)])
+                        case["interventions"] = trace.normalize(interventions)
+                        case["teardown"] = trace.normalize([{
+                            "method": "delete",
+                            "kwargs": {"entity_type": "WorkDayRule", "entity_id": rule["id"]},
+                        }])
+                        recorded_case = case
+                finally:
+                    deleted_result = rules_client.delete("WorkDayRule", rule["id"])
+                    if recorded_case is not None:
+                        recorded_case["teardown"][0]["result"] = deleted_result
+                continue
+            rule = client.create("WorkDayRule", data)
             try:
                 created = capture()
                 client.delete("WorkDayRule", rule["id"])
@@ -2271,22 +4206,62 @@ def capture_workday_rule_mutations(
             client.delete("Task", task["id"])
         if user is not None:
             client.delete("HumanUser", user["id"])
-        client.delete("Project", project["id"])
+        rules_client.delete("Project", project["id"])
     return cases
 
 
 def capture_work_schedule_api(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> dict[str, Any]:
     """Capture work_schedule_read, work_schedule_update, duration recalculation, and faults."""
+    rules_client = rpc_setup_client(client, setup_client)
     trace = _ACTIVE_REQUEST_TRACE.get()
-    project = client.create("Project", {"name": f"synthetic ws api {uuid4().hex}"})
+    setup_actions = []
+
+    def create_setup(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create a synthetic setup record through RPC and capture its identity."""
+        entity = rules_client.create(entity_type, data)
+        if isinstance(client, RestShotgun) and trace:
+            trace.remember_entity(entity, entity_type)
+            setup_actions.append(rest_create_setup(entity, data))
+        return entity
+
+    def retire_rule(record_id: int) -> None:
+        """Retire a recorded calendar rule before the next schedule stage."""
+        deleted = rules_client.delete("WorkDayRule", record_id)
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "WorkDayRule", "entity_id": record_id},
+                "result": deleted,
+            })
+
+    def retire_owned_rules(owner_field: str, owner: dict[str, Any]) -> None:
+        """Find and retire current rules for one synthetic owner."""
+        filters = [[owner_field, "is", owner]]
+        rules = rules_client.find("WorkDayRule", filters, ["id"])
+        if isinstance(client, RestShotgun) and trace:
+            for rule in rules:
+                trace.remember_entity(rule, "WorkDayRule")
+            setup_actions.append({
+                "method": "find", "kwargs": {"entity_type": "WorkDayRule", "filters": filters, "fields": ["id"]},
+                "result": rules,
+            })
+        for rule in rules:
+            retire_rule(rule["id"])
+
+    def stage(name: str) -> None:
+        """Place pending setup before a named dictionary-shaped observation."""
+        if isinstance(client, RestShotgun) and trace and setup_actions:
+            trace.section_setup.append({"before": name, "actions": trace.normalize(setup_actions)})
+            setup_actions.clear()
+
+    project = create_setup("Project", {"name": f"synthetic ws api {uuid4().hex}"})
     user = None
     created_tasks: list[int] = []
     created_rules: list[int] = []
     fields = ["start_date", "due_date", "duration", "milestone", "splits", "split_durations"]
     try:
-        user = client.create("HumanUser", {
+        user = create_setup("HumanUser", {
             "login": f"fake_sg_ws_{uuid4().hex}", "firstname": "Schedule",
             "lastname": "Api", "sg_status_list": "dis",
         })
@@ -2300,6 +4275,17 @@ def capture_work_schedule_api(
             text = text.replace(f"\"id\" => {user['id']}", "\"id\" => <user_id>")
             return text
 
+        def schedule_update(*args: Any, **kwargs: Any) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            """Record REST update faults while retaining the RPC capture's strict behavior."""
+            try:
+                return client.work_schedule_update(*args, **kwargs), None
+            except AuthenticationFault:
+                raise
+            except Fault as error:
+                if not isinstance(client, RestShotgun):
+                    raise
+                return None, {"outcome": "error", "type": type(error).__name__, "message": normalize_error(error)}
+
         def read_case(
             label: str, start: str, end: str, *, use_project: bool = False, use_user: bool = False,
         ) -> dict[str, Any]:
@@ -2310,10 +4296,14 @@ def capture_work_schedule_api(
                 project=proj_ref if use_project else None,
                 user=user_ref if use_user else None,
             )
-            return attach_captured_request({
+            case = attach_captured_request({
                 "label": label, "start_date": start, "end_date": end,
                 "use_project": use_project, "use_user": use_user, "result": result,
             }, request_sequence)
+            if setup_actions and trace:
+                case["setup"] = trace.normalize(setup_actions)
+                setup_actions.clear()
+            return case
 
         read_cases: list[dict[str, Any]] = [
             read_case("studio_week", "2026-12-05", "2026-12-13"),
@@ -2347,7 +4337,7 @@ def capture_work_schedule_api(
                 data["project"] = proj_ref
             if spec["owner"] in ("user", "both"):
                 data["user"] = user_ref
-            created_rules.append(client.create("WorkDayRule", data)["id"])
+            created_rules.append(create_setup("WorkDayRule", data)["id"])
 
         read_cases.extend([
             read_case("project_reasons_and_ties", "2026-12-07", "2026-12-12", use_project=True),
@@ -2357,27 +4347,28 @@ def capture_work_schedule_api(
 
         # Clean rules before testing work_schedule_update & duration recalculation.
         for rule_id in created_rules:
-            client.delete("WorkDayRule", rule_id)
+            retire_rule(rule_id)
         created_rules.clear()
+        stage("update_payloads")
 
         # Test work_schedule_update replacement & return payload.
         updates_sequence = trace.sequence if trace else 0
-        upd_1 = client.work_schedule_update(
+        upd_1 = schedule_update(
             "2026-12-08", False, description="  synthetic holiday  ", project=proj_ref,
         )
-        upd_2 = client.work_schedule_update(
+        upd_2 = schedule_update(
             "2026-12-08", True, description="", project=proj_ref,
         )
-        upd_user = client.work_schedule_update(
+        upd_user = schedule_update(
             "2026-12-12", True, description="synthetic sat", user=user_ref,
         )
         record_case_requests(["update_payloads"], updates_sequence)
         update_payloads = [
-            {
+            error if error is not None else {
                 "date": res["date"], "working": res["working"], "description": res["description"],
                 "has_project": res["project"] is not None, "has_user": res["user"] is not None,
             }
-            for res in (upd_1, upd_2, upd_user)
+            for res, error in (upd_1, upd_2, upd_user)
         ]
         after_updates_sequence = trace.sequence if trace else 0
         after_updates_read = {
@@ -2387,8 +4378,8 @@ def capture_work_schedule_api(
         record_case_requests(["after_updates_read"], after_updates_sequence)
 
         # Clean rules before duration recalculation scenarios.
-        retire_calendar_rules(client, "project", proj_ref)
-        retire_calendar_rules(client, "user", user_ref)
+        retire_owned_rules("project", proj_ref)
+        retire_owned_rules("user", user_ref)
 
         task_specs = [
             ("unsplit", {"start_date": "2026-12-07", "duration": 1440}, None),
@@ -2418,11 +4409,26 @@ def capture_work_schedule_api(
         ]
         tasks: list[tuple[str, int]] = []
         for label, initial, splits in task_specs:
-            task = client.create("Task", {"project": proj_ref, "content": f"ws {label}", **initial})
+            data = {"project": proj_ref, "content": f"ws {label}", **initial}
+            sequence = trace.sequence if trace else 0
+            task = client.create("Task", data)
             created_tasks.append(task["id"])
+            if isinstance(client, RestShotgun) and trace:
+                action = rest_create_setup(task, data)
+                action["method"] = "rest_create"
+                action["rest_exchanges"] = trace.exchanges_since(sequence)
+                setup_actions.append(action)
             if splits:
-                client.update("Task", task["id"], {"splits": splits})
+                sequence = trace.sequence if trace else 0
+                updated = client.update("Task", task["id"], {"splits": splits})
+                if isinstance(client, RestShotgun) and trace:
+                    setup_actions.append({
+                        "method": "rest_update", "kwargs": {
+                            "entity_type": "Task", "entity_id": task["id"], "data": {"splits": splits},
+                        }, "result": updated, "rest_exchanges": trace.exchanges_since(sequence),
+                    })
             tasks.append((label, task["id"]))
+        stage("after_dur_off")
 
         def snapshot_tasks() -> dict[str, dict[str, Any]]:
             """Read scheduling fields for all synthetic tasks."""
@@ -2435,21 +4441,21 @@ def capture_work_schedule_api(
             return out
 
         after_dur_off_sequence = trace.sequence if trace else 0
-        client.work_schedule_update(
+        _, dur_off_error = schedule_update(
             "2026-12-09", False, description="synthetic dur off",
             project=proj_ref, recalculate_field="duration",
         )
         after_dur_off = snapshot_tasks()
         record_case_requests(["after_dur_off"], after_dur_off_sequence)
         after_dur_on_sequence = trace.sequence if trace else 0
-        client.work_schedule_update(
+        _, dur_on_error = schedule_update(
             "2026-12-09", True, description="synthetic dur on",
             project=proj_ref, recalculate_field="duration",
         )
         after_dur_on = snapshot_tasks()
         record_case_requests(["after_dur_on"], after_dur_on_sequence)
         after_due_off_sequence = trace.sequence if trace else 0
-        client.work_schedule_update(
+        _, due_off_error = schedule_update(
             "2026-12-09", False, description="synthetic due off",
             project=proj_ref, recalculate_field="due_date",
         )
@@ -2497,16 +4503,26 @@ def capture_work_schedule_api(
                 "project": None, "user": {"type": "HumanUser", "id": 99999999}, "recalculate_field": None,
             }),
         ):
-            if trace:
+            if trace and not isinstance(client, RestShotgun):
                 trace.record_request("_call_rpc", {"method": method, "params": call_params})
             try:
-                client._call_rpc(method, call_params)
+                if isinstance(client, RestShotgun):
+                    result = getattr(client, method)(**call_params)
+                else:
+                    result = client._call_rpc(method, call_params)
             except AuthenticationFault:
                 raise
             except Fault as error:
-                error_cases.append({"label": label, "method": method, "error": normalize_error(error)})
+                case = {"label": label, "method": method, "error": normalize_error(error)}
+                if isinstance(client, RestShotgun):
+                    case["type"] = type(error).__name__
+                error_cases.append(case)
             else:
-                raise RuntimeError(f"Expected fault for work schedule case {label}")
+                if not isinstance(client, RestShotgun):
+                    raise RuntimeError(f"Expected fault for work schedule case {label}")
+                error_cases.append({
+                    "label": label, "method": method, "result": trace.normalize(result) if trace else result,
+                })
 
         payload = {
             "rule_specs": rule_specs,
@@ -2522,37 +4538,76 @@ def capture_work_schedule_api(
             "after_due_off": after_due_off,
             "error_cases": error_cases,
         }
+        if isinstance(client, RestShotgun):
+            payload["recalculation_errors"] = {
+                "after_dur_off": dur_off_error,
+                "after_dur_on": dur_on_error,
+                "after_due_off": due_off_error,
+            }
         check_public_data(payload, private_values)
         return payload
     finally:
         for tid in created_tasks:
+            sequence = trace.sequence if trace else 0
             try:
-                client.update("Task", tid, {"splits": None})
-            except Fault:
-                pass
-            client.delete("Task", tid)
-        retire_calendar_rules(client, "project", entity_link(project))
+                updated = client.update("Task", tid, {"splits": None})
+                update_result = {"result": updated}
+            except Fault as error:
+                update_result = {"error": str(error)}
+            if isinstance(client, RestShotgun) and trace:
+                setup_actions.append({
+                    "method": "rest_update", "kwargs": {
+                        "entity_type": "Task", "entity_id": tid, "data": {"splits": None},
+                    }, **update_result, "rest_exchanges": trace.exchanges_since(sequence),
+                })
+            sequence = trace.sequence if trace else 0
+            deleted = client.delete("Task", tid)
+            if isinstance(client, RestShotgun) and trace:
+                setup_actions.append({
+                    "method": "rest_delete", "kwargs": {"entity_type": "Task", "entity_id": tid},
+                    "result": deleted, "rest_exchanges": trace.exchanges_since(sequence),
+                })
+        retire_owned_rules("project", entity_link(project))
         if user is not None:
-            retire_calendar_rules(client, "user", entity_link(user))
+            retire_owned_rules("user", entity_link(user))
         for rule_id in created_rules:
             try:
-                client.delete("WorkDayRule", rule_id)
+                rules_client.delete("WorkDayRule", rule_id)
             except Fault:
                 pass
         if user is not None:
-            client.delete("HumanUser", user["id"])
-        client.delete("Project", project["id"])
+            deleted = rules_client.delete("HumanUser", user["id"])
+            if isinstance(client, RestShotgun):
+                setup_actions.append({
+                    "method": "delete", "kwargs": {"entity_type": "HumanUser", "entity_id": user["id"]},
+                    "result": deleted,
+                })
+        deleted = rules_client.delete("Project", project["id"])
+        if isinstance(client, RestShotgun) and trace:
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": project["id"]},
+                "result": deleted,
+            })
+            trace.section_setup.append({"after": "error_cases", "actions": trace.normalize(setup_actions)})
 
 
 def capture_web_url_attachments(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture Attachment creation and links for repeated web URL writes."""
-    project = client.create("Project", {"name": f"synthetic web attachments {uuid4().hex}"})
+    setup = rpc_setup_client(client, setup_client)
+    project_data = {"name": f"synthetic web attachments {uuid4().hex}"}
+    project = setup.create("Project", project_data)
     asset = None
     cases = CaptureCases()
     try:
-        asset = client.create("Asset", {"project": project, "code": "synthetic web attachments"})
+        asset_data = {"project": entity_link(project), "code": "synthetic web attachments"}
+        asset = setup.create("Asset", asset_data)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(project, "Project")
+            trace.remember_entity(asset, "Asset")
+            cases._request_sequence = trace.sequence
         for value in (
             {"url": "https://example.invalid/a.txt"},
             {"url": "https://example.invalid/a.txt"},
@@ -2566,6 +4621,9 @@ def capture_web_url_attachments(
                 "Attachment", [["project", "is", project]],
                 ["this_file", "attachment_links"], order=[{"field_name": "id", "direction": "asc"}],
             )
+            if trace:
+                for attachment in attachments:
+                    trace.remember_entity(attachment, "Attachment")
             case = {
                 "value": value,
                 "result": result["sg_creative_brief"],
@@ -2583,17 +4641,23 @@ def capture_web_url_attachments(
             }
             check_public_data(case, private_values)
             cases.append(case)
+        if isinstance(client, RestShotgun) and trace:
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(project, project_data),
+                rest_create_setup(asset, asset_data),
+            ])
     finally:
         if asset is not None:
-            client.delete("Asset", asset["id"])
-        client.delete("Project", project["id"])
+            setup.delete("Asset", asset["id"])
+        setup.delete("Project", project["id"])
     return cases
 
 
 def capture_local_url_attachments(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture local URL paths and Attachment links using disposable storage roots."""
+    setup = rpc_setup_client(client, setup_client)
     suffix = uuid4().hex
     roots = {
         "linux": f"/fake_sg_reference_{suffix}",
@@ -2603,11 +4667,20 @@ def capture_local_url_attachments(
     storage = project = asset = None
     cases = CaptureCases()
     try:
-        storage = client.create("LocalStorage", {
+        storage_data = {
             "code": f"synthetic_{suffix}", **{f"{key}_path": value for key, value in roots.items()},
-        })
-        project = client.create("Project", {"name": f"synthetic local attachments {suffix}"})
-        asset = client.create("Asset", {"project": project, "code": "synthetic local attachments"})
+        }
+        project_data = {"name": f"synthetic local attachments {suffix}"}
+        storage = setup.create("LocalStorage", storage_data)
+        project = setup.create("Project", project_data)
+        asset_data = {"project": entity_link(project), "code": "synthetic local attachments"}
+        asset = setup.create("Asset", asset_data)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(storage, "LocalStorage")
+            trace.remember_entity(project, "Project")
+            trace.remember_entity(asset, "Asset")
+            cases._request_sequence = trace.sequence
 
         def clean(value: dict[str, Any]) -> dict[str, Any]:
             """Replace disposable storage identities and roots with replay placeholders."""
@@ -2641,6 +4714,9 @@ def capture_local_url_attachments(
                 "Attachment", [["project", "is", project]],
                 ["this_file", "attachment_links"], order=[{"field_name": "id", "direction": "asc"}],
             )
+            if trace:
+                for attachment in attachments:
+                    trace.remember_entity(attachment, "Attachment")
             input_value = dict(value)
             for platform, root in roots.items():
                 input_value["local_path"] = input_value["local_path"].replace(root, f"<{platform}>")
@@ -2661,13 +4737,19 @@ def capture_local_url_attachments(
             }
             check_public_data(case, private_values)
             cases.append(case)
+        if isinstance(client, RestShotgun) and trace:
+            cases[0]["setup"] = trace.normalize([
+                rest_create_setup(storage, storage_data),
+                rest_create_setup(project, project_data),
+                rest_create_setup(asset, asset_data),
+            ])
     finally:
         if asset is not None:
-            client.delete("Asset", asset["id"])
+            setup.delete("Asset", asset["id"])
         if project is not None:
-            client.delete("Project", project["id"])
+            setup.delete("Project", project["id"])
         if storage is not None:
-            client.delete("LocalStorage", storage["id"])
+            setup.delete("LocalStorage", storage["id"])
     return cases
 
 
@@ -2676,20 +4758,32 @@ PIXEL_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQU
 
 
 def capture_thumbnail_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> dict[str, Any]:
     """Capture thumbnail and filmstrip URL shapes and clearing behavior."""
+    setup = rpc_setup_client(client, setup_client)
     trace = _ACTIVE_REQUEST_TRACE.get()
     project = asset = None
     try:
-        project = client.create("Project", {"name": f"synthetic thumbnails {uuid4().hex}"})
-        asset = client.create("Asset", {"project": project, "code": "synthetic thumbnails"})
+        project_data = {"name": f"synthetic thumbnails {uuid4().hex}"}
+        project = setup.create("Project", project_data)
+        asset_data = {"project": entity_link(project), "code": "synthetic thumbnails"}
+        asset = setup.create("Asset", asset_data)
+        if isinstance(client, RestShotgun) and trace:
+            trace.remember_entity(project, "Project")
+            trace.remember_entity(asset, "Asset")
+            trace.section_setup = trace.normalize([
+                rest_create_setup(project, project_data), rest_create_setup(asset, asset_data),
+            ])
         with TemporaryDirectory() as directory:
             path = Path(directory) / "synthetic.png"
-            path.write_bytes(base64.b64decode(PIXEL_PNG))
+            content = base64.b64decode(PIXEL_PNG)
+            path.write_bytes(content)
             image_sequence = trace.sequence if trace else 0
             thumbnail_id = client.upload_thumbnail("Asset", asset["id"], str(path))
             client.upload_filmstrip_thumbnail("Asset", asset["id"], str(path))
+            if isinstance(client, RestShotgun) and trace:
+                trace.retain_synthetic_upload(image_sequence, content, expected_count=2)
         record = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
         record_case_requests(["image_path_matches", "filmstrip_path_matches"], image_sequence)
         result = {
@@ -2705,9 +4799,9 @@ def capture_thumbnail_mutations(
         return result
     finally:
         if asset is not None:
-            client.delete("Asset", asset["id"])
+            setup.delete("Asset", asset["id"])
         if project is not None:
-            client.delete("Project", project["id"])
+            setup.delete("Project", project["id"])
 
 
 def capture_thumbnail_fixtures(
@@ -2825,20 +4919,30 @@ def capture_thumbnail_sharing(
 
 
 def capture_uploaded_attachment(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> dict[str, Any]:
     """Capture uploaded file metadata without recording source URLs or identities."""
+    setup = rpc_setup_client(client, setup_client)
     trace = _ACTIVE_REQUEST_TRACE.get()
     suffix = uuid4().hex
     tag_prefix = f"synthetic_upload_{suffix}"
     project = asset = attachment_id = None
     tags = []
     try:
-        project = client.create("Project", {"name": f"synthetic upload {suffix}"})
-        asset = client.create("Asset", {"project": project, "code": "synthetic upload"})
+        project_data = {"name": f"synthetic upload {suffix}"}
+        project = setup.create("Project", project_data)
+        asset_data = {"project": entity_link(project), "code": "synthetic upload"}
+        asset = setup.create("Asset", asset_data)
+        if isinstance(client, RestShotgun) and trace:
+            trace.remember_entity(project, "Project")
+            trace.remember_entity(asset, "Asset")
+            trace.section_setup = trace.normalize([
+                rest_create_setup(project, project_data), rest_create_setup(asset, asset_data),
+            ])
         with TemporaryDirectory() as directory:
             path = Path(directory) / "synthetic.txt"
-            path.write_bytes(b"synthetic upload contents")
+            content = b"synthetic upload contents"
+            path.write_bytes(content)
             attachment_sequence = trace.sequence if trace else 0
             attachment_id = client.upload(
                 "Asset", asset["id"], str(path), field_name="sg_creative_brief",
@@ -2846,6 +4950,8 @@ def capture_uploaded_attachment(
                 created_at=datetime(2020, 1, 2, 3, 4, 5, 999999, tzinfo=timezone(timedelta(hours=3))),
                 tag_list=f"{tag_prefix}, {tag_prefix}, , {tag_prefix}_other",
             )
+            if isinstance(client, RestShotgun) and trace:
+                trace.retain_synthetic_upload(attachment_sequence, content)
         attachment = client.find_one("Attachment", [["id", "is", attachment_id]], [
             "this_file", "file_size", "created_at", "project", "attachment_links", "tags",
         ])
@@ -2877,11 +4983,11 @@ def capture_uploaded_attachment(
         if attachment_id is not None:
             client.delete("Attachment", attachment_id)
         if asset is not None:
-            client.delete("Asset", asset["id"])
+            setup.delete("Asset", asset["id"])
         for tag in tags:
             client.delete("Tag", tag["id"])
         if project is not None:
-            client.delete("Project", project["id"])
+            setup.delete("Project", project["id"])
 
 
 def capture_actor_mutations(
@@ -2987,6 +5093,29 @@ class NoteMutationRecorder:
         self.remember(result)
         return result
 
+    def create_setup(
+        self, setup: Shotgun, actions: list[dict[str, Any]], entity_type: str, data: dict[str, Any],
+        return_fields: list[str] | None = None, *, link_only: bool = True,
+    ) -> dict[str, Any]:
+        """Create a setup entity through RPC for REST capture and record its replay action."""
+        if not isinstance(self.client, RestShotgun):
+            entity = self.create(entity_type, data, return_fields) if return_fields is not None else self.create(
+                entity_type, data,
+            )
+            return entity_link(entity) if link_only else entity
+        entity = setup.create(entity_type, data, return_fields) if return_fields is not None else setup.create(
+            entity_type, data,
+        )
+        self.remember(entity)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(entity, entity_type)
+        action = rest_create_setup(entity, data)
+        if return_fields is not None:
+            action["kwargs"]["return_fields"] = return_fields
+        actions.append(action)
+        return entity_link(entity) if link_only else entity
+
     def normalize(self, value: Any) -> Any:
         """Replace site-specific IDs, caller details, and times in one value."""
         if isinstance(value, dict):
@@ -3027,11 +5156,14 @@ class NoteMutationRecorder:
             )
         return value
 
-    def run(self, label: str, call: Any, creates: bool = False) -> Any:
+    def run(
+        self, label: str, call: Any, creates: bool = False, *, include_pending_requests: bool = False,
+    ) -> Any:
         """Record one result or explicit API fault and return the raw result.
 
         Set ``creates`` when the call returns new records, such as a batch, so
-        they receive placeholders before the result is normalized.
+        they receive placeholders before the result is normalized. Include
+        pending requests only when the RPC reference groups setup with a case.
         """
         trace = _ACTIVE_REQUEST_TRACE.get()
         request_sequence = trace.sequence if trace else 0
@@ -3040,21 +5172,29 @@ class NoteMutationRecorder:
         except AuthenticationFault:
             raise
         except Fault as error:
-            record = attach_captured_request({
+            record = {
                 "label": label, "outcome": "error", "message": self.normalize(str(error)),
-            }, request_sequence)
+            }
+            if not include_pending_requests:
+                record = attach_captured_request(record, request_sequence)
+            if isinstance(error, RestUntranslatable):
+                record["fault_type"] = "RestUntranslatable"
             self.steps.append(record)
             return None
         if creates:
             self.remember(result)
-        record = attach_captured_request({
+        record = {
             "label": label, "outcome": "result", "result": self.normalize(result),
-        }, request_sequence)
+        }
+        if not include_pending_requests:
+            record = attach_captured_request(record, request_sequence)
         self.steps.append(record)
         return result
 
 
-def capture_note_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_note_mutations(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture Note and Reply create, update, delete, revive, and batch behavior.
 
     The capture creates its own disposable projects so it can be replayed
@@ -3065,24 +5205,37 @@ def capture_note_mutations(client: Shotgun, private_values: list[str | None]) ->
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_note_mutations(client, private_values)
+        return _capture_note_mutations(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_note_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_note_mutations(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run the Note capture steps with client entity trimming already disabled."""
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
     recorder = NoteMutationRecorder(client)
     run = recorder.run
-    project = recorder.create("Project", {"name": f"fake-sg note capture {uuid4().hex}"})
-    retired_project = recorder.create("Project", {"name": f"fake-sg retired note capture {uuid4().hex}"})
+
+    def create_setup(
+        entity_type: str, data: dict[str, Any], return_fields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a setup record while keeping fields needed by the Note capture."""
+        return recorder.create_setup(setup, setup_actions, entity_type, data, return_fields, link_only=False)
+
+    project = create_setup("Project", {"name": f"fake-sg note capture {uuid4().hex}"})
+    retired_project = create_setup("Project", {"name": f"fake-sg retired note capture {uuid4().hex}"})
     retired = False
+    group = None
     try:
-        shot = recorder.create("Shot", {"project": project, "code": "b note shot"})
-        asset = recorder.create("Asset", {"project": project, "code": "a note asset"})
-        group = recorder.create("Group", {"code": f"note group {uuid4().hex}"})
-        task = recorder.create("Task", {"project": project, "content": "note task", "entity": shot})
-        note = recorder.create("Note", {
+        shot = create_setup("Shot", {"project": project, "code": "b note shot"})
+        asset = create_setup("Asset", {"project": project, "code": "a note asset"})
+        group = create_setup("Group", {"code": f"note group {uuid4().hex}"})
+        task = create_setup("Task", {"project": project, "content": "note task", "entity": shot})
+        note = create_setup("Note", {
             "project": project, "subject": "hello", "content": "body",
             "note_links": [shot], "addressings_cc": [group], "tasks": [task],
         }, ["created_by"])
@@ -3147,8 +5300,13 @@ def _capture_note_mutations(client: Shotgun, private_values: list[str | None]) -
             "cached_display_name", "user", "publish_status", "entity",
         ]))
         run("create_empty_reply", lambda: recorder.create("Reply", {"entity": note}, ["cached_display_name", "content"]))
-        reply = recorder.create("Reply", {"entity": note, "content": "aa reply"})
+        reply_setup = []
+        reply = recorder.create_setup(
+            setup, reply_setup, "Reply", {"entity": note, "content": "aa reply"}, link_only=False,
+        )
         run("find_replies", lambda: client.find_one("Note", [["id", "is", note["id"]]], ["replies", "read_by_current_user"]))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(reply_setup)
         run("update_reply_display", lambda: client.update("Reply", reply["id"], {"cached_display_name": "x"}))
         run("update_reply_content", lambda: client.update("Reply", reply["id"], {"content": "mm reply"}))
         run("find_reply_display", lambda: client.find_one("Reply", [["id", "is", reply["id"]]], ["cached_display_name"]))
@@ -3167,19 +5325,39 @@ def _capture_note_mutations(client: Shotgun, private_values: list[str | None]) -
         run("retired_replies", lambda: client.find("Reply", [["id", "is", reply["id"]]], ["content"]))
         run("revive_note", lambda: client.revive("Note", note["id"]))
         run("revived_replies", lambda: client.find_one("Note", [["id", "is", note["id"]]], ["replies"]))
-        retired = client.delete("Project", retired_project["id"])
+        retired = setup.delete("Project", retired_project["id"])
         run("retired_project_create", lambda: recorder.create(
             "Note", {"project": retired_project, "subject": "retired project"}, ["project"],
         ))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[0]["setup"] = trace.normalize(setup_actions)
+            recorder.steps[-1]["setup"] = trace.normalize([{
+                "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": retired_project["id"]},
+                "result": retired,
+            }])
         check_public_data(recorder.steps, private_values)
         return recorder.steps
     finally:
         try:
-            client.delete("Project", project["id"])
+            project_deleted = setup.delete("Project", project["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1]["teardown"] = trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": project["id"]},
+                    "result": project_deleted,
+                }])
         finally:
-            # The source refuses to retire an already retired Project again.
-            if not retired:
-                client.delete("Project", retired_project["id"])
+            try:
+                if group is not None:
+                    group_deleted = setup.delete("Group", group["id"])
+                    if isinstance(client, RestShotgun) and trace and recorder.steps:
+                        recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                            "method": "delete", "kwargs": {"entity_type": "Group", "entity_id": group["id"]},
+                            "result": group_deleted,
+                        }]))
+            finally:
+                # The source refuses to retire an already retired Project again.
+                if not retired:
+                    setup.delete("Project", retired_project["id"])
 
 
 # Smart cut writes, including mixed raw and smart fields in one request.
@@ -3201,7 +5379,52 @@ SMART_CUT_FIELDS = [
 ] + ["smart_working_duration", "smart_cut_summary_display", "smart_duration_summary_display"]
 
 
-def capture_entity_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_saved_filter_mutations(recorder: NoteMutationRecorder, setup: Shotgun) -> None:
+    """Capture SavedFilter writes, using RPC only to establish and clean up their state."""
+    client = recorder.client
+    run = recorder.run
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
+    saved_filter = run("saved_filter", lambda: recorder.create("SavedFilter", {"entity_type": "Shot"}, [
+        "cached_display_name", "code",
+    ]))
+    if saved_filter is None and isinstance(client, RestShotgun):
+        saved_filter = recorder.create_setup(setup, setup_actions, "SavedFilter", {"entity_type": "Shot"})
+    if not saved_filter:
+        return
+    retired = False
+    try:
+        run("saved_filter_blank", lambda: client.update("SavedFilter", saved_filter["id"], {"code": None}))
+        if setup_actions and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
+        deleted = run("saved_filter_delete", lambda: client.delete("SavedFilter", saved_filter["id"]))
+        retired = bool(deleted)
+        if isinstance(client, RestShotgun) and not deleted:
+            if not setup.delete("SavedFilter", saved_filter["id"]):
+                raise RuntimeError("The synthetic SavedFilter could not be retired for REST capture")
+            retired = True
+        run("saved_filter_delete_again", lambda: client.delete("SavedFilter", saved_filter["id"]))
+        if isinstance(client, RestShotgun) and not deleted and trace:
+            recorder.steps[-1]["setup"] = trace.normalize([{
+                "method": "delete", "kwargs": {"entity_type": "SavedFilter", "entity_id": saved_filter["id"]},
+                "result": True,
+            }])
+        run("saved_filter_update_retired", lambda: client.update("SavedFilter", saved_filter["id"], {"code": "x"}))
+        if run("saved_filter_revive", lambda: client.revive("SavedFilter", saved_filter["id"])):
+            retired = False
+    finally:
+        if not retired:
+            deleted = setup.delete("SavedFilter", saved_filter["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1]["teardown"] = trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "SavedFilter", "entity_id": saved_filter["id"]},
+                    "result": deleted,
+                }])
+
+
+def capture_entity_mutations(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture create, update, and delete rules that apply beyond Notes.
 
     This covers Shot smart cut fields, publish status transitions, per-user
@@ -3211,21 +5434,49 @@ def capture_entity_mutations(client: Shotgun, private_values: list[str | None]) 
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_entity_mutations(client, private_values)
+        return _capture_entity_mutations(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_entity_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_entity_mutations(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run the cross-entity capture steps with client entity trimming already disabled."""
     recorder = NoteMutationRecorder(client)
-    run = recorder.run
     site_records: list[dict[str, Any]] = []
-    project = recorder.create("Project", {"name": f"fake-sg entity capture {uuid4().hex}"})
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
+
+    def create_setup(
+        entity_type: str, data: dict[str, Any], return_fields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create an independent setup record before the next observed case."""
+        return recorder.create_setup(setup, setup_actions, entity_type, data, return_fields, link_only=False)
+
+    def run(label: str, action: Callable[[], Any], **kwargs: Any) -> Any:
+        """Record a case and any setup actions that immediately precede it."""
+        result = recorder.run(label, action, **kwargs)
+        if setup_actions and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
+            setup_actions.clear()
+        return result
+
+    project = create_setup("Project", {"name": f"fake-sg entity capture {uuid4().hex}"})
     try:
-        shot = recorder.create("Shot", {"project": project, "code": "smart cut"}, ["created_by"] + SMART_CUT_FIELDS)
+        shot = None
+
+        def create_shot() -> dict[str, Any]:
+            """Record the Shot creation that provides the initial smart-cut values."""
+            nonlocal shot
+            shot = recorder.create("Shot", {"project": project, "code": "smart cut"}, ["created_by"] + SMART_CUT_FIELDS)
+            return {field: shot[field] for field in SMART_CUT_FIELDS}
+
+        run("shot_create_cut_fields", create_shot, include_pending_requests=not isinstance(client, RestShotgun))
+        if shot is None:
+            raise RuntimeError("Could not create the synthetic smart-cut Shot")
         recorder.caller = shot["created_by"]
-        run("shot_create_cut_fields", lambda: {field: shot[field] for field in SMART_CUT_FIELDS})
         for index, data in enumerate(SMART_CUT_WRITES):
             run(f"smart_cut_{index}", lambda data=data: client.update("Shot", shot["id"], dict(data)))
             run(f"smart_cut_{index}_state", lambda: client.find_one("Shot", [["id", "is", shot["id"]]], SMART_CUT_FIELDS))
@@ -3235,17 +5486,17 @@ def _capture_entity_mutations(client: Shotgun, private_values: list[str | None])
         }, SMART_CUT_FIELDS))
         for start in ("draft", "pending_publication", "published"):
             for target in ("draft", "pending_publication", "published", None, "bogus"):
-                note = recorder.create("Note", {"project": project, "publish_status": start})
+                note = create_setup("Note", {"project": project, "publish_status": start})
                 run(f"publish_{start}_to_{target}", lambda: client.update("Note", note["id"], {"publish_status": target}))
                 run(f"publish_{start}_to_{target}_visible", lambda: client.find_one(
                     "Note", [["id", "is", note["id"]]], ["publish_status"],
                 ))
         run("publish_create_invalid", lambda: client.create("Note", {"project": project, "publish_status": "bogus"}))
         run("publish_create_none", lambda: client.create("Note", {"project": project, "publish_status": None}))
-        playlist = recorder.create("Playlist", {"project": project, "code": "locked playlist", "locked": True}, [
+        playlist = create_setup("Playlist", {"project": project, "code": "locked playlist", "locked": True}, [
             "current_user_favorite", "media_center_viewed_by_current_user", "locked",
         ])
-        version = recorder.create("Version", {"project": project, "code": "viewed version"}, ["viewed_by_current_user"])
+        version = create_setup("Version", {"project": project, "code": "viewed version"}, ["viewed_by_current_user"])
         run("playlist_created", lambda: client.find_one("Playlist", [["id", "is", playlist["id"]]], [
             "current_user_favorite", "media_center_viewed_by_current_user", "locked",
         ]))
@@ -3272,7 +5523,7 @@ def _capture_entity_mutations(client: Shotgun, private_values: list[str | None])
             client.find_one("Version", [["id", "is", version["id"]]], ["viewed_by_current_user"]),
         )[1])
         run("version_viewed_none", lambda: client.update("Version", version["id"], {"viewed_by_current_user": None}))
-        attachment = recorder.create("Attachment", {"project": project}, ["cached_display_name", "display_name"])
+        attachment = create_setup("Attachment", {"project": project}, ["cached_display_name", "display_name"])
         run("attachment_original_name", lambda: client.update("Attachment", attachment["id"], {"original_fname": "file.txt"}))
         run("attachment_display", lambda: client.find_one("Attachment", [["id", "is", attachment["id"]]], [
             "cached_display_name", "display_name",
@@ -3290,32 +5541,33 @@ def _capture_entity_mutations(client: Shotgun, private_values: list[str | None])
         run("timelog_explicit_none", lambda: recorder.create(
             "TimeLog", {"project": project, "description": None}, ["cached_display_name", "description"],
         ))
-        saved_filter = run("saved_filter", lambda: recorder.create("SavedFilter", {"entity_type": "Shot"}, [
-            "cached_display_name", "code",
-        ]))
-        if saved_filter:
-            site_records.append(saved_filter)
-            run("saved_filter_blank", lambda: client.update("SavedFilter", saved_filter["id"], {"code": None}))
-            run("saved_filter_delete", lambda: client.delete("SavedFilter", saved_filter["id"]))
-            run("saved_filter_delete_again", lambda: client.delete("SavedFilter", saved_filter["id"]))
-            run("saved_filter_update_retired", lambda: client.update("SavedFilter", saved_filter["id"], {"code": "x"}))
-            run("saved_filter_revive", lambda: client.revive("SavedFilter", saved_filter["id"]))
+        capture_saved_filter_mutations(recorder, setup)
         file_type = run("published_file_type", lambda: recorder.create("PublishedFileType", {"short_name": "probe"}, [
             "cached_display_name", "code",
         ]))
         if file_type:
             site_records.append(file_type)
-        task = recorder.create("Task", {"project": project, "content": "upstream"})
+        task = create_setup("Task", {"project": project, "content": "upstream"})
         run("connection_missing_link", lambda: client.create("TaskDependency", {"task": task}))
         run("list_without_choices", lambda: client.update("Version", version["id"], {"sg_version_type": "probe"}))
         check_public_data(recorder.steps, private_values)
         return recorder.steps
     finally:
         try:
-            client.delete("Project", project["id"])
+            deleted = setup.delete("Project", project["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": project["id"]},
+                    "result": deleted,
+                }]))
         finally:
             for record in site_records:
-                client.delete(record["type"], record["id"])
+                deleted = setup.delete(record["type"], record["id"])
+                if isinstance(client, RestShotgun) and trace and recorder.steps:
+                    recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                        "method": "delete", "kwargs": {"entity_type": record["type"], "entity_id": record["id"]},
+                        "result": deleted,
+                    }]))
 
 
 DEPENDENCY_TASK_FIELDS = [
@@ -3325,7 +5577,7 @@ DEPENDENCY_TYPES = ("finish-to-start-next-day", "start-to-start", "finish-to-fin
 
 
 def capture_task_dependency_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture TaskDependency loop faults and dependency-driven Task scheduling.
 
@@ -3337,29 +5589,51 @@ def capture_task_dependency_mutations(
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_task_dependency_mutations(client, private_values)
+        return _capture_task_dependency_mutations(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
 def _capture_task_dependency_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
 ) -> list[dict[str, Any]]:
     """Run the dependency capture steps with client entity trimming already disabled."""
     recorder = NoteMutationRecorder(client)
-    run = recorder.run
-    project = recorder.create("Project", {"name": f"fake-sg dependency capture {uuid4().hex}"})
-    user = recorder.create("HumanUser", {
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
+
+    def run(label: str, action: Callable[[], Any], **kwargs: Any) -> Any:
+        """Attach the setup Tasks and owners needed by this observation."""
+        result = recorder.run(label, action, **kwargs)
+        if setup_actions and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
+            setup_actions.clear()
+        return result
+
+    project = recorder.create_setup(
+        setup, setup_actions, "Project", {"name": f"fake-sg dependency capture {uuid4().hex}"}, link_only=False,
+    )
+    user = recorder.create_setup(setup, setup_actions, "HumanUser", {
         "login": f"fake_sg_dependency_{uuid4().hex}", "firstname": "Dependency", "lastname": "Calendar",
         "sg_status_list": "dis",
-    })
+    }, link_only=False)
     first = {"start_date": "2026-12-07", "due_date": "2026-12-08"}
     later = {"start_date": "2026-12-14", "due_date": "2026-12-15"}
     splits = [{"start": "2026-12-14", "end": "2026-12-15"}, {"start": "2026-12-17", "end": "2026-12-18"}]
 
     def task(name: str, **data: Any) -> dict[str, Any]:
-        """Create a disposable Task in the capture project."""
-        return recorder.create("Task", {"project": project, "content": name, **data})
+        """Create a Task through REST when capturing its scheduling behavior."""
+        values = {"project": project, "content": name, **data}
+        sequence = trace.sequence if trace else 0
+        entity = recorder.create("Task", values)
+        if isinstance(client, RestShotgun) and trace:
+            trace.remember_entity(entity, "Task")
+            action = rest_create_setup(entity, values)
+            action["method"] = "rest_create"
+            action["rest_exchanges"] = trace.exchanges_since(sequence)
+            setup_actions.append(action)
+        return entity
 
     def state(label: str, *tasks: dict[str, Any]) -> None:
         """Record the scheduling fields of several Tasks."""
@@ -3661,9 +5935,19 @@ def _capture_task_dependency_mutations(
         return recorder.steps
     finally:
         try:
-            client.delete("Project", project["id"])
+            deleted = setup.delete("Project", project["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": project["id"]},
+                    "result": deleted,
+                }]))
         finally:
-            client.delete("HumanUser", user["id"])
+            deleted = setup.delete("HumanUser", user["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "HumanUser", "entity_id": user["id"]},
+                    "result": deleted,
+                }]))
 
 
 # Dotted path filters and returned fields, as (label, value) pairs per leaf kind.
@@ -3678,7 +5962,9 @@ DOTTED_TEXT_RELATIONS = (
 )
 
 
-def capture_dotted_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_dotted_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture dotted-path filters and returned fields on disposable records.
 
     The records cover links that are empty, point at another entity type, or
@@ -3689,19 +5975,24 @@ def capture_dotted_queries(client: Shotgun, private_values: list[str | None]) ->
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_dotted_queries(client, private_values)
+        return _capture_dotted_queries(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_dotted_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_dotted_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run the dotted-path capture steps with client entity trimming already disabled."""
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
     recorder = NoteMutationRecorder(client)
     run = recorder.run
 
     def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create a setup record and return only its type and ID."""
-        return entity_link(recorder.create(entity_type, data))
+        return recorder.create_setup(setup, setup_actions, entity_type, data)
 
     project = create("Project", {"name": f"fake-sg dotted capture {uuid4().hex}"})
     scope = [["project", "is", project]]
@@ -3725,13 +6016,26 @@ def _capture_dotted_queries(client: Shotgun, private_values: list[str | None]) -
             (lonely, {}), (None, {}), (shot_four, {}), (seq_alpha, {}),
         )):
             create("Task", {"project": project, "content": f"task {index}", "entity": link, **extra})
-        if not client.delete("Sequence", seq_retired["id"]):
+        retired = setup.delete("Sequence", seq_retired["id"])
+        if not retired:
             raise RuntimeError("The synthetic Sequence retirement failed")
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "Sequence", "entity_id": seq_retired["id"]},
+                "result": retired,
+            })
         with TemporaryDirectory() as directory:
             image = Path(directory) / "synthetic.png"
-            image.write_bytes(base64.b64decode(PIXEL_PNG))
-            client.upload_thumbnail("Sequence", seq_alpha["id"], str(image))
-            client.upload_thumbnail("Asset", alpha["id"], str(image))
+            content = base64.b64decode(PIXEL_PNG)
+            image.write_bytes(content)
+            for entity in (seq_alpha, alpha):
+                setup.upload_thumbnail(entity["type"], entity["id"], str(image))
+                if isinstance(client, RestShotgun):
+                    setup_actions.append({
+                        "method": "upload_thumbnail",
+                        "kwargs": {"entity_type": entity["type"], "entity_id": entity["id"]},
+                        "file": {"name": "synthetic.png", "bytes": content},
+                    })
 
         def find(label: str, entity_type: str, filters: list[Any], fields: list[str] | None = None) -> None:
             """Record one project-scoped find ordered by ID."""
@@ -3860,10 +6164,12 @@ def _capture_dotted_queries(client: Shotgun, private_values: list[str | None]) -
             ("direct_image_relation", "Sequence", ["image", "contains", "x"]),
         ):
             find(f"condition/{label}", root, [condition])
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[0]["setup"] = trace.normalize(setup_actions)
         check_public_data(recorder.steps, private_values)
         return recorder.steps
     finally:
-        client.delete("Project", project["id"])
+        setup.delete("Project", project["id"])
 
 
 FOOTAGE_FIELD = "sg_fake_sg_footage"
@@ -3923,6 +6229,7 @@ def ensure_asset_field(client: Shotgun, name: str, kind: str) -> None:
 
 def capture_field_type_mutations(
     client: Shotgun, private_values: list[str | None], create_fields: bool = True,
+    setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture writes, reads, and filters for less common field types.
 
@@ -3933,22 +6240,34 @@ def capture_field_type_mutations(
     as it is for replays on servers without schema methods, it first creates the
     synthetic Asset footage and timecode fields if they are missing.
     """
+    setup = rpc_setup_client(client, setup_client)
+    schema_setup = []
     if create_fields:
-        ensure_asset_field(client, FOOTAGE_FIELD, "footage")
-        ensure_asset_field(client, TIMECODE_FIELD, "timecode")
+        for field, kind in ((FOOTAGE_FIELD, "footage"), (TIMECODE_FIELD, "timecode")):
+            ensure_asset_field(setup, field, kind)
+            if isinstance(client, RestShotgun):
+                schema_setup.append({"method": "ensure_asset_field", "kwargs": {"name": field, "kind": kind}})
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_field_type_mutations(client, private_values)
+        return _capture_field_type_mutations(client, private_values, setup, schema_setup)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
 def _capture_field_type_mutations(
-    client: Shotgun, private_values: list[str | None],
+    client: Shotgun, private_values: list[str | None], setup: Shotgun, setup_actions: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Run the field type capture steps with client entity trimming already disabled."""
     steps: list[dict[str, Any]] = CaptureCases()
+    trace = _ACTIVE_REQUEST_TRACE.get()
+
+    def unique_value(kind: str) -> str:
+        """Create a distinct synthetic code or UUID and retain its replay identity."""
+        value = uuid4().hex[:6] if kind == "code" else uuid4().hex
+        if isinstance(client, RestShotgun) and trace:
+            trace.remember_synthetic_value(value, kind)
+        return value
 
     def section(*records: dict[str, Any]) -> NoteMutationRecorder:
         """Start placeholders for one group of steps, sharing the step list.
@@ -3964,12 +6283,26 @@ def _capture_field_type_mutations(
         return part
 
     recorder = section()
-    run = recorder.run
+
+    def create_setup(
+        entity_type: str, data: dict[str, Any], return_fields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a setup record through RPC and keep the fields used later."""
+        return recorder.create_setup(setup, setup_actions, entity_type, data, return_fields, link_only=False)
+
+    def run(label: str, action: Callable[[], Any], **kwargs: Any) -> Any:
+        """Attach pending setup to the first case that needs it."""
+        result = recorder.run(label, action, **kwargs)
+        if setup_actions and trace:
+            steps[-1]["setup"] = trace.normalize(setup_actions)
+            setup_actions.clear()
+        return result
+
     site_records: list[dict[str, Any]] = []
-    project = recorder.create("Project", {"name": f"fake-sg field type capture {uuid4().hex}"})
+    project = create_setup("Project", {"name": f"fake-sg field type capture {uuid4().hex}"})
     try:
-        asset = recorder.create("Asset", {"project": project, "code": "field types"})
-        task = recorder.create("Task", {"project": project, "content": "field types", "entity": asset})
+        asset = create_setup("Asset", {"project": project, "code": "field types"})
+        task = create_setup("Task", {"project": project, "content": "field types", "entity": asset})
 
         def find_asset(filters: list[Any], fields: list[str]) -> Any:
             """Read the capture Asset with extra filters."""
@@ -3982,7 +6315,13 @@ def _capture_field_type_mutations(
             run(f"footage_create_{label}", lambda value=value: recorder.create(
                 "Asset", {"project": project, "code": "footage create", FOOTAGE_FIELD: value},
             ))
-        client.update("Asset", asset["id"], {FOOTAGE_FIELD: 165})
+        updated = setup.update("Asset", asset["id"], {FOOTAGE_FIELD: 165})
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "update", "kwargs": {
+                    "entity_type": "Asset", "entity_id": asset["id"], "data": {FOOTAGE_FIELD: 165},
+                }, "result": updated,
+            })
         for index, condition in enumerate(FOOTAGE_FILTERS):
             run(f"footage_filter_{index}", lambda condition=condition: find_asset(
                 [[FOOTAGE_FIELD, *condition]], [FOOTAGE_FIELD],
@@ -4010,16 +6349,24 @@ def _capture_field_type_mutations(
 
         # Status codes are unique, even among retired ones, and limited to six
         # characters, so each run uses a random code and records a placeholder.
-        icon = client.find_one("Icon", [["name", "is", "Active"]], ["name"])
+        icon = setup.find_one("Icon", [["name", "is", "Active"]], ["name"])
+        if icon is None:
+            raise RuntimeError("The reference site has no Active icon for the synthetic Status")
+        if isinstance(client, RestShotgun) and trace:
+            trace.remember_entity(icon, "Icon")
+            setup_actions.append({
+                "method": "find_one", "kwargs": {
+                    "entity_type": "Icon", "filters": [["name", "is", "Active"]], "fields": ["name"],
+                }, "result": icon,
+            })
         recorder = section(icon, project)
-        run = recorder.run
         status = None
 
         def create_status() -> dict[str, Any]:
             """Create the capture Status and hide its random code in the result."""
             nonlocal status
             status = recorder.create("Status", {
-                "code": uuid4().hex[:6], "name": "fake-sg color", "icon": icon, "bg_color": "1,2,3",
+                "code": unique_value("code"), "name": "fake-sg color", "icon": icon, "bg_color": "1,2,3",
             }, ["bg_color"])
             return dict(status, code="<code>")
 
@@ -4030,13 +6377,12 @@ def _capture_field_type_mutations(
                 run(f"status_color_{index}", lambda value=value: client.update("Status", status["id"], {"bg_color": value}))
             run("status_color_read", lambda: client.find_one("Status", [["id", "is", status["id"]]], ["bg_color"]))
         run("status_create_invalid", lambda: recorder.create(
-            "Status", {"code": uuid4().hex[:6], "name": "fake-sg bad color", "icon": icon, "bg_color": "red"},
+            "Status", {"code": unique_value("code"), "name": "fake-sg bad color", "icon": icon, "bg_color": "red"},
         ))
         for value in ("001,002,003", " 1,2,3 "):
             run(f"project_color_{value.strip()}", lambda value=value: client.update("Project", project["id"], {"color": value}))
 
         recorder = section()
-        run = recorder.run
         license = run("serializable_create", lambda: recorder.create("RvLicense", {"meta": {"a": 1}}, ["meta"]))
         if license:
             site_records.append(license)
@@ -4049,7 +6395,6 @@ def _capture_field_type_mutations(
         )
 
         recorder = section(project)
-        run = recorder.run
         note = None
         for index, value in enumerate(JSONB_CREATES):
             created = run(f"jsonb_create_{index}", lambda value=value: recorder.create(
@@ -4061,9 +6406,9 @@ def _capture_field_type_mutations(
             run("jsonb_update", lambda: client.update("Note", note["id"], {"meta": {"a": 1}}))
 
         recorder = section(project)
-        run = recorder.run
-        user = recorder.create("HumanUser", {
-            "login": f"fake-sg-{uuid4().hex}", "name": "Fake Password", "email": f"{uuid4().hex}@example.com",
+        user = create_setup("HumanUser", {
+            "login": f"fake-sg-{unique_value('uuid')}", "name": "Fake Password",
+            "email": f"{unique_value('uuid')}@example.com",
             "password_proxy": "first-pass",
         }, ["password_proxy"])
         site_records.append(user)
@@ -4072,15 +6417,17 @@ def _capture_field_type_mutations(
             run(f"password_{index}", lambda value=value: client.update("HumanUser", user["id"], {"password_proxy": value}))
         for index, value in enumerate(PASSWORD_CREATES):
             run(f"password_create_{index}", lambda value=value: site_records.append(recorder.create("HumanUser", {
-                "login": f"fake-sg-{uuid4().hex}", "name": "Fake Password", "email": f"{uuid4().hex}@example.com",
+                "login": f"fake-sg-{unique_value('uuid')}", "name": "Fake Password",
+                "email": f"{unique_value('uuid')}@example.com",
                 "password_proxy": value,
             }, ["password_proxy"])) or site_records[-1])
-        unset = recorder.create("HumanUser", {
-            "login": f"fake-sg-{uuid4().hex}", "name": "Fake No Password", "email": f"{uuid4().hex}@example.com",
+        unset = create_setup("HumanUser", {
+            "login": f"fake-sg-{unique_value('uuid')}", "name": "Fake No Password",
+            "email": f"{unique_value('uuid')}@example.com",
         }, ["password_proxy"])
         site_records.append(unset)
         run("password_unset", lambda: client.find_one("HumanUser", [["id", "is", unset["id"]]], ["password_proxy"]))
-        password_note = recorder.create("Note", {"project": project, "subject": "password", "user": user})
+        password_note = create_setup("Note", {"project": project, "subject": "password", "user": user})
         run("password_dotted", lambda: client.find_one(
             "Note", [["id", "is", password_note["id"]]], ["user.HumanUser.password_proxy"],
         ))
@@ -4104,10 +6451,20 @@ def _capture_field_type_mutations(
         return steps
     finally:
         try:
-            client.delete("Project", project["id"])
+            deleted = setup.delete("Project", project["id"])
+            if isinstance(client, RestShotgun) and trace and steps:
+                steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": project["id"]},
+                    "result": deleted,
+                }]))
         finally:
             for record in site_records:
-                client.delete(record["type"], record["id"])
+                deleted = setup.delete(record["type"], record["id"])
+                if isinstance(client, RestShotgun) and trace and steps:
+                    steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                        "method": "delete", "kwargs": {"entity_type": record["type"], "entity_id": record["id"]},
+                        "result": deleted,
+                    }]))
 
 
 def capture_mutation_defaults(
@@ -4125,7 +6482,7 @@ def capture_mutation_defaults(
         ("Version", {"project": project, "code": "mutation defaults"}, ["flagged"]),
         ("Note", {"project": project, "subject": "mutation defaults"}, ["client_note"]),
     )
-    observations = []
+    observations = CaptureCases() if isinstance(client, RestShotgun) else []
     for kind, data, fields in cases:
         entity = client.create(kind, data, return_fields=fields)
         try:
@@ -4135,6 +6492,8 @@ def capture_mutation_defaults(
             })
         finally:
             client.delete(kind, entity["id"])
+    if isinstance(observations, CaptureCases):
+        observations.finish_rest_teardown()
     check_public_data(observations, private_values)
     return observations
 
@@ -4144,7 +6503,7 @@ def capture_mutations(
 ) -> list[dict[str, Any]]:
     """Capture mutation results and faults on disposable records in the secondary project."""
     project = seed["entities"]["secondary_project"]
-    steps: list[dict[str, Any]] = CaptureCases()
+    steps = CaptureCases()
     asset: dict[str, Any] | None = None
     shot: dict[str, Any] | None = None
 
@@ -4293,20 +6652,54 @@ def capture_mutations(
         finally:
             if shot is not None:
                 client.delete("Shot", shot["id"])
+    steps.finish_rest_teardown()
     return steps
+
+
+def saved_filter_updates(client: Shotgun, record_id: int) -> list[Any]:
+    """Capture each SavedFilter update, retaining REST faults as explicit outcomes."""
+    results = []
+    for value in ({"nested": [1, None]}, [], [1, 2], None):
+        try:
+            results.append(client.update("SavedFilter", record_id, {"filters": value})["filters"])
+        except AuthenticationFault:
+            raise
+        except Fault as error:
+            if not isinstance(client, RestShotgun):
+                raise
+            results.append({"outcome": "error", "type": type(error).__name__, "message": str(error)})
+    return results
 
 
 def capture_relationship_mutations(
     client: Shotgun, seed: dict[str, Any], private_values: list[str | None],
+    setup_client: Shotgun | None = None,
 ) -> dict[str, Any]:
     """Capture disposable reverse, connection, and dependent-retirement observations."""
     project = seed["entities"]["secondary_project"]
     created: list[dict[str, Any]] = []
     trace = _ACTIVE_REQUEST_TRACE.get()
+    timeline = CaptureObservationTimeline(trace)
+    saved_setup = client
+    if isinstance(client, RestShotgun):
+        if setup_client is None or isinstance(setup_client, RestShotgun):
+            raise ValueError("REST SavedFilter setup requires a JSON-RPC client")
+        saved_setup = setup_client
+
+    def record_case_requests(case_names: list[str], sequence: int) -> None:
+        """Record named observations and the state changes that precede them."""
+        timeline.record_case(case_names, sequence)
 
     def create(kind: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create a synthetic entity and remember it for cleanup."""
-        entity = client.create(kind, data)
+        if trace and trace.rest and kind == "SavedFilter":
+            timeline.collect_gap(trace.sequence)
+        entity = (saved_setup if kind == "SavedFilter" else client).create(kind, data)
+        if trace and trace.rest and kind == "SavedFilter":
+            timeline.record_rpc({
+                "method": "create", "kwargs": {"entity_type": kind, "data": data},
+                "result": entity,
+            })
         created.append(entity)
         return entity
 
@@ -4327,13 +6720,20 @@ def capture_relationship_mutations(
             return str(error)
         raise RuntimeError(f"Synthetic {method} unexpectedly succeeded")
 
+    def wait_for_timestamp_boundary() -> None:
+        """Separate updates and retirements that must occur in different seconds."""
+        sleep(1.1)
+        if trace and trace.rest:
+            timeline.collect_gap(trace.sequence)
+            timeline.pending.append({"method": "wait_for_timestamp_boundary", "kwargs": {}})
+
     try:
         timestamp_initial_sequence = trace.sequence if trace else 0
         parent = create("Asset", {"project": project, "code": "relationship mutation parent"})
         timestamps = read(parent, ["created_at", "updated_at"])
         timestamp_initial = timestamps["created_at"] is not None and timestamps["created_at"] == timestamps["updated_at"]
         record_case_requests(["timestamp_initial"], timestamp_initial_sequence)
-        sleep(1.1)
+        wait_for_timestamp_boundary()
         timestamp_unchanged_sequence = trace.sequence if trace else 0
         client.update("Asset", parent["id"], {"code": "relationship mutation parent"})
         timestamp_unchanged = read(parent, ["updated_at"])["updated_at"] == timestamps["updated_at"]
@@ -4355,9 +6755,10 @@ def capture_relationship_mutations(
              "data": {"sg_fake_sg_list": "invalid synthetic value"}},
         ])
         record_case_requests(["batch_create_failure"], batch_create_sequence)
+        after_rollback_sequence = trace.sequence if trace else 0
         after_rollback = create("Asset", {"project": project, "code": "sequence after rollback"})
         failed_create_consumes_id = after_rollback["id"] == generated["id"] + 2
-        record_case_requests(["failed_create_consumes_id"], batch_create_sequence)
+        record_case_requests(["failed_create_consumes_id"], after_rollback_sequence)
         child = create("Asset", {"project": project, "code": "relationship mutation child"})
         shot = create("Shot", {"project": project, "code": "relationship mutation shot"})
         reverse_assigned_sequence = trace.sequence if trace else 0
@@ -4432,10 +6833,7 @@ def capture_relationship_mutations(
         record_case_requests(["tracking_error"], tracking_error_sequence)
         saved = create("SavedFilter", {"code": "synthetic mutation filter", "entity_type": "Asset"})
         saved_filters_sequence = trace.sequence if trace else 0
-        saved_filters = [
-            client.update("SavedFilter", saved["id"], {"filters": value})["filters"]
-            for value in ({"nested": [1, None]}, [], [1, 2], None)
-        ]
+        saved_filters = saved_filter_updates(client, saved["id"])
         record_case_requests(["saved_filters"], saved_filters_sequence)
         saved_filter_error_sequence = trace.sequence if trace else 0
         saved_filter_error = fault_message(
@@ -4458,7 +6856,7 @@ def capture_relationship_mutations(
         cascade_entities = (cascade_asset, retired_asset, cascade_shot, retired_task, cascade_version, cascade_note)
         client.delete("Asset", retired_asset["id"])
         client.delete("Task", retired_task["id"])
-        sleep(1.1)
+        wait_for_timestamp_boundary()
         project_retired_sequence = trace.sequence if trace else 0
         client.delete("Project", cascade_project["id"])
         project_retired = [read(entity, [], retired=True) is not None for entity in cascade_entities]
@@ -4505,11 +6903,23 @@ def capture_relationship_mutations(
             "project_retired": project_retired,
             "project_revived": project_revived,
         }
+        if trace and trace.rest:
+            observations = trace.normalize(observations)
         check_public_data(observations, private_values)
         return observations
     finally:
         for entity in reversed(created):
-            client.delete(entity["type"], entity["id"])
+            if trace and trace.rest and entity["type"] == "SavedFilter":
+                timeline.collect_gap(trace.sequence)
+                deleted = saved_setup.delete(entity["type"], entity["id"])
+                timeline.record_rpc({
+                    "method": "delete",
+                    "kwargs": {"entity_type": entity["type"], "entity_id": entity["id"]},
+                    "result": deleted,
+                })
+            else:
+                client.delete(entity["type"], entity["id"])
+        timeline.finish("dependent_revived")
 
 
 def save_query_results(path: Path, query_results: dict[str, Any]) -> None:
@@ -4548,24 +6958,31 @@ def print_query_results(query_results: dict[str, Any]) -> None:
         print(f"  Results: {result} | Time: {query['elapsed_seconds']:.6f} s")
 
 
-def capture_summarize_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_summarize_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture summarize() aggregations, groupings, nested groupings, dotted fields, and faults."""
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_summarize_queries(client, private_values)
+        return _capture_summarize_queries(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_summarize_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_summarize_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run summarize() capture steps with client entity trimming disabled."""
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
     recorder = NoteMutationRecorder(client)
     run = recorder.run
 
     def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create a setup record and return only its type and ID."""
-        return entity_link(recorder.create(entity_type, data))
+        return recorder.create_setup(setup, setup_actions, entity_type, data)
 
     prefix = f"fsgsum{uuid4().hex}"
     project = create("Project", {"name": f"{prefix}_proj"})
@@ -4602,7 +7019,12 @@ def _capture_summarize_queries(client: Shotgun, private_values: list[str | None]
             "project": project, "code": f"{prefix}_retired", "sg_status_list": "ip",
             "sg_cut_duration": 999,
         })
-        client.delete("Shot", shot_retired["id"])
+        retired = setup.delete("Shot", shot_retired["id"])
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "Shot", "entity_id": shot_retired["id"]},
+                "result": retired,
+            })
         create("Shot", {
             "project": archived_project, "code": f"{prefix}_arch_shot",
             "sg_status_list": "ip", "sg_cut_duration": 500,
@@ -4793,9 +7215,24 @@ def _capture_summarize_queries(client: Shotgun, private_values: list[str | None]
         run("fault/unknown_sum_field", lambda: client.summarize(
             "Shot", scope, [{"field": "no_such_field", "type": "record_count"}],
         ))
-        run("fault/dup_sum_field", lambda: client.summarize(
+        duplicate = run("fault/dup_sum_field", lambda: client.summarize(
             "Shot", scope, [{"field": "id", "type": "record_count"}, {"field": "id", "type": "sum"}],
         ))
+        if isinstance(client, RestShotgun) and duplicate is not None:
+            shots = (shot1, shot2, shot3, shot4)
+            if duplicate["summaries"]["id"] != sum(shot["id"] for shot in shots):
+                raise RuntimeError("Unexpected synthetic Shot ID sum")
+            tokens = [recorder.tokens[(shot["type"], shot["id"])] for shot in shots]
+            expression = "<sum:" + "+".join(tokens) + ">"
+            case = recorder.steps[-1]
+            case["result"]["summaries"]["id"] = expression
+            exchanges = [
+                exchange for exchange in case.get("rest_exchanges", [])
+                if exchange["request"]["path"].endswith("/_summarize")
+            ]
+            if len(exchanges) != 1:
+                raise RuntimeError("The duplicate summary exchange was not recorded exactly once")
+            exchanges[0]["response"]["body"]["data"]["summaries"]["id"] = expression
         run("fault/invalid_sum_type_num", lambda: client.summarize(
             "Shot", scope, [{"field": "sg_cut_duration", "type": "bogus"}],
         ))
@@ -4824,33 +7261,77 @@ def _capture_summarize_queries(client: Shotgun, private_values: list[str | None]
             "Shot", scope, [{"field": "id", "type": "record_count"}],
             grouping=[{"field": "code", "type": "exact"}],
         ))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[0]["setup"] = trace.normalize(setup_actions)
         check_public_data(recorder.steps, private_values)
         return recorder.steps
     finally:
         for item in created_extra:
-            client.delete(item["type"], item["id"])
-        client.delete("Project", archived_project["id"])
-        client.delete("Project", project["id"])
+            setup.delete(item["type"], item["id"])
+        setup.delete("Project", archived_project["id"])
+        setup.delete("Project", project["id"])
 
 
-def capture_text_search_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def scoped_short_rest_text_search(
+    client: RestShotgun, synthetic_ids: set[tuple[str, int]], captured_matches: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Keep the short-text probe's unrelated site records out of the capture."""
+    recorder = REST_EXCHANGE_RECORDER.get()
+
+    def redact(exchange: dict[str, Any]) -> None:
+        """Discard source search results while retaining synthetic-only metadata reads."""
+        if exchange["request"]["path"].endswith("/_text_search"):
+            body = exchange["response"].get("body")
+            if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+                raise ValueError("Short REST text search returned invalid results")
+            captured_matches.extend(
+                item for item in body["data"]
+                if isinstance(item, dict) and (item.get("type"), item.get("id")) in synthetic_ids
+            )
+            exchange["response"]["body"] = "<site-data>"
+        if recorder is not None:
+            recorder(exchange)
+
+    token = REST_EXCHANGE_RECORDER.set(redact) if recorder is not None else None
+    try:
+        result = client._text_search("ab", {"Shot": []}, allowed_records=synthetic_ids)
+    finally:
+        if token is not None:
+            REST_EXCHANGE_RECORDER.reset(token)
+    matches = [
+        match for match in result["matches"]
+        if (match["type"], match["id"]) in synthetic_ids
+    ]
+    if len(matches) != len(synthetic_ids):
+        raise RuntimeError("The short REST text search did not return its synthetic records")
+    return {**result, "matches": matches}
+
+
+def capture_text_search_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture text_search() matching, links, filtering, project scoping, limits, and faults."""
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_text_search_queries(client, private_values)
+        return _capture_text_search_queries(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_text_search_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_text_search_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run text_search() capture steps with client entity trimming disabled."""
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
     recorder = NoteMutationRecorder(client)
     run = recorder.run
 
     def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create a setup record and return only its type and ID."""
-        return entity_link(recorder.create(entity_type, data))
+        return recorder.create_setup(setup, setup_actions, entity_type, data)
 
     prefix = f"fsgtxt{uuid4().hex}"
     proj1 = create("Project", {"name": f"{prefix}_ProjAlpha"})
@@ -4866,7 +7347,12 @@ def _capture_text_search_queries(client: Shotgun, private_values: list[str | Non
         create("Shot", {"project": proj2, "code": f"{prefix}_ShotFox", "sg_status_list": "fin"})
         create("Shot", {"project": proj_arch, "code": f"{prefix}_ShotArch", "sg_status_list": "ip"})
         sh_ret = create("Shot", {"project": proj1, "code": f"{prefix}_ShotRetired", "sg_status_list": "ip"})
-        client.delete("Shot", sh_ret["id"])
+        retired = setup.delete("Shot", sh_ret["id"])
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "Shot", "entity_id": sh_ret["id"]},
+                "result": retired,
+            })
 
         asset1 = create("Asset", {
             "project": proj1, "code": f"{prefix}_AssetBunny",
@@ -4887,6 +7373,10 @@ def _capture_text_search_queries(client: Shotgun, private_values: list[str | Non
         })
         tag1 = create("Tag", {"name": f"{prefix}_TagOne"})
         created_extra.append(tag1)
+        short_match = (
+            create("Shot", {"project": proj1, "code": "ab"})
+            if isinstance(client, RestShotgun) else None
+        )
 
         all_types = {
             "Project": [], "Sequence": [], "Shot": [], "Asset": [],
@@ -4933,7 +7423,13 @@ def _capture_text_search_queries(client: Shotgun, private_values: list[str | Non
         })
         run("ts/html_escape", lambda: client.text_search(f'{prefix} "q"&<x>', {"Shot": []}))
         run("ts/fault_short_empty", lambda: client.text_search("", {"Shot": []}))
-        run("ts/fault_short_two", lambda: client.text_search("ab", {"Shot": []}))
+        scoped_matches: list[dict[str, Any]] = []
+        run("ts/fault_short_two", lambda: (
+            scoped_short_rest_text_search(client, {("Shot", short_match["id"])}, scoped_matches)
+            if isinstance(client, RestShotgun) else client.text_search("ab", {"Shot": []})
+        ))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["scoped_search_matches"] = trace.normalize(scoped_matches)
         run("ts/fault_unknown_entity", lambda: client.text_search(prefix, {"NoSuchEntity": []}))
         def missing_text() -> Any:
             """Call the raw display-name RPC with its required text omitted."""
@@ -4952,14 +7448,16 @@ def _capture_text_search_queries(client: Shotgun, private_values: list[str | Non
             return client._call_rpc("query_display_name_cache", params)
 
         run("ts/fault_missing_text", missing_text)
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[0]["setup"] = trace.normalize(setup_actions)
         check_public_data(recorder.steps, private_values)
         return recorder.steps
     finally:
         for item in created_extra:
-            client.delete(item["type"], item["id"])
-        client.delete("Project", proj_arch["id"])
-        client.delete("Project", proj2["id"])
-        client.delete("Project", proj1["id"])
+            setup.delete(item["type"], item["id"])
+        setup.delete("Project", proj_arch["id"])
+        setup.delete("Project", proj2["id"])
+        setup.delete("Project", proj1["id"])
 
 
 PAGE_FIELDS = [
@@ -4968,7 +7466,9 @@ PAGE_FIELDS = [
 ]
 
 
-def capture_page_settings_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_page_settings_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture Page creation, PageSetting.settings_json typing, and Page text_search links.
 
     Pages are created for ``PageHit``, which has no "Default Layouts" List page,
@@ -4981,17 +7481,22 @@ def capture_page_settings_queries(client: Shotgun, private_values: list[str | No
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_page_settings_queries(client, private_values)
+        return _capture_page_settings_queries(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_page_settings_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_page_settings_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run the Page and PageSetting capture steps with client entity trimming disabled."""
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
     recorder = NoteMutationRecorder(client)
     run = recorder.run
     prefix = f"fsgpg{uuid4().hex}"
-    project = entity_link(recorder.create("Project", {"name": f"{prefix}_Proj"}))
+    project = recorder.create_setup(setup, setup_actions, "Project", {"name": f"{prefix}_Proj"})
     pages: list[dict[str, Any]] = []
 
     def create_page(label: str, data: dict[str, Any], fields: list[str] | None = None) -> Any:
@@ -5104,12 +7609,22 @@ def _capture_page_settings_queries(client: Shotgun, private_values: list[str | N
         run("search/project", lambda: search(f"hits {prefix}_Proj"))
         run("search/both", lambda: search(f"{prefix} hits"))
     finally:
-        for page in pages:
-            try:
-                client.delete("Page", page["id"])
-            except Fault:
-                pass
-        client.delete("Project", project["id"])
+        try:
+            for page in pages:
+                deleted = setup.delete("Page", page["id"])
+                if isinstance(client, RestShotgun) and trace and recorder.steps:
+                    recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                        "method": "delete", "kwargs": {"entity_type": "Page", "entity_id": page["id"]},
+                        "result": deleted,
+                    }]))
+        finally:
+            deleted = setup.delete("Project", project["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[0]["setup"] = trace.normalize(setup_actions)
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": project["id"]},
+                    "result": deleted,
+                }]))
 
     def scrub(value: Any) -> Any:
         """Replace Project UUIDs, which the reference server keeps internally, with placeholders."""
@@ -5780,6 +8295,17 @@ def admin_role(client: Shotgun) -> dict[str, Any]:
     return {"permission_rule_set": role} if role else {}
 
 
+def rest_entity_fields_supported(fields: Any) -> bool:
+    """Check that RPC entity fields can be encoded as REST query parameters."""
+    return fields is None or (
+        isinstance(fields, dict)
+        and all(
+            isinstance(value, list) and all(isinstance(item, str) for item in value)
+            for value in fields.values()
+        )
+    )
+
+
 class RawRpcRecorder:
     """Record raw JSON-RPC responses for the activity, navigation, and export captures.
 
@@ -5795,10 +8321,14 @@ class RawRpcRecorder:
         """Start an empty record for one client and synthetic name prefix."""
         self.client = client
         self.prefix = prefix
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace and trace.rest:
+            trace.synthetic_prefixes.add(prefix)
         self.tokens: dict[tuple[str, int], str] = {}
         self.updates: dict[int, str] = {}
         self.caller: dict[str, Any] | None = None
         self.steps: list[dict[str, Any]] = CaptureCases()
+        self.sudo_client: RestShotgun | None = None
         # Keys whose string values only get name replacement, such as CSV text with dates.
         self.verbatim_keys: set[str] = set()
 
@@ -5812,8 +8342,90 @@ class RawRpcRecorder:
         """Create a setup record and remember its placeholder."""
         return self.remember(self.client.create(entity_type, data))
 
+    def create_setup(
+        self, setup: Shotgun, actions: list[dict[str, Any]], entity_type: str, data: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Create and record an RPC setup entity for a REST capture."""
+        if not isinstance(self.client, RestShotgun):
+            return self.create(entity_type, data)
+        entity = setup.create(entity_type, data)
+        self.remember(entity)
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace:
+            trace.remember_entity(entity, entity_type)
+        actions.append(rest_create_setup(entity, data))
+        return entity_link(entity)
+
     def rpc(self, method: str, params: Any = None, auth: dict[str, Any] | None = None) -> Any:
-        """Send one JSON-RPC call and return the whole decoded response body."""
+        """Send an RPC call, or translate supported social and navigation calls."""
+        if isinstance(self.client, RestShotgun):
+            trace = _ACTIVE_REQUEST_TRACE.get()
+            if trace and auth is None:
+                trace.record_request("raw_rpc", {"method": method, "params": params})
+            target = self.client
+            if auth is not None:
+                sudo_login = auth.get("sudo_as_login")
+                if self.sudo_client is None or sudo_login != self.sudo_client.config.sudo_as_login:
+                    raise RestUntranslatable("REST capture cannot translate these per-call credentials")
+                target = self.sudo_client
+            if method in {"follow", "unfollow", "followers", "following"} and auth is None:
+                return getattr(target, method)(**params)
+            if method in {"nav_expand", "nav_search"} and auth is None:
+                path = "/hierarchy/_expand" if method == "nav_expand" else "/hierarchy/_search"
+                payload = (
+                    {key: value for key, value in params.items() if value is not None}
+                    if isinstance(params, dict) else params
+                )
+                result = target._rest_json("POST", path, json_body=payload)
+                return target._transform_inbound(result["data"])
+            if method == "update_project_last_accessed_by_current_user":
+                if not isinstance(params, dict) or type(params.get("project_id")) is not int:
+                    raise RestUntranslatable("REST requires a numeric Project ID in its path")
+                if set(params) - {"project_id", "user_id"}:
+                    raise RestUntranslatable("REST cannot represent extra RPC parameters")
+                user_id = params.get("user_id")
+                if "user_id" in params and type(user_id) is not int:
+                    raise RestUntranslatable("REST cannot preserve the type of this user ID")
+                project = {"type": "Project", "id": params["project_id"]}
+                user = {"type": "HumanUser", "id": user_id} if user_id is not None else None
+                return target.update_project_last_accessed(project, user)
+            if method == "note_thread_contents":
+                if not isinstance(params, dict) or type(params.get("note_id")) is not int:
+                    raise RestUntranslatable("REST requires a numeric Note ID in its path")
+                if set(params) - {"note_id", "entity_fields"}:
+                    raise RestUntranslatable("REST cannot represent extra RPC parameters")
+                fields = params.get("entity_fields")
+                if not rest_entity_fields_supported(fields):
+                    raise RestUntranslatable("REST cannot represent these entity fields")
+                return target.note_thread_read(params["note_id"], fields)
+            if method == "activity_stream":
+                if (
+                    not isinstance(params, dict)
+                    or not isinstance(params.get("type"), str)
+                    or type(params.get("id")) is not int
+                ):
+                    raise RestUntranslatable("REST requires an entity type and numeric ID in its path")
+                if set(params) - {"type", "id", "entity_fields", "min_id", "max_id", "limit"}:
+                    raise RestUntranslatable("REST cannot represent extra RPC parameters")
+                fields = params.get("entity_fields")
+                if not rest_entity_fields_supported(fields):
+                    raise RestUntranslatable("REST cannot represent these entity fields")
+                return target.activity_stream_read(
+                    params["type"], params["id"], fields,
+                    params.get("min_id"), params.get("max_id"), params.get("limit"),
+                )
+            if method == "export_page":
+                if (
+                    not isinstance(params, dict)
+                    or type(params.get("page_id")) is not int
+                    or not isinstance(params.get("format"), str)
+                    or not isinstance(params.get("layout_name"), (str, type(None)))
+                ):
+                    raise RestUntranslatable("REST export requires a numeric Page ID and string format")
+                return {"results": target.export_page(
+                    params["page_id"], params["format"], params.get("layout_name"),
+                )}
+            raise RuntimeError("Raw JSON-RPC captures cannot run through a REST client")
         auth_params = auth or self.client._auth_params()
         trace = _ACTIVE_REQUEST_TRACE.get()
         if trace:
@@ -5894,7 +8506,10 @@ class RawRpcRecorder:
                     items.append((item_key, self.boundary(item)))
                 elif item_key == "entity_id" and isinstance(item, int):
                     kind_name = value.get("entity_type")
-                    items.append((item_key, self.tokens.get((kind_name, item), self.record_id(item))))
+                    if self.caller and (kind_name, item) == (self.caller["type"], self.caller["id"]):
+                        items.append((item_key, "<caller>"))
+                    else:
+                        items.append((item_key, self.tokens.get((kind_name, item), self.record_id(item))))
                 elif item_key == "original_event_log_entry_id":
                     items.append((item_key, "<event>"))
                 elif item_key in {"project_id", "page_id", "note_id"} and isinstance(item, int):
@@ -5926,6 +8541,8 @@ class RawRpcRecorder:
             record = attach_captured_request({
                 "label": label, "outcome": "error", "message": self.normalize(str(error)),
             }, request_sequence)
+            if isinstance(error, RestUntranslatable):
+                record["fault_type"] = "RestUntranslatable"
             self.steps.append(record)
             return None
         record = attach_captured_request({
@@ -5935,7 +8552,9 @@ class RawRpcRecorder:
         return result
 
 
-def capture_activity_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_activity_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture note_thread_read(), activity_stream_read(), and update_project_last_accessed().
 
     Every record is created in disposable projects here and retired afterwards.
@@ -5946,30 +8565,83 @@ def capture_activity_queries(client: Shotgun, private_values: list[str | None]) 
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
-        return _capture_activity_queries(client, private_values)
+        return _capture_activity_queries(client, private_values, setup_client)
     finally:
         shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
 
 
-def _capture_activity_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def _capture_activity_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None,
+) -> list[dict[str, Any]]:
     """Run the activity capture steps with client entity trimming already disabled."""
     prefix = f"fsgact{uuid4().hex[:12]}"
     recorder = RawRpcRecorder(client, prefix)
-    run, rpc, create = recorder.run, recorder.rpc, recorder.create
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
+    retired_records: set[tuple[str, int]] = set()
+    rpc = recorder.rpc
+
+    def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create an activity seed record and queue it for replay."""
+        return recorder.create_setup(setup, setup_actions, entity_type, data)
+
+    def setup_write(method: str, entity: dict[str, Any], data: dict[str, Any] | None = None) -> None:
+        """Apply and queue a mutation between activity observations."""
+        kwargs = {"entity_type": entity["type"], "entity_id": entity["id"]}
+        if data is not None:
+            kwargs["data"] = data
+        result = getattr(setup, method)(**kwargs)
+        if method in {"delete", "revive"} and result is not True:
+            raise RuntimeError(f"Could not {method} synthetic {entity['type']} for activity capture")
+        if method == "delete":
+            retired_records.add((entity["type"], entity["id"]))
+        elif method == "revive":
+            retired_records.discard((entity["type"], entity["id"]))
+        if isinstance(client, RestShotgun):
+            setup_actions.append({"method": method, "kwargs": kwargs, "result": result})
+
+    def run(label: str, action: Callable[[], Any]) -> Any:
+        """Record one observation and the setup actions preceding it."""
+        result = recorder.run(label, action)
+        if setup_actions and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
+            setup_actions.clear()
+        if isinstance(client, RestShotgun) and trace and label in {
+            "ula/other_user_own_view", "ula/sudo_default", "ula/sudo_view",
+        }:
+            recorder.steps[-1]["auth"] = {"sudo_as_login": trace.normalize(f"{prefix}_user")}
+        return result
+
     login = client.config.user_login
-    caller = client.find_one("HumanUser", [["login", "is", login]], ["name"])
+    caller = setup.find_one("HumanUser", [["login", "is", login]], ["name"])
     recorder.caller = caller
     project = create("Project", {"name": f"{prefix} activity"})
     other_project = create("Project", {"name": f"{prefix} other"})
     retired_project = create("Project", {"name": f"{prefix} retired"})
+    role = admin_role(setup)
+    if isinstance(client, RestShotgun) and trace and role:
+        trace.remember_entity(role["permission_rule_set"], "PermissionRuleSet")
+        setup_actions.append({
+            "method": "find_one", "kwargs": {
+                "entity_type": "PermissionRuleSet", "filters": [["code", "is", "admin"]],
+            }, "result": role["permission_rule_set"],
+        })
     user = create("HumanUser", {
         "login": f"{prefix}_user", "firstname": "Activity", "lastname": "Probe",
-        **admin_role(client),
+        **role,
     })
-    sudo = Shotgun(
-        client.base_url, login=login, password=client.config.user_password,
-        sudo_as_login=f"{prefix}_user", convert_datetimes_to_utc=False,
-    )
+    sudo_options: dict[str, Any] = {
+        "login": login, "password": client.config.user_password,
+        "sudo_as_login": f"{prefix}_user", "convert_datetimes_to_utc": False,
+    }
+    if isinstance(client, RestShotgun):
+        sudo_options["ca_certs"] = client._ca_certs
+        sudo = RestShotgun(client.base_url, **sudo_options)
+        sudo._capture_caller_values = getattr(client, "_capture_caller_values", [])
+        recorder.sudo_client = sudo
+    else:
+        sudo = Shotgun(client.base_url, **sudo_options)
     try:
         def accessed(shotgun: Shotgun, target: dict[str, Any]) -> Any:
             """Read whether a Project has a last-accessed time for the calling user."""
@@ -5996,9 +8668,9 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
                 ["id"], order=[{"field_name": "id", "direction": "asc"}],
             )
         ])
-        client.delete("Project", retired_project["id"])
+        setup_write("delete", retired_project)
         run("ula/retired_project", lambda: rpc(method, {"project_id": retired_project["id"]}))
-        client.revive("Project", retired_project["id"])
+        setup_write("revive", retired_project)
         run("ula/revived_project", lambda: accessed(client, retired_project))
         run("ula/unknown_user", lambda: rpc(method, {"project_id": project["id"], "user_id": 2_000_000_000}))
         for label, params in (
@@ -6029,7 +8701,7 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         tied_first = create("Reply", {"entity": note, "content": "tied first", "created_at": tie})
         tied_second = create("Reply", {"entity": note, "content": "tied second", "created_at": tie})
         retired_reply = create("Reply", {"entity": note, "content": "retired", "created_at": datetime(2026, 1, 4)})
-        client.delete("Reply", retired_reply["id"])
+        setup_write("delete", retired_reply)
         old_link = create("Attachment", {
             "this_file": {"url": "https://example.com/old.png", "name": "old link"},
             "project": project, "created_at": datetime(2024, 6, 1),
@@ -6042,12 +8714,23 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
             "this_file": {"url": "https://example.com/gone.png", "name": "gone link"},
             "project": project, "created_at": datetime(2026, 1, 5),
         })
-        client.update("Note", note["id"], {"attachments": [tied_link, gone_link, old_link]})
-        client.delete("Attachment", gone_link["id"])
+        setup_write("update", note, {"attachments": [tied_link, gone_link, old_link]})
+        setup_write("delete", gone_link)
         with TemporaryDirectory() as directory:
             upload_path = Path(directory) / "thread.txt"
-            upload_path.write_text("thread attachment\n", encoding="utf-8")
-            recorder.remember({"type": "Attachment", "id": client.upload("Note", note["id"], str(upload_path))})
+            upload_path.write_bytes(b"thread attachment\n")
+            sequence = trace.sequence if trace else 0
+            attachment = {"type": "Attachment", "id": client.upload("Note", note["id"], str(upload_path))}
+            recorder.remember(attachment)
+            if isinstance(client, RestShotgun) and trace:
+                trace.remember_entity(attachment, "Attachment")
+                trace.retain_synthetic_upload(sequence, b"thread attachment\n")
+                setup_actions.append({
+                    "method": "rest_upload_bytes", "kwargs": {
+                        "entity_type": "Note", "entity_id": note["id"], "filename": upload_path.name,
+                        "content": b"thread attachment\n",
+                    }, "result": attachment, "rest_exchanges": trace.exchanges_since(sequence),
+                })
         thread = "note_thread_contents"
         run("thread/client", lambda: client.note_thread_read(note["id"]))
         run("thread/raw", lambda: rpc(thread, {"note_id": note["id"], "entity_fields": {}}))
@@ -6072,7 +8755,7 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         draft = create("Note", {"project": project, "subject": "draft", "content": "d", "publish_status": "draft"})
         run("thread/draft", lambda: rpc(thread, {"note_id": draft["id"], "entity_fields": {}}))
         gone = create("Note", {"project": project, "subject": "gone", "content": "retired note"})
-        client.delete("Note", gone["id"])
+        setup_write("delete", gone)
         run("thread/retired", lambda: rpc(thread, {"note_id": gone["id"], "entity_fields": {}}))
         for label, params in (
             ("unknown", {"note_id": 2_000_000_000, "entity_fields": {}}),
@@ -6100,23 +8783,19 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
                 "limit": None, "entity_fields": {}, **params,
             })
 
-        def ids(entity: dict[str, Any]) -> list[int]:
-            """Return the update IDs currently in an entity's stream, newest first."""
-            return [update["id"] for update in read(entity)["updates"]]
-
         place = create("Project", {"name": f"{prefix} stream"})
         sequence = create("Sequence", {"project": place, "code": f"{prefix}_seq"})
         stream_shot = create("Shot", {"project": place, "code": f"{prefix}_sshot", "sg_sequence": sequence})
-        client.update("Shot", stream_shot["id"], {"description": "not tracked"})
-        client.update("Shot", stream_shot["id"], {"sg_status_list": "ip"})
-        client.update("Shot", stream_shot["id"], {"sg_status_list": "ip"})
-        client.update("Sequence", sequence["id"], {"sg_status_list": "fin"})
+        setup_write("update", stream_shot, {"description": "not tracked"})
+        setup_write("update", stream_shot, {"sg_status_list": "ip"})
+        setup_write("update", stream_shot, {"sg_status_list": "ip"})
+        setup_write("update", sequence, {"sg_status_list": "fin"})
         asset = create("Asset", {"project": place, "code": f"{prefix}_asset"})
-        client.update("Asset", asset["id"], {"sg_status_list": "ip", "description": "both"})
+        setup_write("update", asset, {"sg_status_list": "ip", "description": "both"})
         version = create("Version", {"project": place, "code": f"{prefix}_ver", "entity": stream_shot})
-        client.update("Version", version["id"], {"sg_status_list": "vwd"})
+        setup_write("update", version, {"sg_status_list": "vwd"})
         stream_task = create("Task", {"project": place, "content": f"{prefix}_stask", "entity": asset})
-        client.update("Task", stream_task["id"], {"sg_status_list": "ip"})
+        setup_write("update", stream_task, {"sg_status_list": "ip"})
         stream_note = create("Note", {
             "project": place, "subject": "stream note", "content": "s", "note_links": [stream_shot],
         })
@@ -6128,20 +8807,20 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         })
         playlist = create("Playlist", {"project": place, "code": f"{prefix}_pl", "versions": [version]})
         second_version = create("Version", {"project": place, "code": f"{prefix}_ver2", "entity": stream_shot})
-        client.update("Playlist", playlist["id"], {"versions": [version, second_version]})
-        client.update("Playlist", playlist["id"], {"versions": [second_version]})
-        client.update("Playlist", playlist["id"], {"description": "not tracked"})
-        client.update("Version", second_version["id"], {"playlists": []})
+        setup_write("update", playlist, {"versions": [version, second_version]})
+        setup_write("update", playlist, {"versions": [second_version]})
+        setup_write("update", playlist, {"description": "not tracked"})
+        setup_write("update", second_version, {"playlists": []})
         group = create("Group", {"code": f"{prefix}_group"})
         tag = create("Tag", {"name": f"{prefix}_tag"})
         create("Attachment", {"this_file": {"url": "https://example.com/s.png", "name": "s"}, "project": place})
         create("TimeLog", {"project": place, "entity": stream_task, "duration": 60})
         moved = create("Version", {"project": place, "code": f"{prefix}_moved", "entity": stream_shot})
-        client.update("Version", moved["id"], {"entity": asset})
+        setup_write("update", moved, {"entity": asset})
         retired_asset = create("Asset", {"project": place, "code": f"{prefix}_gone"})
-        client.delete("Asset", retired_asset["id"])
+        setup_write("delete", retired_asset)
         retired_note = create("Note", {"project": place, "subject": "gone note", "content": "g"})
-        client.delete("Note", retired_note["id"])
+        setup_write("delete", retired_note)
         create("Note", {"project": place, "subject": "draft note", "content": "d", "publish_status": "draft"})
 
         run("stream/project", lambda: read(place))
@@ -6157,11 +8836,11 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         run("stream/group", lambda: read(group))
         run("stream/tag", lambda: read(tag))
         run("stream/caller", lambda: read({"type": "HumanUser", "id": caller["id"]}, limit=4))
-        client.revive("Asset", retired_asset["id"])
+        setup_write("revive", retired_asset)
         run("stream/revived", lambda: read(place, limit=1))
-        client.delete("Shot", stream_shot["id"])
+        setup_write("delete", stream_shot)
         run("stream/retired_entity", lambda: read(stream_shot))
-        client.revive("Shot", stream_shot["id"])
+        setup_write("revive", stream_shot)
         run("stream/revived_entity", lambda: read(stream_shot))
         run("stream/entity_fields", lambda: read(place, limit=6, entity_fields={
             "Shot": ["description", "project", "sg_sequence.Sequence.code", "bogus"],
@@ -6170,7 +8849,15 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         }))
         run("stream/entity_fields_list", lambda: read(place, limit=1, entity_fields=[]))
         run("stream/entity_fields_null", lambda: read(place, limit=1, entity_fields=None))
-        everything = ids(place)
+        sequence = trace.sequence if trace else 0
+        snapshot = read(place)
+        everything = [update["id"] for update in snapshot["updates"]]
+        if isinstance(client, RestShotgun) and trace:
+            setup_actions.append({
+                "method": "activity_stream_snapshot",
+                "kwargs": {"entity_type": place["type"], "entity_id": place["id"]},
+                "result": snapshot, "rest_exchanges": trace.exchanges_since(sequence),
+            })
         count = len(everything)
         for limit in (1, 2, count, count + 1, 0):
             run(f"stream/limit_{limit if limit < count else 'count' if limit == count else 'over'}",
@@ -6180,9 +8867,33 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         for label, index in (("newest", 0), ("second", 1), ("third", 2), ("oldest", count - 1)):
             run(f"stream/max_{label}", lambda index=index: read(place, max_id=everything[index]))
             run(f"stream/min_{label}", lambda index=index: read(place, min_id=everything[index]))
-        run("stream/max_minus_one", lambda: read(place, max_id=everything[1] - 1))
-        run("stream/max_past_end", lambda: read(place, max_id=everything[0] + 1000))
-        run("stream/min_past_end", lambda: read(place, min_id=everything[0] + 1000))
+        def offset_bound(label: str, field: str, base: int, offset: int) -> None:
+            """Record a paging bound as an offset from a captured update ID."""
+            run(label, lambda: read(place, **{field: base + offset}))
+            if isinstance(client, RestShotgun) and trace:
+                token = trace.dynamic_ids.get(("ActivityUpdate", base))
+                if token is None:
+                    raise RuntimeError("Activity paging base was not captured")
+                expression = f"<offset:{token}{offset:+d}>"
+                recorder.steps[-1]["request"]["kwargs"][field] = expression
+                for exchange in recorder.steps[-1].get("rest_exchanges", []):
+                    query = exchange["request"].get("query", [])
+                    exchange["request"]["query"] = [
+                        (key, expression if key == field else value) for key, value in query
+                    ]
+                    body = exchange.get("response", {}).get("body")
+                    links = body.get("links") if isinstance(body, dict) else None
+                    if isinstance(links, dict) and isinstance(links.get("self"), str):
+                        captured_bound = trace.dynamic_ids.get(("ActivityUpdate", base + offset), str(base + offset))
+                        links["self"] = re.sub(
+                            rf"([?&]{field}=){re.escape(captured_bound)}(?=[&#]|$)",
+                            lambda match: match.group(1) + expression,
+                            links["self"],
+                        )
+
+        offset_bound("stream/max_minus_one", "max_id", everything[1], -1)
+        offset_bound("stream/max_past_end", "max_id", everything[0], 1000)
+        offset_bound("stream/min_past_end", "min_id", everything[0], 1000)
         run("stream/min_limit", lambda: read(place, min_id=everything[-1], limit=2))
         run("stream/max_limit", lambda: read(place, max_id=everything[0], limit=2))
         run("stream/only_type_id", lambda: rpc(stream, {"type": "Project", "id": place["id"]}))
@@ -6211,23 +8922,33 @@ def _capture_activity_queries(client: Shotgun, private_values: list[str | None])
         return recorder.steps
     finally:
         sudo.close()
-        for entity in (project, other_project, retired_project):
-            client.delete("Project", entity["id"])
-        for (entity_type, record_id), _ in list(recorder.tokens.items()):
-            if entity_type in {"HumanUser", "Group", "Tag"}:
-                try:
-                    client.delete(entity_type, record_id)
-                except Fault:
-                    pass
-        stream_projects = [key for key in recorder.tokens if key[0] == "Project"]
-        for entity_type, record_id in stream_projects:
-            try:
-                client.delete(entity_type, record_id)
-            except Fault:
-                pass
+        records = [key for key in recorder.tokens if key[0] in {"HumanUser", "Group", "Tag", "Project"}]
+        for entity_type, record_id in records:
+            if (entity_type, record_id) in retired_records:
+                continue
+            deleted = setup.delete(entity_type, record_id)
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": entity_type, "entity_id": record_id},
+                    "result": deleted,
+                }]))
 
 
-def capture_navigation_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def scope_navigation_children(response: Any, tokens: dict[tuple[str, int], str]) -> Any:
+    """Keep only captured projects when the reference expands its global navigation root."""
+    if isinstance(response, dict) and isinstance(response.get("children"), list):
+        response["children"] = [
+            child for child in response["children"]
+            if not isinstance(child, dict)
+            or (child.get("ref") or {}).get("kind") != "entity"
+            or ("Project", child["ref"]["value"]["id"]) in tokens
+        ]
+    return response
+
+
+def capture_navigation_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture nav_expand(), nav_search_string(), and nav_search_entity() responses.
 
     Projects, Sequences, Shots, Assets, Versions, and Tasks are created here
@@ -6238,9 +8959,29 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
     """
     prefix = f"fsgnav{uuid4().hex[:10]}"
     recorder = RawRpcRecorder(client, prefix)
-    run, rpc, create = recorder.run, recorder.rpc, recorder.create
-    recorder.caller = client.find_one("HumanUser", [["login", "is", client.config.user_login]], ["name"])
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
+    run, rpc = recorder.run, recorder.rpc
+    recorder.caller = setup.find_one("HumanUser", [["login", "is", client.config.user_login]], ["name"])
     projects: list[dict[str, Any]] = []
+    retired = None
+    retired_deleted = False
+
+    def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create a navigation seed record through the RPC setup client."""
+        return recorder.create_setup(setup, setup_actions, entity_type, data)
+
+    def setup_write(method: str, entity: dict[str, Any], data: dict[str, Any] | None = None) -> None:
+        """Apply and record a navigation setup update or retirement."""
+        kwargs = {"entity_type": entity["type"], "entity_id": entity["id"]}
+        if data is not None:
+            kwargs["data"] = data
+        result = getattr(setup, method)(**kwargs)
+        if method == "delete" and result is not True:
+            raise RuntimeError(f"Could not retire synthetic {entity['type']} for navigation capture")
+        if isinstance(client, RestShotgun):
+            setup_actions.append({"method": method, "kwargs": kwargs, "result": result})
 
     def project(name: str, **data: Any) -> dict[str, Any]:
         """Create one disposable project and remember it for cleanup."""
@@ -6249,22 +8990,22 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
         return record
 
     def ours(response: Any) -> Any:
-        """Keep only this capture's projects among a root node's children."""
-        if isinstance(response, dict) and isinstance(response.get("children"), list):
-            response["children"] = [
-                child for child in response["children"]
-                if not isinstance(child, dict)
-                or (child.get("ref") or {}).get("kind") != "entity"
-                or ("Project", child["ref"]["value"]["id"]) in recorder.tokens
-            ]
-        return response
+        """Scope both the returned root and its recorded REST envelope."""
+        trace = _ACTIVE_REQUEST_TRACE.get()
+        if trace and trace.rest and trace.rest_exchanges:
+            exchange = trace.rest_exchanges[-1][1]
+            if exchange["request"]["path"].endswith("/hierarchy/_expand"):
+                body = exchange["response"].get("body")
+                if isinstance(body, dict):
+                    scope_navigation_children(body.get("data"), recorder.tokens)
+        return scope_navigation_children(response, recorder.tokens)
 
     try:
         alpha = project("alpha")
         project("Beta")
         grouped = project("grouped")
         # tracking_settings given on create is ignored, so the navchains are set by an update.
-        client.update("Project", grouped["id"], {"tracking_settings": {"navchains": {
+        setup_write("update", grouped, {"tracking_settings": {"navchains": {
             "Asset": "Asset.sg_asset_type", "Shot": "__flat__",
             "Cut": "Cut.entity", "CutItem": "CutItem.cut.entity",
         }}})
@@ -6272,7 +9013,8 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
         archived = project("archived", archived=True)
         template = project("template", is_template=True)
         retired = project("retired")
-        client.delete("Project", retired["id"])
+        setup_write("delete", retired)
+        retired_deleted = True
         b_seq = create("Sequence", {"project": alpha, "code": f"{prefix}_Bseq"})
         a_seq = create("Sequence", {"project": alpha, "code": f"{prefix}_aseq"})
         lonely_seq = create("Sequence", {"project": alpha, "code": f"{prefix}_lonely"})
@@ -6283,7 +9025,7 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
         char = create("Asset", {"project": alpha, "code": f"X{prefix}_char", "sg_asset_type": "Character"})
         create("Asset", {"project": alpha, "code": f"{prefix}_Beta"})
         gone_asset = create("Asset", {"project": alpha, "code": f"{prefix}_gone"})
-        client.delete("Asset", gone_asset["id"])
+        setup_write("delete", gone_asset)
         version = create("Version", {"project": alpha, "code": f"{prefix}_ver", "entity": z_shot})
         create("Task", {"project": alpha, "content": f"{prefix}_task", "entity": z_shot})
         create("Asset", {"project": grouped, "code": f"{prefix}_Zed", "sg_asset_type": "Character"})
@@ -6296,12 +9038,16 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
             """Record one nav_expand call with default seed and entity fields."""
             body = {"path": path, "seed_entity_field": None, "entity_fields": None, **params}
             run(f"expand/{label}", lambda: ours(rpc("nav_expand", body)) if keep else rpc("nav_expand", body))
+            if keep and isinstance(client, RestShotgun) and trace:
+                recorder.steps[-1]["scope_navigation_projects"] = True
 
         def path(record: dict[str, Any], *parts: Any) -> str:
             """Build a nav path below a project."""
             return "/".join([f"/Project/{record['id']}", *(str(part) for part in parts)])
 
         expand("root", "/", keep=True)
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
         expand("root_empty_string", "", keep=True)
         expand("project", path(alpha))
         expand("assets", path(alpha, "Asset"))
@@ -6351,7 +9097,11 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
         expand("trailing_slash_category", path(alpha, "Asset") + "/", keep=True)
         expand("null_path", None, keep=True)
         run("expand/no_path", lambda: ours(rpc("nav_expand", {"seed_entity_field": None, "entity_fields": None})))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["scope_navigation_projects"] = True
         run("expand/no_params", lambda: ours(rpc("nav_expand")))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["scope_navigation_projects"] = True
 
         def search(label: str, root: str, criteria: Any, seed: Any = None) -> None:
             """Record one raw nav_search call."""
@@ -6385,13 +9135,19 @@ def capture_navigation_queries(client: Shotgun, private_values: list[str | None]
         return recorder.steps
     finally:
         for record in projects:
-            try:
-                client.delete("Project", record["id"])
-            except Fault:
-                pass
+            if retired_deleted and record == retired:
+                continue
+            deleted = setup.delete("Project", record["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": "Project", "entity_id": record["id"]},
+                    "result": deleted,
+                }]))
 
 
-def capture_export_page_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_export_page_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture export_page() CSV output and the web page that makes a Page exportable.
 
     The site preference ``enable_export_csv_api`` is turned off and on through
@@ -6404,15 +9160,71 @@ def capture_export_page_queries(client: Shotgun, private_values: list[str | None
     prefix = f"fsgexp{uuid4().hex[:10]}"
     recorder = RawRpcRecorder(client, prefix)
     recorder.verbatim_keys = {"results"}
-    run, rpc, create = recorder.run, recorder.rpc, recorder.create
-    recorder.caller = client.find_one("HumanUser", [["login", "is", client.config.user_login]], ["name"])
-    cookie = f"_session_id={client.get_session_token()}"
+    rpc = recorder.rpc
+    web_client = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
+    export_layout_types: dict[tuple[Any, str], str] = {}
+    in_case = False
+    cleaning_up = False
+    retired: set[tuple[str, int]] = set()
+    recorder.caller = web_client.find_one("HumanUser", [["login", "is", client.config.user_login]], ["name"])
+    cookie = f"_session_id={web_client.get_session_token()}"
+
+    def create(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create export seed records, preserving REST Task scheduling behavior."""
+        if isinstance(client, RestShotgun) and trace and entity_type == "Task":
+            sequence = trace.sequence
+            entity = recorder.create(entity_type, data)
+            action = rest_create_setup(entity, data)
+            action["method"] = "rest_create"
+            action["rest_exchanges"] = trace.exchanges_since(sequence)
+            setup_actions.append(action)
+            return entity
+        return recorder.create_setup(web_client, setup_actions, entity_type, data)
+
+    def run(label: str, action: Callable[[], Any]) -> Any:
+        """Record one observation with any immediately preceding setup."""
+        nonlocal in_case
+        if trace and trace.rest:
+            recorder.steps._request_sequence = trace.sequence
+        in_case = True
+        try:
+            result = recorder.run(label, action)
+        finally:
+            in_case = False
+        if isinstance(client, RestShotgun) and trace:
+            for exchange in recorder.steps[-1].get("rest_exchanges", []):
+                response = exchange["response"]
+                if response["status"] != 200 or not (response.get("content-type") or "").startswith("text/csv"):
+                    continue
+                path = exchange["request"]["path"]
+                match = re.fullmatch(r"/api/v1(?:\.1)?/exports/page/([^/]+)(?:/([^/]+))?\.csv", path)
+                if not match:
+                    raise ValueError("CSV export has an unexpected path")
+                layout = unquote(match.group(2)) if match.group(2) else ""
+                kind = export_layout_types.get((match.group(1), layout))
+                if not kind or not isinstance(response.get("body"), str):
+                    raise ValueError("CSV export has no known synthetic layout")
+                recorder.steps[-1]["csv_id_kind"] = kind
+                response["body"] = normalize_export_csv_ids(response["body"], kind, trace.dynamic_ids)
+        if setup_actions and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
+            setup_actions.clear()
+        return result
 
     def web(path: str, data: dict[str, Any] | None) -> dict[str, Any]:
         """Send a web form with the session cookie; return status, media type, and body."""
-        trace = _ACTIVE_REQUEST_TRACE.get()
+        recorded_data = copy.deepcopy(data)
+        if trace and recorded_data and "csv_spec" in recorded_data:
+            try:
+                csv_spec = json.loads(recorded_data["csv_spec"])
+            except json.JSONDecodeError:
+                pass
+            else:
+                recorded_data["csv_spec"] = json.dumps(trace.normalize(csv_spec))
         if trace:
-            recorded_request = {"path": path, "data": data}
+            recorded_request = {"path": path, "data": recorded_data}
             if path == "/page/set_page_exportable":
                 recorded_request["entity_type"] = "Page"
             trace.record_request("web", recorded_request)
@@ -6424,7 +9236,16 @@ def capture_export_page_queries(client: Shotgun, private_values: list[str | None
                 status, kind, text = response.status, response.headers.get("content-type", ""), response.read()
         except HTTPError as error:
             status, kind, text = error.code, error.headers.get("content-type", ""), error.read()
-        return {"status": status, "content_type": kind.split(";")[0], "body": text.decode("utf-8")}
+        result = {"status": status, "content_type": kind.split(";")[0], "body": text.decode("utf-8")}
+        if isinstance(client, RestShotgun) and not in_case and not cleaning_up:
+            kwargs = {"path": path, "data": recorded_data}
+            if path == "/page/set_page_exportable":
+                kwargs["entity_type"] = "Page"
+                if recorded_data and "csv_spec" in recorded_data:
+                    kwargs["data"] = dict(recorded_data)
+                    kwargs["json_form_fields"] = {"csv_spec": json.loads(kwargs["data"].pop("csv_spec"))}
+            setup_actions.append({"method": "web", "kwargs": kwargs, "result": {"status": status}})
+        return result
 
     def preference() -> Any:
         """Read the current ``enable_export_csv_api`` value from the preferences page."""
@@ -6434,7 +9255,9 @@ def capture_export_page_queries(client: Shotgun, private_values: list[str | None
 
     def set_preference(value: str) -> None:
         """Change ``enable_export_csv_api`` through the site preferences page."""
-        web("/preferences/update_prefs", {"pref_type": "site", "enable_export_csv_api": value})
+        result = web("/preferences/update_prefs", {"pref_type": "site", "enable_export_csv_api": value})
+        if not 200 <= result["status"] < 300:
+            raise RuntimeError(f"Could not change the export preference: HTTP {result['status']}")
 
     def csv_ids(value: Any) -> Any:
         """Replace created record IDs that appear as whole CSV cells."""
@@ -6449,6 +9272,11 @@ def capture_export_page_queries(client: Shotgun, private_values: list[str | None
         return value
 
     previous = preference()
+    if isinstance(client, RestShotgun):
+        setup_actions.append({
+            "method": "save_web_preference", "kwargs": {"name": "enable_export_csv_api"},
+            "result": "<previous:enable_export_csv_api>",
+        })
     project = create("Project", {"name": f"{prefix} export"})
     try:
         when = datetime(2026, 2, 3, 16, 5, 6)
@@ -6503,7 +9331,18 @@ def capture_export_page_queries(client: Shotgun, private_values: list[str | None
                     "layout_display_name": display, "exportable": flag, "csrf_token": "ignored"}
             if csv_spec is not None:
                 form["csv_spec"] = json.dumps(csv_spec)
-            return web("/page/set_page_exportable", form)
+            result = web("/page/set_page_exportable", form)
+            if isinstance(client, RestShotgun) and trace and isinstance(csv_spec, dict) and 200 <= result["status"] < 300:
+                page_id = trace.dynamic_ids.get(("Page", target["id"]), str(target["id"]))
+                keys = [(page_id, display)]
+                if layout == "body":
+                    keys.append((page_id, ""))
+                for key in keys:
+                    if flag == "true":
+                        export_layout_types[key] = csv_spec["type"]
+                    else:
+                        export_layout_types.pop(key, None)
+            return result
 
         def export(params: Any) -> Any:
             """Call export_page with raw parameters and hide record IDs in the CSV."""
@@ -6594,24 +9433,52 @@ def capture_export_page_queries(client: Shotgun, private_values: list[str | None
             "columns": ["name", "archived", "is_template"], "sorts": [],
         })
         check("other_entity_type", spec("Asset", ["code"], type="Asset"))
-        client.delete("Shot", second_shot["id"])
+        deleted = web_client.delete("Shot", second_shot["id"])
+        if deleted is not True:
+            raise RuntimeError("Could not retire the synthetic export Shot")
+        retired.add(("Shot", second_shot["id"]))
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "Shot", "entity_id": second_shot["id"]},
+                "result": deleted,
+            })
         check("retired_row", spec("Shot", ["code"]))
-        client.delete("Page", page["id"])
+        deleted = web_client.delete("Page", page["id"])
+        if deleted is not True:
+            raise RuntimeError("Could not retire the synthetic export Page")
+        retired.add(("Page", page["id"]))
+        if isinstance(client, RestShotgun):
+            setup_actions.append({
+                "method": "delete", "kwargs": {"entity_type": "Page", "entity_id": page["id"]},
+                "result": deleted,
+            })
         run("fault/retired_page", lambda: export({"format": "csv", "page_id": page["id"], "layout_name": None}))
         check_public_data(recorder.steps, private_values)
         return recorder.steps
     finally:
-        set_preference(previous)
-        client.delete("Project", project["id"])
-        for (entity_type, record_id) in list(recorder.tokens):
-            if entity_type in {"Tag", "Page"}:
-                try:
-                    client.delete(entity_type, record_id)
-                except Fault:
-                    pass
+        cleaning_up = True
+        try:
+            set_preference(previous)
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).append({
+                    "method": "restore_web_preference", "kwargs": {"name": "enable_export_csv_api"},
+                })
+        finally:
+            records = sorted(recorder.tokens, key=lambda record: record[0] == "Project")
+            for entity_type, record_id in records:
+                if entity_type not in {"Tag", "Page", "Project"} or (entity_type, record_id) in retired:
+                    continue
+                deleted = web_client.delete(entity_type, record_id)
+                if isinstance(client, RestShotgun) and trace and recorder.steps:
+                    recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                        "method": "delete", "kwargs": {"entity_type": entity_type, "entity_id": record_id},
+                        "result": deleted,
+                    }]))
 
 
-def capture_follow_queries(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+def capture_follow_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
     """Capture follow(), unfollow(), followers(), and following() reference responses.
 
     Creates isolated synthetic Projects (one archived), HumanUsers (active,
@@ -6621,14 +9488,32 @@ def capture_follow_queries(client: Shotgun, private_values: list[str | None]) ->
     """
     prefix = f"fsgfol{uuid4().hex[:10]}"
     recorder = RawRpcRecorder(client, prefix)
-    run, rpc, create = recorder.run, recorder.rpc, recorder.create
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions = []
+    run, rpc = recorder.run, recorder.rpc
     created: list[dict[str, Any]] = []
+    retired: set[tuple[str, int]] = set()
 
     def make(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
         """Create one synthetic record and remember it for cleanup."""
-        record = create(entity_type, data)
+        record = recorder.create_setup(setup, setup_actions, entity_type, data)
         created.append(record)
         return record
+
+    def transition(method: str, record: dict[str, Any], actions: list[dict[str, Any]]) -> None:
+        """Retire or revive one seed record and record the intervening operation."""
+        kwargs = {"entity_type": record["type"], "entity_id": record["id"]}
+        result = getattr(setup, method)(**kwargs)
+        if result is not True:
+            raise RuntimeError(f"Could not {method} synthetic {record['type']} for follow capture")
+        key = (record["type"], record["id"])
+        if method == "delete":
+            retired.add(key)
+        else:
+            retired.remove(key)
+        if isinstance(client, RestShotgun):
+            actions.append({"method": method, "kwargs": kwargs, "result": result})
 
     try:
         project = make("Project", {"name": f"{prefix} proj"})
@@ -6652,6 +9537,8 @@ def capture_follow_queries(client: Shotgun, private_values: list[str | None]) ->
         tag = make("Tag", {"name": f"{prefix}_tag"})
 
         run("follow/u_ret_shot_act", lambda: rpc("follow", {"user": u_ret, "entity": shot_act}))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
         run("follow/u_act_shot_act", lambda: rpc("follow", {"user": u_act, "entity": shot_act}))
         run("follow/u_dis_shot_act", lambda: rpc("follow", {"user": u_dis, "entity": shot_act}))
         run("follow/u_act_shot_arch", lambda: rpc("follow", {"user": u_act, "entity": shot_arch}))
@@ -6667,9 +9554,12 @@ def capture_follow_queries(client: Shotgun, private_values: list[str | None]) ->
         run("before_retire/followers_shot_arch", lambda: rpc("followers", {"entity": shot_arch}))
         run("before_retire/followers_asset", lambda: rpc("followers", {"entity": asset}))
 
-        client.delete("HumanUser", u_ret["id"])
-        client.delete("Shot", shot_ret["id"])
+        retire_actions = []
+        transition("delete", u_ret, retire_actions)
+        transition("delete", shot_ret, retire_actions)
         run("after_retire/following_u_act", lambda: rpc("following", {"user": u_act}))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(retire_actions)
         run("after_retire/following_u_ret", lambda: rpc("following", {"user": u_ret}))
         run("after_retire/followers_shot_act", lambda: rpc("followers", {"entity": shot_act}))
         run("after_retire/followers_shot_ret", lambda: rpc("followers", {"entity": shot_ret}))
@@ -6678,9 +9568,12 @@ def capture_follow_queries(client: Shotgun, private_values: list[str | None]) ->
         run("after_retire/following_u_ret_post_follow", lambda: rpc("following", {"user": u_ret}))
         run("after_retire/followers_tag", lambda: rpc("followers", {"entity": tag}))
 
-        client.revive("HumanUser", u_ret["id"])
-        client.revive("Shot", shot_ret["id"])
+        revive_actions = []
+        transition("revive", u_ret, revive_actions)
+        transition("revive", shot_ret, revive_actions)
         run("after_revive/following_u_act", lambda: rpc("following", {"user": u_act}))
+        if isinstance(client, RestShotgun) and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(revive_actions)
         run("after_revive/following_u_ret", lambda: rpc("following", {"user": u_ret}))
         run("after_revive/followers_shot_act", lambda: rpc("followers", {"entity": shot_act}))
         run("after_revive/followers_shot_ret", lambda: rpc("followers", {"entity": shot_ret}))
@@ -6693,10 +9586,14 @@ def capture_follow_queries(client: Shotgun, private_values: list[str | None]) ->
         return recorder.steps
     finally:
         for record in reversed(created):
-            try:
-                client.delete(record["type"], record["id"])
-            except Fault:
-                pass
+            if (record["type"], record["id"]) in retired:
+                continue
+            deleted = setup.delete(record["type"], record["id"])
+            if isinstance(client, RestShotgun) and trace and recorder.steps:
+                recorder.steps[-1].setdefault("teardown", []).extend(trace.normalize([{
+                    "method": "delete", "kwargs": {"entity_type": record["type"], "entity_id": record["id"]},
+                    "result": deleted,
+                }]))
 
 
 STANDALONE_SECTIONS = {
@@ -6717,6 +9614,29 @@ STANDALONE_SECTIONS = {
     "page_settings_queries": capture_page_settings_queries,
 }
 
+REST_ONLY_SECTIONS = {
+    "rest_protocol": capture_rest_protocol, "rest_auth": capture_rest_auth,
+    "rest_records": capture_rest_records, "rest_uploads": capture_rest_uploads,
+    "rest_schema": capture_rest_schema, "rest_site": capture_rest_site,
+    "rest_entity_path_forms": capture_rest_entity_path_forms,
+    "rest_entity_link_mismatches": capture_rest_entity_link_mismatches,
+    "rest_custom_entity_paths": capture_rest_custom_entity_paths,
+}
+
+REST_SECTIONS = (
+    "queries", "dotted_queries", "mutations", "mutation_defaults",
+    "entity_mutations", "note_mutations", "field_type_mutations",
+    "relationship_mutations", "booking_mutations", "parent_retirement_mutations",
+    "task_dependency_mutations", "task_schedule_mutations", "task_create_mutations",
+    "task_split_mutations", "project_calendar_mutations", "user_calendar_mutations",
+    "recurring_calendar_mutations", "calendar_precedence_mutations", "workday_rule_mutations",
+    "summarize_queries", "text_search_queries", "page_settings_queries",
+    "uploaded_attachment", "thumbnail_mutations", "web_url_attachments", "local_url_attachments",
+    "activity_queries", "navigation_queries", "export_page_queries", "follow_queries",
+    "work_schedule_api", "rest_protocol", "rest_simple_filters", "rest_auth", "rest_records", "rest_uploads",
+    "rest_schema", "rest_site", "rest_entity_path_forms", "rest_entity_link_mismatches", "rest_custom_entity_paths",
+)
+
 
 def install_capture_request_tracing() -> None:
     """Wrap public capture functions and keep the section dispatch table in sync."""
@@ -6729,9 +9649,20 @@ def install_capture_request_tracing() -> None:
         globals()[name] = trace_capture_requests(function)
     for section, function in STANDALONE_SECTIONS.items():
         STANDALONE_SECTIONS[section] = globals()[function.__name__]
+    for section, function in REST_ONLY_SECTIONS.items():
+        REST_ONLY_SECTIONS[section] = globals()[function.__name__]
 
 
 install_capture_request_tracing()
+
+REST_INDEPENDENT_SECTIONS = {
+    name: globals()[f"capture_{name}"]
+    for name in (
+        "project_calendar_mutations", "user_calendar_mutations", "recurring_calendar_mutations",
+        "calendar_precedence_mutations", "workday_rule_mutations", "uploaded_attachment",
+        "thumbnail_mutations", "web_url_attachments", "local_url_attachments", "work_schedule_api",
+    )
+}
 
 
 def refresh_sections(
@@ -6767,26 +9698,171 @@ def preserve_previous_standalone_sections(
             query_results[section] = previous_results[section]
 
 
-def main() -> None:
-    """Seed a developer-provided server and save its query results as a fixture."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    add_server_arguments(parser)
-    parser.add_argument("--project-name")
-    parser.add_argument("--output", type=Path, default=DEFAULT_QUERY_FILE)
-    parser.add_argument(
-        "--section", action="append", choices=sorted(STANDALONE_SECTIONS),
-        help="Recapture only this standalone section of an existing fixture (repeatable)",
-    )
-    parser.add_argument(
-        "--thumbnail-fixtures", nargs=2, type=Path, metavar=("SOURCE_DIR", "OUTPUT_DIR"),
-        help="Capture JPEG references for the known synthetic thumbnail source fixtures",
-    )
-    args = parser.parse_args()
-    write_query_matrix(query_file=DEFAULT_QUERY_FILE)
-    if args.section and args.thumbnail_fixtures:
-        parser.error("--section and --thumbnail-fixtures cannot be combined")
-    server, settings = shotgun_settings(args)
-    private_values = private_connection_values(server, settings)
+def run_rest_sections(
+    client: RestShotgun, private_values: list[str | None], output: Path,
+    sections: list[str], server_version: tuple[int, ...], setup_client: Shotgun | None = None,
+    *, slow: bool = False,
+) -> None:
+    """Capture selected independent REST sections without modifying the RPC fixture.
+
+    An existing fixture retains its other sections. The output is written only
+    after every requested section succeeds and passes the privacy check.
+    """
+    available = {**REST_INDEPENDENT_SECTIONS, **STANDALONE_SECTIONS, **REST_ONLY_SECTIONS}
+    unsupported = set(sections) - (set(REST_SECTIONS) & available.keys())
+    if unsupported:
+        raise ValueError(f"Sections are not standalone REST captures: {', '.join(sorted(unsupported))}")
+    if output.is_file():
+        with output.open("rb") as stream:
+            results = pickle.load(stream)
+        if results.get("rest_api_version") != "1.1":
+            raise ValueError("The output is not a REST 1.1 capture fixture")
+    else:
+        results = {
+            "format_version": 1,
+            "captured_at": datetime.now(timezone.utc).isoformat(),
+            "api_version": version("shotgun-api3"),
+            "server_version": tuple(server_version),
+            "datetime_policy": "UTC; convert_datetimes_to_utc=False",
+            "rest_api_version": "1.1",
+            "rest_spec": capture_rest_spec(client),
+        }
+    metadata = results.get("_request_metadata", {})
+    exchange_metadata = results.get("_rest_exchange_metadata", {})
+    setup_metadata = results.get("_rest_setup_metadata", {})
+    for section in sections:
+        CAPTURED_REQUEST_METADATA.pop(section, None)
+        CAPTURED_EXCHANGE_METADATA.pop(section, None)
+        CAPTURED_SETUP_METADATA.pop(section, None)
+        function = available[section]
+        arguments: dict[str, Any] = {"private_values": private_values}
+        if "setup_client" in inspect.signature(function).parameters:
+            arguments["setup_client"] = setup_client
+        if "slow" in inspect.signature(function).parameters:
+            arguments["slow"] = slow
+        results[section] = function(client, **arguments)
+        if section in CAPTURED_REQUEST_METADATA:
+            metadata[section] = CAPTURED_REQUEST_METADATA[section]
+        else:
+            metadata.pop(section, None)
+        if section in CAPTURED_EXCHANGE_METADATA:
+            exchange_metadata[section] = CAPTURED_EXCHANGE_METADATA[section]
+        else:
+            exchange_metadata.pop(section, None)
+        if section in CAPTURED_SETUP_METADATA:
+            setup_metadata[section] = CAPTURED_SETUP_METADATA[section]
+        else:
+            setup_metadata.pop(section, None)
+        print(f"Captured {len(results[section])} {section} steps")
+    if metadata:
+        results["_request_metadata"] = metadata
+    else:
+        results.pop("_request_metadata", None)
+    if exchange_metadata:
+        results["_rest_exchange_metadata"] = exchange_metadata
+    else:
+        results.pop("_rest_exchange_metadata", None)
+    if setup_metadata:
+        results["_rest_setup_metadata"] = setup_metadata
+    else:
+        results.pop("_rest_setup_metadata", None)
+    check_rest_public_data(results, private_values)
+    save_query_results(output, results)
+
+
+def retire_rest_seed_record(client: Shotgun, entity: dict[str, Any]) -> None:
+    """Retire an owned REST seed record and any linked synthetic attachments."""
+    kind, entity_id = entity["type"], entity["id"]
+    for attachment in client.find("Attachment", [["attachment_links", "is", entity]], ["id"]):
+        if not client.delete("Attachment", attachment["id"]):
+            raise RuntimeError("Could not retire a synthetic seed attachment")
+    record = client.find_one(kind, [["id", "is", entity_id]], ["id"], include_archived_projects=True)
+    if record is not None and not client.delete(kind, entity_id):
+        raise RuntimeError(f"Could not retire synthetic seed {kind}")
+
+
+def run_rest_capture(
+    args: argparse.Namespace, server: str, settings: dict[str, Any],
+    private_values: list[str | None],
+) -> None:
+    """Run REST captures with a separate RPC client for seeding and server metadata."""
+    setup = Shotgun(server, **settings)
+    seed_cleanup = ExitStack()
+    try:
+        server_version = setup.server_caps.version
+        if server_version is None:
+            raise RuntimeError("The server did not report its version")
+        client = RestShotgun(server, **settings)
+        try:
+            login = settings.get("login")
+            caller_values: list[str] = []
+            if login:
+                caller = setup.find_one("HumanUser", [["login", "is", login]], ["name"])
+                if caller is None:
+                    raise RuntimeError("The authenticated caller is not visible in the source schema")
+                caller_values = [login]
+                if caller.get("name"):
+                    caller_values.append(caller["name"])
+            client._capture_caller_values = caller_values
+            if login:
+                client._capture_caller_id = caller["id"]
+            rest_private_values = [*private_values, *caller_values]
+            CAPTURED_REQUEST_METADATA.clear()
+            CAPTURED_EXCHANGE_METADATA.clear()
+            CAPTURED_SETUP_METADATA.clear()
+            if args.section:
+                run_rest_sections(
+                    client, rest_private_values, args.output, args.section, server_version, setup,
+                    slow=getattr(args, "slow", False),
+                )
+                return
+            seed = seed_project(
+                setup, args.project_name,
+                on_create=lambda entity: seed_cleanup.callback(retire_rest_seed_record, setup, entity),
+            )
+            check_public_data(seed, rest_private_values)
+            results = capture_queries(client, seed, rest_private_values, server_version)
+            results["rest_api_version"] = "1.1"
+            results["rest_spec"] = capture_rest_spec(client)
+            for section in REST_SECTIONS:
+                if section == "queries":
+                    continue
+                if section == "rest_custom_entity_paths" and not getattr(args, "custom_entities", False):
+                    continue
+                function = globals()[f"capture_{section}"]
+                parameters = inspect.signature(function).parameters
+                arguments: dict[str, Any] = {"private_values": rest_private_values}
+                if "seed" in parameters:
+                    arguments["seed"] = results["seed"]
+                if "setup_client" in parameters:
+                    arguments["setup_client"] = setup
+                if "slow" in parameters:
+                    arguments["slow"] = getattr(args, "slow", False)
+                results[section] = function(client, **arguments)
+                print(f"Captured {len(results[section])} {section} steps")
+            if CAPTURED_REQUEST_METADATA:
+                results["_request_metadata"] = copy.deepcopy(CAPTURED_REQUEST_METADATA)
+            if CAPTURED_EXCHANGE_METADATA:
+                results["_rest_exchange_metadata"] = copy.deepcopy(CAPTURED_EXCHANGE_METADATA)
+            if CAPTURED_SETUP_METADATA:
+                results["_rest_setup_metadata"] = copy.deepcopy(CAPTURED_SETUP_METADATA)
+            check_rest_public_data(results, rest_private_values)
+            save_query_results(args.output, results)
+            print(f"Saved REST capture to {args.output.name}")
+        finally:
+            client.close()
+    finally:
+        try:
+            seed_cleanup.close()
+        finally:
+            setup.close()
+
+
+def run_rpc_capture(
+    args: argparse.Namespace, server: str, settings: dict[str, Any],
+    private_values: list[str | None],
+) -> None:
+    """Run the existing JSON-RPC capture with its own client and output."""
     client = Shotgun(server, **settings)
     CAPTURED_REQUEST_METADATA.clear()
     if args.thumbnail_fixtures:
@@ -6887,6 +9963,76 @@ def main() -> None:
         f"Saved {len(query_results['queries'])} queries "
         f"({errors} explicit faults) to {args.output.name}"
     )
+
+
+def main() -> None:
+    """Seed a developer-provided server and save its query results as a fixture."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_server_arguments(parser)
+    parser.add_argument("--project-name")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--api", choices=("rpc", "rest", "both"), default="both",
+        help="Choose the API to capture (default: both)",
+    )
+    parser.add_argument(
+        "--section", action="append", choices=sorted(
+            set(STANDALONE_SECTIONS) | set(REST_ONLY_SECTIONS) | set(REST_INDEPENDENT_SECTIONS)
+        ),
+        help="Recapture only this standalone section of an existing fixture (repeatable)",
+    )
+    parser.add_argument(
+        "--thumbnail-fixtures", nargs=2, type=Path, metavar=("SOURCE_DIR", "OUTPUT_DIR"),
+        help="Capture JPEG references for the known synthetic thumbnail source fixtures",
+    )
+    parser.add_argument(
+        "--custom-entities", action="store_true",
+        help="Temporarily enable unused custom entities to capture REST path forms",
+    )
+    parser.add_argument(
+        "--slow", action="store_true",
+        help="Wait for a REST access token to expire during the authentication capture",
+    )
+    args = parser.parse_args()
+    if args.section and args.thumbnail_fixtures:
+        parser.error("--section and --thumbnail-fixtures cannot be combined")
+    if args.api == "both" and args.output:
+        parser.error("--output requires --api rpc or --api rest")
+    if args.thumbnail_fixtures and args.api == "rest":
+        parser.error("--thumbnail-fixtures requires the JSON-RPC API")
+    if args.custom_entities and (args.api == "rpc" or args.thumbnail_fixtures):
+        parser.error("--custom-entities requires REST capture without --thumbnail-fixtures")
+    if args.slow and (args.api == "rpc" or args.thumbnail_fixtures):
+        parser.error("--slow requires REST capture without --thumbnail-fixtures")
+    if args.section and "rest_custom_entity_paths" in args.section and not args.custom_entities:
+        parser.error("rest_custom_entity_paths requires --custom-entities")
+    if args.api == "rest" and args.section:
+        unsupported = set(args.section) - set(REST_SECTIONS)
+        if unsupported:
+            parser.error(f"Sections are JSON-RPC-only: {', '.join(sorted(unsupported))}")
+    if args.api == "rpc" and args.section and set(args.section) - STANDALONE_SECTIONS.keys():
+        parser.error("These sections require --api rest or both")
+    if args.api in ("rpc", "both"):
+        write_query_matrix(query_file=DEFAULT_QUERY_FILE)
+    server, settings = shotgun_settings(args)
+    private_values = private_connection_values(server, settings)
+    if args.api in ("rpc", "both"):
+        rpc_args = copy.copy(args)
+        rpc_args.output = args.output or DEFAULT_QUERY_FILE
+        if args.section:
+            rpc_args.section = [section for section in args.section if section in STANDALONE_SECTIONS]
+        if not args.section or rpc_args.section:
+            run_rpc_capture(rpc_args, server, settings, private_values)
+    if args.api in ("rest", "both") and not args.thumbnail_fixtures:
+        rest_args = copy.copy(args)
+        rest_args.output = args.output or DEFAULT_REST_QUERY_FILE
+        if args.section:
+            rest_args.section = [section for section in args.section if section in REST_SECTIONS]
+            if args.custom_entities and "rest_custom_entity_paths" not in rest_args.section:
+                rest_args.section.append("rest_custom_entity_paths")
+            if not rest_args.section:
+                return
+        run_rest_capture(rest_args, server, settings, private_values)
 
 
 if __name__ == "__main__":

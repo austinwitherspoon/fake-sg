@@ -32,7 +32,8 @@ use links::update_multi;
 pub(super) use retire::mark_retired;
 use retire::retire;
 use upload::reject_uploaded_urls;
-pub(super) use upload::{share_thumbnail, upload, upload_thumbnail};
+pub(super) use upload::share_thumbnail;
+pub(crate) use upload::{upload, upload_thumbnail};
 use values::{
     color_value, datetime_value, entity_type_value, footage_value, invalid_choice, jsonb_value,
     normalized_text, password_value, scalar_class, scalar_value, script_key_value,
@@ -47,11 +48,139 @@ fn fault(message: impl Into<String>) -> ReadError {
     ReadError::Fault(message.into())
 }
 
+/// Render the reference CRUD error for an empty identifier on create or update.
+fn empty_identifier_fault(creating: bool, name: &str, field: &str) -> ReadError {
+    let (method, code, target) = if creating {
+        ("create", 6, name.to_owned())
+    } else {
+        ("update", 5, format!("{name}.{field}"))
+    };
+    let title = format!(
+        "{} failed for [{target}]: Cannot set identifier field to empty. ({name})",
+        if creating { "Create" } else { "Update" }
+    );
+    if creating && name == "Department" {
+        super::fault::crud_failure_with_uuid(method, code, title)
+    } else {
+        super::fault::crud_failure(method, code, title)
+    }
+}
+
+/// Match dynamic decimal storage overflow faults on create and update.
+fn decimal_overflow_fault(creating: bool, name: &str, field: &str) -> ReadError {
+    if creating {
+        let title = format!(
+            "Create failed for [{name}]: PG::NumericValueOutOfRange: ERROR:  numeric field overflow\n"
+        );
+        if name == "Asset" {
+            super::fault::crud_failure_with_uuid("create", 6, title)
+        } else {
+            super::fault::crud_failure("create", 6, title)
+        }
+    } else {
+        super::fault::crud_failure(
+            "update",
+            5,
+            format!("Update failed for [{name}.{field}]: Invalid statement."),
+        )
+    }
+}
+
+/// Report a project-scoped record whose project is being cleared.
+fn missing_update_project_fault(name: &str) -> ReadError {
+    super::fault::crud_failure(
+        "update",
+        31,
+        format!("Update failed for [{name}.project]. Project entities must belong to a project."),
+    )
+}
+
+/// Report an unknown mutation field in both observed transport formats.
+fn unknown_field_fault(method: &str, name: &str, field_name: &str, entry: &Value) -> ReadError {
+    ReadError::Structured(Box::new(super::fault::Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!(
+            "API {method}() {name}.{field_name} doesn't exist:\n{}",
+            super::read::ruby_value(entry)
+        ),
+        summary: Some(format!("API {method}() {name}.{field_name} doesn't exist.")),
+        field: None,
+        detail: None,
+        kind: super::fault::FaultKind::Validation,
+    }))
+}
+
+/// Preserve field editability faults in both RPC and REST formats.
+fn readonly_field_fault(
+    method: &str,
+    name: &str,
+    field_name: &str,
+    reason: &str,
+    entry: &Value,
+) -> ReadError {
+    let title = format!("API {method}() {name}.{field_name} {reason}");
+    ReadError::Structured(Box::new(super::fault::Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("{title}:\n{}", super::read::ruby_value(entry)),
+        summary: Some(format!("{title}.")),
+        field: None,
+        detail: None,
+        kind: super::fault::FaultKind::Validation,
+    }))
+}
+
+/// Keep the RPC field list and REST data hash in missing-project faults.
+fn missing_project_fault(rendered: &str, fields: &[Value]) -> ReadError {
+    let data = fields
+        .iter()
+        .map(|entry| {
+            (
+                entry["field_name"]
+                    .as_str()
+                    .expect("validated mutation field name")
+                    .to_owned(),
+                entry["value"].clone(),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    let prefix = "API create() missing 'project' attribute:";
+    ReadError::Structured(Box::new(super::fault::Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("{prefix}\n{rendered}"),
+        summary: Some(format!(
+            "{prefix} {}",
+            super::ruby::inspect(&Value::Object(data))
+        )),
+        field: None,
+        detail: None,
+        kind: super::fault::FaultKind::Validation,
+    }))
+}
+
+/// Report a missing mutation target with its RPC message and REST detail.
+fn missing_record_fault(method: &str, name: &str, id: i64) -> ReadError {
+    let detail = format!("Entity of type [{name}] with id={id} does not exist.");
+    ReadError::Structured(Box::new(super::fault::Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("API {method}() CRUD ERROR #3: {detail}"),
+        summary: Some("Not Found".into()),
+        field: None,
+        detail: Some(detail),
+        kind: super::fault::FaultKind::NotFound,
+    }))
+}
+
 /// Match the source fault for an entity reference that is not a legal live target.
 fn illegal_link(owner: &str, field_name: &str) -> ReadError {
-    fault(format!(
-        "API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: Value is not legal."
-    ))
+    super::fault::crud_failure(
+        "update",
+        5,
+        format!("Update failed for [{owner}.{field_name}]: Value is not legal."),
+    )
 }
 
 /// Ruby classes the source accepts for single-entity field values.
@@ -135,32 +264,20 @@ pub(super) fn entity_hash<'a>(
     value: &'a Value,
 ) -> Result<(&'a str, i64), ReadError> {
     let Value::Object(object) = value else {
-        return Err(fault(format!(
-            "API {method}() invalid/missing entity hash:\n{}",
-            super::read::ruby_value(value)
-        )));
+        return Err(super::fault::invalid_entity_hash(method, "", value));
     };
     let kind = object
         .get("type")
         .and_then(Value::as_str)
         .filter(|kind| is_api_entity(schema, kind))
         .ok_or_else(|| {
-            fault(format!(
-                "API {method}() invalid/missing entity hash string 'type':\n{}\nValid entity types:\n{}",
-                super::read::ruby_value(value),
-                valid_entity_types(schema)
-            ))
+            super::fault::invalid_entity_hash_type(method, value, &valid_entity_types(schema))
         })?;
     let id = object
         .get("id")
         .filter(|id| json_integer(id))
         .and_then(Value::as_i64)
-        .ok_or_else(|| {
-            fault(format!(
-                "API {method}() invalid/missing entity hash integer 'id':\n{}",
-                super::read::ruby_value(value)
-            ))
-        })?;
+        .ok_or_else(|| super::fault::invalid_entity_hash(method, " integer 'id'", value))?;
     Ok((kind, id))
 }
 
@@ -185,12 +302,10 @@ fn validate_fields(
         let value = entry
             .get("value")
             .ok_or_else(|| fault("Mutation field value is missing"))?;
-        let field = entity.fields.get(field_name).ok_or_else(|| {
-            fault(format!(
-                "API {method}() {name}.{field_name} doesn't exist:\n{}",
-                super::read::ruby_value(entry)
-            ))
-        })?;
+        let field = entity
+            .fields
+            .get(field_name)
+            .ok_or_else(|| unknown_field_fault(method, name, field_name, entry))?;
         // `Note.meta` is create-only on the source even though its metadata
         // only says it isn't editable.
         let create_only = field
@@ -200,10 +315,13 @@ fn validate_fields(
             == Some(true)
             || (name, field_name) == ("Note", "meta");
         if create_only && !creating {
-            return Err(fault(format!(
-                "API update() {name}.{field_name} is editable on create only:\n{}",
-                super::read::ruby_value(entry)
-            )));
+            return Err(readonly_field_fault(
+                "update",
+                name,
+                field_name,
+                "is editable on create only",
+                entry,
+            ));
         }
         if !(creating && create_only)
             && !writable_despite_schema_read_only(name, field_name)
@@ -214,10 +332,13 @@ fn validate_fields(
                 .and_then(Value::as_bool)
                 == Some(false)
         {
-            return Err(fault(format!(
-                "API {method}() {name}.{field_name} is read only:\n{}",
-                super::read::ruby_value(entry)
-            )));
+            return Err(readonly_field_fault(
+                method,
+                name,
+                field_name,
+                "is read only",
+                entry,
+            ));
         }
         if let Some(mode) = entry.get("multi_entity_update_mode") {
             if !matches!(field.data_type, FieldType::MultiEntity(_)) {
@@ -239,11 +360,18 @@ fn validate_fields(
         match &field.data_type {
             FieldType::MultiEntity(_) => {
                 let links = value.as_array().ok_or_else(|| {
-                    fault(format!(
-                        "API {method}() {name}.{field_name} expected [Array] data type(s) but got {}:\n{}",
-                        ruby_class(value),
-                        super::read::ruby_value(value)
-                    ))
+                    super::fault::invalid_field_type(
+                        method,
+                        name,
+                        field_name,
+                        "[Array]",
+                        if method == "update" {
+                            "[Array, Hash]"
+                        } else {
+                            "[Array]"
+                        },
+                        value,
+                    )
                 })?;
                 for link in links {
                     entity_hash(schema, method, link)?;
@@ -251,23 +379,19 @@ fn validate_fields(
             }
             FieldType::Entity(_) if !value.is_null() => {
                 if !value.is_object() {
-                    return Err(fault(format!(
-                        "API {method}() {name}.{field_name} expected {} data type(s) but got {}:\n{}",
-                        super::ruby::pretty_names(&ENTITY_VALUE_CLASSES),
-                        ruby_class(value),
-                        super::read::ruby_value(value)
-                    )));
+                    let classes = super::ruby::pretty_names(&ENTITY_VALUE_CLASSES);
+                    return Err(super::fault::invalid_field_type(
+                        method, name, field_name, &classes, &classes, value,
+                    ));
                 }
                 entity_hash(schema, method, value)?;
             }
             FieldType::Image(_) if !value.is_null() => {
                 if !value.is_object() {
-                    return Err(fault(format!(
-                        "API {method}() {name}.{field_name} expected {} data type(s) but got {}:\n{}",
-                        super::ruby::pretty_names(&ENTITY_VALUE_CLASSES),
-                        ruby_class(value),
-                        super::read::ruby_value(value)
-                    )));
+                    let classes = super::ruby::pretty_names(&ENTITY_VALUE_CLASSES);
+                    return Err(super::fault::invalid_field_type(
+                        method, name, field_name, &classes, &classes, value,
+                    ));
                 }
                 entity_hash(schema, method, value)?;
                 return Err(fault(format!(
@@ -275,11 +399,14 @@ fn validate_fields(
                 )));
             }
             FieldType::Checkbox(_) if !value.is_boolean() => {
-                return Err(fault(format!(
-                    "API {method}() {name}.{field_name} expected [FalseClass, TrueClass] data type(s) but got {}:\n{}",
-                    ruby_class(value),
-                    super::read::ruby_value(value)
-                )));
+                return Err(super::fault::invalid_field_type(
+                    method,
+                    name,
+                    field_name,
+                    "[FalseClass, TrueClass]",
+                    "[String, FalseClass, TrueClass]",
+                    value,
+                ));
             }
             kind => scalar_class(method, name, field_name, kind, value)?,
         }
@@ -480,9 +607,14 @@ fn validate_connection_links(
                 |row| row.get(0),
             )?;
             if !complete {
-                return Err(fault(format!(
-                    "API create() CRUD ERROR #10: Create failed for entity type [{name}]: Connection entity must have valid entities on both links."
-                )));
+                let title = format!(
+                    "Create failed for entity type [{name}]: Connection entity must have valid entities on both links."
+                );
+                return Err(if name == "TaskDependency" {
+                    super::fault::crud_failure_with_uuid("create", 10, title)
+                } else {
+                    super::fault::crud_failure("create", 10, title)
+                });
             }
             return Ok(());
         }
@@ -510,16 +642,27 @@ fn validate_publish_status(
         "Publish status publish_status '{requested}' is invalid, accepted values are: draft, pending_publication, published."
     );
     if creating {
-        return if invalid {
-            Err(fault(format!(
-                "API create() CRUD ERROR #2: Create failed for [{name}]: Validation failed: {invalid_message}"
-            )))
+        let failure = if invalid {
+            Some((
+                2,
+                format!("Create failed for [{name}]: Validation failed: {invalid_message}"),
+            ))
         } else if requested.is_empty() {
-            Err(fault(format!(
-                "API create() CRUD ERROR #6: Create failed for [{name}]: Validation failed: Publish status can't go from published to "
-            )))
+            Some((
+                6,
+                format!(
+                    "Create failed for [{name}]: Validation failed: Publish status can't go from published to "
+                ),
+            ))
         } else {
-            Ok(())
+            None
+        };
+        return match failure {
+            Some((number, title)) if name == "Note" => Err(super::fault::crud_failure_with_uuid(
+                "create", number, title,
+            )),
+            Some((number, title)) => Err(super::fault::crud_failure("create", number, title)),
+            None => Ok(()),
         };
     }
     let current: Option<String> = transaction.query_row(
@@ -545,9 +688,11 @@ fn validate_publish_status(
     message.push_str(&format!(
         "Publish status can't go from {current} to {requested}"
     ));
-    Err(fault(format!(
-        "API update() CRUD ERROR #5: Update failed for [{name}.publish_status]: {message}"
-    )))
+    Err(super::fault::crud_failure(
+        "update",
+        5,
+        format!("Update failed for [{name}.publish_status]: {message}"),
+    ))
 }
 
 /// Read whether a Playlist is locked and the code used in lock faults.
@@ -1223,6 +1368,19 @@ fn connection_unique_index_name(name: &str) -> String {
     format!("sgcu_{snake}_conn")
 }
 
+/// Preserve duplicate-connection revival faults in the observed transport formats.
+fn duplicate_connection_revive_fault(name: &str, id: i64) -> ReadError {
+    let detail = format!(
+        "Revive failed for [{name} with id={id}]: Can't unretire the entity because a field has a non-unique value for a unique index: {}",
+        connection_unique_index_name(name),
+    );
+    if matches!(name, "AssetShotConnection" | "TaskDependency") {
+        super::fault::crud_failure_with_uuid("revive", 10, detail)
+    } else {
+        fault(format!("API revive() CRUD ERROR #10: {detail}"))
+    }
+}
+
 /// Apply a single mutation within its caller's transaction.
 fn mutate(
     schema: &Schema,
@@ -1246,16 +1404,21 @@ fn mutate(
             matches!(error, rusqlite::Error::SqliteFailure(_, Some(message)) if message == "_fake_sg_duplicate_connection")
         }) => {
             let name = params.get("type").and_then(Value::as_str).unwrap_or("");
-            let message = match method {
-                "create" => format!("API create() CRUD ERROR #6: Create failed for [{name}]: Validation failed: There is already a connection between the entities."),
-                "revive" => format!(
-                    "API revive() CRUD ERROR #10: Revive failed for [{name} with id={}]: Can't unretire the entity because a field has a non-unique value for a unique index: {}",
+            match method {
+                "create" => {
+                    let title = format!("Create failed for [{name}]: Validation failed: There is already a connection between the entities.");
+                    Err(if name == "TaskDependency" {
+                        super::fault::crud_failure_with_uuid("create", 6, title)
+                    } else {
+                        super::fault::crud_failure("create", 6, title)
+                    })
+                }
+                "revive" => Err(duplicate_connection_revive_fault(
+                    name,
                     params.get("id").and_then(Value::as_i64).unwrap_or_default(),
-                    connection_unique_index_name(name),
-                ),
-                _ => format!("API {method}() failed for [{name}]: There is already a connection between the entities."),
-            };
-            Err(fault(message))
+                )),
+                _ => Err(fault(format!("API {method}() failed for [{name}]: There is already a connection between the entities."))),
+            }
         }
         other => other,
     }
@@ -1288,15 +1451,58 @@ fn batch(
         }
         match mutate(schema, transaction, method, &request, origin) {
             Ok(result) => results.push(result),
-            Err(ReadError::Fault(message)) => {
-                return Err(fault(format!(
-                    "API batch() request with index {index} failed.  All requests rolled back.\n{message}"
-                )));
-            }
-            Err(error) => return Err(error),
+            Err(error) => return Err(batch_fault(index, error)),
         }
     }
     Ok(Value::Array(results))
+}
+
+/// Wrap a subrequest's RPC message without changing its REST details or internal errors.
+fn batch_fault(index: usize, error: ReadError) -> ReadError {
+    let wrap = |message: &str| {
+        format!(
+            "API batch() request with index {index} failed.  All requests rolled back.\n{message}"
+        )
+    };
+    match error {
+        ReadError::Fault(message) => ReadError::Structured(Box::new(super::fault::Fault {
+            code: 104,
+            omit_rpc_code: false,
+            message: wrap(&message),
+            summary: Some(message),
+            field: None,
+            detail: None,
+            kind: super::fault::FaultKind::Unclassified,
+        })),
+        ReadError::Structured(mut error) => {
+            if error.summary.is_none() {
+                error.summary = Some(error.message.clone());
+            }
+            error.message = wrap(&error.message);
+            ReadError::Structured(error)
+        }
+        error => error,
+    }
+}
+
+/// Wrap an update failure from the create transaction in the source's create fault.
+fn create_update_fault(name: &str, error: ReadError) -> ReadError {
+    let prefix = "API update() CRUD ERROR #5: ";
+    let wrap = |detail: &str| super::fault::create_field_failure(name, detail);
+    match error {
+        ReadError::Fault(message) => match message.strip_prefix(prefix) {
+            Some(detail) => wrap(detail),
+            None => ReadError::Fault(message),
+        },
+        ReadError::Structured(error) => {
+            if let Some(detail) = error.message.strip_prefix(prefix) {
+                wrap(detail)
+            } else {
+                ReadError::Structured(error)
+            }
+        }
+        error => error,
+    }
 }
 
 /// Create a record and project the requested fields before committing its transaction.
@@ -1388,9 +1594,7 @@ fn create_with_schedule_mode(
         }
     }
     if name == "Department" && !supplied.contains("name") {
-        return Err(fault(
-            "API create() CRUD ERROR #6: Create failed for [Department]: Cannot set identifier field to empty. (Department)",
-        ));
+        return Err(empty_identifier_fault(true, name, "name"));
     }
     if requires_project(name)
         && !(name == "Task"
@@ -1420,9 +1624,7 @@ fn create_with_schedule_mode(
                 rendered
             }
         };
-        return Err(fault(format!(
-            "API create() missing 'project' attribute:\n{rendered}"
-        )));
+        return Err(missing_project_fault(&rendered, fields));
     }
     if check_permissions
         && let Some(permissions) = super::permissions::ReadPermissions::load(schema, transaction)?
@@ -1764,18 +1966,7 @@ fn create_with_schedule_mode(
         true,
         check_permissions,
     )
-    .map_err(|error| match error {
-        ReadError::Fault(message) => {
-            if let Some(detail) = message.strip_prefix("API update() CRUD ERROR #5: ") {
-                fault(format!(
-                    "API create() CRUD ERROR #6: Invalid field value, update failed [5 - {detail}]"
-                ))
-            } else {
-                ReadError::Fault(message)
-            }
-        }
-        other => other,
-    })?;
+    .map_err(|error| create_update_fault(name, error))?;
     if matches!(name, "Note" | "Reply")
         && let Some(event_id) = new_entity_event
     {
@@ -1978,11 +2169,19 @@ fn human_user_names(
     };
     let (name, first, last) = if let Some(value) = provided_name {
         let Some(name) = normalized(value) else {
-            return Err(fault(if creating {
-                "API create() CRUD ERROR #6: Create failed for [HumanUser]: undefined method 'split' for nil".to_owned()
+            return Err(if creating {
+                super::fault::crud_failure_with_uuid(
+                    "create",
+                    6,
+                    "Create failed for [HumanUser]: undefined method 'split' for nil".into(),
+                )
             } else {
-                "API update() CRUD ERROR #5: Update failed for [HumanUser.name]: undefined method 'split' for nil".to_owned()
-            }));
+                super::fault::crud_failure(
+                    "update",
+                    5,
+                    "Update failed for [HumanUser.name]: undefined method 'split' for nil".into(),
+                )
+            });
         };
         let parts: Vec<_> = name.split_whitespace().collect();
         let (first, last) = if parts.len() == 1 {
@@ -2116,9 +2315,7 @@ fn update_with(
         |row| row.get(0),
     )?;
     if !exists {
-        return Err(fault(format!(
-            "API update() CRUD ERROR #3: Entity of type [{name}] with id={id} does not exist."
-        )));
+        return Err(missing_record_fault("update", name, id));
     }
     let permissions = if check_permissions && !scheduled {
         super::permissions::ReadPermissions::load(schema, transaction)?
@@ -2270,9 +2467,7 @@ fn update_with(
             .get("value")
             .ok_or_else(|| fault("Mutation field value is missing"))?;
         if !creating && requires_project(name) && field_name == "project" && value.is_null() {
-            return Err(fault(format!(
-                "API update() CRUD ERROR #31: Update failed for [{name}.project]. Project entities must belong to a project."
-            )));
+            return Err(missing_update_project_fault(name));
         }
         if (name != "Task"
             && generated_identifier(name).is_some_and(|(identifier, _)| identifier == field_name)
@@ -2282,20 +2477,7 @@ fn update_with(
                     .as_str()
                     .is_some_and(|text| normalized_text(text).is_none()))
         {
-            let (method, code) = if creating {
-                ("create", 6)
-            } else {
-                ("update", 5)
-            };
-            return Err(fault(format!(
-                "API {method}() CRUD ERROR #{code}: {} failed for [{name}{}]: Cannot set identifier field to empty. ({name})",
-                if creating { "Create" } else { "Update" },
-                if creating {
-                    String::new()
-                } else {
-                    format!(".{field_name}")
-                },
-            )));
+            return Err(empty_identifier_fault(creating, name, field_name));
         }
         let field = entity.fields.get(field_name).ok_or_else(|| {
             fault(format!(
@@ -2318,9 +2500,11 @@ fn update_with(
             if field_name == "locked" {
                 *locked = value.as_bool().unwrap_or(false);
             } else if *locked && super::user_state::kind(name, field_name).is_none() {
-                return Err(fault(format!(
-                    "API update() CRUD ERROR #105: The Playlist {code} is locked, so it can not be changed."
-                )));
+                return Err(super::fault::crud_failure(
+                    "update",
+                    105,
+                    format!("The Playlist {code} is locked, so it can not be changed."),
+                ));
             }
         }
         if name == "Task" && field_name == "splits" {
@@ -2416,10 +2600,14 @@ fn update_with(
                 && field_changed
                 && super::dependency::causes_loop(schema, transaction, id)?
             {
-                return Err(fault(format!(
-                    "API update() CRUD ERROR #5: Update failed for [Task.{field_name}]: {}",
-                    super::dependency::LOOP
-                )));
+                return Err(super::fault::crud_failure(
+                    "update",
+                    5,
+                    format!(
+                        "Update failed for [Task.{field_name}]: {}",
+                        super::dependency::LOOP
+                    ),
+                ));
             }
         } else if matches!(field.data_type, FieldType::Entity(_)) {
             if creating
@@ -2447,9 +2635,11 @@ fn update_with(
                 let (kind, target_id) = entity_hash(schema, method, value)?;
                 if let Some(detail) = link_type_error(method, name, field_name, field, kind, false)?
                 {
-                    return Err(fault(format!(
-                        "API update() CRUD ERROR #5: Update failed for [{name}.{field_name}]: {detail}"
-                    )));
+                    return Err(super::fault::crud_failure(
+                        "update",
+                        5,
+                        format!("Update failed for [{name}.{field_name}]: {detail}"),
+                    ));
                 }
                 if target_id <= 0 {
                     return Err(illegal_link(name, field_name));
@@ -2520,9 +2710,13 @@ fn update_with(
                 && matches!(field_name, "start_date" | "end_date")
                 && value.is_null()
             {
-                return Err(fault(format!(
-                    "API update() CRUD ERROR #5: Update failed for [Booking.{field_name}]: Invalid properties for new Booking: {field_name} is required."
-                )));
+                return Err(super::fault::crud_failure(
+                    "update",
+                    5,
+                    format!(
+                        "Update failed for [Booking.{field_name}]: Invalid properties for new Booking: {field_name} is required."
+                    ),
+                ));
             }
             if human_names.is_some()
                 && matches!(
@@ -2705,15 +2899,7 @@ fn update_with(
                     1e9
                 };
                 if number.abs() >= limit {
-                    return Err(fault(if creating {
-                        format!(
-                            "API create() CRUD ERROR #6: Create failed for [{name}]: PG::NumericValueOutOfRange: ERROR:  numeric field overflow\n"
-                        )
-                    } else {
-                        format!(
-                            "API update() CRUD ERROR #5: Update failed for [{name}.{field_name}]: Invalid statement."
-                        )
-                    }));
+                    return Err(decimal_overflow_fault(creating, name, field_name));
                 }
             }
             if split_overrides_schedule
@@ -3166,10 +3352,11 @@ fn apply_dependency_write(
     if let Some(task) = task
         && dependency::causes_loop(schema, transaction, task)?
     {
-        return Err(fault(if creating {
-            format!(
-                "API create() CRUD ERROR #6: Create failed for [TaskDependency]: {}",
-                dependency::LOOP
+        return Err(if creating {
+            super::fault::crud_failure_with_uuid(
+                "create",
+                6,
+                format!("Create failed for [TaskDependency]: {}", dependency::LOOP),
             )
         } else {
             let field = fields
@@ -3177,11 +3364,15 @@ fn apply_dependency_write(
                 .filter_map(|entry| entry.get("field_name").and_then(Value::as_str))
                 .find(|name| matches!(*name, "task" | "dependent_task"))
                 .unwrap_or("dependent_task");
-            format!(
-                "API update() CRUD ERROR #5: Update failed for [TaskDependency.{field}]: {}",
-                dependency::LOOP
+            super::fault::crud_failure(
+                "update",
+                5,
+                format!(
+                    "Update failed for [TaskDependency.{field}]: {}",
+                    dependency::LOOP
+                ),
             )
-        }));
+        });
     }
     let relevant = creating
         || fields.iter().any(|entry| {
@@ -3457,21 +3648,40 @@ fn validate_unique_name(
         } else {
             existing == name
         } {
-            return Err(fault(match (kind, method) {
-                (_, "create") => format!(
-                    "API create() CRUD ERROR #61: Create failed for [{kind}]: The value for the {kind} Name field is required to be unique. <br> "
+            return Err(match (kind, method) {
+                (_, "create") => {
+                    let title = format!(
+                        "Create failed for [{kind}]: The value for the {kind} Name field is required to be unique. <br> "
+                    );
+                    if kind == "Project" {
+                        super::fault::crud_failure_with_uuid("create", 61, title)
+                    } else {
+                        super::fault::crud_failure("create", 61, title)
+                    }
+                }
+                (_, "update") => super::fault::crud_failure(
+                    "update",
+                    51,
+                    format!(
+                        "Update failed for [{kind}.name]: The value for the {kind} Name field is required to be unique. <br> "
+                    ),
                 ),
-                (_, "update") => format!(
-                    "API update() CRUD ERROR #51: Update failed for [{kind}.name]: The value for the {kind} Name field is required to be unique. <br> "
+                ("Tag", "revive") => super::fault::crud_failure(
+                    "revive",
+                    10,
+                    format!(
+                        "Revive failed for [Tag with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'Tag'"
+                    ),
                 ),
-                ("Tag", "revive") => format!(
-                    "API revive() CRUD ERROR #10: Revive failed for [Tag with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'Tag'"
-                ),
-                ("Project", "revive") => format!(
-                    "API revive() CRUD ERROR #10: Revive failed for [Project with id={id}]: Can't revive the Project because the column 'Project Name' (name) has a non-unique value '{name}'."
+                ("Project", "revive") => super::fault::crud_failure_with_uuid(
+                    "revive",
+                    10,
+                    format!(
+                        "Revive failed for [Project with id={id}]: Can't revive the Project because the column 'Project Name' (name) has a non-unique value '{name}'."
+                    ),
                 ),
                 _ => return Err(fault("Invalid unique-name operation")),
-            }));
+            });
         }
     }
     Ok(())
@@ -3702,4 +3912,626 @@ fn validate_cross_project_link(
         return Err(illegal_link(owner, field_name));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Check mutation validation fault formats.
+
+    use super::*;
+
+    /// Keep decimal overflow titles and event metadata distinct for Asset writes.
+    #[test]
+    fn decimal_overflow_faults_are_structured() {
+        for (creating, prefix, title) in [
+            (
+                true,
+                "API create() CRUD ERROR #6: ",
+                "Create failed for [Asset]: PG::NumericValueOutOfRange: ERROR:  numeric field overflow\n",
+            ),
+            (
+                false,
+                "API update() CRUD ERROR #5: ",
+                "Update failed for [Asset.sg_fake_sg_float]: Invalid statement.",
+            ),
+        ] {
+            let ReadError::Structured(fault) =
+                decimal_overflow_fault(creating, "Asset", "sg_fake_sg_float")
+            else {
+                panic!("expected structured overflow fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert_eq!(fault.message, format!("{prefix}{title}"));
+            assert!(matches!(
+                (creating, fault.kind),
+                (true, super::super::fault::FaultKind::CrudWithUuid)
+                    | (false, super::super::fault::FaultKind::Crud)
+            ));
+        }
+    }
+
+    /// Preserve duplicate Tag name faults for both mutation transports.
+    #[test]
+    fn duplicate_tag_name_faults_are_structured() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE Tag (id INTEGER, name TEXT); \
+                 CREATE TABLE _fake_sg_retired_entities (entity_type TEXT, entity_id INTEGER); \
+                 INSERT INTO Tag VALUES (1, 'Name'), (2, 'name');",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut entity = schema::Entity::default();
+        entity.fields.insert(
+            "name".into(),
+            schema::Field {
+                display_column_id: None,
+                data_type: FieldType::new("text", schema::Metadata::default()).unwrap(),
+                display_name: None,
+                description: None,
+                storage: schema::FieldStorage::Scalar("name".into()),
+            },
+        );
+        for (method, prefix, title) in [
+            (
+                "create",
+                "API create() CRUD ERROR #61: ",
+                "Create failed for [Tag]: The value for the Tag Name field is required to be unique. <br> ",
+            ),
+            (
+                "update",
+                "API update() CRUD ERROR #51: ",
+                "Update failed for [Tag.name]: The value for the Tag Name field is required to be unique. <br> ",
+            ),
+            (
+                "revive",
+                "API revive() CRUD ERROR #10: ",
+                "Revive failed for [Tag with id=2]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'Tag'",
+            ),
+        ] {
+            let Err(ReadError::Structured(fault)) =
+                validate_unique_name(&entity, &transaction, "Tag", 2, method)
+            else {
+                panic!("expected structured duplicate Tag fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert_eq!(fault.message, format!("{prefix}{title}"));
+            assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
+        }
+    }
+
+    /// Duplicate Project creation and revival carry CRUD event metadata.
+    #[test]
+    fn duplicate_project_create_has_crud_uuid() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE Project (id INTEGER, name TEXT); \
+                 CREATE TABLE _fake_sg_retired_entities (entity_type TEXT, entity_id INTEGER); \
+                 INSERT INTO Project VALUES (1, 'Name'), (2, 'Name');",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut entity = schema::Entity::default();
+        entity.fields.insert(
+            "name".into(),
+            schema::Field {
+                display_column_id: None,
+                data_type: FieldType::new("text", schema::Metadata::default()).unwrap(),
+                display_name: None,
+                description: None,
+                storage: schema::FieldStorage::Scalar("name".into()),
+            },
+        );
+        for (method, with_uuid) in [("create", true), ("update", false), ("revive", true)] {
+            let Err(ReadError::Structured(fault)) =
+                validate_unique_name(&entity, &transaction, "Project", 2, method)
+            else {
+                panic!("expected structured duplicate Project fault");
+            };
+            assert_eq!(
+                matches!(fault.kind, super::super::fault::FaultKind::CrudWithUuid),
+                with_uuid
+            );
+            if method == "revive" {
+                let title = "Revive failed for [Project with id=2]: Can't revive the Project because the column 'Project Name' (name) has a non-unique value 'Name'.";
+                assert_eq!(fault.summary.as_deref(), Some(title));
+                assert_eq!(
+                    fault.message,
+                    format!("API revive() CRUD ERROR #10: {title}")
+                );
+            }
+        }
+    }
+
+    /// Keep empty HumanUser name errors in the source's CRUD fault family.
+    #[test]
+    fn empty_human_user_name_faults_are_structured() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE HumanUser (id INTEGER, firstname TEXT, lastname TEXT); \
+                 INSERT INTO HumanUser VALUES (1, 'First', 'Last');",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut entity = schema::Entity::default();
+        for name in ["name", "firstname", "lastname"] {
+            entity.fields.insert(
+                name.into(),
+                schema::Field {
+                    display_column_id: None,
+                    data_type: FieldType::new("text", schema::Metadata::default()).unwrap(),
+                    display_name: None,
+                    description: None,
+                    storage: schema::FieldStorage::Scalar(name.into()),
+                },
+            );
+        }
+        for (creating, value, prefix, title) in [
+            (
+                true,
+                json!(""),
+                "API create() CRUD ERROR #6: ",
+                "Create failed for [HumanUser]: undefined method 'split' for nil",
+            ),
+            (
+                false,
+                Value::Null,
+                "API update() CRUD ERROR #5: ",
+                "Update failed for [HumanUser.name]: undefined method 'split' for nil",
+            ),
+        ] {
+            let fields = [json!({"field_name": "name", "value": value})];
+            let Err(ReadError::Structured(fault)) =
+                human_user_names(&entity, &transaction, 1, &fields, creating)
+            else {
+                panic!("expected structured HumanUser fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert_eq!(fault.message, format!("{prefix}{title}"));
+            assert!(matches!(
+                (creating, fault.kind),
+                (true, super::super::fault::FaultKind::CrudWithUuid)
+                    | (false, super::super::fault::FaultKind::Crud)
+            ));
+        }
+    }
+
+    /// Keep reference duplicate-connection revival titles and event metadata.
+    #[test]
+    fn duplicate_connection_revive_faults_are_structured() {
+        for (name, index) in [
+            ("AssetShotConnection", "sgcu_asset_shot_conn"),
+            ("TaskDependency", "sgcu_task_dependencies"),
+        ] {
+            let ReadError::Structured(fault) = duplicate_connection_revive_fault(name, 123) else {
+                panic!("expected structured duplicate connection fault");
+            };
+            let title = format!(
+                "Revive failed for [{name} with id=123]: Can't unretire the entity because a field has a non-unique value for a unique index: {index}"
+            );
+            assert_eq!(fault.summary.as_deref(), Some(title.as_str()));
+            assert_eq!(
+                fault.message,
+                format!("API revive() CRUD ERROR #10: {title}")
+            );
+            assert!(matches!(
+                fault.kind,
+                super::super::fault::FaultKind::CrudWithUuid
+            ));
+        }
+    }
+
+    /// Validate incomplete routed connection rows with the reference CRUD title.
+    #[test]
+    fn incomplete_connection_fault_is_structured() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE TaskDependency (id INTEGER, source_id INTEGER, target_id INTEGER); INSERT INTO TaskDependency VALUES (1, 2, NULL);").unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut schema = Schema::default();
+        let mut task = schema::Entity::default();
+        task.fields.insert(
+            "dependencies".into(),
+            schema::Field {
+                display_column_id: None,
+                data_type: FieldType::new(
+                    "multi_entity",
+                    schema::Metadata::new(
+                        None,
+                        None,
+                        Some(json!({
+                            "through_join_entity_type": "TaskDependency",
+                            "fake_sg_source_field": "source",
+                            "fake_sg_target_field": "target",
+                        })),
+                    ),
+                )
+                .unwrap(),
+                display_name: None,
+                description: None,
+                storage: schema::FieldStorage::None,
+            },
+        );
+        let mut join = schema::Entity::default();
+        for name in ["source", "target"] {
+            join.fields.insert(
+                name.into(),
+                schema::Field {
+                    display_column_id: None,
+                    data_type: FieldType::new("entity", schema::Metadata::default()).unwrap(),
+                    display_name: None,
+                    description: None,
+                    storage: schema::FieldStorage::EntityRef {
+                        type_column: format!("{name}_type"),
+                        id_column: format!("{name}_id"),
+                    },
+                },
+            );
+        }
+        schema.entities.insert("Task".into(), task);
+        schema.entities.insert("TaskDependency".into(), join);
+        let Err(ReadError::Structured(fault)) =
+            validate_connection_links(&schema, &transaction, "TaskDependency", 1)
+        else {
+            panic!("expected structured connection fault");
+        };
+        let title = "Create failed for entity type [TaskDependency]: Connection entity must have valid entities on both links.";
+        assert_eq!(fault.summary.as_deref(), Some(title));
+        assert_eq!(
+            fault.message,
+            format!("API create() CRUD ERROR #10: {title}")
+        );
+        assert!(matches!(
+            fault.kind,
+            super::super::fault::FaultKind::CrudWithUuid
+        ));
+    }
+
+    /// Keep publish status transitions and invalid values in the CRUD envelope.
+    #[test]
+    fn publish_status_faults_preserve_transport_messages() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection.execute_batch("CREATE TABLE Note (id INTEGER, publish_status TEXT); INSERT INTO Note VALUES (1, 'draft');").unwrap();
+        let transaction = connection.transaction().unwrap();
+        for (creating, value, rpc_prefix, title) in [
+            (
+                true,
+                json!("bogus"),
+                "API create() CRUD ERROR #2: ",
+                "Create failed for [Note]: Validation failed: Publish status publish_status 'bogus' is invalid, accepted values are: draft, pending_publication, published.",
+            ),
+            (
+                true,
+                Value::Null,
+                "API create() CRUD ERROR #6: ",
+                "Create failed for [Note]: Validation failed: Publish status can't go from published to ",
+            ),
+            (
+                false,
+                json!("published"),
+                "API update() CRUD ERROR #5: ",
+                "Update failed for [Note.publish_status]: Publish status can't go from draft to published",
+            ),
+            (
+                false,
+                json!("bogus"),
+                "API update() CRUD ERROR #5: ",
+                "Update failed for [Note.publish_status]: Publish status publish_status 'bogus' is invalid, accepted values are: draft, pending_publication, published.\nPublish status can't go from draft to bogus",
+            ),
+        ] {
+            let Err(ReadError::Structured(fault)) = validate_publish_status(
+                &transaction,
+                creating,
+                "Note",
+                "publish_status",
+                1,
+                &value,
+            ) else {
+                panic!("expected structured publish status fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert_eq!(fault.message, format!("{rpc_prefix}{title}"));
+            assert!(matches!(
+                (creating, fault.kind),
+                (true, super::super::fault::FaultKind::CrudWithUuid)
+                    | (false, super::super::fault::FaultKind::Crud)
+            ));
+        }
+    }
+
+    /// Keep empty identifier faults compatible with both transports.
+    #[test]
+    fn empty_identifier_fault_has_reference_titles() {
+        for (creating, title) in [
+            (
+                true,
+                "Create failed for [Department]: Cannot set identifier field to empty. (Department)",
+            ),
+            (
+                false,
+                "Update failed for [Department.name]: Cannot set identifier field to empty. (Department)",
+            ),
+        ] {
+            let ReadError::Structured(fault) =
+                empty_identifier_fault(creating, "Department", "name")
+            else {
+                panic!("expected structured identifier fault");
+            };
+            let prefix = if creating {
+                "API create() CRUD ERROR #6: "
+            } else {
+                "API update() CRUD ERROR #5: "
+            };
+            assert_eq!(fault.message, format!("{prefix}{title}"));
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert!(matches!(
+                (creating, fault.kind),
+                (true, super::super::fault::FaultKind::CrudWithUuid)
+                    | (false, super::super::fault::FaultKind::Crud)
+            ));
+        }
+    }
+
+    /// Keep a cleared project fault's original RPC code and reference REST title.
+    #[test]
+    fn missing_update_project_has_reference_title() {
+        let ReadError::Structured(fault) = missing_update_project_fault("Asset") else {
+            panic!("expected structured project fault");
+        };
+        let title = "Update failed for [Asset.project]. Project entities must belong to a project.";
+        assert_eq!(fault.summary.as_deref(), Some(title));
+        assert_eq!(
+            fault.message,
+            format!("API update() CRUD ERROR #31: {title}")
+        );
+        assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
+    }
+
+    /// Preserve the source's different missing-project input shapes.
+    #[test]
+    fn missing_project_has_transport_specific_input() {
+        let fields = [json!({"field_name": "subject", "value": "no project"})];
+        let ReadError::Structured(fault) = missing_project_fault(
+            "[{\"field_name\" => \"subject\", \"value\" => \"no project\"}]",
+            &fields,
+        ) else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API create() missing 'project' attribute:\n[{\"field_name\" => \"subject\", \"value\" => \"no project\"}]"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("API create() missing 'project' attribute: {\"subject\" => \"no project\"}")
+        );
+    }
+
+    /// Keep create and update multi-link type faults distinct in REST.
+    #[test]
+    fn multi_link_type_fault_lists_update_hash_class() {
+        let mut entity = schema::Entity::default();
+        entity.fields.insert(
+            "shots".into(),
+            schema::Field {
+                display_column_id: None,
+                data_type: FieldType::new("multi_entity", Default::default()).unwrap(),
+                display_name: None,
+                description: None,
+                storage: schema::FieldStorage::None,
+            },
+        );
+        for (method, rest_classes) in [("create", "[Array]"), ("update", "[Array, Hash]")] {
+            let fields = [json!({"field_name": "shots", "value": null})];
+            let ReadError::Structured(fault) =
+                validate_fields(&Schema::default(), method, "Asset", &entity, &fields).unwrap_err()
+            else {
+                panic!("expected a structured fault");
+            };
+            assert_eq!(
+                fault.message,
+                format!(
+                    "API {method}() Asset.shots expected [Array] data type(s) but got NilClass:\nnil"
+                )
+            );
+            assert_eq!(
+                fault.summary.as_deref(),
+                Some(format!("API {method}() Asset.shots expected {rest_classes} data type(s) but got NilClass: nil").as_str())
+            );
+        }
+    }
+
+    /// Keep a missing mutation target's REST detail and original RPC message.
+    #[test]
+    fn missing_record_has_reference_detail() {
+        let ReadError::Structured(fault) = missing_record_fault("update", "Note", 999_999_999)
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API update() CRUD ERROR #3: Entity of type [Note] with id=999999999 does not exist."
+        );
+        assert_eq!(fault.summary.as_deref(), Some("Not Found"));
+        assert_eq!(
+            fault.detail.as_deref(),
+            Some("Entity of type [Note] with id=999999999 does not exist.")
+        );
+        assert!(matches!(
+            fault.kind,
+            super::super::fault::FaultKind::NotFound
+        ));
+    }
+
+    /// Preserve both observed formats for unknown mutation fields.
+    #[test]
+    fn unknown_field_has_transport_specific_text() {
+        let entry = json!({"field_name": "sg_does_not_exist", "value": "x"});
+        let ReadError::Structured(fault) =
+            unknown_field_fault("create", "Asset", "sg_does_not_exist", &entry)
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            format!(
+                "API create() Asset.sg_does_not_exist doesn't exist:\n{}",
+                super::super::read::ruby_value(&entry)
+            )
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("API create() Asset.sg_does_not_exist doesn't exist.")
+        );
+        assert!(fault.field.is_none());
+    }
+
+    /// Keep reference punctuation for read-only and create-only fields.
+    #[test]
+    fn readonly_field_has_transport_specific_text() {
+        let entry = json!({"field_name": "admin", "value": true});
+        let ReadError::Structured(error) =
+            readonly_field_fault("create", "Page", "admin", "is read only", &entry)
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            error.message,
+            "API create() Page.admin is read only:\n{\"field_name\" => \"admin\", \"value\" => true}"
+        );
+        assert_eq!(
+            error.summary.as_deref(),
+            Some("API create() Page.admin is read only.")
+        );
+    }
+
+    /// Keep a subrequest's structured REST fault while wrapping its RPC text.
+    #[test]
+    fn batch_preserves_structured_validation_fault() {
+        let entry = json!({"field_name": "missing", "value": "x"});
+        let error = unknown_field_fault("create", "Asset", "missing", &entry);
+        let ReadError::Structured(error) = batch_fault(2, error) else {
+            panic!("expected a structured fault");
+        };
+        assert!(error.message.starts_with(
+            "API batch() request with index 2 failed.  All requests rolled back.\nAPI create()"
+        ));
+        assert_eq!(
+            error.summary.as_deref(),
+            Some("API create() Asset.missing doesn't exist.")
+        );
+        assert!(matches!(
+            error.kind,
+            super::super::fault::FaultKind::Validation
+        ));
+    }
+
+    /// Keep a dependency type error's REST title when it is returned from a batch.
+    #[test]
+    fn batch_dependency_type_keeps_rest_title() {
+        let error = super::super::dependency::validate_type(true, &json!("bogus")).unwrap_err();
+        let ReadError::Structured(error) = batch_fault(0, error) else {
+            panic!("expected a structured fault");
+        };
+        assert!(error.message.starts_with("API batch() request with index 0 failed.  All requests rolled back.\nAPI create() CRUD ERROR #6: "));
+        assert_eq!(
+            error.summary.as_deref(),
+            Some(
+                "Create failed for [TaskDependency]: Validation failed: Dependency type Dependency type 'bogus' is invalid, accepted values are finish-to-start-next-day, start-to-start, finish-to-finish, start-to-finish-next-day."
+            )
+        );
+        assert!(matches!(
+            error.kind,
+            super::super::fault::FaultKind::CrudWithUuid
+        ));
+        let Err(ReadError::Structured(update)) =
+            super::super::dependency::validate_type(false, &json!("bogus"))
+        else {
+            panic!("expected structured dependency update fault");
+        };
+        assert!(matches!(update.kind, super::super::fault::FaultKind::Crud));
+    }
+
+    /// Convert a structured update failure into the corresponding create fault.
+    #[test]
+    fn create_wraps_structured_update_failure() {
+        let error = super::super::fault::crud_failure(
+            "update",
+            5,
+            "Update failed for [Note.project]: Project expected, got Shot".into(),
+        );
+        let ReadError::Structured(error) = create_update_fault("Note", error) else {
+            panic!("expected a structured fault");
+        };
+        let summary = "Invalid field value, update failed [5 - Update failed for [Note.project]: Project expected, got Shot]";
+        assert_eq!(
+            error.message,
+            format!("API create() CRUD ERROR #6: {summary}")
+        );
+        assert_eq!(error.summary.as_deref(), Some(summary));
+    }
+
+    /// Keep a bad reference's create and update fault titles distinct.
+    #[test]
+    fn illegal_link_preserves_create_and_update_titles() {
+        let ReadError::Structured(update) = illegal_link("Note", "project") else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            update.summary.as_deref(),
+            Some("Update failed for [Note.project]: Value is not legal.")
+        );
+        let ReadError::Structured(create) =
+            create_update_fault("Note", ReadError::Structured(update))
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            create.summary.as_deref(),
+            Some(
+                "Invalid field value, update failed [5 - Update failed for [Note.project]: Value is not legal.]"
+            )
+        );
+    }
+
+    /// Retain the source's UUID distinction when creation wraps an update failure.
+    #[test]
+    fn create_update_fault_metadata_depends_on_entity() {
+        for (name, with_uuid) in [
+            ("Asset", true),
+            ("Project", true),
+            ("Task", true),
+            ("WorkDayRule", true),
+            ("Page", false),
+            ("PageSetting", false),
+        ] {
+            let message = format!(
+                "API update() CRUD ERROR #5: Update failed for [{name}.field]: Invalid statement."
+            );
+            for error in [
+                fault(message.clone()),
+                super::super::fault::crud_failure(
+                    "update",
+                    5,
+                    format!("Update failed for [{name}.field]: Invalid statement."),
+                ),
+            ] {
+                let ReadError::Structured(error) = create_update_fault(name, error) else {
+                    panic!("expected structured create fault");
+                };
+                assert_eq!(
+                    error.message,
+                    format!(
+                        "API create() CRUD ERROR #6: Invalid field value, update failed [5 - Update failed for [{name}.field]: Invalid statement.]"
+                    )
+                );
+                assert_eq!(
+                    matches!(error.kind, super::super::fault::FaultKind::CrudWithUuid),
+                    with_uuid
+                );
+            }
+        }
+    }
 }

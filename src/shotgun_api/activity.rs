@@ -16,6 +16,7 @@ use crate::{
 
 use super::{
     event_log,
+    fault::OpError,
     identity::Claim,
     read::{self, ReadError, ReadResult, VisibilityMode},
 };
@@ -386,26 +387,17 @@ fn collect_entity_refs(value: &Value, links: &mut Vec<(String, i64)>) {
     }
 }
 
-/// Build a JSON-RPC fault response and include the source's code when present.
-fn fault_body(message: impl Into<String>, code: Option<u8>) -> Value {
-    let mut body = json!({"exception": true, "message": message.into()});
-    if let Some(code) = code {
-        body["error_code"] = json!(code);
-    }
-    body
-}
-
-/// Handle `activity_stream` and return its complete JSON response body.
+/// Read an activity stream or return a structured fault preserving the source's RPC code.
 pub(super) fn activity_stream(
     schema: &Schema,
     database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
-) -> ReadResult<Value> {
+) -> Result<Value, OpError> {
     let empty = Value::Object(Map::new());
     let params = params.unwrap_or(&empty);
     let Some(object) = params.as_object() else {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             "Uncaught exception! no implicit conversion of String into Integer",
             None,
         ));
@@ -415,24 +407,24 @@ pub(super) fn activity_stream(
         && object.contains_key("max_id")
         && !object.get("max_id").is_some_and(Value::is_null)
     {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             "min_id and max_id can not be both defined",
             Some(103),
         ));
     }
     let Some(entity_type) = object.get("type").and_then(Value::as_str) else {
-        return Ok(fault_body("Invalid parameter: type", Some(103)));
+        return Err(OpError::rpc_fault("Invalid parameter: type", Some(103)));
     };
     if !schema.entities.contains_key(entity_type) {
-        return Ok(fault_body("Invalid parameter: type", Some(103)));
+        return Err(OpError::rpc_fault("Invalid parameter: type", Some(103)));
     }
     let Some(entity_id) = parse_id(object.get("id")) else {
-        return Ok(fault_body("Invalid parameter: id", Some(103)));
+        return Err(OpError::rpc_fault("Invalid parameter: id", Some(103)));
     };
     let limit = match parse_limit(object.get("limit")) {
         Ok(limit) => limit,
         Err(()) => {
-            return Ok(fault_body(
+            return Err(OpError::rpc_fault(
                 "Uncaught exception! Invalid parameter: page_size",
                 None,
             ));
@@ -440,18 +432,18 @@ pub(super) fn activity_stream(
     };
     let min_id = match parse_bound(object.get("min_id")) {
         Ok(value) => value,
-        Err(()) => return Ok(fault_body("Invalid parameter: min_id", Some(103))),
+        Err(()) => return Err(OpError::rpc_fault("Invalid parameter: min_id", Some(103))),
     };
     let max_id = match parse_bound(object.get("max_id")) {
         Ok(value) => value,
-        Err(()) => return Ok(fault_body("Invalid parameter: max_id", Some(103))),
+        Err(()) => return Err(OpError::rpc_fault("Invalid parameter: max_id", Some(103))),
     };
     if min_id.is_some_and(|id| id < 0) {
-        return Ok(fault_body("Invalid parameter: min_id", Some(103)));
+        return Err(OpError::rpc_fault("Invalid parameter: min_id", Some(103)));
     }
     let requested = match requested_entity_fields(object.get("entity_fields")) {
         Ok(fields) => fields,
-        Err(message) => return Ok(fault_body(message, None)),
+        Err(message) => return Err(OpError::rpc_fault(message, None)),
     };
 
     let mut database = database.open_read_only()?;
@@ -466,7 +458,7 @@ pub(super) fn activity_stream(
         |row| row.get::<_, bool>(0),
     )?;
     if !exists {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             "Uncaught exception! Entity does not exist or user does not have permission",
             None,
         ));

@@ -29,19 +29,19 @@ use crate::{
 
 /// A caller's identity, matched to user records by name for attribution and permissions.
 #[derive(Clone, Debug)]
-pub(super) enum Claim {
+pub(crate) enum Claim {
     Human(String),
     Script(String),
 }
 
 impl Claim {
     /// Return the user entity type this claim refers to: `HumanUser` or `ApiUser`.
-    pub(super) fn kind(&self) -> &'static str {
+    pub(crate) fn kind(&self) -> &'static str {
         self.parts().0
     }
 
     /// Return the entity type, name field, and name this claim refers to.
-    fn parts(&self) -> (&'static str, &'static str, &str) {
+    pub(crate) fn parts(&self) -> (&'static str, &'static str, &str) {
         match self {
             Self::Human(login) => ("HumanUser", "login", login),
             Self::Script(name) => ("ApiUser", "firstname", name),
@@ -51,7 +51,7 @@ impl Claim {
 
 /// Why a request could not be authenticated.
 #[derive(Debug)]
-pub(super) enum AuthError {
+pub(crate) enum AuthError {
     /// Shotgun error 103: the request has no usable credential.
     Missing(String),
     /// Shotgun error 102: the credential was rejected.
@@ -145,6 +145,77 @@ struct Account {
     id: i64,
     secret: Option<String>,
     disabled: bool,
+}
+
+/// Whether a caller's account record is active, disabled, or missing/retired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccountStatus {
+    Active,
+    Inactive,
+    RetiredOrMissing,
+}
+
+/// Check whether the account identified by a claim is active, inactive, or retired/missing.
+pub(crate) fn account_status(
+    schema: &Schema,
+    database: &Database,
+    claim: &Claim,
+) -> Result<AccountStatus, AuthError> {
+    let connection = database.open_read_only()?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    Ok(match find_account(schema, &connection, claim)? {
+        None => AccountStatus::RetiredOrMissing,
+        Some(account) if account.disabled => AccountStatus::Inactive,
+        Some(_) => AccountStatus::Active,
+    })
+}
+
+/// Check whether the account identified by entity type and ID is active, inactive, or retired/missing.
+pub(crate) fn account_status_by_id(
+    schema: &Schema,
+    database: &Database,
+    kind: &str,
+    id: i64,
+) -> Result<AccountStatus, AuthError> {
+    if !matches!(kind, "HumanUser" | "ApiUser") {
+        return Ok(AccountStatus::RetiredOrMissing);
+    }
+    let Some(entity_schema) = schema.entities.get(kind) else {
+        return Ok(AccountStatus::RetiredOrMissing);
+    };
+    let connection = database.open_read_only()?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    if !table_exists(&connection, kind)? {
+        return Ok(AccountStatus::RetiredOrMissing);
+    }
+    let status = if kind == "HumanUser" {
+        entity_schema
+            .fields
+            .get("sg_status_list")
+            .and_then(|field| field.storage.scalar_column())
+            .map(schema::quote)
+            .unwrap_or_else(|| "'act'".to_owned())
+    } else {
+        "'act'".to_owned()
+    };
+    let active = active_condition(&connection, kind)?;
+    let row: Option<Option<String>> = connection
+        .query_row(
+            &format!(
+                "SELECT {status} FROM {} u WHERE u.id = ?1 AND {active} LIMIT 1",
+                schema::quote(kind)
+            ),
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match row {
+        None => AccountStatus::RetiredOrMissing,
+        Some(status) if kind == "HumanUser" && status.as_deref() != Some("act") => {
+            AccountStatus::Inactive
+        }
+        Some(_) => AccountStatus::Active,
+    })
 }
 
 /// Find the first active (non-retired) record for a claim.
@@ -241,7 +312,7 @@ fn check_secret(
 
 /// An authenticated caller.
 #[derive(Clone, Debug)]
-pub(super) struct Caller {
+pub(crate) struct Caller {
     /// The identity used to attribute writes and apply permissions.
     pub claim: Claim,
     /// The matching record's ID, when known.
@@ -359,7 +430,7 @@ fn check_session(
 ///
 /// Web sessions are the same tokens `get_session_token` issues, so they expire
 /// and are rechecked exactly like JSON-RPC session tokens.
-pub(super) fn authenticate_session(
+pub(crate) fn authenticate_session(
     schema: &Schema,
     database: &Database,
     authentication: bool,
@@ -411,7 +482,7 @@ fn ruby_class(value: &Value) -> &'static str {
 /// must be a known, active human user. A `null` target is treated as an empty
 /// login. With authentication off, any nonempty login is accepted, like any
 /// claimed login.
-fn sudo(
+pub(crate) fn sudo(
     schema: &Schema,
     database: &Database,
     authentication: bool,
@@ -537,7 +608,7 @@ pub(super) fn authenticate_rpc(
 }
 
 /// Authenticate a multipart upload form, whose fields carry the same credentials.
-pub(super) fn authenticate_form(
+pub(crate) fn authenticate_form(
     schema: &Schema,
     database: &Database,
     authentication: bool,
@@ -556,6 +627,19 @@ pub(super) fn authenticate_form(
         credential,
         auth.get("sudo_as_login"),
     )
+}
+
+/// Resolve an authenticated caller's record ID for REST token claims.
+pub(crate) fn caller_id(
+    schema: &Schema,
+    database: &Database,
+    caller: &Caller,
+) -> Result<Option<i64>, AuthError> {
+    if caller.user_id.is_some() {
+        return Ok(caller.user_id);
+    }
+    let connection = open(database)?;
+    Ok(find_account(schema, &connection, &caller.claim)?.map(|account| account.id))
 }
 
 /// Create a new session for an authenticated caller and return `get_session_token`'s result.

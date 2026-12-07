@@ -29,12 +29,15 @@ use project::{Projection, script_key_mask};
 pub(super) use project::{decode_scalar_value, lookup_display_name, multi_values};
 pub(super) use sort::text_sort_key;
 use sort::{compare_sort_values, json_to_sort_sql_value, shotgun_lower, sort_expression};
+pub(super) use validate::ReadStyle;
 
 /// Distinct error categories for Shotgun `read` execution.
 #[derive(Debug)]
-pub(super) enum ReadError {
+pub(crate) enum ReadError {
     /// Client-facing Shotgun API fault (returned as HTTP 200 JSON exception code 104).
     Fault(String),
+    /// A client fault with details needed by another transport.
+    Structured(Box<super::fault::Fault>),
     /// Internal server or SQLite failure (returned as HTTP 500).
     Internal(Box<dyn std::error::Error + Send + Sync>),
 }
@@ -44,6 +47,7 @@ impl fmt::Display for ReadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Fault(message) => formatter.write_str(message),
+            Self::Structured(fault) => formatter.write_str(&fault.message),
             Self::Internal(error) => fmt::Display::fmt(error, formatter),
         }
     }
@@ -1074,17 +1078,31 @@ pub(super) fn display_column<'a>(schema: &'a Schema, kind: &str) -> ReadResult<&
 }
 
 /// Read a page of records, returning paging information expected by shotgun_api3.
+///
+/// With [`ReadStyle::Rest`], string filter values for numeric and
+/// checkbox fields are converted first, as REST reads do.
 pub(super) fn read(
     schema: &Schema,
     database: &Database,
     params: Option<&Value>,
     claim: Option<&super::identity::Claim>,
+    style: ReadStyle,
 ) -> ReadResult<Value> {
+    let coerced = match (style, params) {
+        (ReadStyle::Rest, Some(params)) => {
+            let mut params = params.clone();
+            validate::coerce_filter_strings(schema, &mut params);
+            Some(params)
+        }
+        _ => None,
+    };
+    let params = coerced.as_ref().or(params);
     let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     super::user_state::initialize(&transaction)?;
-    let result = read_in_transaction(schema, &transaction, params, VisibilityMode::Read)?;
+    let result =
+        read_in_transaction_with(schema, &transaction, params, VisibilityMode::Read, style)?;
     transaction.commit()?;
     Ok(result)
 }
@@ -1213,9 +1231,20 @@ pub(super) fn read_in_transaction(
     params: Option<&Value>,
     visibility: VisibilityMode,
 ) -> ReadResult<Value> {
+    read_in_transaction_with(schema, transaction, params, visibility, ReadStyle::JsonRpc)
+}
+
+/// Read in an existing transaction, choosing how string filter values are checked.
+fn read_in_transaction_with(
+    schema: &Schema,
+    transaction: &Connection,
+    params: Option<&Value>,
+    visibility: VisibilityMode,
+    style: ReadStyle,
+) -> ReadResult<Value> {
     register_read_functions(transaction)?;
     let prefs = SitePreferences::load(transaction)?;
-    let (name, entity, deferred) = validate::request(schema, &prefs, params)?;
+    let (name, entity, deferred) = validate::request(schema, &prefs, params, style)?;
     let permissions = if visibility == VisibilityMode::Internal {
         None
     } else {
@@ -1224,15 +1253,15 @@ pub(super) fn read_in_transaction(
     if let Some(permissions) = &permissions
         && let Some(rule) = permissions.entity_rule(name)?
     {
-        return Err(fault(permissions.entity_fault(name, rule)?));
+        return Err(permissions.entity_fault(name, rule)?);
     }
-    for (path, message) in deferred.messages {
+    for (path, error) in deferred.messages {
         if let (Some(permissions), Some(path)) = (&permissions, path)
             && !permissions.path_visible(name, &path)?
         {
             continue;
         }
-        return Err(fault(message));
+        return Err(error);
     }
     let has_retired_table: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
@@ -1249,7 +1278,7 @@ pub(super) fn read_in_transaction(
         if transaction.query_row(&exists.sql, params_from_iter(&exists.params), |row| {
             row.get::<_, bool>(0)
         })? {
-            return Err(fault(validate::crud_error(name)));
+            return Err(validate::crud_error(name));
         }
     }
     let mut request = ReadRequest::parse(params)?;
@@ -1300,6 +1329,8 @@ pub(super) fn read_in_transaction(
 
     let mut select_columns = vec![SqlExpr::raw("t.id")];
     let mut fields = Vec::with_capacity(request.return_fields.len());
+    // REST reads report dotted fields that could not follow their links.
+    let mut bubble_columns: Vec<(&str, usize)> = Vec::new();
     for &field_name in &request.return_fields {
         if field_name == "tag_list" && translate_tag_list {
             let tags_field = field(entity, "tags")?;
@@ -1316,6 +1347,10 @@ pub(super) fn read_in_transaction(
             }
             if let Some(permissions) = &permissions {
                 dotted.hide_denied_entities(permissions, schema, &clock, has_retired_table)?;
+            }
+            if style == ReadStyle::Rest {
+                bubble_columns.push((field_name, select_columns.len()));
+                select_columns.push(dotted::bubble_status(&dotted.hops, "t", has_retired_table)?);
             }
             let (target, leaf) = (dotted.entity, dotted.leaf);
             match dotted.leaf_type()? {
@@ -1654,6 +1689,7 @@ pub(super) fn read_in_transaction(
     }
 
     let mut entities = Vec::new();
+    let mut row_statuses: Vec<Vec<(&str, String)>> = Vec::new();
     let mut sort_keys: Vec<(i64, Vec<SqlValue>)> = Vec::new();
     let filter_links = |mut value: Value| -> ReadResult<Value> {
         if let Some(permissions) = &permissions {
@@ -1954,6 +1990,13 @@ pub(super) fn read_in_transaction(
                 }
                 sort_keys.push((record_id, keys));
             }
+            let mut statuses = Vec::new();
+            for &(field_name, column_index) in &bubble_columns {
+                if let Some(status) = row.get::<_, Option<String>>(column_index)? {
+                    statuses.push((field_name, status));
+                }
+            }
+            row_statuses.push(statuses);
             entities.push(Value::Object(record));
         }
     }
@@ -1980,8 +2023,12 @@ pub(super) fn read_in_transaction(
             .iter()
             .filter_map(|&idx| slots[idx].take())
             .collect();
+        row_statuses = indices[start..end]
+            .iter()
+            .map(|&idx| std::mem::take(&mut row_statuses[idx]))
+            .collect();
     }
-    Ok(json!({
+    let mut result = json!({
         "entities": entities,
         "paging_info": {
             "entity_count": count,
@@ -1989,7 +2036,28 @@ pub(super) fn read_in_transaction(
             "page_count": if count <= 0 { 0 } else { (count - 1) / size + 1 },
             "has_next_page": offset.checked_add(size).is_some_and(|end| count > end)
         }
-    }))
+    });
+    if style == ReadStyle::Rest {
+        // Rows are listed by their index in the page, per field in request order.
+        let mut statuses = Map::new();
+        for &(field_name, _) in &bubble_columns {
+            let rows: Vec<Value> = row_statuses
+                .iter()
+                .enumerate()
+                .flat_map(|(index, statuses)| {
+                    statuses
+                        .iter()
+                        .filter(|(name, _)| *name == field_name)
+                        .map(move |(_, status)| json!([index, status]))
+                })
+                .collect();
+            if !rows.is_empty() {
+                statuses.insert(field_name.to_owned(), Value::Array(rows));
+            }
+        }
+        result["statuses"] = Value::Object(statuses);
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -2381,7 +2449,16 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        assert!(read(&schema, &Database::file(path.clone()), Some(&params), None).is_err());
+        assert!(
+            read(
+                &schema,
+                &Database::file(path.clone()),
+                Some(&params),
+                None,
+                ReadStyle::JsonRpc
+            )
+            .is_err()
+        );
     }
 
     /// Treat any include_archived_projects value except `false` as true, like Shotgun.
@@ -2396,7 +2473,16 @@ mod tests {
             "include_archived_projects": "false",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        assert!(read(&schema, &Database::file(path.clone()), Some(&params), None).is_ok());
+        assert!(
+            read(
+                &schema,
+                &Database::file(path.clone()),
+                Some(&params),
+                None,
+                ReadStyle::JsonRpc
+            )
+            .is_ok()
+        );
     }
 
     /// Compute paging_info without overflowing when entities_per_page is i64::MAX.
@@ -2427,7 +2513,14 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": i64::MAX, "current_page": 1}
         });
-        let result = read(&schema, &Database::file(path.clone()), Some(&params), None).unwrap();
+        let result = read(
+            &schema,
+            &Database::file(path.clone()),
+            Some(&params),
+            None,
+            ReadStyle::JsonRpc,
+        )
+        .unwrap();
         assert_eq!(result["paging_info"]["page_count"], 1);
         assert_eq!(result["paging_info"]["has_next_page"], false);
     }
@@ -2451,6 +2544,7 @@ mod tests {
             &Database::file(path.clone()),
             Some(&tc_params),
             None,
+            ReadStyle::JsonRpc,
         )
         .unwrap();
         assert_eq!(tc_result["entities"].as_array().unwrap().len(), 2);
@@ -2470,6 +2564,7 @@ mod tests {
             &Database::file(path.clone()),
             Some(&bad_cb_params),
             None,
+            ReadStyle::JsonRpc,
         )
         .unwrap_err()
         .to_string();
@@ -2493,7 +2588,14 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        let result = read(&schema, &Database::file(path.clone()), Some(&params), None).unwrap();
+        let result = read(
+            &schema,
+            &Database::file(path.clone()),
+            Some(&params),
+            None,
+            ReadStyle::JsonRpc,
+        )
+        .unwrap();
         assert_eq!(result["entities"].as_array().unwrap().len(), 1);
     }
 
@@ -2517,7 +2619,14 @@ mod tests {
             "return_only": "active",
             "paging": {"entities_per_page": 10, "current_page": 1}
         });
-        let result = read(&schema, &Database::file(path.clone()), Some(&params), None).unwrap();
+        let result = read(
+            &schema,
+            &Database::file(path.clone()),
+            Some(&params),
+            None,
+            ReadStyle::JsonRpc,
+        )
+        .unwrap();
         let row = &result["entities"][0];
         assert_eq!(
             row["parent"],

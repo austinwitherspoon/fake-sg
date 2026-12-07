@@ -1,6 +1,6 @@
 """Shared fixtures for the integration tests.
 
-``snapshot`` loads the tracked synthetic reference snapshot. ``client`` starts
+``snapshot`` and ``rest_snapshot`` load the tracked synthetic reference snapshots. ``client`` starts
 a module-scoped server on a small synthetic site whose rows the captured
 queries and mutations expect; modules that need a different site define their
 own ``client`` fixture, which overrides this one. ``permission_clients`` copies
@@ -23,6 +23,14 @@ from synthetic_site import GENERATED_CODE_LABELS
 def snapshot():
     """Load the tracked, trusted synthetic query snapshot."""
     path = Path(__file__).parent / "test_data" / "shotgun_queries.pkl"
+    with path.open("rb") as stream:
+        return pickle.load(stream)
+
+
+@pytest.fixture(scope="module")
+def rest_snapshot():
+    """Load the tracked, trusted synthetic REST reference snapshot."""
+    path = Path(__file__).parent / "test_data" / "shotgun_rest_queries.pkl"
     with path.open("rb") as stream:
         return pickle.load(stream)
 

@@ -296,6 +296,15 @@ def test_text_search_reference_cases(client, snapshot):
         assert observed == reference, reference["label"]
 
 
+def test_text_search_ignores_unknown_filter_fields(client):
+    """Keep unknown ordinary and dotted fields from rejecting a text search."""
+    baseline = client.text_search("unknown-filter-test", {"Asset": []})
+    for field in ("sg_no_such_field", "project.Project.sg_no_such_field"):
+        assert client.text_search(
+            "unknown-filter-test", {"Asset": [[field, "is", "value"]]}
+        ) == baseline
+
+
 def test_page_settings_reference_cases(client, snapshot):
     """Match captured Page creation defaults and template PageSettings, settings_json
     typing and Oj parse faults, ignored settings_json filters, and Page search links."""

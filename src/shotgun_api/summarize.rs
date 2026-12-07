@@ -21,6 +21,7 @@ use crate::{
 
 use super::{
     computed,
+    fault::{Fault, FaultKind},
     identity::Claim,
     read::{
         ReadError, ReadResult, SqlExpr, archived_project_predicate, compile_visible_filter_value,
@@ -456,7 +457,7 @@ fn summarize_in_transaction(
     if let Some(permissions) = &permissions
         && let Some(rule) = permissions.entity_rule(entity_name)?
     {
-        return Err(fault(permissions.summary_entity_fault(entity_name, rule)?));
+        return Err(permissions.summary_entity_fault(entity_name, rule)?);
     }
     let include_archived = params_obj
         .get("include_archived_projects")
@@ -481,6 +482,13 @@ fn summarize_in_transaction(
     )
     .map_err(|err| match err {
         ReadError::Fault(msg) => ReadError::Fault(msg.replacen("API read()", "API summarize()", 1)),
+        ReadError::Structured(mut fault) => {
+            fault.message = fault.message.replacen("API read()", "API summarize()", 1);
+            if let Some(summary) = &mut fault.summary {
+                *summary = summary.replacen("API read()", "API summarize()", 1);
+            }
+            ReadError::Structured(fault)
+        }
         other => other,
     })?;
 
@@ -526,7 +534,7 @@ fn summarize_in_transaction(
                 ruby_value(item)
             )));
         }
-        let resolved = resolve_field_ref(schema, entity_name, entity, field_name, item)?;
+        let resolved = resolve_field_ref(schema, entity_name, entity, field_name, item, "Summary")?;
         let kind = FieldKind::from_field_type(resolved.leaf_type);
         let dt_name = FieldKind::data_type_name(resolved.leaf_type);
 
@@ -615,7 +623,8 @@ fn summarize_in_transaction(
         {
             continue;
         }
-        let resolved = resolve_field_ref(schema, entity_name, entity, field_name, item)?;
+        let resolved =
+            resolve_field_ref(schema, entity_name, entity, field_name, item, "Grouping")?;
         let kind = FieldKind::from_field_type(resolved.leaf_type);
         let dt_name = FieldKind::data_type_name(resolved.leaf_type);
 
@@ -899,13 +908,17 @@ struct ResolvedField<'a> {
 }
 
 /// Resolve a plain or dotted field name for `summarize`, returning Shotgun's fault on error.
+///
+/// `role` is `Summary` or `Grouping`; REST names it in the unknown-field title.
 fn resolve_field_ref<'a>(
     schema: &'a Schema,
     entity_name: &'a str,
     entity: &'a Entity,
     field_name: &'a str,
     item: &Value,
+    role: &str,
 ) -> ReadResult<ResolvedField<'a>> {
+    let missing = || unknown_field(entity_name, field_name, item, role);
     if field_name.contains('.') {
         match DottedPath::resolve(schema, entity_name, entity, field_name)? {
             Ok(dotted) if !dotted.has_multi_hop() && dotted.all_allowed() => {
@@ -918,10 +931,7 @@ fn resolve_field_ref<'a>(
                     dotted: Some(dotted),
                 })
             }
-            Ok(_) | Err(PathError::Missing | PathError::Unreadable) => Err(fault(format!(
-                "API summarize() {entity_name}.{field_name} doesn't exist:\n{}",
-                ruby_value(item)
-            ))),
+            Ok(_) | Err(PathError::Missing | PathError::Unreadable) => Err(missing()),
         }
     } else if field_name == "id" {
         Ok(ResolvedField {
@@ -934,10 +944,7 @@ fn resolve_field_ref<'a>(
     } else if let Some(f) = entity.fields.get(field_name) {
         // Shotgun hides `uuid` from summarize on entities where it isn't in official_schema.
         if f.official_schema().is_none() && field_name == "uuid" {
-            return Err(fault(format!(
-                "API summarize() {entity_name}.{field_name} doesn't exist:\n{}",
-                ruby_value(item)
-            )));
+            return Err(missing());
         }
         Ok(ResolvedField {
             owner: entity_name,
@@ -947,11 +954,26 @@ fn resolve_field_ref<'a>(
             dotted: None,
         })
     } else {
-        Err(fault(format!(
+        Err(missing())
+    }
+}
+
+/// Describe an unknown summary or grouping field in both transport formats.
+fn unknown_field(entity_name: &str, field_name: &str, item: &Value, role: &str) -> ReadError {
+    ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!(
             "API summarize() {entity_name}.{field_name} doesn't exist:\n{}",
             ruby_value(item)
-        )))
-    }
+        ),
+        summary: Some(format!(
+            "{role} field {entity_name}.{field_name} does not exist."
+        )),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
 }
 
 /// Register a field's SQL projection (reusing existing ones) and return its index in `sources`.
@@ -1924,5 +1946,39 @@ fn clustered_date_bucket(date: NaiveDate, today: NaiveDate) -> (i64, &'static st
         (-2, "long_ago")
     } else {
         (10, "distant_future")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Check summarize fault details that only the REST transport renders.
+
+    use super::*;
+
+    /// Unknown summary and grouping fields keep the RPC text and a role-specific REST title.
+    #[test]
+    fn unknown_fields_name_their_role() {
+        let schema = Schema::default();
+        let entity = Entity::default();
+        for role in ["Summary", "Grouping"] {
+            let item = json!({"field": "nope", "type": "record_count"});
+            let Err(ReadError::Structured(fault)) =
+                resolve_field_ref(&schema, "Shot", &entity, "nope", &item, role)
+            else {
+                panic!("expected a structured fault");
+            };
+            assert_eq!(
+                fault.message,
+                format!(
+                    "API summarize() Shot.nope doesn't exist:\n{}",
+                    ruby_value(&item)
+                )
+            );
+            assert_eq!(
+                fault.summary.as_deref(),
+                Some(format!("{role} field Shot.nope does not exist.").as_str())
+            );
+            assert!(matches!(fault.kind, FaultKind::Validation));
+        }
     }
 }

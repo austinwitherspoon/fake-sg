@@ -153,6 +153,41 @@ fail startup immediately. The server listens on `0.0.0.0` so containers and
 other local tools can reach it. **This is a test server—do not expose it to
 untrusted networks.**
 
+### REST API
+
+The REST API is available on the same port under `/api/v1.1`. Exchange
+credentials for a bearer token, then send it with REST requests:
+
+```python
+import json
+import os
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+base = "http://127.0.0.1:3000/api/v1.1"
+form = urlencode({
+    "grant_type": "password",
+    "username": os.environ["SHOTGUN_LOGIN"],
+    "password": os.environ["SHOTGUN_PASSWORD"],
+}).encode()
+token_request = Request(
+    f"{base}/auth/access_token",
+    data=form,
+    headers={"Content-Type": "application/x-www-form-urlencoded"},
+)
+access_token = json.load(urlopen(token_request))["access_token"]
+query = urlencode({"filter[name]": "Demo"})
+request = Request(
+    f"{base}/entity/projects?{query}",
+    headers={"Authorization": f"Bearer {access_token}"},
+)
+print(json.load(urlopen(request))["data"])
+```
+
+The cloned `spec.json` and `spec.yaml` documents are available at
+`/api/v1.1/spec.json` and `/api/v1.1/spec.yaml` when the source site provided
+them.
+
 ## Cloning a Shotgun site
 
 You can clone just the schema (no records), all API-visible records, or only
@@ -375,7 +410,7 @@ Set your Shotgun credentials in your environment (or an ignored `.env` file),
 then run:
 
 ```sh
-uv run --script scripts/capture_shotgun_queries.py
+uv run --script scripts/capture_shotgun_queries.py --api rpc
 uv sync
 uv run pytest python_tests
 ```
@@ -386,8 +421,22 @@ To recapture standalone sections such as `activity_queries`,
 of the existing fixture, pass `--section` once for each:
 
 ```sh
-uv run --script scripts/capture_shotgun_queries.py --section task_dependency_mutations
+uv run --script scripts/capture_shotgun_queries.py --api rpc --section task_dependency_mutations
 ```
+
+The capture script also accepts `--api rest` or `--api both` (the default).
+REST capture integration is still in progress; individual supported sections
+can be captured separately with `--api rest --section <name>`, including the
+REST-only `rest_protocol`, `rest_auth`, `rest_records`, `rest_uploads`,
+`rest_schema`, and `rest_site` sections. The authentication capture requires
+login/password credentials and records claim shapes, not claim values. Add `--slow` to wait
+for an access token to expire and capture the expired-bearer response.
+Seed-independent file and calendar sections, such as `uploaded_attachment`
+and `work_schedule_api`, can also be recaptured with `--api rest --section`.
+The `rest_entity_path_forms` and `rest_entity_link_mismatches` sections check
+entity naming without saving the source schema or unrelated records.
+`--custom-entities` also temporarily enables unused custom entity types for
+path checks and restores their site preferences afterward.
 
 - **Use a disposable test site only:** The script creates new test projects and
   adds custom fields to your site's schema.

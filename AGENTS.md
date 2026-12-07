@@ -89,6 +89,57 @@ planned features as already implemented.
 ## Layout and entry points
 
 - `src/lib.rs`: shared Axum routes.
+- `src/rest_api.rs` and `src/rest_api/`: REST version routing, info,
+  preflight, generic unknown-route responses, bearer authentication producing
+  `identity::Claim` (with active/inactive/retired checks when authentication is
+  enabled), shared `OpContext` execution routing through the same per-caller
+  permission checks as JSON-RPC, and token grants using persistent JWT and
+  upload signing keys in `_fake_sg_secrets` plus single-use refresh-token
+  digests in `_fake_sg_rest_refresh_tokens`. `_fake_sg_secrets` holds the
+  site-wide JWT and upload HMAC keys. `error.rs`
+  defines the structured REST error fields instead of deriving response
+  details from formatted messages. Malformed
+  `application/json` bodies are checked before routing and authentication.
+  Many recognized REST routes check bearer tokens before parameter validation;
+  entity create, update, and batch routes also check empty bodies, explicit
+  Content-Type values, and the top-level JSON type, and query routes
+  (`_search`, `_summarize`, `_text_search`) require the exact api3 media
+  types after checking their bodies. Reads are implemented over the shared
+  `read` engine: `GET /entity/{entity}` lists with simple `filter[...]`,
+  `POST /entity/{entity}/_search` with array or nested hash filters, single
+  records, relationship fields, and image/url file fields (`alt=original`
+  and `alt=thumbnail` stream stored bytes; images keep only their rendered
+  JPEG, which the reference serves only as the thumbnail). `inflect.rs`
+  resolves entity paths like ActiveSupport, `params.rs` parses Rack queries
+  and builds dry-validation fault trees, `search.rs` checks `_search` filter
+  shapes, `envelope.rs` builds record envelopes and Rails `to_query` links in
+  the source's field order (recorded by clones), and `entity.rs` runs the
+  routes. REST reads use `read::ReadStyle::Rest`, which converts string
+  filter values for number, float, currency, duration, and checkbox fields as
+  the reference does and reports dotted fields that could not follow their
+  links in `statuses` (`no_bubble_source`, or `blocked_entity` for a retired
+  first link target). Entity write endpoints (`POST /entity/{e}`,
+  `PUT /entity/{e}/{id}`, `DELETE /entity/{e}/{id}`, revive, and
+  `POST /entity/_batch`) are implemented in `src/rest_api/write.rs`,
+  `_summarize` and `_text_search` in `src/rest_api/query.rs`, schema read,
+  create, update, delete, and field revive endpoints in `src/rest_api/schema.rs`,
+  and file/thumbnail/filmstrip uploads, multipart rejections, pending upload
+  storage (`_fake_sg_pending_uploads`), and `POST /transcode/attachment_metadata/{id}`
+  in `src/rest_api/upload.rs`; social, hierarchy, preference, schedule,
+  subscription, export, and cloned-spec routes are in `src/rest_api/site.rs`.
+  Other REST data endpoints remain unimplemented; see `TODO.md` and
+  `REST_API_PLAN.md`. `python_tests/test_rest_protocol.py` replays the
+  captured `rest_protocol` cases that do not need record reads,
+  `python_tests/test_rest_reads.py` replays the captured read cases, and
+  `python_tests/test_rest_uploads.py` replays the captured upload and transcode cases.
+  `python_tests/test_rest_social_site.py` checks the social, navigation, and
+  site routes; `python_tests/test_schema_clone.py` checks cloned REST metadata.
+  The normalized REST fixture is
+  `python_tests/test_data/shotgun_rest_queries.pkl`; replay binding and cleanup
+  helpers live in the plain module `python_tests/rest_reference.py`. Capture
+  REST sections with `uv run --script scripts/capture_shotgun_queries.py
+  --api rest`, select one with `--section <name>`, use `--slow` to wait for
+  token expiry, and use `--custom-entities` only for the custom-path section.
 - `src/shotgun_api.rs` and `src/shotgun_api/`: Shotgun HTTP endpoints. `activity.rs` records and reads activity streams,
   `note_thread.rs` reads Note conversations, `nav.rs` implements project
   navigation, and `export_page.rs` exports configured Page layouts.

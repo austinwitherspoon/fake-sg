@@ -12,6 +12,30 @@ import pytest
 from shotgun_api3.shotgun import Fault
 
 
+def test_dependency_revival_rejects_loop(client, snapshot):
+    """Keep the original RPC fault and roll back revival when it creates a loop."""
+    project = snapshot["seed"]["project"]
+    first_task = client.create("Task", {"project": project, "content": "revival loop first"})
+    second_task = client.create("Task", {"project": project, "content": "revival loop second"})
+    first = client.create("TaskDependency", {"task": first_task, "dependent_task": second_task})
+    second = None
+    try:
+        assert client.delete("TaskDependency", first["id"])
+        second = client.create("TaskDependency", {"task": second_task, "dependent_task": first_task})
+        with pytest.raises(Fault) as error:
+            client.revive("TaskDependency", first["id"])
+        assert str(error.value) == (
+            f"API revive() CRUD ERROR #10: Revive failed for [TaskDependency with id={first['id']}]: "
+            "Can't create this dependency as it causes a loop."
+        )
+        assert client.find_one("TaskDependency", [["id", "is", first["id"]]]) is None
+    finally:
+        if second:
+            client.delete("TaskDependency", second["id"])
+        client.delete("Task", first_task["id"])
+        client.delete("Task", second_task["id"])
+
+
 def test_user_retirement_recalculates_assigned_task_calendar(client, snapshot):
     """Recalculate a Task when an assignee's calendar disappears and returns."""
     project = snapshot["seed"]["project"]

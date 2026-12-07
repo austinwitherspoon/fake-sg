@@ -14,7 +14,10 @@ use super::filter::{ruby_condition, ruby_value};
 use super::{ReadResult, fault};
 use crate::preferences::SitePreferences;
 use crate::schema::{Entity, Field, FieldType, Schema};
-use crate::shotgun_api::{ruby, write};
+use crate::shotgun_api::{
+    fault::{Fault, FaultKind},
+    ruby, write,
+};
 
 /// Units accepted by relative date relations, in the order Shotgun lists them.
 const TIME_UNITS: [&str; 5] = ["HOUR", "DAY", "WEEK", "MONTH", "YEAR"];
@@ -314,7 +317,7 @@ pub(super) fn strict_link_type<'a>(
 #[derive(Default)]
 pub(super) struct Deferred {
     /// `CRUD ERROR #10` messages and the filter paths that caused them, if any.
-    pub(super) messages: Vec<(Option<String>, String)>,
+    pub(super) messages: Vec<(Option<String>, super::ReadError)>,
     /// References of a disallowed type in strict `in` and `not_in` filters;
     /// the read fails if any visible filter references an existing, active entity.
     pub(super) references: Vec<(Option<String>, String, i64)>,
@@ -330,6 +333,8 @@ pub(super) struct Validator<'a> {
     current_path: Option<String>,
     /// Whether `tag_list` paths name the `tags` field (`enable_tag_list_translation`).
     tag_list_alias: bool,
+    /// How string values for numeric and checkbox fields are treated.
+    style: ReadStyle,
 }
 
 impl<'a> Validator<'a> {
@@ -338,9 +343,13 @@ impl<'a> Validator<'a> {
         self.deferred.messages.push((
             self.current_path.clone(),
             match detail {
-                Some(detail) => format!(
-                    "API read() CRUD ERROR #10: Please check your filters for possible invalid value, {detail}. -- Read failed for entity type [{}]",
-                    self.entity_name
+                Some(detail) => super::super::fault::crud_failure(
+                    "read",
+                    10,
+                    format!(
+                        "Please check your filters for possible invalid value, {detail}. -- Read failed for entity type [{}]",
+                        self.entity_name
+                    ),
                 ),
                 None => crud_error(self.entity_name),
             },
@@ -448,10 +457,7 @@ impl<'a> Validator<'a> {
             _ => path.to_string(),
         };
         match resolve(schema, entity_name, entity, &resolved_path) {
-            Path::Missing => Err(fault(format!(
-                "API read() {entity_name}.{path} doesn't exist:\n{}",
-                condition.ruby()
-            ))),
+            Path::Missing => Err(missing_field_fault(entity_name, &condition)),
             Path::Leaf {
                 leaf,
                 disallowed_hop,
@@ -472,26 +478,22 @@ impl<'a> Validator<'a> {
         match kind {
             Kind::Unchecked => return Ok(()),
             Kind::Unfilterable => {
-                return Err(fault(format!(
-                    "API read() {}.{}'s '{}' data type cannot be used in a filter:\n{}",
+                return Err(unfilterable_fault(
                     leaf.entity,
                     leaf.name,
                     leaf.data_type(),
-                    condition.ruby()
-                )));
+                    condition,
+                ));
             }
             _ => {}
         }
         let valid = kind.relations();
         if !valid.contains(&relation) {
-            return Err(fault(format!(
-                "API read() {}.{}'s '{}' data type doesn't support '{relation}' 'relation':\n{}\nValid relations:\n{}",
-                leaf.entity,
-                leaf.name,
-                leaf.data_type(),
-                condition.ruby(),
-                ruby::pretty_strings(valid.iter().copied())
-            )));
+            return Err(invalid_relation_fault(
+                (leaf.entity, leaf.name, leaf.data_type()),
+                condition,
+                valid,
+            ));
         }
         match relation {
             "between" | "in_last" | "not_in_last" | "in_next" | "not_in_next"
@@ -528,10 +530,7 @@ impl<'a> Validator<'a> {
             if values[0].is_null() {
                 return Ok(());
             }
-            return Err(fault(format!(
-                "API read() '{relation}' 'relation' expects a nil value for 'image' data type:\n{}",
-                ruby_value(&Value::Array(values.to_vec()))
-            )));
+            return Err(image_value_fault(relation, values));
         }
         for value in values {
             self.value(kind, leaf, relation, value)?;
@@ -540,10 +539,10 @@ impl<'a> Validator<'a> {
             self.references(leaf, relation, values)?;
         }
         if matches!(relation, "contains" | "not_contains") && values[0].is_null() {
-            return Err(fault(format!(
-                "API read() '{relation}' 'relation' expects a non-null value:\n{}",
-                ruby_value(&Value::Array(values.to_vec()))
-            )));
+            return Err(filter_values_fault(
+                &format!("API read() '{relation}' 'relation' expects a non-null value:"),
+                values,
+            ));
         }
         let null =
             |value: &Value| value.is_null() || (kind == Kind::Date && value.as_str() == Some(""));
@@ -564,6 +563,12 @@ impl<'a> Validator<'a> {
         value: &Value,
     ) -> ReadResult<()> {
         let expected = |classes: &[&str]| Err(expected_classes(leaf, classes, value));
+        if self.style == ReadStyle::Rest
+            && let Some(text) = value.as_str()
+            && coerce_string(leaf.data_type(), text).is_some_and(|coerced| coerced.is_none())
+        {
+            return Err(invalid_rest_data(leaf, text));
+        }
         match kind {
             Kind::Checkbox if !value.is_boolean() => expected(&["FalseClass", "TrueClass"]),
             Kind::Integer if !value.is_null() && !write::json_integer(value) => {
@@ -608,18 +613,14 @@ impl<'a> Validator<'a> {
                         Ok(())
                     }
                     Some(_) => Ok(()),
-                    None => Err(fault(format!(
-                        "Invalid date format: {text}. Correct format is: 2011-01-21"
-                    ))),
+                    None => Err(super::super::fault::invalid_date(text)),
                 },
                 _ => expected(&["String", "NilClass"]),
             },
             Kind::DateTime => match value {
                 Value::Null => Ok(()),
                 Value::String(text) if utc_datetime(text).is_some() => Ok(()),
-                Value::String(text) => Err(fault(format!(
-                    "Invalid date time format: {text}. Correct format is 2011-01-21T13:26:09Z (UTC) or 2011-01-21T13:26:09-07:00 (UTC Offset)"
-                ))),
+                Value::String(text) => Err(super::super::fault::invalid_datetime(text)),
                 _ => expected(&["XMLRPC::DateTime", "String", "NilClass"]),
             },
             Kind::Jsonb => match value {
@@ -643,10 +644,9 @@ impl<'a> Validator<'a> {
                     Value::Null => Ok(()),
                     Value::Object(object) => self.entity_hash(object, value),
                     _ if kind == Kind::Entity => expected(&write::ENTITY_VALUE_CLASSES),
-                    _ => Err(fault(format!(
-                        "API read() invalid/missing entity hash:\n{}",
-                        ruby_value(value)
-                    ))),
+                    _ => Err(crate::shotgun_api::fault::invalid_entity_hash(
+                        "read", "", value,
+                    )),
                 },
                 _ => Ok(()),
             },
@@ -701,27 +701,28 @@ impl<'a> Validator<'a> {
             .and_then(Value::as_str)
             .is_some_and(|kind| write::is_api_entity(self.schema, kind))
         {
-            return Err(fault(format!(
-                "API read() invalid/missing entity hash string 'type':\n{}\nValid entity types:\n{}",
-                ruby_value(value),
-                write::valid_entity_types(self.schema)
-            )));
+            return Err(crate::shotgun_api::fault::invalid_entity_hash_type(
+                "read",
+                value,
+                &write::valid_entity_types(self.schema),
+            ));
         }
         if !object.get("id").is_some_and(write::json_integer) {
-            return Err(fault(format!(
-                "API read() invalid/missing entity hash integer 'id':\n{}",
-                ruby_value(value)
-            )));
+            return Err(crate::shotgun_api::fault::invalid_entity_hash(
+                "read",
+                " integer 'id'",
+                value,
+            ));
         }
         Ok(())
     }
 }
 
 /// A simple condition with its path rendered as the string Shotgun compares.
-struct Condition<'a> {
-    path: &'a str,
-    relation: &'a str,
-    values: &'a [Value],
+pub(super) struct Condition<'a> {
+    pub(super) path: &'a str,
+    pub(super) relation: &'a str,
+    pub(super) values: &'a [Value],
 }
 
 impl Condition<'_> {
@@ -729,11 +730,123 @@ impl Condition<'_> {
     fn ruby(&self) -> String {
         ruby_condition(self.path, self.relation, self.values)
     }
+
+    /// Render the compact condition used in REST fault source values.
+    fn inspect(&self) -> String {
+        ruby::inspect(&serde_json::json!({
+            "path": self.path,
+            "relation": self.relation,
+            "values": self.values,
+        }))
+    }
 }
 
-/// Return Shotgun's generic fault for a query that failed while running SQL.
-pub(super) fn crud_error(entity_name: &str) -> String {
-    format!("API read() CRUD ERROR #10: Read failed for entity type [{entity_name}]")
+/// Preserve the RPC text and REST source details for an unknown filter field.
+pub(super) fn missing_field_fault(
+    entity_name: &str,
+    condition: &Condition<'_>,
+) -> super::ReadError {
+    let field = format!("{entity_name}.{}", condition.path);
+    let summary = format!("API read() {field} doesn't exist.");
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("API read() {field} doesn't exist:\n{}", condition.ruby()),
+        summary: Some(summary),
+        field: Some(field),
+        detail: Some(format!(" does not exist. Value: {}", condition.inspect())),
+        kind: FaultKind::Validation,
+    }))
+}
+
+/// Preserve the source's relation fault in both RPC and REST formats.
+pub(super) fn invalid_relation_fault(
+    (entity, name, data_type): (&str, &str, &str),
+    condition: &Condition<'_>,
+    valid: &[&str],
+) -> super::ReadError {
+    let field = format!("{entity}.{name}");
+    let title = format!(
+        "API read() {field}'s '{}' data type doesn't support '{}' 'relation'",
+        data_type, condition.relation
+    );
+    let valid_values = Value::Array(valid.iter().map(|value| Value::from(*value)).collect());
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!(
+            "{title}:\n{}\nValid relations:\n{}",
+            condition.ruby(),
+            ruby::pretty_strings(valid.iter().copied())
+        ),
+        summary: Some(title),
+        field: Some(field),
+        detail: Some(format!(
+            " data type doesn't support '{}' 'relation'. Value: {} Valid relations: {}",
+            condition.relation,
+            condition.inspect(),
+            ruby::inspect(&valid_values)
+        )),
+        kind: FaultKind::Validation,
+    }))
+}
+
+/// Preserve the source and title for a field type that cannot be filtered.
+pub(super) fn unfilterable_fault(
+    entity: &str,
+    name: &str,
+    data_type: &str,
+    condition: &Condition<'_>,
+) -> super::ReadError {
+    let field = format!("{entity}.{name}");
+    let prefix = format!("API read() {field}'s '{data_type}' data type cannot be used in a filter");
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("{prefix}:\n{}", condition.ruby()),
+        summary: Some(format!("{prefix}.")),
+        field: Some(field),
+        detail: Some(format!(
+            " data type cannot be used in a filter. Value: {}",
+            condition.inspect()
+        )),
+        kind: FaultKind::Validation,
+    }))
+}
+
+/// Keep image filter value faults in each transport's Ruby rendering.
+pub(super) fn image_value_fault(relation: &str, values: &[Value]) -> super::ReadError {
+    let prefix =
+        format!("API read() '{relation}' 'relation' expects a nil value for 'image' data type:");
+    filter_values_fault(&prefix, values)
+}
+
+/// Render filter value arrays with the transports' respective Ruby formatting.
+fn filter_values_fault(prefix: &str, values: &[Value]) -> super::ReadError {
+    let values = Value::Array(values.to_vec());
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("{prefix}\n{}", ruby_value(&values)),
+        summary: Some(format!("{prefix} {}", ruby::inspect(&values))),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
+}
+
+/// Preserve both transport messages for a query that failed while running SQL.
+pub(super) fn crud_error(entity_name: &str) -> super::ReadError {
+    let summary = format!("Read failed for entity type [{entity_name}]");
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("API read() CRUD ERROR #10: {summary}"),
+        summary: Some(summary),
+        field: None,
+        detail: None,
+        kind: FaultKind::Crud,
+    }))
 }
 
 /// Reject keys that do not belong to a filter node.
@@ -748,23 +861,153 @@ fn unrecognized_key(object: &Map<String, Value>, node: &Value, allowed: &[&str])
 }
 
 /// Describe a relation given the wrong number of values.
-fn arity(relation: &str, size: &str, values: &[Value]) -> super::ReadError {
-    fault(format!(
-        "API read() '{relation}' 'relation' expects {size} array:\n{}",
-        ruby_value(&Value::Array(values.to_vec()))
-    ))
+pub(super) fn arity(relation: &str, size: &str, values: &[Value]) -> super::ReadError {
+    let prefix = format!("API read() '{relation}' 'relation' expects {size} array:");
+    filter_values_fault(&prefix, values)
+}
+
+/// Which API a read answers, where the JSON-RPC and REST reads differ.
+///
+/// They differ in how string filter values for number, float, currency,
+/// duration, and checkbox fields are treated, and in whether the result
+/// reports dotted fields that could not follow their links (`statuses`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::shotgun_api) enum ReadStyle {
+    /// Reject strings with the JSON-RPC class fault, like `read()`, and report no statuses.
+    JsonRpc,
+    /// Convert strings as REST reads do, reporting unconvertible ones with
+    /// `Invalid data for '<type>' data type` where the class fault would be,
+    /// and add the REST `statuses` of dotted fields to the result.
+    Rest,
+}
+
+/// Convert a REST filter string for a field of `data_type`.
+///
+/// Returns `None` when the type keeps strings as they are, `Some(None)` when
+/// the string cannot be converted, and `Some(Some(value))` otherwise. These
+/// rules were observed on the reference REST API:
+/// - `number` (and `id`) and `duration` take an optional `-`, digits with an
+///   optional decimal point, and surrounding whitespace, truncating any
+///   fraction toward zero (`5.9` matches 5); `+`, exponents, and underscores
+///   are rejected.
+/// - `float` takes the same forms as a decimal, and `currency` also rounds
+///   to cents (`5.251` matches 5.25).
+/// - `checkbox` takes `true`, `t`, `false`, or `f` in any letter case, with
+///   no surrounding whitespace.
+///
+/// Percent and timecode fields are not converted, so strings still get the
+/// engine's class fault, as on the reference.
+pub(in crate::shotgun_api) fn coerce_string(data_type: &str, text: &str) -> Option<Option<Value>> {
+    let decimal = || {
+        let trimmed = text.trim_matches(|c: char| " \t\r\n\x0b\x0c".contains(c));
+        let digits = trimmed.strip_prefix('-').unwrap_or(trimmed);
+        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+        let valid = !(whole.is_empty() && fraction.is_empty())
+            && whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|b| b.is_ascii_digit());
+        valid.then(|| trimmed.parse::<f64>().ok()).flatten()
+    };
+    Some(match data_type {
+        "number" | "duration" => decimal().map(|value| {
+            let truncated = value.trunc();
+            if truncated.abs() < 9.0e18 {
+                Value::from(truncated as i64)
+            } else {
+                Value::from(truncated)
+            }
+        }),
+        "float" => decimal().map(Value::from),
+        "currency" => decimal().map(|value| Value::from((value * 100.0).round() / 100.0)),
+        "checkbox" => match text.to_ascii_lowercase().as_str() {
+            "true" | "t" => Some(Value::Bool(true)),
+            "false" | "f" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        _ => return None,
+    })
+}
+
+/// Describe a REST filter string that cannot be converted to its field's type.
+fn invalid_rest_data(leaf: &Leaf<'_>, text: &str) -> super::ReadError {
+    let title = format!("Invalid data for '{}' data type", leaf.data_type());
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: title.clone(),
+        summary: Some(title.clone()),
+        field: Some(leaf.name.to_owned()),
+        detail: Some(format!("{title}. Value: {text}")),
+        kind: FaultKind::Validation,
+    }))
+}
+
+/// Convert REST filter strings in `params["filters"]` to their fields' types.
+///
+/// Every simple condition whose path resolves to a number, float, currency,
+/// duration, or checkbox field has its convertible string values replaced;
+/// strings that cannot be converted are left for the validator, which
+/// reports them in Shotgun's usual order of checks. Conditions whose path or
+/// entity type is unknown are left alone for the same reason.
+pub(in crate::shotgun_api) fn coerce_filter_strings(schema: &Schema, params: &mut Value) {
+    let Some((entity_name, entity)) = params
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(|name| schema.entities.get_key_value(name))
+        .map(|(name, entity)| (name.clone(), entity))
+    else {
+        return;
+    };
+    /// Walk a filter node, converting the values of each simple condition.
+    fn walk(schema: &Schema, entity_name: &str, entity: &Entity, node: &mut Value) {
+        match node {
+            Value::Array(nodes) => {
+                for node in nodes {
+                    walk(schema, entity_name, entity, node);
+                }
+            }
+            Value::Object(object) => {
+                if let Some(conditions) = object.get_mut("conditions") {
+                    walk(schema, entity_name, entity, conditions);
+                    return;
+                }
+                let Some(path) = object.get("path").and_then(Value::as_str) else {
+                    return;
+                };
+                let Path::Leaf { leaf, .. } = resolve(schema, entity_name, entity, path) else {
+                    return;
+                };
+                let data_type = leaf.data_type().to_owned();
+                if let Some(Value::Array(values)) = object.get_mut("values") {
+                    for value in values {
+                        if let Some(Some(Some(coerced))) =
+                            value.as_str().map(|text| coerce_string(&data_type, text))
+                        {
+                            *value = coerced;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(filters) = params.get_mut("filters") {
+        walk(schema, &entity_name, entity, filters);
+    }
 }
 
 /// Describe a value whose Ruby class is not among those a field accepts.
 fn expected_classes(leaf: &Leaf<'_>, classes: &[&str], value: &Value) -> super::ReadError {
-    fault(format!(
-        "API read() {}.{} expected {} data type(s) but got {}:\n{}",
+    let classes = ruby::pretty_names(classes);
+    crate::shotgun_api::fault::invalid_field_type(
+        "read",
         leaf.entity,
         leaf.name,
-        ruby::pretty_names(classes),
-        write::ruby_class(value),
-        ruby_value(value)
-    ))
+        &classes,
+        &classes,
+        value,
+    )
 }
 
 /// Describe a relative or calendar date operand that is not the expected class.
@@ -774,14 +1017,24 @@ fn expected_scalar(
     value: &Value,
     values: &[Value],
 ) -> super::ReadError {
-    fault(format!(
-        "API read() {}.{} expected {class} data type(s) but got {} ({}):\n{}",
+    let prefix = format!(
+        "API read() {}.{} expected {class} data type(s) but got {} ({}):",
         leaf.entity,
         leaf.name,
         write::ruby_class(value),
-        ruby::to_s(value),
-        ruby_value(&Value::Array(values.to_vec()))
-    ))
+        ruby::to_s(value)
+    );
+    let gap = if values.len() == 2 { "  " } else { " " };
+    let values = Value::Array(values.to_vec());
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: format!("{prefix}\n{}", ruby_value(&values)),
+        summary: Some(format!("{prefix}{gap}{}", ruby::inspect(&values))),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
 }
 
 /// Validate an `r,g,b` color filter value outside Tasks.
@@ -794,13 +1047,9 @@ fn color(text: &str, value: &Value) -> ReadResult<()> {
     if digits && parts.iter().all(|part| part.parse::<u8>().is_ok()) {
         return Ok(());
     }
-    Err(fault(format!(
-        "API read() invalid {} color value:
-{}
-Correct format is '127,127,127' with values from 0 to 255 inclusive.",
-        if digits { "range in" } else { "format for" },
-        ruby_value(value)
-    )))
+    Err(crate::shotgun_api::fault::invalid_color(
+        "read", value, digits,
+    ))
 }
 
 /// Validate the count and unit of an `in_last` / `in_next` style relation.
@@ -814,19 +1063,33 @@ fn relative(leaf: &Leaf<'_>, relation: &str, values: &[Value]) -> ReadResult<()>
     let Some(unit) = unit.as_str() else {
         return Err(expected_scalar(leaf, "String", unit, values));
     };
-    let list = ruby_value(&Value::Array(values.to_vec()));
     if count.as_i64().is_none_or(|count| count < 0) {
-        return Err(fault(format!(
-            "API read() '{relation}' 'relation' expects at a positive Integer time unit:\n{list}"
-        )));
+        let prefix =
+            format!("API read() '{relation}' 'relation' expects at a positive Integer time unit:");
+        return Err(filter_values_fault(&prefix, values));
     }
     if !TIME_UNITS.contains(&unit) {
-        return Err(fault(format!(
-            "API read() '{relation}' 'relation' doesn't support the '{unit}' time unit:\n{list}\nValid time units: {}",
-            ruby::inspect(&Value::Array(
-                TIME_UNITS.iter().map(|unit| Value::from(*unit)).collect()
-            ))
-        )));
+        let values = Value::Array(values.to_vec());
+        let prefix =
+            format!("API read() '{relation}' 'relation' doesn't support the '{unit}' time unit:");
+        let valid = ruby::inspect(&Value::Array(
+            TIME_UNITS.iter().map(|unit| Value::from(*unit)).collect(),
+        ));
+        return Err(super::ReadError::Structured(Box::new(Fault {
+            code: 104,
+            omit_rpc_code: false,
+            message: format!(
+                "{prefix}\n{}\nValid time units: {valid}",
+                ruby_value(&values)
+            ),
+            summary: Some(format!(
+                "{prefix} {} Valid time units: {valid}",
+                ruby::inspect(&values)
+            )),
+            field: None,
+            detail: None,
+            kind: FaultKind::Validation,
+        })));
     }
     Ok(())
 }
@@ -967,6 +1230,7 @@ pub(super) fn request<'a>(
     schema: &'a Schema,
     prefs: &SitePreferences,
     params: Option<&'a Value>,
+    style: ReadStyle,
 ) -> ReadResult<(&'a str, &'a Entity, Deferred)> {
     let empty = Value::Object(Map::new());
     let params_value = params.unwrap_or(&empty);
@@ -1093,6 +1357,7 @@ pub(super) fn request<'a>(
         deferred: Deferred::default(),
         current_path: None,
         tag_list_alias: prefs.enable_tag_list_translation() && entity.fields.contains_key("tags"),
+        style,
     };
     match filters {
         Value::Object(object) => validator.group(object, filters)?,
@@ -1183,6 +1448,359 @@ mod tests {
     //! Check value parsers against behavior observed on a real Shotgun site.
 
     use super::*;
+
+    /// Render wrong filter arities without embedding RPC's newline in REST.
+    #[test]
+    fn arity_fault_retains_transport_messages() {
+        let super::super::ReadError::Structured(fault) = arity("is", "a 1-element", &[]) else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() 'is' 'relation' expects a 1-element array:\n[]"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("API read() 'is' 'relation' expects a 1-element array: []")
+        );
+        assert!(matches!(fault.kind, FaultKind::Validation));
+    }
+
+    /// Render a null text operand using the reference's REST value layout.
+    #[test]
+    fn null_text_operand_fault_retains_transport_messages() {
+        let prefix = "API read() 'contains' 'relation' expects a non-null value:";
+        let super::super::ReadError::Structured(fault) =
+            filter_values_fault(prefix, &[Value::Null])
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(fault.message, format!("{prefix}\n[nil]"));
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(format!("{prefix} [nil]").as_str())
+        );
+        assert!(matches!(fault.kind, FaultKind::Validation));
+    }
+
+    /// Distinguish the relative and calendar operand layouts observed in REST.
+    #[test]
+    fn date_operand_fault_retains_transport_messages() {
+        let leaf = Leaf {
+            entity: "Asset",
+            name: "created_at",
+            data_type: None,
+        };
+        for (values, rpc_values, rest_values) in [
+            (vec![serde_json::json!("x")], "[\"x\"]", " [\"x\"]"),
+            (
+                vec![serde_json::json!("x"), serde_json::json!("DAY")],
+                "[\"x\", \"DAY\"]",
+                "  [\"x\", \"DAY\"]",
+            ),
+        ] {
+            let super::super::ReadError::Structured(fault) =
+                expected_scalar(&leaf, "Integer", &values[0], &values)
+            else {
+                panic!("expected a structured fault");
+            };
+            let prefix =
+                "API read() Asset.created_at expected Integer data type(s) but got String (x):";
+            assert_eq!(fault.message, format!("{prefix}\n{rpc_values}"));
+            assert_eq!(
+                fault.summary.as_deref(),
+                Some(format!("{prefix}{rest_values}").as_str())
+            );
+            assert!(matches!(fault.kind, FaultKind::Validation));
+        }
+    }
+
+    /// Keep relative time-unit errors in the reference REST envelope.
+    #[test]
+    fn relative_unit_fault_retains_transport_messages() {
+        let leaf = Leaf {
+            entity: "Asset",
+            name: "created_at",
+            data_type: None,
+        };
+        for (values, title) in [
+            (
+                vec![serde_json::json!(-1), serde_json::json!("DAY")],
+                "API read() 'in_last' 'relation' expects at a positive Integer time unit: [-1, \"DAY\"]",
+            ),
+            (
+                vec![serde_json::json!(1), serde_json::json!("WURPLE")],
+                "API read() 'in_last' 'relation' doesn't support the 'WURPLE' time unit: [1, \"WURPLE\"] Valid time units: [\"HOUR\", \"DAY\", \"WEEK\", \"MONTH\", \"YEAR\"]",
+            ),
+        ] {
+            let Err(super::super::ReadError::Structured(fault)) =
+                relative(&leaf, "in_last", &values)
+            else {
+                panic!("expected a structured fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert!(matches!(fault.kind, FaultKind::Validation));
+        }
+    }
+
+    /// Keep the generic SQL failure's RPC prefix out of its REST title.
+    #[test]
+    fn crud_fault_retains_transport_messages() {
+        let super::super::ReadError::Structured(fault) = crud_error("Task") else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() CRUD ERROR #10: Read failed for entity type [Task]"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("Read failed for entity type [Task]")
+        );
+        assert!(matches!(fault.kind, FaultKind::Crud));
+    }
+
+    /// Convert REST filter strings with the reference's acceptance rules.
+    #[test]
+    fn rest_filter_strings_follow_reference_coercion() {
+        use serde_json::json;
+        for (text, expected) in [
+            ("5", json!(5)),
+            (
+                " 5.9
+",
+                json!(5),
+            ),
+            ("-5.5", json!(-5)),
+            (".5", json!(0)),
+            ("5.", json!(5)),
+            ("0005", json!(5)),
+        ] {
+            assert_eq!(
+                coerce_string("number", text),
+                Some(Some(expected)),
+                "{text:?}"
+            );
+        }
+        for text in [
+            "+5", "1e3", "5abc", "5.5.5", ".", "-", "1_0", "0x10", "Infinity",
+        ] {
+            assert_eq!(coerce_string("number", text), Some(None), "{text:?}");
+        }
+        assert_eq!(coerce_string("float", "-0.5"), Some(Some(json!(-0.5))));
+        assert_eq!(coerce_string("float", "1.5e2"), Some(None));
+        assert_eq!(coerce_string("currency", "5.251"), Some(Some(json!(5.25))));
+        assert_eq!(coerce_string("duration", "5.9"), Some(Some(json!(5))));
+        assert_eq!(coerce_string("checkbox", "tRuE"), Some(Some(json!(true))));
+        assert_eq!(coerce_string("checkbox", "F"), Some(Some(json!(false))));
+        for text in ["yes", "1", " true", "on"] {
+            assert_eq!(coerce_string("checkbox", text), Some(None), "{text:?}");
+        }
+        assert_eq!(coerce_string("percent", "5"), None);
+        assert_eq!(coerce_string("timecode", "5"), None);
+        assert_eq!(coerce_string("text", "5"), None);
+    }
+
+    /// Keep database value diagnostics in the CRUD envelope for both transports.
+    #[test]
+    fn deferred_value_fault_retains_transport_messages() {
+        let schema = Schema::default();
+        let entity = Entity::default();
+        let mut validator = Validator {
+            schema: &schema,
+            entity_name: "EventLogEntry",
+            entity: &entity,
+            deferred: Deferred::default(),
+            current_path: Some("session_uuid".into()),
+            tag_list_alias: false,
+            style: ReadStyle::JsonRpc,
+        };
+        validator.defer(Some(
+            "invalid input syntax for type uuid: \"not-a-uuid\"".into(),
+        ));
+        let (_, super::super::ReadError::Structured(fault)) =
+            validator.deferred.messages.pop().unwrap()
+        else {
+            panic!("expected a structured fault");
+        };
+        let title = "Please check your filters for possible invalid value, invalid input syntax for type uuid: \"not-a-uuid\". -- Read failed for entity type [EventLogEntry]";
+        assert_eq!(fault.summary.as_deref(), Some(title));
+        assert_eq!(fault.message, format!("API read() CRUD ERROR #10: {title}"));
+        assert!(matches!(fault.kind, FaultKind::Crud));
+    }
+
+    /// Keep a dotted filter path in the source while naming its leaf field.
+    #[test]
+    fn unfilterable_fault_retains_rest_source() {
+        let values = [Value::Null];
+        let condition = Condition {
+            path: "user.HumanUser.password_proxy",
+            relation: "is",
+            values: &values,
+        };
+        let super::super::ReadError::Structured(error) =
+            unfilterable_fault("HumanUser", "password_proxy", "password", &condition)
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            error.summary.as_deref(),
+            Some(
+                "API read() HumanUser.password_proxy's 'password' data type cannot be used in a filter."
+            )
+        );
+        assert_eq!(error.field.as_deref(), Some("HumanUser.password_proxy"));
+        assert_eq!(
+            error.detail.as_deref(),
+            Some(
+                " data type cannot be used in a filter. Value: {\"path\" => \"user.HumanUser.password_proxy\", \"relation\" => \"is\", \"values\" => [nil]}"
+            )
+        );
+    }
+
+    /// Keep a non-null image value in both reference fault titles.
+    #[test]
+    fn image_filter_value_fault_has_transport_renderings() {
+        let super::super::ReadError::Structured(fault) =
+            image_value_fault("is", &[Value::String("x".into())])
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() 'is' 'relation' expects a nil value for 'image' data type:\n[\"x\"]"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("API read() 'is' 'relation' expects a nil value for 'image' data type: [\"x\"]")
+        );
+    }
+
+    /// Keep the RPC message and REST source for an unknown filter path distinct.
+    #[test]
+    fn unknown_field_fault_retains_both_transport_details() {
+        let values = [serde_json::json!("x")];
+        let condition = Condition {
+            path: "sg_fake_sg_no_such_field",
+            relation: "is",
+            values: &values,
+        };
+        let super::super::ReadError::Structured(fault) = missing_field_fault("Asset", &condition)
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() Asset.sg_fake_sg_no_such_field doesn't exist:\n{\"path\" => \"sg_fake_sg_no_such_field\", \"relation\" => \"is\", \"values\" => [\"x\"]}"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("API read() Asset.sg_fake_sg_no_such_field doesn't exist.")
+        );
+        assert_eq!(
+            fault.field.as_deref(),
+            Some("Asset.sg_fake_sg_no_such_field")
+        );
+        assert_eq!(
+            fault.detail.as_deref(),
+            Some(
+                " does not exist. Value: {\"path\" => \"sg_fake_sg_no_such_field\", \"relation\" => \"is\", \"values\" => [\"x\"]}"
+            )
+        );
+    }
+
+    /// Keep reference REST source details without changing the RPC relation fault.
+    #[test]
+    fn invalid_relation_fault_retains_both_transport_details() {
+        let values = [serde_json::json!(-10), serde_json::json!(10)];
+        let leaf = Leaf {
+            entity: "Asset",
+            name: "sg_fake_sg_number",
+            data_type: None,
+        };
+        let condition = Condition {
+            path: "sg_fake_sg_number",
+            relation: "not_between",
+            values: &values,
+        };
+        let super::super::ReadError::Structured(fault) = invalid_relation_fault(
+            (leaf.entity, leaf.name, leaf.data_type()),
+            &condition,
+            NUMERIC,
+        ) else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API read() Asset.sg_fake_sg_number's 'number' data type doesn't support 'not_between' 'relation'"
+            )
+        );
+        assert_eq!(fault.field.as_deref(), Some("Asset.sg_fake_sg_number"));
+        assert_eq!(
+            fault.detail.as_deref(),
+            Some(
+                " data type doesn't support 'not_between' 'relation'. Value: {\"path\" => \"sg_fake_sg_number\", \"relation\" => \"not_between\", \"values\" => [-10, 10]} Valid relations: [\"is\", \"is_not\", \"greater_than\", \"less_than\", \"between\", \"in\", \"not_in\"]"
+            )
+        );
+        assert_eq!(
+            fault.message,
+            format!(
+                "{}:\n{}\nValid relations:\n{}",
+                fault.summary.as_deref().unwrap(),
+                condition.ruby(),
+                ruby::pretty_strings(NUMERIC.iter().copied())
+            )
+        );
+    }
+
+    /// Preserve the reference's compact REST title and original RPC value fault.
+    #[test]
+    fn invalid_value_type_fault_retains_both_transport_details() {
+        let leaf = Leaf {
+            entity: "Asset",
+            name: "sg_fake_sg_list",
+            data_type: None,
+        };
+        let super::super::ReadError::Structured(fault) =
+            expected_classes(&leaf, &["String", "NilClass"], &serde_json::json!(123))
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() Asset.sg_fake_sg_list expected [String, NilClass] data type(s) but got Integer:\n123"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API read() Asset.sg_fake_sg_list expected [String, NilClass] data type(s) but got Integer: 123"
+            )
+        );
+        assert!(fault.field.is_none());
+        assert!(fault.detail.is_none());
+    }
+
+    /// Keep Ruby's multiline class layout in REST link-value faults.
+    #[test]
+    fn link_value_type_rest_title_keeps_class_layout() {
+        let leaf = Leaf {
+            entity: "Task",
+            name: "entity",
+            data_type: None,
+        };
+        let super::super::ReadError::Structured(fault) =
+            expected_classes(&leaf, &write::ENTITY_VALUE_CLASSES, &serde_json::json!("x"))
+        else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API read() Task.entity expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n NilClass] data type(s) but got String: \"x\""
+            )
+        );
+    }
 
     /// Convert offsets to UTC and roll hour 24 into the next day, rejecting bad fields.
     #[test]

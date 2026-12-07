@@ -290,6 +290,20 @@ def test_multi_entity_reference_queries(client, snapshot):
             assert getattr(client, query["method"])(**query["kwargs"]) == query["result"], query["query_id"]
 
 
+def test_summarize_reports_unsupported_addressing_relation(client):
+    """Keep summarize's method name when a filter builder rejects a relation."""
+    with pytest.raises(Fault) as error:
+        client.summarize(
+            "Note",
+            [["addressings_to", "contains", {"type": "Group", "id": -1}]],
+            [{"field": "id", "type": "record_count"}],
+        )
+    assert str(error.value).startswith(
+        "API summarize() Note.addressings_to's 'multi_entity' "
+        "data type doesn't support 'contains' 'relation':"
+    )
+
+
 def test_addressing_reference_queries(client, snapshot):
     """Match captured polymorphic addressing links and exact relation faults."""
     for query in snapshot["queries"]:

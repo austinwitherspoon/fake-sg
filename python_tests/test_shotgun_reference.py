@@ -43,6 +43,130 @@ def test_capture_script_runs_by_path() -> None:
     assert "--output" in result.stdout
 
 
+def test_query_capture_accepts_reference_server_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow a REST capture to use the RPC client's version without requesting RPC info."""
+    client = MagicMock()
+    client.find_one.return_value = {"code": "synthetic"}
+    client.schema_field_read.return_value = {}
+    client.server_caps.version = None
+    monkeypatch.setattr(capture_shotgun_queries, "make_queries", lambda seed: [])
+    monkeypatch.setattr(capture_shotgun_queries, "make_filter_matrix", lambda seed: {})
+    seed = {
+        "project": {"type": "Project", "id": 1},
+        "project_code": "synthetic",
+        "entities": {},
+    }
+    result = capture_shotgun_queries.capture_queries(client, seed, [], (8, 2, 1))
+    assert result["server_version"] == (8, 2, 1)
+
+
+def test_rest_sections_select_shared_standalone_captures() -> None:
+    """Include standalone phase-exit captures without the RPC-only sections."""
+    excluded = {"authentication_queries", "permission_queries", "subscription_queries"}
+    sections = set(capture_shotgun_queries.REST_SECTIONS)
+    assert not sections & excluded
+    assert set(capture_shotgun_queries.STANDALONE_SECTIONS) - excluded <= sections
+    assert {"queries", "mutations", "work_schedule_api", "uploaded_attachment"} <= sections
+
+
+@pytest.mark.parametrize(
+    ("api", "sections", "expected_rpc", "expected_rest"),
+    [
+        ("both", [], True, True),
+        ("rpc", ["dotted_queries"], True, False),
+        ("rest", ["dotted_queries"], False, True),
+        ("both", ["permission_queries"], True, False),
+        ("rest", ["uploaded_attachment"], False, True),
+        ("both", ["uploaded_attachment"], False, True),
+    ],
+)
+def test_capture_api_selection(
+    monkeypatch: pytest.MonkeyPatch, api: str, sections: list[str],
+    expected_rpc: bool, expected_rest: bool,
+) -> None:
+    """Dispatch each API separately and keep RPC-only sections out of REST runs."""
+    argv = ["capture_shotgun_queries", "--api", api]
+    for section in sections:
+        argv.extend(["--section", section])
+    monkeypatch.setattr(sys, "argv", argv)
+    write_matrix = MagicMock()
+    monkeypatch.setattr(capture_shotgun_queries, "write_query_matrix", write_matrix)
+    monkeypatch.setattr(capture_shotgun_queries, "shotgun_settings", lambda args: ("https://example.invalid", {}))
+    rpc, rest = MagicMock(), MagicMock()
+    monkeypatch.setattr(capture_shotgun_queries, "run_rpc_capture", rpc)
+    monkeypatch.setattr(capture_shotgun_queries, "run_rest_capture", rest)
+    capture_shotgun_queries.main()
+    assert rpc.called is expected_rpc
+    assert rest.called is expected_rest
+    assert write_matrix.called is (api != "rest")
+    if expected_rpc:
+        assert rpc.call_args.args[0].output == DEFAULT_QUERY_FILE
+    if expected_rest:
+        assert rest.call_args.args[0].output == capture_shotgun_queries.DEFAULT_REST_QUERY_FILE
+
+
+def test_rest_full_capture_uses_separate_seed_and_is_atomic(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Seed through RPC, execute REST sections, and only save a complete fixture."""
+    setup, client = MagicMock(), MagicMock()
+    setup.server_caps.version = (8, 2, 1)
+    monkeypatch.setattr(capture_shotgun_queries, "Shotgun", lambda *args, **kwargs: setup)
+    monkeypatch.setattr(capture_shotgun_queries, "RestShotgun", lambda *args, **kwargs: client)
+    seed = {"entities": {}}
+    seed_project = MagicMock(return_value=seed)
+    monkeypatch.setattr(capture_shotgun_queries, "seed_project", seed_project)
+    capture_queries = MagicMock(return_value={"queries": [], "seed": seed})
+    monkeypatch.setattr(capture_shotgun_queries, "capture_queries", capture_queries)
+    monkeypatch.setattr(capture_shotgun_queries, "capture_rest_spec", lambda client: {"sha256": "hash", "paths": {}})
+
+    def capture(client: Any, private_values: list, seed: dict | None = None) -> list:
+        """Return one deterministic result for a mocked REST section."""
+        return []
+
+    for section in capture_shotgun_queries.REST_SECTIONS:
+        if section != "queries":
+            monkeypatch.setattr(capture_shotgun_queries, f"capture_{section}", capture)
+    output = tmp_path / "rest.pkl"
+    args = SimpleNamespace(section=None, output=output, project_name=None)
+    capture_shotgun_queries.run_rest_capture(args, "https://example.invalid", {}, [])
+    seed_project.assert_called_once()
+    assert seed_project.call_args.args == (setup, None)
+    assert callable(seed_project.call_args.kwargs["on_create"])
+    capture_queries.assert_called_once_with(client, seed, [], (8, 2, 1))
+    with output.open("rb") as stream:
+        results = pickle.load(stream)
+    assert results["rest_api_version"] == "1.1"
+    assert set(capture_shotgun_queries.REST_SECTIONS) - {"rest_custom_entity_paths"} <= results.keys()
+    assert "rest_custom_entity_paths" not in results
+    setup.close.assert_called_once()
+    client.close.assert_called_once()
+
+
+def test_rest_seed_cleanup_runs_after_partial_failure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Retire registered synthetic records and attachments even when seed construction fails."""
+    setup, client = MagicMock(), MagicMock()
+    setup.server_caps.version = (8, 2, 1)
+    setup.find.return_value = [{"type": "Attachment", "id": 13}]
+    setup.find_one.return_value = {"id": 10}
+    setup.delete.return_value = True
+    monkeypatch.setattr(capture_shotgun_queries, "Shotgun", lambda *args, **kwargs: setup)
+    monkeypatch.setattr(capture_shotgun_queries, "RestShotgun", lambda *args, **kwargs: client)
+
+    def failed_seed(_setup: Any, _name: Any, *, on_create: Any) -> None:
+        """Register a partial synthetic seed and then simulate a capture failure."""
+        on_create({"type": "Project", "id": 10})
+        raise RuntimeError("seed failed")
+
+    monkeypatch.setattr(capture_shotgun_queries, "seed_project", failed_seed)
+    args = SimpleNamespace(section=None, output=tmp_path / "rest.pkl", project_name=None)
+    with pytest.raises(RuntimeError, match="seed failed"):
+        capture_shotgun_queries.run_rest_capture(args, "https://example.invalid", {}, [])
+    assert setup.delete.call_args_list == [call("Attachment", 13), call("Project", 10)]
+    client.close.assert_called_once()
+    setup.close.assert_called_once()
+
+
 def test_mutation_reference_outcomes(query_results: dict[str, Any]) -> None:
     """Keep representative mutation results, relationship modes, and faults in the fixture."""
     steps = query_results["mutations"]
@@ -134,7 +258,12 @@ def test_query_matrix_lists_every_capture_with_results(
     first = path.read_text(encoding="utf-8")
     write_query_matrix(path)
 
-    assert first == render_query_matrix(query_results) == path.read_text(encoding="utf-8")
+    rest_path = capture_shotgun_queries.DEFAULT_REST_QUERY_FILE
+    rest_results = None
+    if rest_path.is_file():
+        with rest_path.open("rb") as stream:
+            rest_results = pickle.load(stream)
+    assert first == render_query_matrix(query_results, rest_results) == path.read_text(encoding="utf-8")
     assert "results or faults captured from a real Shotgun server" in first
     assert "| `checkbox` | `is`, `is_not` |" in first
     assert "| Case | Request / input | Result |" in first
@@ -185,6 +314,39 @@ def test_query_matrix_lists_every_capture_with_results(
         and capture_shotgun_queries.format_result(result) != "<result not separately captured>"
         for section, case, request, result in capture_shotgun_queries.captured_test_rows(query_results)
     )
+    if rest_results is not None:
+        rest_rows = capture_shotgun_queries.rest_test_rows(rest_results)
+        for section in {row[0] for row in rest_rows}:
+            section_text = first.split(f"### REST `{section}`\n", 1)[1].split("\n### ", 1)[0]
+            cases = [case for row_section, case, _, _ in rest_rows if row_section == section]
+            for case in set(cases):
+                assert section_text.count(f"| `{case}` |") == cases.count(case)
+
+
+def test_query_matrix_includes_rest_requests_and_responses(query_results: dict[str, Any]) -> None:
+    """Pair REST exchange details with RPC cases and list REST-only observations."""
+    first = query_results["queries"][0]
+    exchange = {
+        "request": {"method": "POST", "path": "/api/v1.1/entity/assets/_search",
+                    "query": [("page[size]", "1")], "body": {"filters": []}},
+        "response": {"status": 200, "body": {"data": []}},
+    }
+    results = {
+        "queries": [{"query_id": first["query_id"], "rest_exchanges": [exchange]}],
+        "rest_protocol": [{"label": "head", "rest_exchanges": [{
+            "request": {"method": "HEAD", "path": "/api/v1.1/entity/assets/1", "query": [], "body": None},
+            "response": {"status": 200, "body": ""},
+        }]}],
+    }
+    text = "\n".join(capture_shotgun_queries.render_rest_query_matrix(query_results, results))
+    assert first["query_id"] in text
+    assert "POST /api/v1.1/entity/assets/_search?page%5Bsize%5D=1" in text
+    assert "200 {&#x27;data&#x27;: []}" in text
+    assert "HEAD /api/v1.1/entity/assets/1" in text
+    assert "| `head` |" in text
+    for section, case, _, _ in capture_shotgun_queries.rest_test_rows(results):
+        section_text = text.split(f"### REST `{section}`\n", 1)[1].split("\n### ", 1)[0]
+        assert f"| `{case}` |" in section_text
 
 
 def test_query_matrix_formats_calls_and_results_as_python() -> None:
@@ -486,6 +648,14 @@ def test_private_details_never_enter_query_results() -> None:
     check_public_data({"result": {"type": "Project", "id": 1}}, private)
 
 
+def test_rest_privacy_check_rejects_unredacted_tokens() -> None:
+    """Prevent nested JWTs from being saved even if they are not configured credentials."""
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature"
+    with pytest.raises(ValueError, match="unredacted token"):
+        capture_shotgun_queries.check_rest_public_data({"body": [{"message": f"Bearer {jwt}"}]}, [])
+    capture_shotgun_queries.check_rest_public_data({"body": [{"message": "Bearer <token>"}]}, [])
+
+
 def test_print_query_results_shows_counts_filters_and_faults(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -662,7 +832,7 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
         "field_type": None,
     }]
     monkeypatch.setattr(sys, "argv", [
-        "capture_shotgun_queries", "--output", str(path), "--project-name", "test project",
+        "capture_shotgun_queries", "--api", "rpc", "--output", str(path), "--project-name", "test project",
     ])
     matrix_writer = MagicMock()
     monkeypatch.setattr(capture_shotgun_queries, "write_query_matrix", matrix_writer)
@@ -731,7 +901,7 @@ def test_section_recaptures_only_named_sections(monkeypatch: pytest.MonkeyPatch,
     matrix_writer = MagicMock()
     monkeypatch.setitem(capture_shotgun_queries.STANDALONE_SECTIONS, "field_type_mutations", step)
     monkeypatch.setattr(sys, "argv", [
-        "capture_shotgun_queries", "--output", str(path), "--section", "field_type_mutations",
+        "capture_shotgun_queries", "--api", "rpc", "--output", str(path), "--section", "field_type_mutations",
     ])
     monkeypatch.setattr(capture_shotgun_queries, "write_query_matrix", matrix_writer)
     monkeypatch.setattr(

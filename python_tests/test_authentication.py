@@ -7,11 +7,16 @@ the default mode, where any password is accepted, session storage and expiry,
 and role-based sudo checks, which the snapshot can't show.
 """
 
+import base64
+import hashlib
+import hmac
 import json
 import re
 import sqlite3
 import time
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import pytest
@@ -172,6 +177,156 @@ def test_passwords_and_keys_are_stored_as_salted_hashes(database):
     updated = client.update("ApiUser", script["id"], {"salted_password": "new-tool-key"})
     assert len(updated["salted_password"]) == 64
     assert Shotgun(url, script_name="tool", api_key="new-tool-key").find_one("ApiUser", [])
+
+
+def test_rest_token_grants_use_shared_credentials_and_sessions(database):
+    """Authenticate REST grants against real stored hashes, sudo targets, and sessions."""
+    import fake_sg
+
+    first = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    second = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    client = Shotgun(first, login=CALLER_LOGIN, password=CALLER_PASSWORD)
+    target = client.create("HumanUser", {"login": "rest-target"})
+    script = client.create("ApiUser", {"firstname": "rest-script", "salted_password": "rest-key"})
+
+    def grant(url, **values):
+        """Post a form grant and return its status and decoded JSON response."""
+        request = Request(
+            f"{url}/api/v1/auth/access_token", data=urlencode(values).encode(),
+            headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+        )
+        try:
+            response = urlopen(request)
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.status, json.load(response)
+
+    def claims(token):
+        """Decode a synthetic test token's claims without printing credentials."""
+        payload = token.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+
+    for fields, expected_status, expected_code, expected_title in [
+        ({}, 400, 103, "Missing grant_type"),
+        ({"grant_type": "unknown"}, 400, 103, "Unsupported grant_type"),
+        ({"grant_type": "password", "username": CALLER_LOGIN}, 400, 103, "Missing or invalid authentication arguments"),
+        ({"grant_type": "password", "username": CALLER_LOGIN, "password": "wrong"}, 400, 102, f"Can't authenticate user '{CALLER_LOGIN}'."),
+        ({"grant_type": "client_credentials", "client_id": "rest-script", "client_secret": "wrong"}, 400, 102, "Can't authenticate script 'rest-script'"),
+        ({"grant_type": "session_token", "session_token": "invalid"}, 400, 102, "Can't authenticate session token ending with 'alid'"),
+        ({"grant_type": "refresh_token", "refresh_token": "invalid"}, 401, 102, "Unauthorized"),
+        ({"grant_type": "client_credentials", "client_id": "rest-script", "client_secret": "rest-key", "scope": "sudo_as_login:missing"}, 400, 102, "Cannot 'sudo' - unknown or retired user: 'missing'"),
+    ]:
+        status, response = grant(first, **fields)
+        error = response["errors"][0]
+        assert (status, error["status"], error["code"], error["title"]) == (
+            expected_status, expected_status, expected_code, expected_title,
+        )
+        assert error["source"] == (None if expected_status == 401 else {})
+        assert error["detail"] is None
+
+    status, password = grant(first, grant_type="password", username=CALLER_LOGIN, password=CALLER_PASSWORD)
+    assert status == 200
+    caller_claims = claims(password["access_token"])
+    assert caller_claims["user"] == {"type": "HumanUser", "id": 900001}
+    assert caller_claims["auth_type"] == "login"
+    request = Request(
+        f"{second}/api/v1/preferences",
+        headers={"Accept": "application/json", "Authorization": f"Bearer {password['access_token']}"},
+    )
+    with urlopen(request) as response:
+        assert response.status == 200
+        assert isinstance(json.load(response)["data"], dict)
+    status, rejected = grant(first, grant_type="password", username=CALLER_LOGIN, password="wrong")
+    assert status == 400 and rejected["errors"][0]["code"] == 102
+    status, script_token = grant(first, grant_type="client_credentials", client_id="rest-script", client_secret="rest-key")
+    assert status == 200
+    assert claims(script_token["access_token"])["user"] == {"type": "ApiUser", "id": script["id"]}
+    status, rejected = grant(first, grant_type="client_credentials", client_id="rest-script", client_secret="wrong")
+    assert status == 400 and rejected["errors"][0]["title"] == "Can't authenticate script 'rest-script'"
+    status, sudo = grant(
+        first, grant_type="client_credentials", client_id="rest-script", client_secret="rest-key",
+        scope="sudo_as_login:rest-target",
+    )
+    assert status == 200
+    sudo_claims = claims(sudo["access_token"])
+    assert sudo_claims["user"] == {"type": "ApiUser", "id": script["id"]}
+    assert sudo_claims["sudo_as_login"] == "rest-target"
+    assert sudo_claims["fake_sg_name"] == "rest-target"
+    assert target["id"] != sudo_claims["user"]["id"]
+    client.delete("HumanUser", target["id"])
+    status, rejected = grant(
+        first, grant_type="client_credentials", client_id="rest-script", client_secret="rest-key",
+        scope="sudo_as_login:rest-target",
+    )
+    assert status == 400 and rejected["errors"][0]["title"] == "Cannot 'sudo' - unknown or retired user: 'rest-target'"
+    session = client.get_session_token()
+    status, session_grant = grant(first, grant_type="session_token", session_token=session)
+    assert status == 200
+    assert claims(session_grant["access_token"])["auth_type"] == "session_token"
+    status, rejected = grant(first, grant_type="session_token", session_token="invalid")
+    assert status == 400 and rejected["errors"][0]["title"] == "Can't authenticate session token ending with 'alid'"
+    status, refreshed = grant(second, grant_type="refresh_token", refresh_token=password["refresh_token"])
+    assert status == 200 and refreshed["refresh_token"] != password["refresh_token"]
+    assert claims(refreshed["access_token"])["user"] == caller_claims["user"]
+    status, rejected = grant(first, grant_type="refresh_token", refresh_token=password["refresh_token"])
+    assert status == 401 and rejected["errors"][0]["title"] == "Unauthorized"
+    assert rejected["errors"][0]["detail"] == "Token invalid"
+    status, _ = grant(first, grant_type="refresh_token", refresh_token=refreshed["refresh_token"])
+    assert status == 200
+
+
+def test_rest_bearer_tokens_reject_tampering_and_expiration(database):
+    """Return distinct REST faults for a tampered token and a correctly signed expired token."""
+    import fake_sg
+
+    url = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    request = Request(
+        f"{url}/api/v1/auth/access_token",
+        data=urlencode({
+            "grant_type": "password", "username": CALLER_LOGIN, "password": CALLER_PASSWORD,
+        }).encode(),
+        headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with urlopen(request) as response:
+        access_token = json.load(response)["access_token"]
+
+    header, payload, signature = access_token.split(".")
+    tampered_signature = ("A" if signature[0] != "A" else "B") + signature[1:]
+    tampered_token = f"{header}.{payload}.{tampered_signature}"
+
+    with sqlite3.connect(database) as connection:
+        key = connection.execute(
+            "SELECT value FROM _fake_sg_secrets WHERE name = 'jwt'"
+        ).fetchone()[0]
+    expired_claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    expired_claims["exp"] = 0
+    encoded_payload = base64.urlsafe_b64encode(
+        json.dumps(expired_claims, separators=(",", ":")).encode()
+    ).rstrip(b"=").decode()
+    unsigned = f"{header}.{encoded_payload}"
+    expired_signature = base64.urlsafe_b64encode(
+        hmac.new(key, unsigned.encode(), hashlib.sha256).digest()
+    ).rstrip(b"=").decode()
+    expired_token = f"{unsigned}.{expired_signature}"
+
+    def bearer_response(token):
+        """Return the status and JSON body for one authenticated REST request."""
+        request = Request(
+            f"{url}/api/v1/preferences",
+            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+        )
+        try:
+            response = urlopen(request)
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.status, json.load(response)
+
+    status, tampered = bearer_response(tampered_token)
+    assert status == 401 and tampered["errors"][0]["detail"] == "Token invalid"
+    status, expired = bearer_response(expired_token)
+    assert status == 401 and expired["errors"][0]["detail"] == "Token Expired"
 
 
 def grant_role(database: Path, sudo: bool) -> None:

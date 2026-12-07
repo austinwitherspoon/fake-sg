@@ -11,6 +11,7 @@ use crate::{database::Database, schema::Schema};
 /// Thread-safe shared schema that schema-change RPCs can update in place.
 pub type SharedSchema = Arc<RwLock<Schema>>;
 
+mod rest_api;
 mod shotgun_api;
 mod thumbnail;
 
@@ -53,6 +54,7 @@ pub fn app(schema: SharedSchema, database: Database, options: ServerOptions) -> 
     Router::new()
         .route("/", get(|| async { "Server running" }))
         .merge(shotgun_api::routes(&options.file_storage))
+        .merge(rest_api::routes())
         .layer(Extension(schema))
         .layer(Extension(database))
         .layer(Extension(options))

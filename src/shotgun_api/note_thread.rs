@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 use crate::{database::Database, schema::Schema};
 
 use super::{
+    fault::{Fault, FaultKind, OpError},
     identity::Claim,
     read::{self, ReadResult, VisibilityMode, ruby_value},
 };
@@ -36,26 +37,30 @@ const NOTE_DEFAULTS: [&str; 3] = ["content", "created_at", "created_by"];
 /// Fields every Attachment in a thread carries after the requested ones.
 const ATTACHMENT_DEFAULTS: [&str; 2] = ["created_by", "created_at"];
 
-/// Build a JSON-RPC fault body, with an `error_code` when the source sends one.
-fn fault_body(message: impl Into<String>, code: Option<u8>) -> Value {
-    let mut body = json!({"exception": true, "message": message.into()});
-    if let Some(code) = code {
-        body["error_code"] = json!(code);
-    }
-    body
+/// Report a missing Note with the source's REST detail and RPC message.
+fn missing_note(note_id: i64) -> OpError {
+    OpError::Fault(Fault {
+        code: 103,
+        omit_rpc_code: false,
+        message: "Not Found".into(),
+        summary: Some("Not Found".into()),
+        field: None,
+        detail: Some(format!("Note: {note_id} not found")),
+        kind: FaultKind::NotFound,
+    })
 }
 
-/// Handle `note_thread_contents` and return the whole response body.
+/// Read a Note thread or return a structured fault preserving the source's RPC code.
 pub(super) fn note_thread_contents(
     schema: &Schema,
     database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
-) -> ReadResult<Value> {
+) -> Result<Value, OpError> {
     let empty = Value::Object(Map::new());
     let params = params.unwrap_or(&empty);
     let Some(object) = params.as_object() else {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             format!(
                 "API note_thread_contents() invalid/missing hash method argument:\n{}",
                 ruby_value(params)
@@ -64,7 +69,7 @@ pub(super) fn note_thread_contents(
         ));
     };
     let Some(note_id) = object.get("note_id").and_then(Value::as_i64) else {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             format!(
                 "API note_thread_contents() 'note_id' missing:\n{}",
                 ruby_value(params)
@@ -73,14 +78,14 @@ pub(super) fn note_thread_contents(
         ));
     };
     if note_id < 0 {
-        return Ok(fault_body(
+        return Err(OpError::rpc_fault(
             "Uncaught exception! Every request must contain a note_id",
             None,
         ));
     }
     let requested = match requested_fields(object.get("entity_fields")) {
         Ok(requested) => requested,
-        Err(message) => return Ok(fault_body(message, None)),
+        Err(message) => return Err(OpError::rpc_fault(message, None)),
     };
     let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
@@ -93,7 +98,7 @@ pub(super) fn note_thread_contents(
         .into_iter()
         .next()
     else {
-        return Ok(fault_body("Not Found", Some(103)));
+        return Err(missing_note(note_id));
     };
     if note.get("publish_status").and_then(Value::as_str) == Some("draft") {
         return Ok(json!([null]));
@@ -317,6 +322,18 @@ fn compare_entries(left: &Value, right: &Value) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep a missing Note's REST detail without changing its RPC fault.
+    #[test]
+    fn missing_note_has_reference_detail() {
+        let OpError::Fault(fault) = missing_note(2_000_000_000) else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(fault.code, 103);
+        assert_eq!(fault.message, "Not Found");
+        assert!(matches!(fault.kind, FaultKind::NotFound));
+        assert_eq!(fault.detail.as_deref(), Some("Note: 2000000000 not found"));
+    }
 
     /// Defaults follow requested fields and skip `id`, `type`, and repeats.
     #[test]

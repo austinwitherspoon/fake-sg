@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 
 use super::booking::validate_contract_revival;
 use super::{
-    fault, is_retired, recalculate_rule_tasks, request_entity, request_id, touch_updated_at,
-    validate_unique_name,
+    fault, is_retired, missing_record_fault, recalculate_rule_tasks, request_entity, request_id,
+    touch_updated_at, validate_unique_name,
 };
 use crate::shotgun_api::read::ReadError;
 use crate::{
@@ -32,9 +32,7 @@ pub(super) fn retire(
         )
         .optional()?;
     if exists.is_none() {
-        return Err(fault(format!(
-            "API {method}() CRUD ERROR #3: Entity of type [{name}] with id={id} does not exist."
-        )));
+        return Err(missing_record_fault(method, name, id));
     }
     if let Some(permissions) =
         crate::shotgun_api::permissions::ReadPermissions::load(schema, transaction)?
@@ -54,16 +52,25 @@ pub(super) fn retire(
             } else {
                 "revived"
             };
-            return Err(fault(format!(
-                "API {method}() CRUD ERROR #4: Entity of type EventLogEntry can not be {verb} by this user. Rule: Admin -- PermissionRule 271: DENY retire_entity FOR entity_type => EventLogEntry"
-            )));
+            return Err(crate::shotgun_api::fault::crud_failure(
+                method,
+                4,
+                format!(
+                    "Entity of type EventLogEntry can not be {verb} by this user. Rule: Admin -- PermissionRule 271: DENY retire_entity FOR entity_type => EventLogEntry"
+                ),
+            ));
         }
         if method == "revive" {
             return Ok(json!(false));
         }
-        return Err(fault(format!(
-            "API delete() CRUD ERROR #10: Delete failed for [{name} with id={id}]: Entity type {name} doesn't respond to retirement"
-        )));
+        let detail = format!(
+            "Delete failed for [{name} with id={id}]: Entity type {name} doesn't respond to retirement"
+        );
+        return Err(if matches!(name, "PageSetting" | "PageHit") {
+            crate::shotgun_api::fault::crud_failure("delete", 10, detail)
+        } else {
+            fault(format!("API delete() CRUD ERROR #10: {detail}"))
+        });
     }
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS _fake_sg_retired_entities (
@@ -189,10 +196,7 @@ pub(super) fn retire(
                 if method == "revive"
                     && crate::shotgun_api::dependency::causes_loop(schema, transaction, task)?
                 {
-                    return Err(fault(format!(
-                        "API revive() CRUD ERROR #10: Revive failed for [TaskDependency with id={id}]: {}",
-                        crate::shotgun_api::dependency::LOOP
-                    )));
+                    return Err(dependency_loop_revival_fault(id));
                 }
                 crate::shotgun_api::dependency::refresh(
                     schema,
@@ -1194,18 +1198,34 @@ fn validate_revival_uniqueness(
             existing == value
         };
         if conflicts {
-            return Err(fault(match kind {
-                "HumanUser" => format!(
-                    "API revive() CRUD ERROR #10: Revive failed for [HumanUser with id={id}]: Can't revive the Person because the column 'Login' (login) has a non-unique value '{value}'."
-                ),
-                "PublishedFileType" => format!(
-                    "API revive() CRUD ERROR #10: Revive failed for [PublishedFileType with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'PublishedFileType'"
-                ),
-                _ => unreachable!(),
-            }));
+            return Err(crate::shotgun_api::fault::crud_failure_with_uuid(
+                "revive",
+                10,
+                match kind {
+                    "HumanUser" => format!(
+                        "Revive failed for [HumanUser with id={id}]: Can't revive the Person because the column 'Login' (login) has a non-unique value '{value}'."
+                    ),
+                    "PublishedFileType" => format!(
+                        "Revive failed for [PublishedFileType with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'PublishedFileType'"
+                    ),
+                    _ => unreachable!(),
+                },
+            ));
         }
     }
     Ok(())
+}
+
+/// Report a dependency loop when a retired dependency is revived.
+fn dependency_loop_revival_fault(id: i64) -> ReadError {
+    crate::shotgun_api::fault::crud_failure_with_uuid(
+        "revive",
+        10,
+        format!(
+            "Revive failed for [TaskDependency with id={id}]: {}",
+            crate::shotgun_api::dependency::LOOP
+        ),
+    )
 }
 
 /// Retire or restore TaskDependency records linked to either side of a Task.
@@ -1440,4 +1460,160 @@ fn retire_entity_connections(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Verify retirement errors retain both transport formats.
+
+    use super::*;
+    use crate::schema::{Field, FieldStorage, FieldType, Metadata};
+    use crate::shotgun_api::fault::FaultKind;
+
+    /// Event log retirement denials have CRUD envelopes without event metadata.
+    #[test]
+    fn event_log_retirement_denial_is_structured() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE EventLogEntry (id INTEGER); INSERT INTO EventLogEntry VALUES (1);",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut schema = Schema::default();
+        schema.entities.insert(
+            "EventLogEntry".into(),
+            schema::Entity {
+                official_schema: Some(json!({})),
+                javascript_schema: Some(json!({"retireable": false})),
+                ..Default::default()
+            },
+        );
+        for (method, verb) in [("delete", "deleted"), ("revive", "revived")] {
+            let Err(ReadError::Structured(fault)) = retire(
+                &schema,
+                &transaction,
+                method,
+                &json!({"type": "EventLogEntry", "id": 1}),
+            ) else {
+                panic!("expected a structured event log retirement fault");
+            };
+            let title = format!(
+                "Entity of type EventLogEntry can not be {verb} by this user. Rule: Admin -- PermissionRule 271: DENY retire_entity FOR entity_type => EventLogEntry"
+            );
+            assert_eq!(fault.summary.as_deref(), Some(title.as_str()));
+            assert_eq!(
+                fault.message,
+                format!("API {method}() CRUD ERROR #4: {title}")
+            );
+            assert!(matches!(fault.kind, FaultKind::Crud));
+        }
+    }
+
+    /// Non-retireable PageSetting and PageHit delete failures retain CRUD envelopes.
+    #[test]
+    fn page_record_retirement_denial_is_structured() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE PageSetting (id INTEGER); INSERT INTO PageSetting VALUES (1); \
+                 CREATE TABLE PageHit (id INTEGER); INSERT INTO PageHit VALUES (1);",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut schema = Schema::default();
+        for kind in ["PageSetting", "PageHit"] {
+            schema.entities.insert(
+                kind.into(),
+                schema::Entity {
+                    official_schema: Some(json!({})),
+                    javascript_schema: Some(json!({"retireable": false})),
+                    ..Default::default()
+                },
+            );
+            let Err(ReadError::Structured(fault)) = retire(
+                &schema,
+                &transaction,
+                "delete",
+                &json!({"type": kind, "id": 1}),
+            ) else {
+                panic!("expected a structured {kind} retirement fault");
+            };
+            let title = format!(
+                "Delete failed for [{kind} with id=1]: Entity type {kind} doesn't respond to retirement"
+            );
+            assert_eq!(fault.summary.as_deref(), Some(title.as_str()));
+            assert_eq!(
+                fault.message,
+                format!("API delete() CRUD ERROR #10: {title}")
+            );
+            assert!(matches!(fault.kind, FaultKind::Crud));
+        }
+    }
+
+    /// Loop detection preserves the reference revival message and CRUD metadata.
+    #[test]
+    fn dependency_loop_revival_fault_is_structured() {
+        let ReadError::Structured(fault) = dependency_loop_revival_fault(123) else {
+            panic!("expected a structured dependency fault");
+        };
+        let title = "Revive failed for [TaskDependency with id=123]: Can't create this dependency as it causes a loop.";
+        assert_eq!(fault.summary.as_deref(), Some(title));
+        assert_eq!(
+            fault.message,
+            format!("API revive() CRUD ERROR #10: {title}")
+        );
+        assert!(matches!(fault.kind, FaultKind::CrudWithUuid));
+    }
+
+    /// Duplicate user and published-file-type revival errors include CRUD metadata.
+    #[test]
+    fn duplicate_revival_faults_keep_rpc_and_rest_details() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE HumanUser (id INTEGER, login TEXT); \
+                 CREATE TABLE PublishedFileType (id INTEGER, code TEXT); \
+                 CREATE TABLE _fake_sg_retired_entities (entity_type TEXT, entity_id INTEGER); \
+                 INSERT INTO HumanUser VALUES (1, 'Name'), (2, 'name'); \
+                 INSERT INTO PublishedFileType VALUES (1, 'name'), (2, 'name');",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        for (kind, field, title) in [
+            (
+                "HumanUser",
+                "login",
+                "Revive failed for [HumanUser with id=2]: Can't revive the Person because the column 'Login' (login) has a non-unique value 'name'.",
+            ),
+            (
+                "PublishedFileType",
+                "code",
+                "Revive failed for [PublishedFileType with id=2]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'PublishedFileType'",
+            ),
+        ] {
+            let mut entity = schema::Entity::default();
+            entity.fields.insert(
+                field.into(),
+                Field {
+                    display_column_id: None,
+                    data_type: FieldType::new("text", Metadata::default()).unwrap(),
+                    display_name: None,
+                    description: None,
+                    storage: FieldStorage::Scalar(field.into()),
+                },
+            );
+            let Err(ReadError::Structured(fault)) =
+                validate_revival_uniqueness(&entity, &transaction, kind, 2)
+            else {
+                panic!("expected a structured duplicate revival fault");
+            };
+            assert_eq!(fault.summary.as_deref(), Some(title));
+            assert_eq!(
+                fault.message,
+                format!("API revive() CRUD ERROR #10: {title}")
+            );
+            assert!(matches!(fault.kind, FaultKind::CrudWithUuid));
+        }
+    }
 }

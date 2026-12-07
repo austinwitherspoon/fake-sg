@@ -104,11 +104,27 @@ version has no webhook endpoints. They return the generic 404 (§2.6).
   `/api/v1.1/entity/…`). `/api/v2` returns 404. Spec `tokenUrl` values
   use `/api/v1`.
 - Unknown paths, unknown methods (for example `PATCH /entity/assets/1`), and
-  non-numeric record IDs all return **404**:
+  non-numeric record IDs return **404** with `Accept: application/json`:
   `{"errors":[{"id":"<32 hex>","status":404,"code":103,"title":"Not Found","source":null,"detail":null,"meta":null}]}`.
+  With no `Accept` header or with `Accept: text/html`, the current reference
+  site instead returns 302 to `/user/login`; the api3 hash and array media
+  types alone yield 406, but a supported alternative can be selected. The same
+  negotiation applies to `/api/v2`; a valid entity GET also returns 406 when
+  those media types alone are requested.
+- For the probed response media, Rails orders alternatives by `q` (including
+  `q=0`) and ignores unregistered types. Parameters before `q`, such as
+  `application/json; charset=utf-8`, make that alternative unrecognized;
+  parameters after `q` are ignored. Info prefers JSON or XML over HTML, while
+  an unknown route may instead select HTML and redirect. Registered aliases
+  such as `text/xml` and `text/x-json` use their canonical response type.
 - A trailing slash is accepted (`GET /entity/assets/` lists records).
 - `HEAD` works like `GET` with an empty body. `OPTIONS` returns 200 with an
-  empty body and no content type. **To verify:** CORS response headers.
+  empty body and no content type. With an `Origin` and
+  `Access-Control-Request-Method`, the reference echoes the origin and returns
+  `Access-Control-Allow-Credentials: true`,
+  `Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE`,
+  `Access-Control-Max-Age: 3600`, and
+  `Vary: Origin,Access-Control-Request-Method`.
 - Responses are `application/json; charset=utf-8`. The content type follows
   the request's `Accept` header: `Accept: text/html` gets `text/html;
   charset=utf-8` with the same JSON body.
@@ -119,6 +135,20 @@ version has no webhook endpoints. They return the generic 404 (§2.6).
     `{"content_type":"Content-Type must be one of: 'application/vnd+shotgun.api3_array+json', 'application/vnd+shotgun.api3_hash+json'."}`.
   - Other JSON bodies: `application/json` only.
   - `/auth/access_token`: `application/x-www-form-urlencoded` only.
+  Search parameter validation can precede this media-type check: `{}` reports
+  missing parameters even with an unsupported content type, while a valid
+  filter body receives 415. An api3 media type with a `charset` parameter is
+  also rejected after validation.
+- Query endpoints reject empty bodies and top-level non-object JSON after
+  authentication but before parameter and media-type validation. With a
+  non-`application/json` content type, malformed JSON is also parsed after
+  authentication using the later parser's diagnostics.
+- For entity create, update, and batch writes, an absent Content-Type is
+  accepted; an explicitly supplied JSON type with a charset is rejected.
+  An empty body produces `No data in request body.` before the media-type
+  check, but after bearer authentication. Without a Content-Type, whitespace
+  also counts as empty and malformed JSON is reported by the later body parser,
+  whose diagnostics include the input and differ from the early middleware.
 - `GET /` works with or without a trailing slash. It returns `{"data": {...}}`
   with these keys: `shotgun_version`, `api_version` (`"1.1"`),
   `shotgun_version_number`, `shotgun_build_number`, `commit_hash_id`,
@@ -135,11 +165,15 @@ version has no webhook endpoints. They return the generic 404 (§2.6).
 | `password` | `username`, `password`, optional `scope` | 200 |
 | `client_credentials` | `client_id` (script name), `client_secret` (key), optional `scope` | 200 |
 | `refresh_token` | `refresh_token` | 200 |
-| `session_token` | `session_token` | 200 (**to verify** the success claims) |
+| `session_token` | `session_token` | 200 (claim names and shapes captured) |
 
 The success body is
 `{"token_type":"Bearer","access_token":"<JWT>","expires_in":600,"refresh_token":"<JWT>"}`.
 Refreshing returns a new access token and a new refresh token.
+The old refresh token becomes invalid immediately, including when another
+server shares the database; the old access token remains usable until expiry.
+Unrecognized scopes fail before credential checks. A valid sudo scope on a
+refresh grant is ignored rather than changing the caller.
 
 Both tokens are **HS256 JWTs**. Their claims are:
 `jti` (a v1 UUID string), `iss` and `aud` (the site host; the refresh token's
@@ -148,6 +182,10 @@ Both tokens are **HS256 JWTs**. Their claims are:
 `auth_type` (`"login"` for the password grant), and `session_uuid` (`null`).
 Access tokens last 600 s and refresh tokens last 86,400 s.
 `scope=sudo_as_login:<login>` requests sudo.
+For sudo grants, `user` still identifies the original caller; the sudo login is
+recorded separately. Script and session grants use `auth_type` values
+`"api_key"` and `"session_token"` respectively. Refreshed tokens omit
+`session_uuid`.
 
 Token endpoint faults all use HTTP 400 unless noted:
 
@@ -163,14 +201,20 @@ Token endpoint faults all use HTTP 400 unless noted:
 | sudo to unknown/retired user | 102 | `Cannot 'sudo' - unknown or retired user: '<login>'` |
 | JSON body | 103 | **415** `Unsupported Content-Type 'application/json'` |
 
-These token faults use `"source": {}`. The 401 faults use `"source": null`.
+These token faults use `"source": {}`, except the 415 fault, whose source
+names the required form content type. The 401 faults use `"source": null`.
 
 Other endpoints need `Authorization: Bearer <access_token>`. A missing,
 malformed, or non-Bearer header returns **401**
 `{"status":401,"code":102,"title":"Unauthorized","source":null,...}`.
-**To verify:** the body for an expired token (needs a 600 s wait), for a
-retired user's token, and for the script and session grant claim sets
-(`auth_type`, `session_uuid`).
+The reference also accepts the lowercase `bearer` scheme. An expired token
+returns 401 with `detail: "Token Expired"`, and a tampered 3-part JWT returns
+401 with `detail: "Token invalid"`. When authentication is active, a direct
+token for an inactive or retired user returns 401 with
+`detail: "User is inactive"` or `"User is retired"`, and a sudo token whose
+target is inactive or retired returns 401 with
+`detail: "Cannot 'sudo' - inactive user account: '<login>'"` or
+`"Cannot 'sudo' - unknown or retired user: '<login>'"`.
 
 ### 2.4 Record envelope and value serialization (Observed)
 
@@ -342,6 +386,13 @@ keys (`{"requests":{"0":{"request_type":[…]}}}`). Messages seen:
 `X is not valid`, `date format is not valid. Valid format is 'YYYY-MM-DD'`,
 and `data hash containing field/value pairs is required for the given request`.
 
+For `_search`, body keys replace URL query keys at the top level, including
+entire nested `page` and `options` objects. `fields` and `sort` accept
+nonempty arrays of strings or comma-separated strings without spaces or empty
+elements. `page[size]` accepts 5000 but rejects 5001, and JSON numeric
+fractions are coerced to integers; decimal strings are invalid. An invalid
+`options` container can produce a generic 500 rather than a parameter fault.
+
 **Engine faults** are translated from the JSON-RPC message:
 
 - Read with an unknown filter field: 400 code 103,
@@ -376,6 +427,10 @@ parser, for example
 `not a number or other value (after ) at line 1, column 1 in 'not json`.
 A JSON array where a hash is expected gives
 `Invalid JSON body. Expected Hash but received Array.`
+The parser and ordering depend on the content type: malformed
+`application/json` is rejected before authentication, with a null ID and no
+charset, while malformed api3 search bodies are authenticated first and use a
+normal error ID and charset. An empty body is authenticated first in both.
 
 **Not found:**
 
@@ -410,7 +465,10 @@ input, which pins down the mapping.
   `{"type","id"}` hashes. Every operator and dotted path the engine supports
   is available here.
 - **Options:** `options[return_only]=active|retired` and
-  `options[include_archived_projects]=true|false` (strict boolean text).
+  `options[include_archived_projects]` accepts boolean values and the
+  strings `true`, `false`, `1`, `0`, `yes`, `no`, `on`, `off`, `t`, `f`,
+  `y`, and `n`. Some uppercase and capitalized variants are accepted, but
+  arbitrary case is not (`YeS` faults). Numeric JSON 1 and 0 are accepted.
 - **Relationships endpoint:** returns `{"data": <link value or array>, "links":{"self":…}}`
   with no `related`. A non-link field gives 400 code 103,
   `Field 'code' is not a relationship field`, with
@@ -431,6 +489,43 @@ input, which pins down the mapping.
 
 - Create returns 201; the body is described in §2.4. Update returns 200.
   Delete returns 204 with an empty body.
+- Page creation responses omit unset false `shared`, `admin`, and
+  `system_owned` values; the adapter presents them as `None` when requested.
+  RPC returns `false`. PageSetting updates return decoded `settings_json` in
+  REST, while RPC returns compact JSON text, including inside batch results.
+- The same omitted-false response behavior occurs for captured Project,
+  Asset, Version, and Note defaults; Task defaults in the capture match RPC.
+- An update with an offset datetime returns a parsed datetime through REST
+  rather than RPC's UTC text. REST rejects the captured invalid calendar date
+  that RPC normalizes.
+- REST rejects string values for `Note.meta` that RPC accepts. Its footage
+  `greater_than` filter also rejects the captured string operands that RPC
+  accepts.
+- REST Task links may include `template_task_id: null`. REST update response
+  field order can differ from RPC, and the captured ordering changes dependent
+  Task scheduling for simultaneous pin/date and duration/date updates.
+  The six paired schedule updates containing start, due, and duration also
+  retain different due dates and durations. Some user-calendar and recurring
+  rule captures differ by one work day; their exact cases are checked in the
+  paired fixture tests.
+  Three Task create captures combining splits or dates with other scheduling
+  fields also produce different schedules; their exact REST results are checked.
+  Fourteen split-update cases likewise differ in dates, duration, milestone,
+  or split state; eight split-validation faults differ only by RPC's CRUD
+  prefix. The paired fixture test checks each observed value and fault.
+- Dotted-filter faults use compact REST titles: CRUD read prefixes are
+  omitted, relation and missing-field titles exclude the RPC value dump, and
+  scalar value faults use inline formatting. The valid-entity list remains in
+  REST's invalid-entity-type title.
+- The paired smart-cut sequence has seven updates whose computed fields differ
+  between transports. Booking creation returns an omitted `vacation` value
+  rather than RPC's false, and Attachment display names are unwrapped text.
+- Booking date-validation REST titles omit RPC's CRUD prefix. When two
+  reversed dates are updated together, REST echoes the final stored dates,
+  while RPC echoes the submitted dates.
+- Web URL writes return the underlying Attachment type and ID in REST;
+  RPC returns only URL metadata. Repeated equivalent writes reuse the same
+  Attachment ID.
 - Revive: `POST /entity/{e}/{id}?revive=true` returns 200
   `{"data":{"type","id"},"links":{"self"},"meta":{"did_revive":true|false}}`
   (`false` when the record was already active). A missing `revive` gives
@@ -447,6 +542,41 @@ input, which pins down the mapping.
     request's single error (for example 404 for a missing record).
   - An empty list returns `{"data":[]}`.
   - A delete without `record_id` reports `id=0`.
+- **Multi-entity update modes:** the reference PUT spec exposes only
+  `options[fields]`. Probes with both
+  `options[multi_entity_update_modes][shots]=add` and
+  `multi_entity_update_modes[shots]=add` silently performed a set, while
+  putting `multi_entity_update_modes` in the body treated it as an unknown
+  entity field. The adapter must reject nonempty modes rather than silently
+  change their meaning; these cases cannot be paired with RPC mutations.
+- **Draft Notes:** updating a draft Note can succeed with `data: {}`. The
+  adapter raises `RestUntranslatable` after the successful write rather than
+  inventing the returned field values; subsequent reads still observe the write.
+- Note create responses use a different key order. Note and Reply updates
+  return `cached_display_name` as plain text in REST, but as a wrapped string
+  in RPC.
+- **Non-integer mutation IDs:** a numeric string in a REST path is coerced to
+  an integer even though RPC rejects it. The adapter rejects non-integer IDs
+  before update, delete, or revive to avoid changing the wrong record.
+- **SavedFilter:** the reference REST API permits reads but rejects create,
+  update, and delete with `Action not allowed`. Shared captures create and
+  clean up their SavedFilter through the RPC setup client and record each REST
+  update fault instead of inventing a successful result.
+- Relationship validation errors omit RPC's CRUD prefix in REST. REST batch
+  faults report the failing request directly instead of wrapping it in an
+  `API batch()` index message.
+- **WorkDayRule:** direct REST create, update, delete, and revive also return
+  `Action not allowed`. Calendar captures use RPC for rule setup and cleanup;
+  rule-mutation cases record the REST faults and the actual resulting state.
+  Their paired Task states differ in due dates and split segments after RPC
+  setup interventions; exact values are checked in the fixture test.
+- **Work schedule:** an update with an empty description is rejected, and an
+  update with `"yes"` for `working` succeeds. Invalid date formats yield
+  `HTTP 400`, while other parameter validation uses `Request Parameters invalid.`
+  The rejected empty-description update leaves the prior project holiday in
+  place. Typed or incomplete owner links
+  cannot be represented faithfully by REST's ID-only parameters and are
+  reported as untranslatable instead of dropping the invalid type.
 
 ### 2.9 Other endpoints (Observed)
 
@@ -457,6 +587,10 @@ input, which pins down the mapping.
     ui_value_displayable`, each as `{value, editable}`.
   - `project_id` must be an integer, and it changes `visible` and list
     `valid_values`.
+  - REST field schemas match RPC `schema_field_read`, but not always RPC
+    `schema_read`: for example, some polymorphic `valid_types` lists differ.
+    The adapter assembles `schema_read` from REST field schemas and preserves
+    that reference difference instead of inventing inaccessible metadata.
   - Field create returns 201 with the field record. Update returns 200 with
     the field record.
   - Delete returns 204; a second delete returns 404.
@@ -473,6 +607,9 @@ input, which pins down the mapping.
   - Unfollow takes `{"user_id":N}` and returns 204.
   - Followers returns `{"data":[{"id","type","attributes":{"name"},"links":{"self":"/api/v1.1/entity/HumanUser/<id>"}}]}`
     with no top-level links.
+    RPC `followers` also returns a `uuid` not exposed by REST or the public
+    HumanUser schema; the adapter preserves the available user name and status
+    but omits that inaccessible UUID.
   - Following accepts `entity` and `project_id` filters and returns
     `[{"id","type","links"}]`.
 - **Activity stream:** `{"data":{entity_type, entity_id, latest_update_id, earliest_update_id, updates:[…]}, "links":{"self"}}`.
@@ -506,12 +643,25 @@ input, which pins down the mapping.
   - Both subscription routes return 404 code **-1** `Not Found`,
     `detail: "Not available in non-identity context"`.
 - **Transcode:** a missing attachment returns 404 with a different body
-  shape: `{"error":"Attachment 999999 not found"}`. **To verify:** the
-  success shape (needs an Attachment).
+  shape: `{"error":"Attachment 999999 not found"}`. An existing attachment
+  (active or retired) returns 200 with body `" "` (one space).
 - **Exports:**
   - For a retired page the response is 422 with `text/csv` content type and
     body `Trying to perform export for retired Page id=1`.
   - A success returns CSV, like `export_page`.
+  - RPC embeds export exceptions in its result; REST returns HTTP faults.
+    A zero Page ID is invalid in RPC but treated as a missing Page in REST;
+    exporting a dotted multi-entity field returns HTTP 500 in REST.
+    The paired Task export also contains a different scheduled date for one
+    milestone; the fixture test checks the rest of that CSV exactly.
+- **Navigation:** REST turns RPC's embedded exception or failed-result
+  messages into HTTP faults. It also rejects some inputs that RPC accepts,
+  including empty paths, extra path parts, and some entity field options.
+- **Activity and threads:** REST turns RPC's embedded exceptions into HTTP
+  faults, validates activity limits and ID bounds more strictly, accepts a
+  lowercase entity path, and reports one captured thread attachment as
+  `application/octet-stream` rather than `text/plain`. Project last-accessed
+  REST calls have no RPC-style boolean result; a sudo observation also differs.
 - **Project last accessed:** the body is `{"user_id":N}`. It returns
   `{"data":{"type":"Project","id"},"links":{"self"}}`. A missing `user_id`
   gives a validation fault.
@@ -521,7 +671,9 @@ input, which pins down the mapping.
      "Thumbnail" for image fields), upload_id: null, storage_service:"sg",
      original_filename, multipart_upload:false}, "links":{"upload":
      "<origin>/api/v1.1/…/_upload?expiration=<unix>&filename=x&signature=<b64 HMAC>&user_id=N&user_type=HumanUser",
-     "complete_upload":"/api/v1.1/…/_upload"}}`.
+     "complete_upload":"/api/v1.1/…/_upload"}}`. The `expiration` timestamp is
+     15 seconds after `timestamp`, and the signed `PUT` URL does not require a
+     Bearer token.
   2. `PUT <upload>` with the raw body returns 200
      `{"data":{"upload_id":"<v1 uuid>","original_filename"},"links":{"complete_upload"}}`.
      A bad signature returns 400 with `"id": 1` and
@@ -530,6 +682,13 @@ input, which pins down the mapping.
      `{"upload_info":{…from steps 1+2…},"upload_data":{"display_name",…}}`
      returns **201 with body `" "`** (one space). Missing parts list every
      missing key.
+     The completion accepts `upload_data.created_at` even though the spec
+     omits it; setting `upload_info.timestamp` alone did not set the
+     Attachment's creation time. Both image and filmstrip uploads use
+     `upload_type: "Thumbnail"`. The filmstrip URL does not expose its
+     thumbnail ID, but the corresponding `EventLogEntry` change's
+     `meta.new_value` does. The adapter uses that event and fails explicitly
+     if it cannot identify a unique new thumbnail.
   4. `multipart_upload=true` gives
      `Multi-part is not supported for this upload.` with
      `source.multipart_upload: "not supported for this storage service (sg)."`.
@@ -620,7 +779,9 @@ types, missing records, and invalid entity types first.
   value BLOB)`, created on demand. It holds the JWT HS256 key and the upload
   signature key, so servers sharing one database (and server restarts) accept
   each other's tokens. `in_memory=True` copies it with the rest of the
-  database.
+  database. Verification checks the signed issuer/audience relationship rather
+  than the current request host, so shared-database servers on different ports
+  can accept each other's tokens.
 - JWT claims match §2.3. `iss` and `aud` come from the request origin's host.
   Add one private claim, `fake_sg_name` (the login or script name), because
   `identity::Claim` identifies callers by name and, with authentication off,
@@ -769,14 +930,22 @@ and the calendar and work day rule sections.
 1. `_summarize`: the body is `{filters, summary_fields, grouping, options}`;
    the enum checks produce the `Request Parameters invalid.` tree; results
    come back as `{"data":{summaries, groups}}`.
+   Paired captures show REST accepts duplicate summary fields, `count` on a
+   status list, a status-percentage summary without a value, and a grouping
+   without a direction, where JSON-RPC faults. The paired fixture test checks
+   these four exceptions and compares all other successful summary results.
 2. `_text_search`: the body is `{text, entity_types:{Type: filters}, sort?, page?}`.
    - The result items are
      `{"id","type","attributes":{"name","links":["",""],"status"},"links":{"self"}}`.
      This item shape needs to be mapped from the engine's `text_search`
      output.
    - There are no pagination links.
-   - **To verify:** how `sort` and `page` apply, since they looked ignored
-     in one probe.
+   - REST accepts the captured two-character query `ab`, while RPC rejects
+     text shorter than three characters.
+   - Observed on the reference site: `page.size` and `page.number` are
+     validated (`size must be greater than 0`, etc.) and slice the ranked
+     results with no pagination links; `sort` (including `""`, `"name"`,
+     `"-name"`, and `"-id"`) is ignored.
 3. Schema reads with `project_id`, field create, update, and delete, and the
    **new** field revive (unretire the field's metadata in `schema_ops`).
 
@@ -876,20 +1045,20 @@ capture script is reimplemented on REST:
 | `shotgun_api3` call | REST translation | Not translatable |
 | --- | --- | --- |
 | `find` / `find_one` | `POST /entity/{plural}/_search` with an array filter (`filter_operator="any"` uses a hash with `or`), `fields`, `sort` from `order`, and `page` from `limit`/`page`. `limit=0` follows pages until a short page, because `next` is always present. `find_one` uses `page[size]=1`. `retired_only` → `options.return_only=retired`; `include_archived_projects` → `options` | `additional_filter_presets` |
-| `summarize` | `POST /entity/{plural}/_summarize` | none known |
+| `summarize` | `POST /entity/{plural}/_summarize` | REST accepts the four validation cases in phase 5 |
 | `text_search` | `POST /entity/_text_search` (`limit` → `page.size`) | `project_ids` |
 | `create` | `POST /entity/{plural}?options[fields]=…` | none |
-| `update` | `PUT /entity/{plural}/{id}` (multi-entity update modes **to verify**) | possibly `multi_entity_update_modes` |
-| `delete` / `revive` | `DELETE …` / `POST …?revive=true` | none |
-| `batch` | `POST /entity/_batch` (CamelCase `entity`) | none |
+| `update` | `PUT /entity/{plural}/{id}` | `multi_entity_update_modes`, non-integer IDs, or a successful response that omits the record |
+| `delete` / `revive` | `DELETE …` / `POST …?revive=true` | non-integer IDs |
+| `batch` | `POST /entity/_batch` (CamelCase `entity`) | `multi_entity_update_modes` |
 | `schema_read`, `schema_entity_read`, `schema_field_read` | `GET /schema…` (with `project_id`) | none |
 | `schema_field_create`, `schema_field_update`, `schema_field_delete` | `POST`/`PUT`/`DELETE /schema/{e}/fields…` | none |
-| `upload`, `upload_thumbnail`, `upload_filmstrip_thumbnail` | The three-step upload flow | none |
-| `download_attachment` | `GET /entity/attachments/{id}/this_file?alt=original` | none |
+| `upload`, `upload_thumbnail`, `upload_filmstrip_thumbnail` | The three-step upload flow | external storage |
+| `download_attachment` | `GET /entity/attachments/{id}/this_file?alt=original` | URLs that are not Attachment file URLs |
 | `follow`, `unfollow`, `followers`, `following` | Social routes | none |
 | `activity_stream_read`, `note_thread_read` | `activity_stream`, `thread_contents` | none |
 | `nav_expand`, `nav_search_string`, `nav_search_entity` | `/hierarchy/_expand`, `/hierarchy/_search` | none |
-| `work_schedule_read`, `work_schedule_update` | `/schedule/work_day_rules` | none |
+| `work_schedule_read`, `work_schedule_update` | `/schedule/work_day_rules` | invalid Project or HumanUser owners that cannot be represented in REST |
 | `preferences_read` | `GET /preferences?prefs=…` | none |
 | `update_project_last_accessed` | `PUT /entity/projects/{id}/_update_last_accessed` | none |
 | `export_page` | `GET /exports/page/{id}[/{layout}].csv` | none |
@@ -907,9 +1076,9 @@ Rules for the adapter:
   `fault.rest_error`, and the raw exchange is recorded either way. 401s raise
   `AuthenticationFault`, so the capture still aborts on bad credentials.
 - **Untranslatable calls** raise `RestUntranslatable(Fault)`, a `Fault`
-  subclass, so existing `except Fault` steps record
-  `{"outcome":"error","error":{"type":"RestUntranslatable",…}}` and continue.
-  Tests check that the same steps are untranslatable on fake-sg.
+  subclass. Query cases record it in `error.type`; Note and raw-RPC-style
+  recorders retain it as `fault_type`. Tests check that the same steps are
+  untranslatable on fake-sg.
 - **Setup is not under test.** `seed_project` and similar setup helpers run
   through a plain JSON-RPC client. The adapter is used only for the capture
   functions, and IDs from the seed become placeholders as they do today.
@@ -930,7 +1099,152 @@ error-body differences. So:
 - `CaptureCases.append` and `attach_captured_request` attach
   `"rest_exchanges": [...]` next to `"request"`, using the same sequence
   markers, so every case keeps both its canonical call and its exact HTTP
-  traffic.
+  traffic. Root navigation responses are an exception: their `children` are
+  filtered to synthetic projects before recording, so replay must apply the
+  same filter. Site-wide schema and info probes and HTML response documents
+  replace response bodies with `<site-data>` rather than saving unrelated site
+  data; JSON returned with a `text/html` content type is still captured. The
+  two-character text-search probe redacts its global response, records only
+  the seeded Shot's match, and limits subsequent metadata reads to that Shot.
+  Replay checks the seeded match without retaining unrelated results.
+- The first `rest_protocol`, `rest_records`, `rest_uploads`, and `rest_site`
+  cases record ordered `setup` operations and placeholder results, so replay
+  can create their disposable entities through JSON-RPC and retire the test
+  Page. The first file case in `rest_records` also records the upload bytes and
+  Attachment placeholder; upload transfer cases keep synthetic `body_bytes`
+  alongside their digests. The web and local URL attachment sections also
+  record their RPC-created Project, Asset, and, for local URLs, LocalStorage.
+  The project- and user-calendar sections record their RPC-created Project
+  and assignees before the schedule and Task exchanges. Recurring calendar
+  and precedence cases also record each rule and their ordered Task/rule cleanup.
+  Workday-rule cases record RPC fallback interventions at their exact exchange
+  boundaries, because the reference REST rule writes fail.
+  The uploaded-attachment and thumbnail sections keep their Project/Asset
+  setup in `_rest_setup_metadata` and retain their known synthetic transfer bytes.
+  The dotted-query section records its linked seed graph, retirement, and
+  thumbnail setup before the first query. Summary capture similarly records
+  its seed graph; the REST-only duplicate-ID summary records the sum as an
+  expression over the synthetic Shot placeholders, not source-site IDs.
+  Text-search capture records its synthetic graph and short-query match too.
+  Note mutation capture records its initial graph, the intermediate Reply,
+  Project retirement, and scoped Project/Group teardown.
+  Cross-entity mutation capture records per-case setup, the initial Shot
+  creation, SavedFilter fallback retirement, and scoped cleanup.
+  Field-type capture records idempotent synthetic schema prerequisites, the
+  Active Icon lookup, interleaved field setup, and site-record cleanup.
+  Page settings capture records its Project setup and Page/Project cleanup.
+  Navigation capture records the seeded hierarchy, interleaved settings and
+  retirements, scoped cleanup, and portable hierarchy paths and name prefix.
+  Follow capture records the seed, retire/revive transitions, and cleanup.
+  Activity capture records its ordered seed mutations, synthetic upload bytes,
+  sudo identity, stream snapshot and offset paging bounds, and scoped cleanup.
+  Thumbnail event IDs, image IDs, and filmstrip owner IDs use typed placeholders,
+  including event-log range boundaries and thumbnail IDs in image URLs.
+  Thumbnail replay runs the shared upload exchanges once and checks the
+  image, filmstrip, and clearing observations against the resulting records.
+  Attachment replay likewise checks the file metadata, owner, project, links,
+  and synthetic tags while cleaning up the uploaded file and tags.
+  Fixed dates supplied to synthetic creates retain their RPC wire values.
+  Caller IDs are normalized by entity type even when numeric IDs collide.
+  Boolean and decimal-string IDs retain their input types when normalized.
+  Static replay checks also validate request-only cases without HTTP exchanges.
+  Exchanges nested in setup, intervention, and teardown actions are checked
+  in order before their result identities are bound.
+  Seed-based Booking, parent-retirement, and Task scheduling captures retain
+  their final REST cleanup exchanges as teardown on the last case. Earlier
+  cleanup exchanges remain at the start of the following case.
+  Relationship observations use ordered setup stages for intervening REST
+  calls, SavedFilter RPC setup and cleanup, and final REST cleanup.
+  Mutation-default cases retain their create and delete exchanges, and the
+  main mutation capture retains its final Asset and Shot cleanup.
+  Upload captures retain their final cleanup and explicit synthetic overrides
+  for the invalid-signature and expired-URL cases.
+  Exchanges record whether an Authorization header was present without storing
+  its value, and distinguish JSON, form, text, binary, and absent request
+  bodies. Protocol captures retain their synthetic CORS request headers and
+  final cleanup.
+  Record, schema, and site captures retain their final REST cleanup, with
+  site calendar-rule cleanup recorded between the surrounding REST calls.
+  Export capture records its seeded records, structured web forms, preference
+  save/restore, interleaved retirements, and cleanup. Task setup uses REST to
+  preserve the source's observed scheduling behavior.
+  Work-schedule dictionary captures use ordered section setup stages keyed
+  by the observation they precede, plus cleanup after the error cases.
+  Task dependency capture records its owners and interleaved REST-created
+  Tasks, preserving the source's scheduling behavior.
+  Other standalone sections still need equivalent replayable setup metadata.
+  `rest_auth` records the synthetic sudo user,
+  session-token setup, the intervening retirement, and binding instructions
+  for credentials, refresh rotation, bearer variants, and optional expiry.
+  Request preparation resolves explicit bindings and verifies binary payloads.
+  Response comparison normalizes captured values and binds matching identities
+  only after the whole response matches. Individual exchanges can be replayed
+  and compared, including token bindings. Ordered case replay supports create
+  setup, session creation, retirement, and recorded REST teardown, with
+  cleanup through the RPC setup client on failure or exit, including records
+  already retired by a replayed REST case. Authentication replay checks claim shapes and rotation
+  and can explicitly opt in to waiting for a freshly granted token to expire;
+  supported interventions run at their recorded exchange boundaries, embedded
+  REST setup creates replay their exchanges with failure cleanup, and
+  synthetic file and thumbnail uploads use temporary files and owned records.
+  Calendar rule teardown checks the captured deletion result, including
+  already-retired rules; omitted cleanup results require a successful deletion.
+  RPC setup can validate the shared synthetic footage/timecode fields, update
+  and revive owned records, and bind verified lookup results. Fresh synthetic
+  prefixes are normalized in replayed responses, including uppercase search
+  inputs. Navigation replay scopes root children to owned Projects and
+  normalizes synthetic Project IDs in navigation faults.
+  Distinct generated user logins, email values, and Status codes receive
+  independent synthetic bindings so their uniqueness survives replay.
+  Seeded case replay recreates the recorded seed operations with fresh names,
+  resolves links and connection IDs, and retires its created records on exit.
+  Full REST capture also retires its separately created seed records and linked
+  attachments, including after a partial seeding or capture failure.
+  Split-task captures retain their setup values as observations; replay checks
+  the recorded exchanges and normalizes Task IDs in scheduling faults.
+  Successful single-record and batch REST creates are also registered for
+  cleanup before their responses are compared.
+  PageSettings cannot be retired on the reference server, so replay only
+  creates them under owned Pages; retiring those Pages clears their links.
+  Known typed record IDs in echoed Ruby fault hashes are normalized for replay.
+  Generated Booking, PublishedFileType, PageSetting, and TaskDependency names retain their
+  record identities, as do typed IDs in CRUD faults.
+  Embedded web and local Attachment IDs in file fields are bound as records;
+  URL attachments created on replay-owned records are retired with them.
+  Summary comparisons evaluate recorded sums of freshly bound record IDs.
+  Request-only mutation, text-search, and raw-RPC translation faults, and
+  locally rejected find filters, are checked with HTTP disabled rather than
+  being mistaken for successful empty exchanges.
+  Known caller links retain their redacted typed shape; replay must bind the
+  caller ID and provide the display name for `<caller>` in request inputs.
+  A redacted HumanUser login lookup instead uses the supplied caller login;
+  last-accessed timestamps are normalized as server-generated values.
+  Scoped caller cases grant a fresh sudo token only for a replay-owned user.
+  Raw-RPC translation faults retain their inputs and are checked without HTTP.
+  Signed-upload replay carries
+  forward the live URL signature, expiration, and transfer information.
+  Activity replay checks signed uploads and stream snapshots, binds update and
+  original event IDs, and resolves paging bounds and self links against the
+  fresh stream. All 108 activity cases have replayed against the reference.
+  Dictionary observation stages can be converted into ordered exchange cases,
+  including intervening RPC setup and timestamp-boundary waits. The 26
+  relationship observations' exchanges replay against the reference, and
+  all 26 derived values, including timestamp and ID relationships, reverse
+  links, cascades, and fault titles, are checked against replayed responses.
+  Work-schedule captures replay their reads, staged rule and Task setup,
+  observations, validation faults, and scoped cleanup in order; derived
+  schedule data, recalculated Task fields, and faults are checked.
+  Export replay saves and restores the site flag even on failure, checks web
+  forms on owned Pages, and cleans up URL attachments created with records.
+  Fifty-two export cases replay, including byte-preserving CSV Id-column
+  comparisons. The unknown-Page web mutation still needs safe replay handling.
+  Site replay verifies redacted info/spec metadata and retires scoped workday
+  rules on success or failure. Schema replay tracks its uniquely named
+  synthetic field through retirement and revival and cleans it up on failure.
+  Redacted entity-link probes validate any available record's canonical plural
+  without persisting its contents. Custom entity replay checks that each type
+  is unused and restores its preference even after failure. Other setup actions
+  still need implementation.
 - The capture runs as `--api rpc|rest|both` (default `both`). It writes the
   existing `shotgun_queries.pkl` (unchanged layout) and a new
   `python_tests/test_data/shotgun_rest_queries.pkl`. That file has the same
@@ -969,7 +1283,10 @@ explicit cases:
   `is`/`in` case on a scalar field or dotted scalar path is reissued as
   `GET /entity/{plural}?filter[...]=<string>`, plus the faults for link
   fields and empty values. This shows what string coercion does for each
-  data type.
+  data type. Cases without a field-type label are included when the seed
+  identifies their field as scalar, as is the ID no-match case. Simple list
+  filters accept the strings `123` and `Alpha,123` even though their RPC
+  inputs contain non-string values; invalid number and date strings fault.
 - **`rest_auth`:**
   - every grant and fault in §2.3, recording **claim names and shapes, not
     values**;
@@ -979,7 +1296,8 @@ explicit cases:
     present;
   - Bearer header variants;
   - an optional `--slow` case that waits out a token to record the
-    expired-token body.
+    expired-token body. The tracked fixture includes this observation;
+    replaying it requires `allow_expiry_wait=True` and takes about ten minutes.
 - **`rest_records`:**
   - default fields for list versus single reads;
   - `fields=*`;
@@ -993,9 +1311,15 @@ explicit cases:
     batch rollback.
 - **`rest_uploads`:** the full flow for record attachments, image, and
   filmstrip; signature and expiry faults; multipart rejection; missing
-  completion keys.
-- **`rest_site`:** info, spec (hash and paths only), preferences GET and
-  update, license, subscriptions, transcode, the export 422, work day rules,
+  completion keys; default-field upload and multipart route probes. On the
+  reference, default-field initiation returns 200, an unsigned PUT or empty
+  completion returns 400, and both multipart routes return 400 with or
+  without a field.
+- **`rest_schema`:** redacted entity and field-list reads plus create, read,
+  update, retirement, and revival of a disposable custom Asset field.
+- **`rest_site`:** info, spec (hash and paths only), redacted schema,
+  preferences GET and update, license, subscriptions, transcode, the export
+  422, work day rules,
   `_update_last_accessed`, the hierarchy faults, and the social-route
   validation faults.
 
@@ -1071,8 +1395,9 @@ The existing "every capture is listed" test is extended to the REST pickle.
    - `RestUntranslatable` appears only for the listed methods and arguments;
    - **paired RPC/REST equality:** for each case in both pickles, the
      translated REST result equals the RPC result, except for a short,
-     documented list of differences (create-format datetimes, batch delete
-     shape, fault text families). This catches adapter bugs and documents the
+     documented list of differences (including REST `schema_read` field
+     metadata, follower UUIDs, batch delete shape, and fault text families).
+     This catches adapter bugs and documents the
      differences.
 2. **Replay (`python_tests/test_rest_api.py`):**
    - start fake-sg on the same database builders the JSON-RPC tests use
@@ -1132,7 +1457,8 @@ The existing "every capture is listed" test is extended to the REST pickle.
 4. Default list ordering with no `sort`.
 5. Whether `_text_search` honors `sort` and `page` (one probe returned
    unsorted results with no paging links).
-6. `multi_entity_update_modes` support in `PUT` (and the request-body form).
+6. Settled: the documented PUT interface has no multi-entity update mode;
+   the probed query forms are ignored and the body form faults (§2.8).
 7. Filmstrip upload type; the transcode metadata success body; the upload
    URL `expiration` window.
 8. CORS headers on `OPTIONS` and on normal responses.
@@ -1146,6 +1472,20 @@ The existing "every capture is listed" test is extended to the REST pickle.
     `activity_queries`.
 12. Image URLs: the reference returned its configured host. Confirm JSON-RPC
     does the same, so both front ends can stay on the request origin.
+
+Read-only follow-up checks against the development site in `.env` confirmed
+that a session-token grant returns the expected claim names, refresh ignores a
+valid sudo scope, CORS echoes the supplied origin on preflight and normal
+responses, and record URLs accept a trailing slash. The `page[size]` boundary,
+default ID ordering, request-validation precedence, and expired-token detail
+are already asserted by the sanitized REST fixture. `.xml` and `.yml` spec
+paths returned 406 with `Accept: application/json`, while `.json` and `.yaml`
+were available; `GET /entity/_batch` returned 404. The sampled JSON-RPC image
+URL was absolute but did not match the `.env` server origin. Script-grant
+claims could not be checked because script credentials were not configured.
+No preference or entity writes were made to settle the remaining write-dependent
+questions: a site that accepts `/preferences/update`, retired-user bearer
+faults, and REST-vs-JSON-RPC EventLogEntry side effects.
 
 ---
 

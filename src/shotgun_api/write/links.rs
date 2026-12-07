@@ -3,7 +3,6 @@
 use rusqlite::Transaction;
 use serde_json::Value;
 
-use super::values::ruby_class;
 use super::{
     entity_hash, fault, illegal_link, initialize_id_sequence, is_api_entity, link_type_error,
     next_id, playlist_lock_state, touch_updated_at, validate_cross_project_link,
@@ -100,11 +99,9 @@ pub(super) fn update_multi(
         .get("value")
         .ok_or_else(|| fault("Mutation field value is missing"))?;
     let links = value.as_array().ok_or_else(|| {
-        fault(format!(
-            "API {method}() {owner}.{field_name} expected [Array] data type(s) but got {}:\n{}",
-            ruby_class(value),
-            crate::shotgun_api::read::ruby_value(value)
-        ))
+        crate::shotgun_api::fault::invalid_field_type(
+            method, owner, field_name, "[Array]", "[Array]", value,
+        )
     })?;
     let has_retirement: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_retired_entities')",
@@ -120,9 +117,11 @@ pub(super) fn update_multi(
     for link in links {
         let (kind, id) = entity_hash(schema, method, link)?;
         if let Some(detail) = link_type_error(method, owner, field_name, field, kind, false)? {
-            return Err(fault(format!(
-                "API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: {detail}"
-            )));
+            return Err(crate::shotgun_api::fault::crud_failure(
+                "update",
+                5,
+                format!("Update failed for [{owner}.{field_name}]: {detail}"),
+            ));
         }
         if id <= 0 {
             return Err(illegal_link(owner, field_name));
@@ -251,9 +250,11 @@ pub(super) fn update_multi(
                     && let Some(detail) =
                         link_type_error(method, owner, field_name, field, kind, true)?
                 {
-                    return Err(fault(format!(
-                        "API update() CRUD ERROR #5: Update failed for [{owner}.{field_name}]: {detail}"
-                    )));
+                    return Err(crate::shotgun_api::fault::crud_failure(
+                        "update",
+                        5,
+                        format!("Update failed for [{owner}.{field_name}]: {detail}"),
+                    ));
                 }
                 if check_projects {
                     validate_cross_project_link(
@@ -275,9 +276,13 @@ pub(super) fn update_multi(
                 && let Some(playlist) = schema.entities.get("Playlist")
                 && let Some((true, code)) = playlist_lock_state(playlist, transaction, *id)?
             {
-                return Err(fault(format!(
-                    "API {method}() CRUD ERROR #104: The Playlist {code} is locked, so no new Version can be connected to it."
-                )));
+                return Err(crate::shotgun_api::fault::crud_failure(
+                    method,
+                    104,
+                    format!(
+                        "The Playlist {code} is locked, so no new Version can be connected to it."
+                    ),
+                ));
             }
             if let Some((kind_column, id_column)) = route.reverse_columns {
                 transaction.execute(

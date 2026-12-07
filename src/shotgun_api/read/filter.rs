@@ -180,10 +180,14 @@ pub(super) fn filter(
                 );
             }
             if name != "id" && !name.contains('.') && !entity.fields.contains_key(name) {
-                return Err(fault(format!(
-                    "API read() {entity_name}.{name} doesn't exist:\n{}",
-                    ruby_condition(name, relation.as_str(), values)
-                )));
+                return Err(validate::missing_field_fault(
+                    entity_name,
+                    &validate::Condition {
+                        path: name,
+                        relation: relation.as_str(),
+                        values,
+                    },
+                ));
             }
             if let Some(error) = unfilterable(schema, entity_name, name, relation, values) {
                 return Err(error);
@@ -398,10 +402,14 @@ fn tag_list_filter(
     prefs: &SitePreferences,
 ) -> ReadResult<SqlExpr> {
     if !prefs.enable_tag_list_translation() || !entity.fields.contains_key("tags") {
-        return Err(fault(format!(
-            "API read() {entity_name}.{name} doesn't exist:\n{}",
-            ruby_condition(name, relation.as_str(), values)
-        )));
+        return Err(validate::missing_field_fault(
+            entity_name,
+            &validate::Condition {
+                path: name,
+                relation: relation.as_str(),
+                values,
+            },
+        ));
     }
     let tags_field = field(entity, "tags")?;
     if let Some(rest) = name.strip_prefix("tag_list.") {
@@ -836,11 +844,10 @@ fn image_filter(
         ));
     };
     if values != [Value::Null] {
-        return Err(fault(format!(
-            "API read() '{}' 'relation' expects a nil value for 'image' data type:\n{}",
+        return Err(super::validate::image_value_fault(
             relation.as_str(),
-            ruby_value(&Value::Array(values.to_vec()))
-        )));
+            values,
+        ));
     }
     Ok(SqlExpr::wrap(
         "(",
@@ -934,16 +941,10 @@ fn uuid_filter(
     let rel = relation.as_str();
     match known {
         Relation::Is | Relation::IsNot if values.len() != 1 => {
-            return Err(fault(format!(
-                "API read() '{rel}' 'relation' expects a 1-element array:\n{}",
-                ruby_value(&Value::Array(values.to_vec()))
-            )));
+            return Err(super::validate::arity(rel, "a 1-element", values));
         }
         Relation::In | Relation::NotIn if values.is_empty() => {
-            return Err(fault(format!(
-                "API read() '{rel}' 'relation' expects at least a 1-element array:\n{}",
-                ruby_value(&Value::Array(values.to_vec()))
-            )));
+            return Err(super::validate::arity(rel, "at least a 1-element", values));
         }
         _ => {}
     }
@@ -969,9 +970,13 @@ fn uuid_filter(
                 ));
             }
             let normalized = parse_pg_uuid(text).ok_or_else(|| {
-                fault(format!(
-                    "API read() CRUD ERROR #10: Please check your filters for possible invalid value, invalid input syntax for type uuid: \"{text}\". -- Read failed for entity type [{root_entity}]"
-                ))
+                crate::shotgun_api::fault::crud_failure(
+                    "read",
+                    10,
+                    format!(
+                        "Please check your filters for possible invalid value, invalid input syntax for type uuid: \"{text}\". -- Read failed for entity type [{root_entity}]"
+                    ),
+                )
             })?;
             let mut expr = SqlExpr::raw("(");
             if known == Relation::IsNot {
@@ -992,9 +997,13 @@ fn uuid_filter(
             let mut normalized = Vec::with_capacity(texts.len());
             for text in texts {
                 let uuid = parse_pg_uuid(text).ok_or_else(|| {
-                    fault(format!(
-                        "API read() CRUD ERROR #10: Please check your filters for possible invalid value, invalid input syntax for type uuid: \"{text}\". -- Read failed for entity type [{root_entity}]"
-                    ))
+                    crate::shotgun_api::fault::crud_failure(
+                        "read",
+                        10,
+                        format!(
+                            "Please check your filters for possible invalid value, invalid input syntax for type uuid: \"{text}\". -- Read failed for entity type [{root_entity}]"
+                        ),
+                    )
                 })?;
                 normalized.push(uuid);
             }
@@ -1062,11 +1071,9 @@ fn color_filter(
                 .iter()
                 .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
         if !is_format || parts.iter().any(|part| part.parse::<u8>().is_err()) {
-            return Err(fault(format!(
-                "API read() invalid {} color value:\n{}\nCorrect format is '127,127,127' with values from 0 to 255 inclusive.",
-                if is_format { "range in" } else { "format for" },
-                ruby_value(value)
-            )));
+            return Err(crate::shotgun_api::fault::invalid_color(
+                "read", value, is_format,
+            ));
         }
     }
     if matches!(known, Relation::Is | Relation::IsNot) && values.len() != 1 {
@@ -1115,10 +1122,7 @@ pub(super) struct LinkContext<'a> {
 impl LinkContext<'_> {
     /// Shotgun's generic fault for filter values its query builder cannot handle.
     fn read_failed(&self) -> ReadError {
-        fault(format!(
-            "API read() CRUD ERROR #10: Read failed for entity type [{}]",
-            self.root
-        ))
+        super::validate::crud_error(self.root)
     }
 }
 
@@ -1388,22 +1392,16 @@ fn unsupported_relation(
     relation: ParsedRelation<'_>,
     values: &[Value],
 ) -> ReadError {
-    let rendered = valid
-        .iter()
-        .map(|value| format!("{:?}", value.as_str()))
-        .collect::<Vec<_>>();
-    let compact = format!("[{}]", rendered.join(", "));
-    let relations = if compact.chars().count() <= 79 {
-        compact
-    } else {
-        format!("[{}]", rendered.join(",\n "))
-    };
-    let relation_str = relation.as_str();
-    let field = leaf_name(name);
-    fault(format!(
-        "API read() {entity}.{field}'s '{data_type}' data type doesn't support '{relation_str}' 'relation':\n{}\nValid relations:\n{relations}",
-        ruby_condition(name, relation_str, values)
-    ))
+    let valid = valid.iter().map(|value| value.as_str()).collect::<Vec<_>>();
+    validate::invalid_relation_fault(
+        (entity, leaf_name(name), data_type),
+        &validate::Condition {
+            path: name,
+            relation: relation.as_str(),
+            values,
+        },
+        &valid,
+    )
 }
 
 /// Report Shotgun's fault for a filter on a field type that it can't filter.
@@ -1434,32 +1432,29 @@ fn unfilterable(
     ) {
         return None;
     }
-    Some(fault(format!(
-        "API read() {owner}.{name}'s '{}' data type cannot be used in a filter:
-{}",
+    Some(validate::unfilterable_fault(
+        owner,
+        name,
         data_type.as_str(),
-        ruby_condition(path, relation.as_str(), values)
-    )))
+        &validate::Condition {
+            path,
+            relation: relation.as_str(),
+            values,
+        },
+    ))
 }
 
 /// Describe an invalid filter value using the source's Ruby type names.
 fn invalid_value(entity: &str, name: &str, expected: &str, value: &Value) -> ReadError {
-    let kind = match value {
-        Value::Null => "NilClass",
-        Value::Bool(true) => "TrueClass",
-        Value::Bool(false) => "FalseClass",
-        Value::Number(number) if number.is_i64() || number.is_u64() => "Integer",
-        Value::Number(_) => "Float",
-        Value::String(_) => "String",
-        Value::Array(_) => "Array",
-        Value::Object(_) => "Hash",
-    };
-    fault(format!(
-        "API read() {entity}.{} expected [{expected}] data type(s) but got {kind}:
-{}",
+    let classes = format!("[{expected}]");
+    crate::shotgun_api::fault::invalid_field_type(
+        "read",
+        entity,
         leaf_name(name),
-        ruby_value(value)
-    ))
+        &classes,
+        &classes,
+        value,
+    )
 }
 
 /// Return the final field of a possibly dotted filter path.
@@ -1490,11 +1485,10 @@ fn validate_entity_values(
                     continue;
                 }
                 if !multi && !value.is_object() {
-                    return Err(fault(format!(
-                        "API read() {owner}.{field} expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n NilClass] data type(s) but got {}:\n{}",
-                        crate::shotgun_api::write::ruby_class(value),
-                        ruby_value(value)
-                    )));
+                    let classes = "[Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n NilClass]";
+                    return Err(crate::shotgun_api::fault::invalid_field_type(
+                        "read", owner, field, classes, classes, value,
+                    ));
                 }
                 crate::shotgun_api::write::entity_hash(schema, "read", value)?;
             }
@@ -1507,11 +1501,9 @@ fn validate_entity_values(
             | EntityRelation::NameContains
             | EntityRelation::NameNotContains => {
                 if !value.is_string() {
-                    return Err(fault(format!(
-                        "API read() {owner}.{field} expected [String] data type(s) but got {}:\n{}",
-                        crate::shotgun_api::write::ruby_class(value),
-                        ruby_value(value)
-                    )));
+                    return Err(crate::shotgun_api::fault::invalid_field_type(
+                        "read", owner, field, "[String]", "[String]", value,
+                    ));
                 }
             }
         }
@@ -1789,9 +1781,7 @@ fn date_filter(
                     .ok_or_else(|| fault("Datetime filter requires UTC ISO datetimes"))?,
             ),
             Value::String(value) if !is_datetime => {
-                return Err(fault(format!(
-                    "Invalid date format: {value}. Correct format is: 2011-01-21"
-                )));
+                return Err(super::super::fault::invalid_date(value));
             }
             _ => {
                 return Err(fault(if is_datetime {
@@ -2395,9 +2385,7 @@ fn number_filter(
                 }
                 Some(crate::shotgun_api::footage::Frames::Overflow)
                 | Some(crate::shotgun_api::footage::Frames::Blank) => {
-                    return Err(fault(format!(
-                        "API read() CRUD ERROR #10: Read failed for entity type [{entity_name}]"
-                    )));
+                    return Err(super::validate::crud_error(entity_name));
                 }
                 None => {
                     return Err(invalid_value(
@@ -2647,4 +2635,215 @@ pub(super) fn latest_preset_filter(
     latest.push_expr(predicate.clone());
     latest.push_sql(")) ranked WHERE position = 1)");
     Ok(latest)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Check faults produced by filter builders.
+
+    use super::*;
+
+    /// Keep builder-side image and UUID operand failures structured like validation.
+    #[test]
+    fn image_and_uuid_operand_faults_are_structured() {
+        let Err(ReadError::Structured(image)) = image_filter(
+            "Asset",
+            "image",
+            ParsedRelation::Known(Relation::Is),
+            &[json!("not null")],
+            SqlExpr::raw("image"),
+        ) else {
+            panic!("expected structured image fault");
+        };
+        assert_eq!(
+            image.summary.as_deref(),
+            Some(
+                "API read() 'is' 'relation' expects a nil value for 'image' data type: [\"not null\"]"
+            )
+        );
+        for (relation, values, title) in [
+            (
+                Relation::Is,
+                vec![],
+                "API read() 'is' 'relation' expects a 1-element array: []",
+            ),
+            (
+                Relation::In,
+                vec![],
+                "API read() 'in' 'relation' expects at least a 1-element array: []",
+            ),
+        ] {
+            let Err(ReadError::Structured(error)) = uuid_filter(
+                "EventLogEntry",
+                "EventLogEntry",
+                "session_uuid",
+                ParsedRelation::Known(relation),
+                &values,
+                SqlExpr::raw("session_uuid"),
+            ) else {
+                panic!("expected structured UUID arity fault");
+            };
+            assert_eq!(error.summary.as_deref(), Some(title));
+        }
+    }
+
+    /// Keep compiled UUID and link SQL failures in the CRUD REST envelope.
+    #[test]
+    fn compiled_query_failures_are_structured() {
+        for relation in [Relation::Is, Relation::In] {
+            let Err(ReadError::Structured(error)) = uuid_filter(
+                "EventLogEntry",
+                "EventLogEntry",
+                "session_uuid",
+                ParsedRelation::Known(relation),
+                &[Value::String("not-a-uuid".into())],
+                SqlExpr::raw("session_uuid"),
+            ) else {
+                panic!("expected structured UUID fault");
+            };
+            assert_eq!(
+                error.summary.as_deref(),
+                Some(
+                    "Please check your filters for possible invalid value, invalid input syntax for type uuid: \"not-a-uuid\". -- Read failed for entity type [EventLogEntry]"
+                )
+            );
+            assert!(matches!(
+                error.kind,
+                crate::shotgun_api::fault::FaultKind::Crud
+            ));
+        }
+        let link = LinkContext {
+            root: "Asset",
+            owner: "Asset",
+            alias: "a",
+            path: "project",
+        };
+        let ReadError::Structured(error) = link.read_failed() else {
+            panic!("expected structured link fault");
+        };
+        assert_eq!(
+            error.summary.as_deref(),
+            Some("Read failed for entity type [Asset]")
+        );
+        assert!(matches!(
+            error.kind,
+            crate::shotgun_api::fault::FaultKind::Crud
+        ));
+    }
+
+    /// Keep compiled scalar type faults usable by both transports.
+    #[test]
+    fn invalid_scalar_value_has_structured_title() {
+        let error = invalid_value(
+            "Asset",
+            "project.Project.name",
+            "String, NilClass",
+            &json!(123),
+        );
+        let ReadError::Structured(fault) = error else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() Asset.name expected [String, NilClass] data type(s) but got Integer:\n123"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API read() Asset.name expected [String, NilClass] data type(s) but got Integer: 123"
+            )
+        );
+    }
+
+    /// Keep reference details when a single-link filter receives a string.
+    #[test]
+    fn invalid_link_value_has_reference_title() {
+        let error = validate_entity_values(
+            &Schema::default(),
+            "Task",
+            "entity",
+            EntityRelation::Is,
+            &[json!("x")],
+            false,
+        )
+        .unwrap_err();
+        let ReadError::Structured(fault) = error else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API read() Task.entity expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n NilClass] data type(s) but got String: \"x\""
+            )
+        );
+        assert_eq!(
+            fault.message,
+            "API read() Task.entity expected [Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n NilClass] data type(s) but got String:\n\"x\""
+        );
+    }
+
+    /// Keep a link-name type fault structured even when compiling directly.
+    #[test]
+    fn invalid_link_name_has_structured_title() {
+        let error = validate_entity_values(
+            &Schema::default(),
+            "Task",
+            "entity",
+            EntityRelation::NameContains,
+            &[json!(42)],
+            false,
+        )
+        .unwrap_err();
+        let ReadError::Structured(fault) = error else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API read() Task.entity expected [String] data type(s) but got Integer:\n42"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("API read() Task.entity expected [String] data type(s) but got Integer: 42")
+        );
+    }
+
+    /// Keep reference REST details for unsupported addressing relations.
+    #[test]
+    fn addressing_relation_fault_has_reference_source() {
+        let valid = [
+            Relation::Is,
+            Relation::IsNot,
+            Relation::NameContains,
+            Relation::NameNotContains,
+            Relation::NameIs,
+            Relation::TypeIs,
+            Relation::TypeIsNot,
+            Relation::In,
+            Relation::NotIn,
+        ];
+        let values = [serde_json::json!({"type": "Group", "id": -1})];
+        let ReadError::Structured(fault) = unsupported_relation(
+            "Note",
+            "addressings_to",
+            "multi_entity",
+            &valid,
+            ParsedRelation::Known(Relation::Contains),
+            &values,
+        ) else {
+            panic!("expected a structured fault");
+        };
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some(
+                "API read() Note.addressings_to's 'multi_entity' data type doesn't support 'contains' 'relation'"
+            )
+        );
+        assert_eq!(fault.field.as_deref(), Some("Note.addressings_to"));
+        assert_eq!(
+            fault.detail.as_deref(),
+            Some(
+                " data type doesn't support 'contains' 'relation'. Value: {\"path\" => \"addressings_to\", \"relation\" => \"contains\", \"values\" => [{\"type\" => \"Group\", \"id\" => -1}]} Valid relations: [\"is\", \"is_not\", \"name_contains\", \"name_not_contains\", \"name_is\", \"type_is\", \"type_is_not\", \"in\", \"not_in\"]"
+            )
+        );
+    }
 }

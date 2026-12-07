@@ -224,6 +224,91 @@ fn scoped_rules(
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    //! Check structured Task scheduling faults.
+
+    use super::*;
+
+    /// Validate split errors through the scheduling operation itself.
+    #[test]
+    fn invalid_splits_return_a_structured_crud_fault() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE Task (id INTEGER, splits TEXT); INSERT INTO Task VALUES (1, NULL);",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        let mut entity = Entity::default();
+        for name in [
+            "start_date",
+            "due_date",
+            "duration",
+            "milestone",
+            "splits",
+            "split_durations",
+        ] {
+            entity.fields.insert(
+                name.into(),
+                crate::schema::Field {
+                    display_column_id: None,
+                    data_type: crate::schema::FieldType::new(
+                        "text",
+                        crate::schema::Metadata::default(),
+                    )
+                    .unwrap(),
+                    display_name: None,
+                    description: None,
+                    storage: crate::schema::FieldStorage::Scalar(name.into()),
+                },
+            );
+        }
+        let original = Snapshot {
+            start: None,
+            due: None,
+            duration: None,
+            milestone: None,
+        };
+        let Err(ReadError::Structured(fault)) = set_splits(
+            &Schema::default(),
+            &entity,
+            &transaction,
+            1,
+            &original,
+            &serde_json::json!({"bad": 1}),
+        ) else {
+            panic!("expected structured Task split fault");
+        };
+        let title =
+            "Update failed for [Task.splits]: no implicit conversion of String into Integer";
+        assert_eq!(fault.summary.as_deref(), Some(title));
+        assert_eq!(
+            fault.message,
+            format!("API update() CRUD ERROR #5: {title}")
+        );
+        assert!(matches!(fault.kind, super::super::fault::FaultKind::Crud));
+    }
+
+    /// Attribute derived split errors to the field that triggered recalculation.
+    #[test]
+    fn split_recalculation_relabels_both_fault_messages() {
+        let ReadError::Structured(fault) =
+            relabel_split_fault(split_fault("invalid date"), "due_date")
+        else {
+            panic!("expected structured Task split fault");
+        };
+        assert_eq!(
+            fault.message,
+            "API update() CRUD ERROR #5: Update failed for [Task.due_date]: invalid date"
+        );
+        assert_eq!(
+            fault.summary.as_deref(),
+            Some("Update failed for [Task.due_date]: invalid date")
+        );
+    }
+}
+
 /// Load site-wide rules from `_fake_sg_global_workday_rules` with optional descriptions.
 fn load_global_rules(connection: &Connection, rules: &mut Vec<Rule>) -> Result<(), ReadError> {
     let has_description = global_rules_has_description(connection)?;
@@ -1173,6 +1258,29 @@ fn split_counts(
     Ok(values)
 }
 
+/// Preserve the update CRUD envelope for a rejected Task split.
+fn split_fault(detail: impl std::fmt::Display) -> ReadError {
+    super::fault::crud_failure(
+        "update",
+        5,
+        format!("Update failed for [Task.splits]: {detail}"),
+    )
+}
+
+/// Attribute split recalculation failures to the scheduling field being updated.
+fn relabel_split_fault(error: ReadError, field: &str) -> ReadError {
+    let replace = |text: &str| text.replace("[Task.splits]", &format!("[Task.{field}]"));
+    match error {
+        ReadError::Fault(message) => ReadError::Fault(replace(&message)),
+        ReadError::Structured(mut fault) => {
+            fault.message = replace(&fault.message);
+            fault.summary = fault.summary.map(|summary| replace(&summary));
+            ReadError::Structured(fault)
+        }
+        error => error,
+    }
+}
+
 /// Apply explicit split segments or remove an existing split without guessing other updates.
 fn set_splits(
     schema: &Schema,
@@ -1219,9 +1327,7 @@ fn set_splits(
         Value::Array(values) => values.as_slice(),
         Value::Object(object) if object.is_empty() => &[][..],
         Value::Object(_) => {
-            return Err(fault(
-                "API update() CRUD ERROR #5: Update failed for [Task.splits]: no implicit conversion of String into Integer",
-            ));
+            return Err(split_fault("no implicit conversion of String into Integer"));
         }
         _ => {
             return Err(ReadError::Fault(format!(
@@ -1258,33 +1364,35 @@ fn set_splits(
     let mut first_date = None;
     let mut last_date = None;
     for (index, segment) in segments.iter().enumerate() {
-        let start_text = segment.get("start").and_then(Value::as_str)
-            .ok_or_else(|| fault("API update() CRUD ERROR #5: Update failed for [Task.splits]: undefined method '<' for nil"))?;
-        let end_text = segment.get("end").and_then(Value::as_str)
-            .ok_or_else(|| fault("API update() CRUD ERROR #5: Update failed for [Task.splits]: undefined method '<' for nil"))?;
+        let start_text = segment
+            .get("start")
+            .and_then(Value::as_str)
+            .ok_or_else(|| split_fault("undefined method '<' for nil"))?;
+        let end_text = segment
+            .get("end")
+            .and_then(Value::as_str)
+            .ok_or_else(|| split_fault("undefined method '<' for nil"))?;
         if !valid_date(start_text) || !valid_date(end_text) {
-            return Err(fault(
-                "API update() CRUD ERROR #5: Update failed for [Task.splits]: invalid date",
-            ));
+            return Err(split_fault("invalid date"));
         }
         let start_day = day_number(transaction, start_text)?;
         let end_day = day_number(transaction, end_text)?;
         if end_day < start_day {
-            return Err(ReadError::Fault(format!(
-                "API update() CRUD ERROR #5: Update failed for [Task.splits]: The end date in split date segment {} is earlier than it's start date. Task: {id}",
+            return Err(split_fault(format!(
+                "The end date in split date segment {} is earlier than it's start date. Task: {id}",
                 index + 1
             )));
         }
         if let Some(previous) = previous_end {
             if start_day <= previous {
-                return Err(ReadError::Fault(format!(
-                    "API update() CRUD ERROR #5: Update failed for [Task.splits]: The start date in split segment {} comes before the end date of the previous segment. Task: {id}",
+                return Err(split_fault(format!(
+                    "The start date in split segment {} comes before the end date of the previous segment. Task: {id}",
                     index + 1
                 )));
             }
             if start_day == previous + 1 {
-                return Err(ReadError::Fault(format!(
-                    "API update() CRUD ERROR #5: Update failed for [Task.splits]: The start date in split segment {} is only one calendar day away from  the end date of the previous segment. There must be calendar days between split segments.  Task: {id}",
+                return Err(split_fault(format!(
+                    "The start date in split segment {} is only one calendar day away from  the end date of the previous segment. There must be calendar days between split segments.  Task: {id}",
                     index + 1
                 )));
             }
@@ -1296,8 +1404,8 @@ fn set_splits(
             && !crate::preferences::SitePreferences::load(transaction)?
                 .enable_task_splits_with_zero_duration()
         {
-            return Err(ReadError::Fault(format!(
-                "API update() CRUD ERROR #5: Update failed for [Task.splits]: The split date segment {} has 0 working days. Task: {id}",
+            return Err(split_fault(format!(
+                "The split date segment {} has 0 working days. Task: {id}",
                 index + 1
             )));
         }
@@ -1454,12 +1562,7 @@ fn edit_splits(
             original,
             &Value::Array(segments),
         )
-        .map_err(|error| match error {
-            ReadError::Fault(message) => {
-                ReadError::Fault(message.replace("[Task.splits]", "[Task.due_date]"))
-            }
-            other => other,
-        });
+        .map_err(|error| relabel_split_fault(error, "due_date"));
     }
     let values = split_counts(entity, transaction, id)?;
     let calendar = Calendar::load(schema, transaction, id)?;
@@ -1555,12 +1658,7 @@ fn edit_splits(
         original,
         &Value::Array(segments),
     )
-    .map_err(|error| match error {
-        ReadError::Fault(message) => {
-            ReadError::Fault(message.replace("[Task.splits]", &format!("[Task.{name}]")))
-        }
-        other => other,
-    })?;
+    .map_err(|error| relabel_split_fault(error, name))?;
     let duration_column = entity
         .fields
         .get("duration")

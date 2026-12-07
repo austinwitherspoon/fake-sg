@@ -6,6 +6,7 @@ and editors receive, rather than only inspecting the Rust source.
 
 import ast
 import inspect
+import json
 import runpy
 import shutil
 import socket
@@ -168,6 +169,55 @@ def test_shotgun_client_receives_rpc_error(server_url: str) -> None:
         assert error.value.errcode == 501
     finally:
         client.close()
+
+
+def test_rest_info_and_unknown_route(server_url: str) -> None:
+    """Expose REST info and generic faults on the same Python server port."""
+    for prefix in ("api/v1", "api/v1.1"):
+        request = Request(f"{server_url}/{prefix}/", headers={"Accept": "application/json"})
+        with urlopen(request, timeout=5) as response:
+            assert response.headers["Content-Type"] == "application/json; charset=utf-8"
+            assert json.load(response)["data"]["api_version"] == "1.1"
+        request = Request(f"{server_url}/{prefix}/not-a-route", headers={"Accept": "application/json"})
+        with pytest.raises(HTTPError) as error:
+            urlopen(request, timeout=5)
+        assert error.value.code == 404
+        fault = json.load(error.value)["errors"][0]
+        assert fault["title"] == "Not Found" and fault["code"] == 103
+
+
+def test_rest_malformed_json_precedes_authentication(server_url: str) -> None:
+    """Reject malformed JSON with the middleware's reference fault before auth."""
+    request = Request(
+        f"{server_url}/api/v1.1/entity/assets",
+        data=b"{",
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+    )
+    with pytest.raises(HTTPError) as error:
+        urlopen(request, timeout=5)
+    assert error.value.code == 400
+    assert error.value.headers["Content-Type"] == "application/json"
+    assert json.load(error.value) == {"errors": [{
+        "id": None, "status": 400, "code": 103, "title": "Invalid JSON body",
+        "source": {"body": "Hash/Object not terminated (after ) at line 1, column 1 "},
+        "detail": None, "meta": None,
+    }]}
+
+
+@pytest.mark.parametrize(("method", "path"), [
+    ("POST", "entity/assets/_search"),
+    ("PUT", "entity/assets/1"),
+    ("GET", "schema/assets/fields"),
+    ("GET", "preferences"),
+])
+def test_rest_routes_require_bearer(server_url: str, method: str, path: str) -> None:
+    """Require a bearer token before validating requests to recognized routes."""
+    request = Request(f"{server_url}/api/v1.1/{path}", method=method, headers={"Accept": "application/json"})
+    with pytest.raises(HTTPError) as error:
+        urlopen(request, timeout=5)
+    assert error.value.code == 401
+    fault = json.load(error.value)["errors"][0]
+    assert fault["title"] == "Unauthorized" and fault["code"] == 102
 
 
 def test_server_starts(schema_database):

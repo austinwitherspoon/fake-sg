@@ -11,7 +11,7 @@
 use rusqlite::types::Value as SqlValue;
 use serde_json::Value;
 
-use super::read::{ReadError, fault};
+use super::read::ReadError;
 
 /// Return whether a field stores a JSON document behind a `text` schema type.
 pub(crate) fn is_json_text_field(entity: &str, field: &str) -> bool {
@@ -57,15 +57,21 @@ pub(super) fn stored_value(
                 }
                 .render(text)
             });
-            Err(fault(if creating {
-                format!(
-                    "API create() CRUD ERROR #6: Invalid field value, update failed [5 - Update failed for [{entity}.{field}]: {detail}]"
+            Err(if creating {
+                super::fault::crud_failure(
+                    "create",
+                    6,
+                    format!(
+                        "Invalid field value, update failed [5 - Update failed for [{entity}.{field}]: {detail}]"
+                    ),
                 )
             } else {
-                format!(
-                    "API update() CRUD ERROR #5: Update failed for [{entity}.{field}]: {detail}"
+                super::fault::crud_failure(
+                    "update",
+                    5,
+                    format!("Update failed for [{entity}.{field}]: {detail}"),
                 )
-            }))
+            })
         }
     }
 }
@@ -216,9 +222,53 @@ struct Frame {
 ///
 /// Returns `None` for text the scan accepts (see [`scan`]).
 fn describe_parse_error(text: &str) -> Option<String> {
-    scan(text).map(|error| match error {
+    scan(text, false).map(|error| match error {
         ParseError::Oj(error) => error.render(text),
         ParseError::InvalidFloat => "Invalid float".to_owned(),
+    })
+}
+
+/// A malformed request body or a float conversion failure in the JSON middleware.
+pub(crate) enum RequestParseError {
+    InvalidJson(String),
+    InvalidFloat,
+}
+
+/// Describe an error from the request JSON middleware, without Oj's source location.
+pub(crate) fn request_parse_error(text: &str) -> Option<RequestParseError> {
+    if serde_json::from_str::<Value>(text).is_ok() {
+        return None;
+    }
+    scan(text, true).map(|error| match error {
+        ParseError::Oj(mut error) => {
+            let rest = text.strip_prefix('-');
+            if rest.is_some_and(|rest| {
+                !rest.starts_with(|character: char| character.is_ascii_digit())
+                    && !rest.starts_with("Infinity")
+            }) {
+                error.line = error.line.saturating_sub(1);
+                if error.message == "unexpected characters after the JSON document" {
+                    error.column += 1;
+                }
+            }
+            RequestParseError::InvalidJson(format!(
+                "{} (after {}) at line {}, column {} ",
+                error.message, error.path, error.line, error.column
+            ))
+        }
+        ParseError::InvalidFloat => RequestParseError::InvalidFloat,
+    })
+}
+
+/// Describe errors from the later body parser when no JSON media type was supplied.
+pub(crate) fn body_parse_error(text: &str) -> Option<RequestParseError> {
+    let error = scan_mode(text, false, true)?;
+    Some(match error {
+        ParseError::Oj(error) => RequestParseError::InvalidJson(format!(
+            "{} (after {}) at line {}, column {} in '{text}",
+            error.message, error.path, error.line, error.column
+        )),
+        ParseError::InvalidFloat => RequestParseError::InvalidFloat,
     })
 }
 
@@ -238,7 +288,12 @@ enum ParseError {
 /// before any container is open as `Empty input`, at the same position.
 /// Returns `None` for text this scan accepts; Oj itself is lenient about a few
 /// forms (`NaN`, a bare `-`, unknown escapes) that are reported generically.
-fn scan(text: &str) -> Option<ParseError> {
+fn scan(text: &str, request: bool) -> Option<ParseError> {
+    scan_mode(text, request, request)
+}
+
+/// Scan using the selected diagnostic style and lenient request token rules.
+fn scan_mode(text: &str, request: bool, lenient_tokens: bool) -> Option<ParseError> {
     let chars: Vec<char> = text.chars().collect();
     let mut stack: Vec<Frame> = Vec::new();
     let mut complete = false;
@@ -271,6 +326,45 @@ fn scan(text: &str) -> Option<ParseError> {
         let Some(&character) = chars.get(index) else {
             break;
         };
+        let lenient = lenient_tokens
+            .then(|| {
+                ["-Infinity", "Infinity", "NaN", "nan"]
+                    .into_iter()
+                    .find(|token| {
+                        chars[index..]
+                            .iter()
+                            .copied()
+                            .take(token.len())
+                            .eq(token.chars())
+                    })
+            })
+            .flatten();
+        if let Some(token) = lenient {
+            if stack.is_empty() && complete {
+                return Some(error(
+                    &stack,
+                    "unexpected characters after the JSON document",
+                    index.saturating_sub(1),
+                    696,
+                ));
+            }
+            if let Some(frame) = stack.last()
+                && !matches!(
+                    frame.expect,
+                    Expect::ArrayNew | Expect::ArrayElement | Expect::HashValue
+                )
+            {
+                return Some(error(
+                    &stack,
+                    &format!("expected {}", frame.expect.name()),
+                    index,
+                    595,
+                ));
+            }
+            index += token.len();
+            complete_value(&mut stack, &mut complete, request);
+            continue;
+        }
         match character {
             '{' | '[' | '"' | 't' | 'f' | 'n' | '-' | '0'..='9' => {
                 let string = character == '"';
@@ -381,6 +475,11 @@ fn scan(text: &str) -> Option<ParseError> {
                         }
                         Some('a') => return None,
                         // Oj reports this error at the start of the text.
+                        _ if request => {
+                            let offset = (index + 1).min(chars.len().saturating_sub(1));
+                            let error = error(&stack, "invalid token", offset, 470);
+                            return Some(top_level(&stack, complete, error));
+                        }
                         _ => return Some(error(&stack, "not a number or other value", 0, 470)),
                     },
                     _ => {
@@ -394,6 +493,10 @@ fn scan(text: &str) -> Option<ParseError> {
                         }
                         if index == digits {
                             // Oj reads a bare minus sign as zero.
+                            if lenient_tokens {
+                                complete_value(&mut stack, &mut complete, request);
+                                continue;
+                            }
                             return None;
                         }
                         if chars[digits] == '0' && index > digits + 1 {
@@ -431,7 +534,7 @@ fn scan(text: &str) -> Option<ParseError> {
                         debug_assert!(index > start);
                     }
                 }
-                complete_value(&mut stack, &mut complete);
+                complete_value(&mut stack, &mut complete, request);
             }
             '}' | ']' => {
                 let hash = character == '}';
@@ -469,7 +572,7 @@ fn scan(text: &str) -> Option<ParseError> {
                 }
                 stack.pop();
                 index += 1;
-                complete_value(&mut stack, &mut complete);
+                complete_value(&mut stack, &mut complete, request);
             }
             ',' | ':' => {
                 let next = match (stack.last().map(|frame| frame.expect), character) {
@@ -488,28 +591,63 @@ fn scan(text: &str) -> Option<ParseError> {
                 index += 1;
             }
             _ => {
-                let error = error(&stack, "unexpected character", index, 762);
+                let message = if request && (!stack.is_empty() || complete) {
+                    format!(
+                        "unexpected character '{character}' [0x{:02x}]",
+                        character as u32
+                    )
+                } else {
+                    "unexpected character".to_owned()
+                };
+                let error = error(&stack, &message, index, 762);
                 return Some(top_level(&stack, complete, error));
             }
         }
     }
     if stack.is_empty() {
+        if request && !complete {
+            if chars.last() == Some(&'\n') {
+                return Some(ParseError::Oj(OjError {
+                    message: "Empty input".to_owned(),
+                    path: String::new(),
+                    line: chars.iter().filter(|character| **character == '\n').count() + 1,
+                    column: 1,
+                    source_line: 1062,
+                }));
+            }
+            return Some(error(
+                &stack,
+                "Empty input",
+                chars.len().saturating_sub(1),
+                1062,
+            ));
+        }
         return None;
     }
-    Some(error(
-        &stack,
-        "unexpected character",
-        chars.len().saturating_sub(1),
-        703,
-    ))
+    let message = if request {
+        match stack.last().map(|frame| frame.expect) {
+            Some(Expect::ArrayNew | Expect::ArrayElement | Expect::ArrayComma) => {
+                "Array not terminated"
+            }
+            _ => "Hash/Object not terminated",
+        }
+    } else {
+        "unexpected character"
+    };
+    Some(error(&stack, message, chars.len().saturating_sub(1), 703))
 }
 
 /// Record a finished value in its parent container, or mark the document complete.
-fn complete_value(stack: &mut [Frame], complete: &mut bool) {
+fn complete_value(stack: &mut [Frame], complete: &mut bool, request: bool) {
     match stack.last_mut() {
         None => *complete = true,
         Some(frame) => match frame.expect {
-            Expect::HashValue => frame.expect = Expect::HashComma,
+            Expect::HashValue => {
+                frame.expect = Expect::HashComma;
+                if request {
+                    frame.key = None;
+                }
+            }
             _ => {
                 frame.length += 1;
                 frame.expect = Expect::ArrayComma;
@@ -562,6 +700,27 @@ fn position(chars: &[char], offset: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Keep the JSON text parser's RPC prefix separate from its REST title.
+    #[test]
+    fn invalid_document_has_transport_specific_fault() {
+        let error = stored_value(
+            false,
+            "PageSetting",
+            "settings_json",
+            &Value::from("not json"),
+        )
+        .unwrap_err();
+        let ReadError::Structured(error) = error else {
+            panic!("expected a structured fault");
+        };
+        let summary = "Update failed for [PageSetting.settings_json]: not a number or other value (after ) at line 1, column 1 [parse.c:470] in 'not json";
+        assert_eq!(
+            error.message,
+            format!("API update() CRUD ERROR #5: {summary}")
+        );
+        assert_eq!(error.summary.as_deref(), Some(summary));
+    }
 
     /// Reproduce every Oj parse fault observed on the reference server.
     #[test]
@@ -787,7 +946,7 @@ mod tests {
                 "{text:?}"
             );
         }
-        assert_eq!(scan("[1e]"), Some(ParseError::InvalidFloat));
+        assert_eq!(scan("[1e]", false), Some(ParseError::InvalidFloat));
     }
 
     /// Valid documents produce no Oj error and dump as compact, ASCII-only JSON.
@@ -800,7 +959,7 @@ mod tests {
             "[]",
             "true",
         ] {
-            assert_eq!(scan(text), None, "{text}");
+            assert_eq!(scan(text, false), None, "{text}");
         }
         let value: Value = serde_json::from_str(r#"{"n": "é😀", "f": 1.0, "e": 1e3}"#).unwrap();
         assert_eq!(

@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use super::{
     ReadResult, SortDirection, SqlExpr, connection_visibility, display_column, entity_columns,
-    fault, multi_route, route_source, scalar_column, validate,
+    multi_route, route_source, scalar_column, validate,
 };
 use crate::schema::{self, Entity, FieldType, Schema};
 
@@ -258,7 +258,7 @@ pub(super) fn sort_expression(
     };
     let allowed = match &link.data_type {
         FieldType::Entity(metadata) => metadata.allowed_types()?,
-        FieldType::MultiEntity(_) => return Err(fault(validate::crud_error(entity_name))),
+        FieldType::MultiEntity(_) => return Err(validate::crud_error(entity_name)),
         _ => return Ok(None),
     };
     if allowed.is_some_and(|types| !types.contains(&target_name)) {

@@ -212,7 +212,7 @@ pub(super) fn caller_allows(
     let role = match ReadPermissions::for_actor(schema, connection, caller.claim.kind(), id) {
         Ok(Some(role)) => role,
         Ok(None) => return Ok(true),
-        Err(ReadError::Fault(_)) => return Ok(false),
+        Err(ReadError::Fault(_) | ReadError::Structured(_)) => return Ok(false),
         Err(ReadError::Internal(error)) => return Err(error),
     };
     role.allows(rule_type).map_err(|error| match error {
