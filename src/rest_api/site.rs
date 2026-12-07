@@ -134,14 +134,24 @@ fn no_content() -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// Return JSON with the negotiated response media type.
+fn json_response(body: Value, content_type: &'static str) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, content_type)],
+        body.to_string(),
+    )
+        .into_response()
+}
+
 /// Return a JSON response with the usual REST data member and optional links.
-fn data_response(data: Value, links: Option<Value>) -> Response {
+fn data_response(data: Value, links: Option<Value>, content_type: &'static str) -> Response {
     let mut envelope = Map::new();
     envelope.insert("data".into(), data);
     if let Some(links) = links {
         envelope.insert("links".into(), links);
     }
-    axum::Json(Value::Object(envelope)).into_response()
+    json_response(Value::Object(envelope), content_type)
 }
 
 /// Convert an operation error, keeping hierarchy faults' REST-specific form.
@@ -362,7 +372,7 @@ async fn following(
     })
     .await
     {
-        Ok(value) => data_response(value, None),
+        Ok(value) => data_response(value, None, content_type),
         Err(response) => response,
     }
 }
@@ -403,9 +413,9 @@ async fn followers(
                     })
                 })
                 .collect::<Vec<_>>();
-            data_response(Value::Array(data), None)
+            data_response(Value::Array(data), None, content_type)
         }
-        Ok(_) => data_response(Value::Array(Vec::new()), None),
+        Ok(_) => data_response(Value::Array(Vec::new()), None, content_type),
         Err(response) => response,
     }
 }
@@ -512,7 +522,7 @@ async fn activity_stream(
                     "{prefix}/entity/{entity}/{id}/activity_stream?max_id={next}"
                 )
             });
-            data_response(value, Some(links))
+            data_response(value, Some(links), content_type)
         }
         Err(response) => response,
     }
@@ -545,6 +555,7 @@ async fn note_thread(
             Some(json!({
                 "self": format!("{prefix}/entity/notes/{id}/thread_contents")
             })),
+            content_type,
         ),
         Err(response) => response,
     }
@@ -575,7 +586,7 @@ async fn hierarchy_expand(body: &[u8], context: OpContext, content_type: &'stati
     })
     .await
     {
-        Ok(value) => data_response(value, None),
+        Ok(value) => data_response(value, None, content_type),
         Err(response) => response,
     }
 }
@@ -605,7 +616,7 @@ async fn hierarchy_search(body: &[u8], context: OpContext, content_type: &'stati
     })
     .await
     {
-        Ok(value) => data_response(value, None),
+        Ok(value) => data_response(value, None, content_type),
         Err(response) => response,
     }
 }
@@ -640,7 +651,7 @@ async fn update_last_accessed(
     })
     .await
     {
-        Ok(value) => data_response(value, Some(json!({}))),
+        Ok(value) => data_response(value, Some(json!({})), content_type),
         Err(response) => response,
     }
 }
@@ -674,7 +685,7 @@ async fn preferences(
             let links = filtered.then(
                 || json!({"self": format!("{prefix}/preferences?{}", query.unwrap_or_default())}),
             );
-            data_response(value, links)
+            data_response(value, links, content_type)
         }
         Err(response) => response,
     }
@@ -747,6 +758,7 @@ async fn work_schedule_read(
                 Some(json!({
                     "self": format!("{prefix}/schedule/work_day_rules?{encoded}")
                 })),
+                content_type,
             )
         }
         Err(response) => response,
@@ -887,7 +899,7 @@ async fn work_schedule_update(
         Ok(value) => {
             let path = format!("{prefix}/schedule/work_day_rules");
             let link = format!("{path}?start_date={date}&end_date={date}");
-            data_response(value, Some(json!({"self": link})))
+            data_response(value, Some(json!({"self": link})), content_type)
         }
         Err(response) => response,
     }
@@ -923,9 +935,9 @@ async fn subscriptions_read(context: OpContext, content_type: &'static str) -> R
                     assignments.insert(id.to_string(), value.clone());
                 }
             }
-            axum::Json(Value::Object(assignments)).into_response()
+            json_response(Value::Object(assignments), content_type)
         }
-        Ok(value) => axum::Json(value).into_response(),
+        Ok(value) => json_response(value, content_type),
         Err(response) => response,
     }
 }
@@ -1072,7 +1084,7 @@ async fn export_page(
             csv,
         )
             .into_response(),
-        Ok(value) => axum::Json(value).into_response(),
+        Ok(value) => json_response(value, content_type),
         Err(OpError::Fault(fault))
             if fault
                 .message

@@ -150,11 +150,18 @@ def test_rest_preferences_license_schedule_and_project_access(rest_site):
     project = setup.create("Project", {"name": "REST site project"})
     user = setup.find_one("HumanUser", [["login", "is", CALLER_LOGIN]], ["id"])
 
-    unfiltered = rest.raw("GET", "/preferences").json()
+    unfiltered_response = rest.raw(
+        "GET", "/preferences", headers={"Accept": "application/json"},
+    )
+    unfiltered = unfiltered_response.json()
+    assert unfiltered_response.headers.get("Content-Type") == "application/json; charset=utf-8"
     assert "links" not in unfiltered
-    head = rest.raw("HEAD", "/preferences")
+    head = rest.raw("HEAD", "/preferences", headers={"Accept": "application/json"})
     assert head.status == 200
     assert head.body == b""
+    html = rest.raw("GET", "/preferences", headers={"Accept": "text/html"})
+    assert html.headers.get("Content-Type") == "text/html; charset=utf-8"
+    assert html.json() == unfiltered
     filtered = rest.raw("GET", "/preferences", query=[("prefs", "fake_sg_unknown_preference")]).json()
     assert filtered["data"] == {}
     assert filtered["links"]["self"].endswith(
@@ -266,3 +273,10 @@ def test_rest_subscription_default_and_partial_local_updates(rest_site):
     assert isinstance(results[str(user["id"] + 9000000)], str)
     stored = rest.raw("GET", "/subscription_seat/user_subscriptions").json()
     assert stored[str(user["id"])] == "standard"
+    html = rest.raw(
+        "GET",
+        "/subscription_seat/user_subscriptions",
+        headers={"Accept": "text/html"},
+    )
+    assert html.headers.get("Content-Type") == "text/html; charset=utf-8"
+    assert html.json() == stored
