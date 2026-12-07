@@ -211,6 +211,7 @@ Enforcement of these rules on API calls is in `shotgun_api/permissions.rs`.
 | `upload.rs` | `/upload/*` routes, attachment downloads, thumbnail and filmstrip serving |
 | `web.rs` | Session-cookie web pages: permissions, preferences, schema reload, Page exports |
 | `web/roles.rs` | Permission role editing pages |
+| `enablement.rs` | Turns entity types on and off for `use_<plural>` preferences; default fields in `entity_defaults.json` |
 
 ### `rest_api/`: REST API
 
@@ -279,6 +280,7 @@ module.
 | `capture_shotgun_queries.py` | Seeds synthetic data on a real site and records results into the pickles (`--section`, `--api rest`) |
 | `shotgun_rest_client.py` | `shotgun_api3`-shaped client over REST, used for REST captures |
 | `export_test_schema.py` | Exports `standard_schema.json` from a clone |
+| `capture_entity_defaults.py` | Records the default fields a site gives entity types on first enable (`entity_defaults.json`) |
 
 ## Where to look for…
 

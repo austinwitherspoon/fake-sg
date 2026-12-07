@@ -156,6 +156,12 @@ planned features as already implemented.
   maintains routed multi-entity links, `write/retire.rs` handles retirement,
   revival, and their cascades, `write/booking.rs` validates Booking and
   Contract writes, and `write/upload.rs` stores uploads and thumbnails.
+- `src/shotgun_api/enablement.rs`: turns entity types on and off when
+  `update_prefs` changes a `use_<plural>` preference. Enabling a never-used
+  type adds the default fields bundled in `src/shotgun_api/entity_defaults.json`
+  (captured by `scripts/capture_entity_defaults.py`); disabling moves fields
+  that link only to the type into `Schema::disabled_fields`, which keeps their
+  columns and catalog rows, and `Schema::save_changes` persists the changes.
 - `src/shotgun_api/web.rs`: session-cookie web pages (permissions, preferences,
   schema, and Page export configuration) documented in `UNOFFICIAL_APIS.md`;
   `web/roles.rs` serves the role create, rename, reset, retire, and rule

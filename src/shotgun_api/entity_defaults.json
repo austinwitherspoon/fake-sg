@@ -1,0 +1,6163 @@
+{
+ "categories": {
+  "custom_entity": {
+   "entity_javascript": {
+    "enabled": true,
+    "retireable": true,
+    "has_detail_page": false,
+    "followable": true,
+    "note_linkable": true,
+    "quick_searchable": true,
+    "has_projects": true,
+    "has_tasks": false,
+    "has_tags": true,
+    "has_replies": false,
+    "category": "project_tracking"
+   },
+   "fields": [
+    {
+     "name": "id",
+     "official": {
+      "name": {
+       "value": "Id",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "number",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "id",
+      "display_name": "Id",
+      "data_type": "number",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "read_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "description",
+     "official": {
+      "name": {
+       "value": "Description",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "description",
+      "display_name": "Description",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "filmstrip_image",
+     "official": {
+      "name": {
+       "value": "Filmstrip Thumbnail",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "image",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "image_sorts": {
+        "value": null,
+        "editable": false
+       },
+       "image_use_query": {
+        "value": false,
+        "editable": false
+       },
+       "render_method": {
+        "value": null,
+        "editable": false
+       },
+       "allowed_render_methods": {
+        "value": null,
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "filmstrip_image",
+      "display_name": "Filmstrip Thumbnail",
+      "data_type": "image",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": true,
+      "no_grouping": true,
+      "no_summary": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false
+     }
+    },
+    {
+     "name": "project",
+     "official": {
+      "name": {
+       "value": "Project",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Project"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "project",
+      "display_name": "Project",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "Project"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "name": "sg_status_list",
+     "official": {
+      "name": {
+       "value": "Status",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "status_list",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": "wtg",
+        "editable": true
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_values": {
+        "value": [
+         "wtg",
+         "ip",
+         "cmpt"
+        ],
+        "editable": true
+       },
+       "display_values": {
+        "value": {
+         "cmpt": "Complete",
+         "ip": "In Progress",
+         "wtg": "Waiting to Start"
+        },
+        "editable": false
+       },
+       "hidden_values": {
+        "value": [],
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "sg_status_list",
+      "display_name": "Status",
+      "data_type": "status_list",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "status_list_subset": [
+       "wtg",
+       "ip",
+       "cmpt"
+      ],
+      "display_status_list_subset": [
+       "wtg",
+       "ip",
+       "cmpt"
+      ],
+      "status_list_default": "wtg",
+      "status_list_format": null
+     }
+    },
+    {
+     "name": "tags",
+     "official": {
+      "name": {
+       "value": "Tags",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "multi_entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Tag"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "tags",
+      "display_name": "Tags",
+      "data_type": "multi_entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "through_join_field": "taggings",
+      "through_join_entity_type": "Tagging",
+      "allowed_entity_types": [
+       "Tag"
+      ],
+      "entity_types_nonconfigurable": true,
+      "substitute_sort_field": "tags",
+      "substitute_sorting_not_configurable": true
+     }
+    },
+    {
+     "name": "created_at",
+     "official": {
+      "name": {
+       "value": "Date Created",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "date_time",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "created_at",
+      "display_name": "Date Created",
+      "data_type": "date_time",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "updated_at",
+     "official": {
+      "name": {
+       "value": "Date Updated",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "date_time",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "updated_at",
+      "display_name": "Date Updated",
+      "data_type": "date_time",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "created_by",
+     "official": {
+      "name": {
+       "value": "Created by",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "HumanUser",
+         "ApiUser"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "created_by",
+      "display_name": "Created by",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "HumanUser",
+       "ApiUser"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "name": "updated_by",
+     "official": {
+      "name": {
+       "value": "Updated by",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "HumanUser",
+         "ApiUser"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "updated_by",
+      "display_name": "Updated by",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "HumanUser",
+       "ApiUser"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "name": "cached_display_name",
+     "official": {
+      "name": {
+       "value": "Cached Display Name",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "cached_display_name",
+      "display_name": "Cached Display Name",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": false,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "image",
+     "official": {
+      "name": {
+       "value": "Thumbnail",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "image",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "image_sorts": {
+        "value": null,
+        "editable": false
+       },
+       "image_use_query": {
+        "value": false,
+        "editable": false
+       },
+       "render_method": {
+        "value": "use_uploaded_image",
+        "editable": false
+       },
+       "allowed_render_methods": {
+        "value": [
+         "use_uploaded_image",
+         "use_image_query"
+        ],
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "image",
+      "display_name": "Thumbnail",
+      "data_type": "image",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": true,
+      "no_grouping": true,
+      "no_sorting": true,
+      "no_summary": true,
+      "image_use_query": false,
+      "render_method": "use_uploaded_image",
+      "allowed_render_methods": [
+       "use_uploaded_image",
+       "use_image_query"
+      ],
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false
+     }
+    },
+    {
+     "name": "image_source_entity",
+     "official": {
+      "name": {
+       "value": "Image Source Entity",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       },
+       "valid_types": {
+        "value": "{image_source_types}",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "image_source_entity",
+      "display_name": "Image Source Entity",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": false,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "read_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "fundamental": "read",
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": null,
+      "entity_types_nonconfigurable": false
+     }
+    },
+    {
+     "name": "image_blur_hash",
+     "official": {
+      "name": {
+       "value": "Thumbnail Blur Hash",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "image_blur_hash",
+      "display_name": "Thumbnail Blur Hash",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": false,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "no_filtering": true,
+      "no_grouping": true,
+      "no_sorting": true,
+      "no_summary": true,
+      "read_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "fundamental": "read",
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "code",
+     "official": {
+      "name": {
+       "value": "{display_name} Name",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": true,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "code",
+      "display_name": "{display_name} Name",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "identifier_column": true,
+      "default_value": null
+     }
+    }
+   ],
+   "other_fields": []
+  },
+  "custom_non_project_entity": {
+   "entity_javascript": {
+    "enabled": true,
+    "retireable": true,
+    "has_detail_page": true,
+    "followable": true,
+    "note_linkable": true,
+    "quick_searchable": true,
+    "has_projects": false,
+    "has_tasks": false,
+    "has_tags": true,
+    "has_replies": false,
+    "category": "global_tracking"
+   },
+   "fields": [
+    {
+     "name": "updated_at",
+     "official": {
+      "name": {
+       "value": "Date Updated",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "date_time",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "updated_at",
+      "display_name": "Date Updated",
+      "data_type": "date_time",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "created_at",
+     "official": {
+      "name": {
+       "value": "Date Created",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "date_time",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "created_at",
+      "display_name": "Date Created",
+      "data_type": "date_time",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "created_by",
+     "official": {
+      "name": {
+       "value": "Created by",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "HumanUser",
+         "ApiUser"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "created_by",
+      "display_name": "Created by",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "HumanUser",
+       "ApiUser"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "name": "updated_by",
+     "official": {
+      "name": {
+       "value": "Updated by",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "HumanUser",
+         "ApiUser"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "updated_by",
+      "display_name": "Updated by",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "HumanUser",
+       "ApiUser"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "name": "id",
+     "official": {
+      "name": {
+       "value": "Id",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "number",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "id",
+      "display_name": "Id",
+      "data_type": "number",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "read_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "code",
+     "official": {
+      "name": {
+       "value": "{display_name} Name",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": true,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "code",
+      "display_name": "{display_name} Name",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "identifier_column": true,
+      "default_value": null
+     }
+    },
+    {
+     "name": "description",
+     "official": {
+      "name": {
+       "value": "Description",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "description",
+      "display_name": "Description",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "image",
+     "official": {
+      "name": {
+       "value": "Thumbnail",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "image",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "image_sorts": {
+        "value": null,
+        "editable": false
+       },
+       "image_use_query": {
+        "value": false,
+        "editable": false
+       },
+       "render_method": {
+        "value": "use_uploaded_image",
+        "editable": false
+       },
+       "allowed_render_methods": {
+        "value": [
+         "use_uploaded_image",
+         "image_use_query"
+        ],
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "image",
+      "display_name": "Thumbnail",
+      "data_type": "image",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": true,
+      "no_grouping": true,
+      "no_sorting": true,
+      "no_summary": true,
+      "image_use_query": false,
+      "render_method": "use_uploaded_image",
+      "allowed_render_methods": [
+       "use_uploaded_image",
+       "image_use_query"
+      ],
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false
+     }
+    },
+    {
+     "name": "image_blur_hash",
+     "official": {
+      "name": {
+       "value": "Thumbnail Blur Hash",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "image_blur_hash",
+      "display_name": "Thumbnail Blur Hash",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": false,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "no_filtering": true,
+      "no_grouping": true,
+      "no_sorting": true,
+      "no_summary": true,
+      "read_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "fundamental": "read",
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "image_source_entity",
+     "official": {
+      "name": {
+       "value": "Image Source Entity",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       },
+       "valid_types": {
+        "value": "{image_source_types}",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "image_source_entity",
+      "display_name": "Image Source Entity",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": false,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "read_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "fundamental": "read",
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": null,
+      "entity_types_nonconfigurable": false
+     }
+    },
+    {
+     "name": "filmstrip_image",
+     "official": {
+      "name": {
+       "value": "Filmstrip Thumbnail",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "image",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "image_sorts": {
+        "value": null,
+        "editable": false
+       },
+       "image_use_query": {
+        "value": false,
+        "editable": false
+       },
+       "render_method": {
+        "value": null,
+        "editable": false
+       },
+       "allowed_render_methods": {
+        "value": null,
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "filmstrip_image",
+      "display_name": "Filmstrip Thumbnail",
+      "data_type": "image",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": true,
+      "no_grouping": true,
+      "no_summary": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false
+     }
+    },
+    {
+     "name": "sg_status_list",
+     "official": {
+      "name": {
+       "value": "Status",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "status_list",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": "wtg",
+        "editable": true
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_values": {
+        "value": [
+         "wtg",
+         "ip",
+         "cmpt"
+        ],
+        "editable": true
+       },
+       "display_values": {
+        "value": {
+         "cmpt": "Complete",
+         "ip": "In Progress",
+         "wtg": "Waiting to Start"
+        },
+        "editable": false
+       },
+       "hidden_values": {
+        "value": [],
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "sg_status_list",
+      "display_name": "Status",
+      "data_type": "status_list",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "status_list_subset": [
+       "wtg",
+       "ip",
+       "cmpt"
+      ],
+      "display_status_list_subset": [
+       "wtg",
+       "ip",
+       "cmpt"
+      ],
+      "status_list_default": "wtg",
+      "status_list_format": null
+     }
+    },
+    {
+     "name": "tags",
+     "official": {
+      "name": {
+       "value": "Tags",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "multi_entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Tag"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "tags",
+      "display_name": "Tags",
+      "data_type": "multi_entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "through_join_field": "taggings",
+      "through_join_entity_type": "Tagging",
+      "allowed_entity_types": [
+       "Tag"
+      ],
+      "entity_types_nonconfigurable": true,
+      "substitute_sort_field": "tags",
+      "substitute_sorting_not_configurable": true
+     }
+    },
+    {
+     "name": "cached_display_name",
+     "official": {
+      "name": {
+       "value": "Cached Display Name",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "cached_display_name",
+      "display_name": "Cached Display Name",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": false,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    }
+   ],
+   "other_fields": []
+  },
+  "custom_threaded_entity": {
+   "entity_javascript": {
+    "enabled": true,
+    "retireable": true,
+    "has_detail_page": true,
+    "followable": false,
+    "note_linkable": false,
+    "quick_searchable": true,
+    "has_projects": true,
+    "has_tasks": false,
+    "has_tags": true,
+    "has_replies": true,
+    "category": "project_tracking"
+   },
+   "fields": [
+    {
+     "name": "description",
+     "official": {
+      "name": {
+       "value": "Description",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "description",
+      "display_name": "Description",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": false,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "created_by",
+     "official": {
+      "name": {
+       "value": "Created by",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "HumanUser",
+         "ApiUser"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "created_by",
+      "display_name": "Created by",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "HumanUser",
+       "ApiUser"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "name": "updated_by",
+     "official": {
+      "name": {
+       "value": "Updated by",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "HumanUser",
+         "ApiUser"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "updated_by",
+      "display_name": "Updated by",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "HumanUser",
+       "ApiUser"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "name": "cached_display_name",
+     "official": {
+      "name": {
+       "value": "Cached Display Name",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "cached_display_name",
+      "display_name": "Cached Display Name",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": false,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "sg_contents",
+     "official": {
+      "name": {
+       "value": "Contents",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "sg_contents",
+      "display_name": "Contents",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "attachments",
+     "official": {
+      "name": {
+       "value": "Attachments",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "multi_entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       },
+       "valid_types": {
+        "value": [
+         "Attachment"
+        ],
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "attachments",
+      "display_name": "Attachments",
+      "data_type": "multi_entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": false,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "through_join_field": "attachment_links",
+      "through_join_entity_type": "AttachmentLink",
+      "allowed_entity_types": [
+       "Attachment"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "name": "created_at",
+     "official": {
+      "name": {
+       "value": "Date Created",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "date_time",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "created_at",
+      "display_name": "Date Created",
+      "data_type": "date_time",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "sg_status_list",
+     "official": {
+      "name": {
+       "value": "Status",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "status_list",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": "wtg",
+        "editable": true
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_values": {
+        "value": [
+         "wtg",
+         "ip",
+         "cmpt"
+        ],
+        "editable": true
+       },
+       "display_values": {
+        "value": {
+         "cmpt": "Complete",
+         "ip": "In Progress",
+         "wtg": "Waiting to Start"
+        },
+        "editable": false
+       },
+       "hidden_values": {
+        "value": [],
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "sg_status_list",
+      "display_name": "Status",
+      "data_type": "status_list",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "status_list_subset": [
+       "wtg",
+       "ip",
+       "cmpt"
+      ],
+      "display_status_list_subset": [
+       "wtg",
+       "ip",
+       "cmpt"
+      ],
+      "status_list_default": "wtg",
+      "status_list_format": null
+     }
+    },
+    {
+     "name": "updated_at",
+     "official": {
+      "name": {
+       "value": "Date Updated",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "date_time",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "updated_at",
+      "display_name": "Date Updated",
+      "data_type": "date_time",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "reply_content",
+     "official": {
+      "name": {
+       "value": "Reply Content",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "reply_content",
+      "display_name": "Reply Content",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": false,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": false,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "has_custom_filter": true,
+      "default_value": null
+     }
+    },
+    {
+     "name": "code",
+     "official": {
+      "name": {
+       "value": "Title",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": true,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "code",
+      "display_name": "Title",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "formatting_rules": [
+       {
+        "rule_type": "display_column",
+        "display_column_id": "{display_column_id:code}",
+        "description": "Bold text if unread",
+        "bold": true,
+        "italic": false,
+        "strike_through": false,
+        "condition": {
+         "logical_operator": "and",
+         "conditions": [
+          {
+           "path": "read_by_current_user",
+           "relation": "is",
+           "values": [
+            "unread"
+           ],
+           "active": "true"
+          }
+         ]
+        },
+        "enabled": true
+       }
+      ],
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "identifier_column": true,
+      "default_value": null
+     }
+    },
+    {
+     "name": "id",
+     "official": {
+      "name": {
+       "value": "Id",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "number",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "id",
+      "display_name": "Id",
+      "data_type": "number",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": false,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "read_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "fundamental": "read",
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "project",
+     "official": {
+      "name": {
+       "value": "Project",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Project"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "project",
+      "display_name": "Project",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "fundamental": "read",
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "Project"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "name": "tags",
+     "official": {
+      "name": {
+       "value": "Tags",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "multi_entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Tag"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "tags",
+      "display_name": "Tags",
+      "data_type": "multi_entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "through_join_field": "taggings",
+      "through_join_entity_type": "Tagging",
+      "allowed_entity_types": [
+       "Tag"
+      ],
+      "entity_types_nonconfigurable": true,
+      "substitute_sort_field": "tags",
+      "substitute_sorting_not_configurable": true
+     }
+    },
+    {
+     "name": "addressings_to",
+     "official": {
+      "name": {
+       "value": "To",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "multi_entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Group",
+         "HumanUser"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "addressings_to",
+      "display_name": "To",
+      "data_type": "multi_entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "has_custom_filter": true,
+      "allowed_entity_types": [
+       "Group",
+       "HumanUser"
+      ],
+      "entity_types_nonconfigurable": true,
+      "substitute_sort_field": "addressings_to.Addressing.entity",
+      "substitute_sorting_not_configurable": true
+     }
+    },
+    {
+     "name": "addressings_cc",
+     "official": {
+      "name": {
+       "value": "Cc",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "multi_entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Group",
+         "HumanUser"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "addressings_cc",
+      "display_name": "Cc",
+      "data_type": "multi_entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "has_custom_filter": true,
+      "allowed_entity_types": [
+       "Group",
+       "HumanUser"
+      ],
+      "entity_types_nonconfigurable": true,
+      "substitute_sort_field": "addressings_cc.Addressing.entity",
+      "substitute_sorting_not_configurable": true
+     }
+    },
+    {
+     "name": "image",
+     "official": {
+      "name": {
+       "value": "Thumbnail",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "image",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "image_sorts": {
+        "value": null,
+        "editable": false
+       },
+       "image_use_query": {
+        "value": false,
+        "editable": false
+       },
+       "render_method": {
+        "value": "use_uploaded_image",
+        "editable": false
+       },
+       "allowed_render_methods": {
+        "value": [
+         "use_uploaded_image",
+         "use_image_query"
+        ],
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "image",
+      "display_name": "Thumbnail",
+      "data_type": "image",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": true,
+      "no_grouping": true,
+      "no_sorting": true,
+      "no_summary": true,
+      "image_use_query": false,
+      "render_method": "use_uploaded_image",
+      "allowed_render_methods": [
+       "use_uploaded_image",
+       "use_image_query"
+      ],
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false
+     }
+    },
+    {
+     "name": "image_source_entity",
+     "official": {
+      "name": {
+       "value": "Image Source Entity",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       },
+       "valid_types": {
+        "value": "{image_source_types}",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "image_source_entity",
+      "display_name": "Image Source Entity",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": false,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "no_filtering": true,
+      "no_grouping": true,
+      "no_sorting": true,
+      "no_summary": true,
+      "read_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "fundamental": "read",
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": null,
+      "entity_types_nonconfigurable": false
+     }
+    },
+    {
+     "name": "image_blur_hash",
+     "official": {
+      "name": {
+       "value": "Thumbnail Blur Hash",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "{entity_type}",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "image_blur_hash",
+      "display_name": "Thumbnail Blur Hash",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": false,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "no_filtering": true,
+      "no_grouping": true,
+      "no_sorting": true,
+      "no_summary": true,
+      "read_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "fundamental": "read",
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "read_by_current_user",
+     "official": null,
+     "javascript": {
+      "entity_type": "{entity_type}",
+      "name": "read_by_current_user",
+      "display_name": "Read/Unread",
+      "data_type": "list",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_grouping": true,
+      "no_sorting": true,
+      "no_summary": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "has_custom_filter": true,
+      "values": [
+       "read",
+       "unread"
+      ],
+      "display_values": [
+       "Read",
+       "Unread"
+      ],
+      "hidden_values": [],
+      "default_value": null
+     }
+    }
+   ],
+   "other_fields": [
+    {
+     "entity_type": "HumanUser",
+     "name": "email_all_{plural}",
+     "official": {
+      "name": {
+       "value": "Subscribe to All {entity_type} Emails",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "HumanUser",
+       "editable": false
+      },
+      "data_type": {
+       "value": "checkbox",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": true
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "HumanUser",
+      "name": "email_all_{plural}",
+      "display_name": "Subscribe to All {entity_type} Emails",
+      "data_type": "checkbox",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": true,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "entity_type": "HumanUser",
+     "name": "email_{plural}",
+     "official": {
+      "name": {
+       "value": "Subscribe to My {entity_type} Emails",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "HumanUser",
+       "editable": false
+      },
+      "data_type": {
+       "value": "checkbox",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": true
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "HumanUser",
+      "name": "email_{plural}",
+      "display_name": "Subscribe to My {entity_type} Emails",
+      "data_type": "checkbox",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    }
+   ]
+  }
+ },
+ "builtin": {
+  "Scene": {
+   "entity_javascript": {
+    "enabled": true,
+    "retireable": true,
+    "has_detail_page": false,
+    "followable": true,
+    "note_linkable": true,
+    "quick_searchable": true,
+    "has_projects": true,
+    "has_tasks": false,
+    "has_tags": true,
+    "has_replies": false,
+    "category": "project_tracking"
+   },
+   "fields": [
+    {
+     "name": "shots",
+     "official": {
+      "name": {
+       "value": "Shots",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "multi_entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Shot"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "shots",
+      "display_name": "Shots",
+      "data_type": "multi_entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "Shot"
+      ],
+      "entity_types_nonconfigurable": true,
+      "inverse_association": "Shot.sg_scene"
+     }
+    },
+    {
+     "name": "cached_display_name",
+     "official": {
+      "name": {
+       "value": "Cached Display Name",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "cached_display_name",
+      "display_name": "Cached Display Name",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": false,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "filmstrip_image",
+     "official": {
+      "name": {
+       "value": "Filmstrip Thumbnail",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "image",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "image_sorts": {
+        "value": null,
+        "editable": false
+       },
+       "image_use_query": {
+        "value": false,
+        "editable": false
+       },
+       "render_method": {
+        "value": null,
+        "editable": false
+       },
+       "allowed_render_methods": {
+        "value": null,
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "filmstrip_image",
+      "display_name": "Filmstrip Thumbnail",
+      "data_type": "image",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": true,
+      "no_grouping": true,
+      "no_summary": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false
+     }
+    },
+    {
+     "name": "cuts",
+     "official": {
+      "name": {
+       "value": "Cuts",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "multi_entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       },
+       "valid_types": {
+        "value": [
+         "Cut"
+        ],
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "cuts",
+      "display_name": "Cuts",
+      "data_type": "multi_entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": false,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "Cut"
+      ],
+      "entity_types_nonconfigurable": false,
+      "inverse_association": "Cut.entity"
+     }
+    },
+    {
+     "name": "id",
+     "official": {
+      "name": {
+       "value": "Id",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "number",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "id",
+      "display_name": "Id",
+      "data_type": "number",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "read_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "fundamental": "read",
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "addressings_cc",
+     "official": {
+      "name": {
+       "value": "Cc",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "multi_entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Group",
+         "HumanUser"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "addressings_cc",
+      "display_name": "Cc",
+      "data_type": "multi_entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "has_custom_filter": true,
+      "allowed_entity_types": [
+       "Group",
+       "HumanUser"
+      ],
+      "entity_types_nonconfigurable": true,
+      "substitute_sort_field": "addressings_cc.Addressing.entity",
+      "substitute_sorting_not_configurable": true
+     }
+    },
+    {
+     "name": "image_source_entity",
+     "official": {
+      "name": {
+       "value": "Image Source Entity",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       },
+       "valid_types": {
+        "value": "{image_source_types}",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "image_source_entity",
+      "display_name": "Image Source Entity",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": false,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "no_filtering": true,
+      "no_grouping": true,
+      "no_sorting": true,
+      "no_summary": true,
+      "read_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "fundamental": "read",
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": null,
+      "entity_types_nonconfigurable": false
+     }
+    },
+    {
+     "name": "updated_at",
+     "official": {
+      "name": {
+       "value": "Date Updated",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "date_time",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "updated_at",
+      "display_name": "Date Updated",
+      "data_type": "date_time",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": false,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "sg_scene_type",
+     "official": {
+      "name": {
+       "value": "Type",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "list",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": true
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_values": {
+        "value": [],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "sg_scene_type",
+      "display_name": "Type",
+      "data_type": "list",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": false,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "values": [],
+      "display_values": [],
+      "hidden_values": [],
+      "default_value": null
+     }
+    },
+    {
+     "name": "code",
+     "official": {
+      "name": {
+       "value": "Scene Code",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": true,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "code",
+      "display_name": "Scene Code",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": false,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "identifier_column": true,
+      "default_value": null
+     }
+    },
+    {
+     "name": "assets",
+     "official": {
+      "name": {
+       "value": "Assets",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "multi_entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Asset"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "assets",
+      "display_name": "Assets",
+      "data_type": "multi_entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": false,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "through_join_field": "asset_scene_connections",
+      "through_join_entity_type": "AssetSceneConnection",
+      "allowed_entity_types": [
+       "Asset"
+      ],
+      "entity_types_nonconfigurable": true,
+      "inverse_association": "Asset.scenes"
+     }
+    },
+    {
+     "name": "created_by",
+     "official": {
+      "name": {
+       "value": "Created by",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "HumanUser",
+         "ApiUser"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "created_by",
+      "display_name": "Created by",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": false,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "HumanUser",
+       "ApiUser"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "name": "project",
+     "official": {
+      "name": {
+       "value": "Project",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Project"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "project",
+      "display_name": "Project",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": false,
+      "image_use_query": false,
+      "editor_properties": {},
+      "fundamental": "read",
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "Project"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "name": "sg_status_list",
+     "official": {
+      "name": {
+       "value": "Status",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "status_list",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": "wtg",
+        "editable": true
+       },
+       "summary_default": {
+        "value": "status_list",
+        "editable": true
+       },
+       "valid_values": {
+        "value": [
+         "wtg",
+         "ip",
+         "fin"
+        ],
+        "editable": true
+       },
+       "display_values": {
+        "value": {
+         "ip": "In Progress",
+         "wtg": "Waiting to Start",
+         "fin": "Final"
+        },
+        "editable": false
+       },
+       "hidden_values": {
+        "value": [],
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "sg_status_list",
+      "display_name": "Status",
+      "data_type": "status_list",
+      "summary_default": "status_list",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": false,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "status_list_subset": [
+       "wtg",
+       "ip",
+       "fin"
+      ],
+      "display_status_list_subset": [
+       "wtg",
+       "ip",
+       "fin"
+      ],
+      "status_list_default": "wtg",
+      "status_list_format": null
+     }
+    },
+    {
+     "name": "updated_by",
+     "official": {
+      "name": {
+       "value": "Updated by",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "HumanUser",
+         "ApiUser"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "updated_by",
+      "display_name": "Updated by",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": false,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "HumanUser",
+       "ApiUser"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "name": "description",
+     "official": {
+      "name": {
+       "value": "Description",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "description",
+      "display_name": "Description",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": false,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "tags",
+     "official": {
+      "name": {
+       "value": "Tags",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "multi_entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Tag"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "tags",
+      "display_name": "Tags",
+      "data_type": "multi_entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": false,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "through_join_field": "taggings",
+      "through_join_entity_type": "Tagging",
+      "allowed_entity_types": [
+       "Tag"
+      ],
+      "entity_types_nonconfigurable": true,
+      "substitute_sort_field": "tags",
+      "substitute_sorting_not_configurable": true
+     }
+    },
+    {
+     "name": "image",
+     "official": {
+      "name": {
+       "value": "Thumbnail",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "image",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "image_sorts": {
+        "value": null,
+        "editable": false
+       },
+       "image_use_query": {
+        "value": false,
+        "editable": false
+       },
+       "render_method": {
+        "value": "use_uploaded_image",
+        "editable": false
+       },
+       "allowed_render_methods": {
+        "value": [
+         "use_uploaded_image",
+         "use_image_query"
+        ],
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "image",
+      "display_name": "Thumbnail",
+      "data_type": "image",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": false,
+      "no_grouping": true,
+      "no_summary": true,
+      "image_use_query": false,
+      "render_method": "use_uploaded_image",
+      "allowed_render_methods": [
+       "use_uploaded_image",
+       "use_image_query"
+      ],
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false
+     }
+    },
+    {
+     "name": "created_at",
+     "official": {
+      "name": {
+       "value": "Date Created",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "date_time",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "created_at",
+      "display_name": "Date Created",
+      "data_type": "date_time",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "no_filtering": false,
+      "create_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    },
+    {
+     "name": "image_blur_hash",
+     "official": {
+      "name": {
+       "value": "Thumbnail Blur Hash",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Scene",
+       "editable": false
+      },
+      "data_type": {
+       "value": "text",
+       "editable": false
+      },
+      "editable": {
+       "value": false,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": false
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": false,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Scene",
+      "name": "image_blur_hash",
+      "display_name": "Thumbnail Blur Hash",
+      "data_type": "text",
+      "summary_default": "none",
+      "grid_column": false,
+      "configurable": false,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "no_filtering": true,
+      "no_grouping": true,
+      "no_sorting": true,
+      "no_summary": true,
+      "read_only": true,
+      "image_use_query": false,
+      "editor_properties": {},
+      "fundamental": "read",
+      "is_aggregate": false,
+      "is_derived": false,
+      "default_value": null
+     }
+    }
+   ],
+   "other_fields": [
+    {
+     "entity_type": "Asset",
+     "name": "scenes",
+     "official": {
+      "name": {
+       "value": "Scenes",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Asset",
+       "editable": false
+      },
+      "data_type": {
+       "value": "multi_entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Scene"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Asset",
+      "name": "scenes",
+      "display_name": "Scenes",
+      "data_type": "multi_entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "permanent",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "through_join_field": "asset_scene_connections",
+      "through_join_entity_type": "AssetSceneConnection",
+      "allowed_entity_types": [
+       "Scene"
+      ],
+      "entity_types_nonconfigurable": true,
+      "inverse_association": "Scene.assets"
+     }
+    },
+    {
+     "entity_type": "Cut",
+     "name": "sg_scene",
+     "official": {
+      "name": {
+       "value": "Scene",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Cut",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Scene"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Cut",
+      "name": "sg_scene",
+      "display_name": "Scene",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "Scene"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "entity_type": "MocapTake",
+     "name": "sg_scene",
+     "official": {
+      "name": {
+       "value": "Scene",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "MocapTake",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Scene"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "MocapTake",
+      "name": "sg_scene",
+      "display_name": "Scene",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "Scene"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "entity_type": "Routine",
+     "name": "sg_scene",
+     "official": {
+      "name": {
+       "value": "Scene",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Routine",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Scene"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Routine",
+      "name": "sg_scene",
+      "display_name": "Scene",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "Scene"
+      ],
+      "entity_types_nonconfigurable": true
+     }
+    },
+    {
+     "entity_type": "Shot",
+     "name": "sg_scene",
+     "official": {
+      "name": {
+       "value": "Scene",
+       "editable": true
+      },
+      "description": {
+       "value": "",
+       "editable": true
+      },
+      "custom_metadata": {
+       "value": "",
+       "editable": true
+      },
+      "entity_type": {
+       "value": "Shot",
+       "editable": false
+      },
+      "data_type": {
+       "value": "entity",
+       "editable": false
+      },
+      "editable": {
+       "value": true,
+       "editable": false
+      },
+      "mandatory": {
+       "value": false,
+       "editable": false
+      },
+      "unique": {
+       "value": false,
+       "editable": false
+      },
+      "properties": {
+       "default_value": {
+        "value": null,
+        "editable": false
+       },
+       "summary_default": {
+        "value": "none",
+        "editable": true
+       },
+       "valid_types": {
+        "value": [
+         "Scene"
+        ],
+        "editable": true
+       }
+      },
+      "visible": {
+       "value": true,
+       "editable": false
+      },
+      "ui_value_displayable": {
+       "value": true,
+       "editable": false
+      }
+     },
+     "javascript": {
+      "entity_type": "Shot",
+      "name": "sg_scene",
+      "display_name": "Scene",
+      "data_type": "entity",
+      "summary_default": "none",
+      "grid_column": true,
+      "configurable": true,
+      "field_type": "system_owned",
+      "custom_metadata": null,
+      "image_use_query": false,
+      "editor_properties": {},
+      "is_aggregate": false,
+      "is_derived": false,
+      "allowed_entity_types": [
+       "Scene"
+      ],
+      "entity_types_nonconfigurable": false,
+      "inverse_association": "Scene.shots"
+     }
+    }
+   ]
+  }
+ }
+}

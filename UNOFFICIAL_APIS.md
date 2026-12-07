@@ -726,6 +726,64 @@ Observed response: HTTP `200`, `text/html`, body `" "` (single space) on success
 According to the source, the server may instead return a JSON background job
 that the UI polls with its progress indicator, or `{"error": "<html message>"}`.
 
+#### Enabling and disabling entity types
+
+Changing a `use_<entity_plural>` key turns an entity type on or off. On the
+reference, the request blocks for a moment; enabling or disabling threaded
+types and some built-ins (such as `Scene`) returns
+`{"job_id": <id>, "job_type": "background_job"}` instead of `" "`, and the type
+appears or disappears once the job finishes. fake-sg applies the change before
+it responds and always returns `" "`.
+
+Observed while a type is off:
+
+- It is missing from `schema_entity_read`, `schema_read`, and the REST API
+  (`404`), and JSON-RPC requests that name it fault with
+  `invalid/missing string entity 'type'`. Its records are kept.
+- Fields on other types that link only to it are hidden (retired display
+  columns), such as `Shot.sg_scene` and `Asset.scenes` for `Scene`, and the
+  `HumanUser.email_<plural>` and `email_all_<plural>` notification checkboxes
+  of a threaded type. Connection entity endpoints stay visible.
+- It is removed from the `valid_types` of polymorphic link fields, which list
+  the JavaScript schema's `allowed_entity_types` minus disabled types.
+- The JavaScript schema (`/page/reload_schema`) still lists the type with
+  `enabled: false`, and keeps its fields once it has been enabled.
+
+Enabling a type reverses all of this and brings back its records, links, and
+hidden field values. The first time a type the site never used is enabled,
+it has no fields, so the server creates its default fields. These are the
+same for every custom type in a category, apart from names:
+
+- `CustomEntityNN`: `id`, `code`, `description`, `project`, `sg_status_list`,
+  `tags`, `image`, `image_source_entity`, `image_blur_hash`, `filmstrip_image`,
+  `cached_display_name`, `created_at`, `updated_at`, `created_by`, and
+  `updated_by`.
+- `CustomNonProjectEntityNN`: the same without `project`.
+- `CustomThreadedEntityNN`: `id`, `code`, `description`, `project`,
+  `sg_status_list`, `tags`, `sg_contents`, `attachments`, `reply_content`,
+  `addressings_to`, `addressings_cc`, `read_by_current_user`, the image fields,
+  `cached_display_name`, and the created and updated fields. Enabling one also
+  adds `HumanUser.email_<plural>` and `email_all_<plural>`.
+
+Records of `Scene` and custom types are named like `Shot`: a create without
+`code` gets `New <display name> <id>` (for example `New Custom Entity75 3`),
+`code` is copied into `cached_display_name` (the `name` of links to the
+record), and setting it empty or null faults with
+`Cannot set identifier field to empty. (<type>)`. Custom non-project types get
+the generated code and the fault, but the reference leaves their
+`cached_display_name` null, and its links show an empty name.
+
+The reference also creates the type's List and Detail Pages, their
+PageSettings, an EntityFieldPref, and event log entries; fake-sg does not.
+fake-sg bundles the captured defaults in `src/shotgun_api/entity_defaults.json`
+(one template per custom category, plus built-ins such as `Scene`), recorded
+with `uv run --script scripts/capture_entity_defaults.py`. A built-in type
+without captured defaults that was never enabled at clone time gets fields
+derived from its JavaScript metadata, and the clone cannot know which fields
+on other types it hides. Changes are saved to the SQLite catalog: hidden
+fields keep their columns and catalog rows, marked with
+`fake_sg_disabled_with` in their inferred metadata.
+
 Validation is minimal:
 
 - An unknown key is silently ignored.

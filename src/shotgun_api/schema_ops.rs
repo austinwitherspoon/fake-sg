@@ -1066,7 +1066,11 @@ fn build_single_entity_reverse_field(
 }
 
 /// Look up or allocate a stable synthetic `DisplayColumn` ID for `(entity_type, field_name)`.
-fn display_column_id(tx: &Transaction<'_>, entity_type: &str, field_name: &str) -> ReadResult<i64> {
+pub(super) fn display_column_id(
+    tx: &Transaction<'_>,
+    entity_type: &str,
+    field_name: &str,
+) -> ReadResult<i64> {
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS _fake_sg_display_column_ids (
             entity_type TEXT NOT NULL,

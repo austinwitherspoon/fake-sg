@@ -22,6 +22,7 @@ mod activity;
 mod computed;
 mod decimal;
 mod dependency;
+mod enablement;
 mod event_log;
 mod export_page;
 pub(crate) mod fault;

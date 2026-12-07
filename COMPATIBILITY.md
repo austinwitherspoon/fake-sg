@@ -428,7 +428,9 @@ API behaviors dynamically follow the stored preferences: `hours_per_day`,
 `has_versions`, `has_publishes` (in `schema_read` and `schema_field_read`),
 `enable_ssl_urls`, `media_expiration` (signed thumbnail URLs with expiry and
 signature enforcement), and `use_<entity>s` (on reads, writes, and schema
-methods).
+methods). Turning `use_<entity>s` on or off through `update_prefs` also adds a
+never-used type's default fields, hides and restores fields that link only to
+the type, and keeps its records while it is off (see `UNOFFICIAL_APIS.md`).
 
 ---
 

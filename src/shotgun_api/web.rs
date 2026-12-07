@@ -16,10 +16,10 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{MethodRouter, get, post},
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Value, json};
 
-use super::{identity, not_implemented, permissions::ReadPermissions, read::ReadError};
+use super::{enablement, identity, not_implemented, permissions::ReadPermissions, read::ReadError};
 use crate::{
     ServerOptions, SharedSchema, database::Database, permissions as permission_store,
     preferences::SitePreferences, schema::Schema,
@@ -664,6 +664,9 @@ async fn get_prefs(
 /// source's `400`, and a payload the source fails on gets `500` without
 /// saving the preferences.
 ///
+/// Changing a `use_<plural>` preference enables or disables that entity type
+/// (see `enablement`), saving its schema changes in the same transaction.
+///
 /// Callers without `admin_ui_access` get the source's `401` with a blank page.
 async fn update_prefs(
     Extension(schema): Extension<SharedSchema>,
@@ -671,7 +674,7 @@ async fn update_prefs(
     Extension(caller): Extension<WebCaller>,
     body: Bytes,
 ) -> Response {
-    match check_rule(schema, database.clone(), caller, "admin_ui_access").await {
+    match check_rule(schema.clone(), database.clone(), caller, "admin_ui_access").await {
         Ok(true) => {}
         Ok(false) => return (StatusCode::UNAUTHORIZED, Html(" ")).into_response(),
         Err(response) => return response,
@@ -731,7 +734,23 @@ async fn update_prefs(
             }
         }
 
-        SitePreferences::apply_updates(&mut conn, &updates)?;
+        // Enabling or disabling entity types changes the schema, so the
+        // preferences and schema commit together under the schema lock.
+        let mut schema = schema.write().unwrap_or_else(|error| error.into_inner());
+        let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before = SitePreferences::load(&transaction)?;
+        SitePreferences::apply_updates_in(&transaction, &updates)?;
+        let after = SitePreferences::load(&transaction)?;
+        let mut changed = schema.clone();
+        let warnings = enablement::apply(&mut changed, &transaction, &before, &after)?;
+        if changed != *schema {
+            changed.save_changes(&schema, &transaction)?;
+        }
+        transaction.commit()?;
+        *schema = changed;
+        for warning in warnings {
+            eprintln!("Shotgun update_prefs warning: {warning}");
+        }
         Ok(true)
     })
     .await;
