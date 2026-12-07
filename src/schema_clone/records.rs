@@ -635,16 +635,28 @@ pub(super) fn copy(
             states.push(RecordState::Retired);
         }
         let deferred_connection = selected.is_some() && layouts.contains_key(name);
-        if deferred_connection {
-            deferred_tables.push((name.clone(), table_index));
-        }
         let mut active_rows = 0usize;
         let mut retired_rows = 0usize;
         let mut omitted = BTreeSet::new();
-        for state in states {
+        let mut skipped_for_permissions = false;
+        'states: for state in states {
             let mut page = 1u64;
             loop {
-                let result = read_page(source, name, state, page, &mut fields, warnings)?;
+                let result = match read_page(source, name, state, page, &mut fields, warnings) {
+                    Ok(result) => result,
+                    Err(error) if super::is_permission_fault(error.as_ref()) => {
+                        let message = format!(
+                            "{name} could not be read due to permissions ({error}); its records were skipped"
+                        );
+                        source.report(CloneProgress::Warning {
+                            message: message.clone(),
+                        });
+                        warnings.push(message);
+                        skipped_for_permissions = true;
+                        break 'states;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let rows = result
                     .get("entities")
                     .and_then(Value::as_array)
@@ -699,14 +711,18 @@ pub(super) fn copy(
                 page += 1;
             }
         }
-        if !deferred_connection {
-            source.report(CloneProgress::CopiedTable {
-                entity_type: name.clone(),
-                active_rows,
-                retired_rows,
-                table_index,
-                total_tables,
-            });
+        if !skipped_for_permissions {
+            if deferred_connection {
+                deferred_tables.push((name.clone(), table_index));
+            } else {
+                source.report(CloneProgress::CopiedTable {
+                    entity_type: name.clone(),
+                    active_rows,
+                    retired_rows,
+                    table_index,
+                    total_tables,
+                });
+            }
         }
     }
     if selected.is_some() {
@@ -985,7 +1001,7 @@ fn read_page(
                     error.downcast_ref::<ApiFault>().is_some_and(|fault| {
                         fault.code == Some(104)
                             && fault.message.starts_with("API read() CRUD ERROR #10:")
-                    })
+                    }) || super::is_permission_fault(error.as_ref())
                 })
             };
             if !original.downcast_ref::<ApiFault>().is_some_and(|fault| {

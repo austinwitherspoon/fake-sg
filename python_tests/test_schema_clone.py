@@ -162,6 +162,17 @@ def shotgun_site():
                     self.respond({"exception": True, "error_code": 103, "message": "Read denied"})
                     return
                 params = body["params"][1]
+                if params["type"] in state.get("denied_entities", set()):
+                    self.respond({
+                        "exception": True,
+                        "error_code": 104,
+                        "message": (
+                            f"API read() CRUD ERROR #1: Entity of type {params['type']} "
+                            "can not be accessed by this user. Rule: API Admin -- "
+                            f"PermissionRule 23679: DENY see_entity FOR entity_type => {params['type']}"
+                        ),
+                    })
+                    return
                 if state["mode"] == "event-log-fault" and params["type"] == "EventLogEntry":
                     self.respond({"exception": True, "error_code": 103, "message": "Read denied"})
                     return
@@ -1929,6 +1940,42 @@ def test_cli_clone_sudo_as_login(shotgun_site, tmp_path):
     )
     assert empty_result.returncode != 0
     assert "sudo_as_login must not be empty" in empty_result.stderr
+
+
+def test_cli_clone_warns_and_continues_on_entity_permission_error(shotgun_site, tmp_path):
+    """Warn on console and keep cloning remaining tables when an entity read is denied."""
+    server, _, state = shotgun_site
+    state["denied_entities"] = {"Task"}
+    state["records"][("Project", "active")] = [
+        {"type": "Project", "id": 1, "name": "Alpha", "sg_custom": None, "users": []},
+    ]
+    env = os.environ.copy()
+    for key in (
+        "SHOTGUN_SERVER", "SHOTGUN_LOGIN", "SHOTGUN_PASSWORD",
+        "SHOTGUN_SCRIPT_NAME", "SHOTGUN_API_KEY", "SHOTGUN_SUDO_AS_LOGIN",
+    ):
+        env.pop(key, None)
+
+    output = tmp_path / "partial_perms.sqlite"
+    result = subprocess.run(
+        [
+            "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
+            "--server", server, "--output", str(output),
+            "--script-name", "test-script", "--api-key", "test-key",
+            "--all-data",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr.count("Task could not be read due to permissions") == 1
+    assert "DENY see_entity FOR entity_type => Task" in result.stderr
+    with sqlite3.connect(output) as db:
+        assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM "Task"').fetchone()[0] == 0
 
 
 @pytest.mark.parametrize("storage_mode", ["sqlite", "directory"])

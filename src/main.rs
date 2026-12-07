@@ -185,6 +185,9 @@ fn write_clone_progress(
         schema_clone::CloneProgress::Status { message } => {
             writeln!(writer, "{message}")?;
         }
+        schema_clone::CloneProgress::Warning { message } => {
+            writeln!(writer, "Warning: {message}")?;
+        }
     }
     writer.flush()
 }
@@ -220,8 +223,16 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             };
             let selection = schema_clone::DataSelection::from_options(all_data, entity_types)?;
             let mut stdout = io::stdout();
+            let mut stderr = io::stderr();
+            let mut printed_warnings = std::collections::BTreeSet::new();
             let mut report_progress = |event: schema_clone::CloneProgress| {
-                let _ = write_clone_progress(&mut stdout, &event, verbose);
+                if let schema_clone::CloneProgress::Warning { message } = event {
+                    let _ = writeln!(stderr, "Warning: {message}");
+                    let _ = stderr.flush();
+                    printed_warnings.insert(message);
+                } else {
+                    let _ = write_clone_progress(&mut stdout, &event, verbose);
+                }
             };
             for warning in schema_clone::clone_schema_with_progress(
                 &server,
@@ -233,7 +244,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 file_storage.as_deref(),
                 Some(&mut report_progress),
             )? {
-                eprintln!("Warning: {warning}");
+                if !printed_warnings.contains(&warning) {
+                    eprintln!("Warning: {warning}");
+                }
             }
             println!("Created clone database: {}", output.display());
         }

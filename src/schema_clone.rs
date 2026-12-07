@@ -211,6 +211,21 @@ pub enum CloneProgress {
         /// Plain-English status message for the current step.
         message: &'static str,
     },
+    /// Non-fatal warning encountered while cloning (such as a permission denial).
+    Warning {
+        /// Plain-English warning message.
+        message: String,
+    },
+}
+
+/// Return whether an error is a Shotgun API permission denial on `read`.
+pub(crate) fn is_permission_fault(error: &(dyn Error + Send + Sync + 'static)) -> bool {
+    error.downcast_ref::<ApiFault>().is_some_and(|fault| {
+        fault.code == Some(104)
+            && (fault.message.starts_with("API read() CRUD ERROR #1:")
+                || fault.message.contains("can not be accessed by this user")
+                || fault.message.contains("PermissionRule"))
+    })
 }
 
 /// Clone schema and records, optionally downloading their file fields.
@@ -337,7 +352,20 @@ pub fn clone_schema_with_progress(
         source.report(CloneProgress::ReadingSchema {
             stage: "workday rules",
         });
-        Some(source.global_workday_rules()?)
+        match source.global_workday_rules() {
+            Ok(rules) => Some(rules),
+            Err(error) if is_permission_fault(error.as_ref()) => {
+                let message = format!(
+                    "WorkDayRule could not be read due to permissions ({error}); site-wide workday rules were skipped"
+                );
+                source.report(CloneProgress::Warning {
+                    message: message.clone(),
+                });
+                warnings.push(message);
+                None
+            }
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
@@ -1813,5 +1841,30 @@ mod tests {
             )
             .unwrap();
         assert!(Schema::load(&path).is_err());
+    }
+
+    /// Distinguish read permission denials from other API faults.
+    #[test]
+    fn recognizes_read_permission_faults() {
+        let denied: Box<dyn Error + Send + Sync> = Box::new(ApiFault {
+            method: "read".to_owned(),
+            code: Some(104),
+            message: "API read() CRUD ERROR #1: Entity of type CustomNonProjectEntity42 can not be accessed by this user. Rule: API Admin -- PermissionRule 23679: DENY see_entity FOR entity_type => CustomNonProjectEntity42".to_owned(),
+        });
+        assert!(is_permission_fault(denied.as_ref()));
+
+        let read_crud_10: Box<dyn Error + Send + Sync> = Box::new(ApiFault {
+            method: "read".to_owned(),
+            code: Some(104),
+            message: "API read() CRUD ERROR #10: Read failed".to_owned(),
+        });
+        assert!(!is_permission_fault(read_crud_10.as_ref()));
+
+        let generic_103: Box<dyn Error + Send + Sync> = Box::new(ApiFault {
+            method: "read".to_owned(),
+            code: Some(103),
+            message: "Read denied".to_owned(),
+        });
+        assert!(!is_permission_fault(generic_103.as_ref()));
     }
 }
