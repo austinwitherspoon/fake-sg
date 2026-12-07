@@ -672,74 +672,9 @@ impl<'a> Source<'a> {
 
     /// Find site-wide-looking rules whose event log shows a project or user owner.
     ///
-    /// A rule owned by a retired record reads with a null owner. Its change
-    /// events still name the owner it was given, so the latest owner event
-    /// decides. Returns the IDs of owned rules and of rules with any change
-    /// events; rules without events may predate the retained event log.
-    fn workday_rule_owners(&self, ids: &[i64]) -> schema::Result<(BTreeSet<i64>, BTreeSet<i64>)> {
-        let wanted: BTreeSet<i64> = ids.iter().copied().collect();
-        let mut latest: BTreeMap<i64, (i64, bool)> = BTreeMap::new();
-        let mut logged = BTreeSet::new();
-        for chunk in ids.chunks(100) {
-            let links: Vec<Value> = chunk
-                .iter()
-                .map(|id| json!({"type": "WorkDayRule", "id": id}))
-                .collect();
-            let events = self.read_all(
-                &json!({
-                    "type": "EventLogEntry",
-                    "return_fields": ["entity", "attribute_name", "meta"],
-                    "filters": {"logical_operator": "and", "conditions": [
-                        {"path": "event_type", "relation": "is", "values": ["Shotgun_WorkDayRule_Change"]},
-                        {"path": "entity", "relation": "in", "values": links}
-                    ]},
-                    "return_only": "active"
-                }),
-                "EventLogEntry",
-            )?;
-            for event in events {
-                let (Some(event_id), Some(rule)) = (
-                    event.get("id").and_then(Value::as_i64),
-                    event
-                        .get("entity")
-                        .filter(|entity| {
-                            entity.get("type").and_then(Value::as_str) == Some("WorkDayRule")
-                        })
-                        .and_then(|entity| entity.get("id"))
-                        .and_then(Value::as_i64),
-                ) else {
-                    continue;
-                };
-                if !wanted.contains(&rule) {
-                    continue;
-                }
-                logged.insert(rule);
-                if !matches!(
-                    event.get("attribute_name").and_then(Value::as_str),
-                    Some("project" | "user")
-                ) {
-                    continue;
-                }
-                let owned = event
-                    .get("meta")
-                    .and_then(|meta| meta.get("new_value"))
-                    .is_some_and(|value| !value.is_null());
-                if latest.get(&rule).is_none_or(|(seen, _)| *seen < event_id) {
-                    latest.insert(rule, (event_id, owned));
-                }
-            }
-        }
-        let owned = latest
-            .into_iter()
-            .filter_map(|(rule, (_, owned))| owned.then_some(rule))
-            .collect();
-        Ok((owned, logged))
-    }
-
     /// Fetch only site-wide calendar settings, including them even in schema-only clones.
     fn global_workday_rules(&self) -> schema::Result<Vec<GlobalWorkdayRule>> {
         let mut rules = Vec::new();
-        let mut ids = Vec::new();
         let records = self.read_all(
             &json!({
                 "type": "WorkDayRule",
@@ -786,31 +721,10 @@ impl<'a> Source<'a> {
                 precedence,
                 description,
             ));
-            ids.push(rule.get("id").and_then(Value::as_i64));
         }
-        // The event log shows which null-owner rules belong to retired owners. Rules
-        // it confirms as site-wide skip the source-calendar check below.
-        let known: Vec<i64> = ids.iter().flatten().copied().collect();
-        let (owned, logged) = match self.workday_rule_owners(&known) {
-            Ok(found) => found,
-            Err(error) => {
-                eprintln!(
-                    "Warning: could not read WorkDayRule events ({error}); checking site rules against the source calendar only"
-                );
-                (BTreeSet::new(), BTreeSet::new())
-            }
-        };
-        let mut confirmed = Vec::new();
-        let mut unconfirmed = Vec::new();
-        for (rule, id) in rules.into_iter().zip(ids) {
-            match id {
-                Some(id) if owned.contains(&id) => {}
-                Some(id) if logged.contains(&id) => confirmed.push(rule),
-                _ => unconfirmed.push(rule),
-            }
-        }
-        let mut rules = unconfirmed;
         // A retired owner can read as null, making its scoped rule look site-wide.
+        // Verify exception dates against the source site-wide calendar and omit
+        // rules that do not match it.
         let recurring_dates = rules
             .iter()
             .map(recurring_exception_date)
@@ -891,8 +805,7 @@ impl<'a> Source<'a> {
                 keep.then_some(rule)
             })
             .collect();
-        confirmed.extend(rules);
-        Ok(confirmed)
+        Ok(rules)
     }
 
     /// Validate the URL and prepare a client without exposing credentials in errors.
