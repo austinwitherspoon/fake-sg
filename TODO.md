@@ -299,7 +299,7 @@ reference sections replay green.
 - [x] `POST /entity/_text_search`: `text`, `entity_types`, `sort`, `page`;
   map engine output to `{"id","type","attributes":{"name","links","status"},
   "links":{"self"}}`; no pagination links.
-- [ ] Settle how `_text_search` applies `sort` and `page`.
+- [x] Settle how `_text_search` applies `sort` and `page`.
 - [ ] `GET /schema` and `GET /schema/{entity}` (path kept as given) with
   `project_id`.
 - [ ] `GET /schema/{entity}/fields[/{field}]` field records with `project_id`
@@ -396,7 +396,7 @@ reference sections replay green.
 - [ ] Order of auth, content-type, JSON, and parameter checks.
 - [ ] Exact `page[size]` upper bound.
 - [ ] Default list ordering with no `sort`.
-- [ ] Whether `_text_search` honors `sort` and `page`.
+- [x] Whether `_text_search` honors `sort` and `page`.
 - [x] `multi_entity_update_modes` in `PUT` (§2.8).
 - [ ] Filmstrip upload type, transcode success body, and upload URL
   `expiration` window.

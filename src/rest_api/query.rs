@@ -727,4 +727,94 @@ mod tests {
             format!("/api/v1.1/entity/shots/{}", first["id"])
         );
     }
+
+    /// `_text_search` validates and applies `page` slicing while ignoring `sort`.
+    #[tokio::test]
+    async fn text_search_paginates_and_ignores_sort() {
+        let (app, bearer, _file) = test_app().await;
+        let post = |payload: Value| {
+            let app = app.clone();
+            let bearer = bearer.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/api/v1.1/entity/_text_search")
+                            .header(header::ACCEPT, "application/json")
+                            .header(
+                                header::CONTENT_TYPE,
+                                "application/vnd+shotgun.api3_array+json",
+                            )
+                            .header(header::AUTHORIZATION, &bearer)
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        let (status, base) = post(json!({"text": "sh", "entity_types": {"Shot": []}})).await;
+        assert_eq!(status, StatusCode::OK);
+        let base_ids: Vec<i64> = base["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(base_ids.len(), 3);
+
+        // `sort` values (including empty string) are ignored and preserve engine order.
+        for sort in ["name", "-name", "-id", ""] {
+            let (status, sorted) =
+                post(json!({"text": "sh", "entity_types": {"Shot": []}, "sort": sort})).await;
+            assert_eq!(status, StatusCode::OK);
+            let ids: Vec<i64> = sorted["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].as_i64().unwrap())
+                .collect();
+            assert_eq!(ids, base_ids);
+        }
+
+        // `page.size` and `page.number` slice the ranked matches.
+        let (status, page1) = post(json!({
+            "text": "sh",
+            "entity_types": {"Shot": []},
+            "page": {"size": 2, "number": 1},
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page1["data"].as_array().unwrap().len(), 2);
+
+        let (status, page2) = post(json!({
+            "text": "sh",
+            "entity_types": {"Shot": []},
+            "page": {"size": 2, "number": 2},
+        }))
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page2["data"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["data"][0]["id"], base_ids[2]);
+
+        // Invalid `page.size` returns dry-validation fault.
+        let (status, invalid) = post(json!({
+            "text": "sh",
+            "entity_types": {"Shot": []},
+            "page": {"size": 0},
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            invalid["errors"][0]["source"],
+            json!({"page": {"size": ["size must be greater than 0"]}})
+        );
+    }
 }

@@ -940,8 +940,10 @@ and the calendar and work day rule sections.
    - There are no pagination links.
    - REST accepts the captured two-character query `ab`, while RPC rejects
      text shorter than three characters.
-   - **To verify:** how `sort` and `page` apply, since they looked ignored
-     in one probe.
+   - Observed on the reference site: `page.size` and `page.number` are
+     validated (`size must be greater than 0`, etc.) and slice the ranked
+     results with no pagination links; `sort` (including `""`, `"name"`,
+     `"-name"`, and `"-id"`) is ignored.
 3. Schema reads with `project_id`, field create, update, and delete, and the
    **new** field revive (unretire the field's metadata in `schema_ops`).
 
