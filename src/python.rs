@@ -190,11 +190,13 @@ fn start_server(
 /// Set download_files=True to store downloaded files in SQLite (with a 64 MiB
 /// limit per file), or file_storage to download them into a new or empty
 /// directory without a size limit. These options are mutually exclusive.
+/// Pass sudo_as_login to act as another Shotgun user when authenticating to the
+/// source server.
 /// The file can contain sensitive site data; protect it accordingly. The server
 /// loads the schema; find/find_one and mutation support are partial.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
-#[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None, all_data=false, entity_types=None, account_passwords=None, download_files=false, file_storage=None))]
+#[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None, sudo_as_login=None, all_data=false, entity_types=None, account_passwords=None, download_files=false, file_storage=None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "The Python API exposes credentials, data selection, and file storage as keywords"
@@ -207,6 +209,7 @@ fn clone_schema(
     api_key: Option<String>,
     login: Option<String>,
     password: Option<String>,
+    sudo_as_login: Option<String>,
     all_data: bool,
     entity_types: Option<Vec<String>>,
     account_passwords: Option<std::collections::BTreeMap<String, String>>,
@@ -218,8 +221,9 @@ fn clone_schema(
             "download_files and file_storage cannot be combined",
         ));
     }
-    let credentials = schema_clone::credentials(script_name, api_key, login, password)
-        .map_err(PyValueError::new_err)?;
+    let credentials =
+        schema_clone::credentials(script_name, api_key, login, password, sudo_as_login)
+            .map_err(PyValueError::new_err)?;
     let account_passwords = AccountPasswords::new(account_passwords.unwrap_or_default())
         .map_err(PyValueError::new_err)?;
     let selection = schema_clone::DataSelection::from_options(all_data, entity_types)

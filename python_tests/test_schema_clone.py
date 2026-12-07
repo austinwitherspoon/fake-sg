@@ -1794,7 +1794,7 @@ def test_cli_clone_supports_data_modes(
     env = os.environ.copy()
     for key in (
         "SHOTGUN_SERVER", "SHOTGUN_LOGIN", "SHOTGUN_PASSWORD",
-        "SHOTGUN_SCRIPT_NAME", "SHOTGUN_API_KEY",
+        "SHOTGUN_SCRIPT_NAME", "SHOTGUN_API_KEY", "SHOTGUN_SUDO_AS_LOGIN",
     ):
         env.pop(key, None)
     result = subprocess.run(
@@ -1836,7 +1836,7 @@ def test_cli_clone_progress_and_verbose_output(shotgun_site, tmp_path):
     env = os.environ.copy()
     for key in (
         "SHOTGUN_SERVER", "SHOTGUN_LOGIN", "SHOTGUN_PASSWORD",
-        "SHOTGUN_SCRIPT_NAME", "SHOTGUN_API_KEY",
+        "SHOTGUN_SCRIPT_NAME", "SHOTGUN_API_KEY", "SHOTGUN_SUDO_AS_LOGIN",
     ):
         env.pop(key, None)
 
@@ -1881,6 +1881,54 @@ def test_cli_clone_progress_and_verbose_output(shotgun_site, tmp_path):
     assert "Copied Project: 3 rows (2 active, 1 retired)" in verbose_result.stdout
     assert "Copied HumanUser: 0 rows" in verbose_result.stdout
     assert "[100%] Copied 5 tables." in verbose_result.stdout
+
+
+def test_cli_clone_sudo_as_login(shotgun_site, tmp_path):
+    """Check `--sudo-as-login` sends `sudo_as_login` in auth params and rejects empty values."""
+    server, requests, _ = shotgun_site
+    env = os.environ.copy()
+    for key in (
+        "SHOTGUN_SERVER", "SHOTGUN_LOGIN", "SHOTGUN_PASSWORD",
+        "SHOTGUN_SCRIPT_NAME", "SHOTGUN_API_KEY", "SHOTGUN_SUDO_AS_LOGIN",
+    ):
+        env.pop(key, None)
+
+    output = tmp_path / "sudo.sqlite"
+    result = subprocess.run(
+        [
+            "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
+            "--server", server, "--output", str(output),
+            "--script-name", "test-script", "--api-key", "test-key",
+            "--sudo-as-login", "alice",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert requests[0][1]["params"] == [{
+        "script_name": "test-script",
+        "script_key": "test-key",
+        "sudo_as_login": "alice",
+    }]
+
+    empty_result = subprocess.run(
+        [
+            "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
+            "--server", server, "--output", str(tmp_path / "empty.sqlite"),
+            "--script-name", "test-script", "--api-key", "test-key",
+            "--sudo-as-login", "",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert empty_result.returncode != 0
+    assert "sudo_as_login must not be empty" in empty_result.stderr
 
 
 @pytest.mark.parametrize("storage_mode", ["sqlite", "directory"])

@@ -272,10 +272,11 @@ Use either a user login or a script API key (not both):
 
 - **User login:** `SHOTGUN_SERVER`, `SHOTGUN_LOGIN`, `SHOTGUN_PASSWORD`
 - **Script key:** `SHOTGUN_SERVER`, `SHOTGUN_SCRIPT_NAME`, `SHOTGUN_API_KEY`
+- **Sudo (optional):** `SHOTGUN_SUDO_AS_LOGIN` (or `--sudo-as-login` / `sudo_as_login=...`)
 
-CLI flags (`--server`, `--login`, `--password`, `--script-name`, `--api-key`)
-are also available, but environment variables are recommended so passwords don't
-end up in your shell history.
+CLI flags (`--server`, `--login`, `--password`, `--script-name`, `--api-key`,
+`--sudo-as-login`) are also available, but environment variables are recommended
+so passwords don't end up in your shell history.
 
 ### Good to know
 

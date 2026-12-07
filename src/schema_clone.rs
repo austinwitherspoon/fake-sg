@@ -29,8 +29,27 @@ pub(crate) mod records;
 
 /// Credentials for either of the authentication methods supported by Shotgun.
 pub enum Credentials {
-    Script { name: String, key: String },
-    User { login: String, password: String },
+    Script {
+        name: String,
+        key: String,
+        sudo_as_login: Option<String>,
+    },
+    User {
+        login: String,
+        password: String,
+        sudo_as_login: Option<String>,
+    },
+}
+
+impl Credentials {
+    /// Return the optional `sudo_as_login` target for these credentials.
+    fn sudo_as_login(&self) -> Option<&str> {
+        match self {
+            Self::Script { sudo_as_login, .. } | Self::User { sudo_as_login, .. } => {
+                sudo_as_login.as_deref()
+            }
+        }
+    }
 }
 
 /// Select one complete credential pair and reject empty, incomplete, or mixed pairs.
@@ -39,13 +58,25 @@ pub fn credentials(
     api_key: Option<String>,
     login: Option<String>,
     password: Option<String>,
+    sudo_as_login: Option<String>,
 ) -> Result<Credentials, &'static str> {
+    if sudo_as_login.as_deref() == Some("") {
+        return Err("sudo_as_login must not be empty");
+    }
     match (script_name, api_key, login, password) {
         (Some(name), Some(key), None, None) if !name.is_empty() && !key.is_empty() => {
-            Ok(Credentials::Script { name, key })
+            Ok(Credentials::Script {
+                name,
+                key,
+                sudo_as_login,
+            })
         }
         (None, None, Some(login), Some(password)) if !login.is_empty() && !password.is_empty() => {
-            Ok(Credentials::User { login, password })
+            Ok(Credentials::User {
+                login,
+                password,
+                sudo_as_login,
+            })
         }
         _ => Err("provide either a script name and API key or a login and password"),
     }
@@ -868,12 +899,24 @@ impl<'a> Source<'a> {
             .redirect(Policy::none())
             .timeout(Duration::from_secs(120))
             .build()?;
-        let auth = match credentials {
-            Credentials::Script { name, key } => json!({"script_name": name, "script_key": key}),
-            Credentials::User { login, password } => {
+        let mut auth = match credentials {
+            Credentials::Script { name, key, .. } => {
+                json!({"script_name": name, "script_key": key})
+            }
+            Credentials::User {
+                login, password, ..
+            } => {
                 json!({"user_login": login, "user_password": password})
             }
         };
+        if let Some(sudo_as_login) = credentials.sudo_as_login()
+            && let Some(object) = auth.as_object_mut()
+        {
+            object.insert(
+                "sudo_as_login".to_owned(),
+                Value::String(sudo_as_login.to_owned()),
+            );
+        }
         let api_url = base.join("api3/json")?;
         Ok(Self {
             client,

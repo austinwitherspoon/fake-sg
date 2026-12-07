@@ -65,6 +65,9 @@ enum Command {
         /// Shotgun user password.
         #[arg(long, env = "SHOTGUN_PASSWORD", hide_env_values = true)]
         password: Option<String>,
+        /// Act as this Shotgun user login when authenticating to the source server.
+        #[arg(long, env = "SHOTGUN_SUDO_AS_LOGIN")]
+        sudo_as_login: Option<String>,
         /// Copy all API-visible entity records (default: schema only).
         #[arg(long, conflicts_with = "entity_types")]
         all_data: bool,
@@ -199,6 +202,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             api_key,
             login,
             password,
+            sudo_as_login,
             all_data,
             entity_types,
             download_files,
@@ -206,7 +210,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             account_passwords,
             verbose,
         }) => {
-            let credentials = schema_clone::credentials(script_name, api_key, login, password)?;
+            let credentials =
+                schema_clone::credentials(script_name, api_key, login, password, sudo_as_login)?;
             let account_passwords = AccountPasswords::parse(account_passwords)?;
             let entity_types = if entity_types.is_empty() {
                 None
@@ -320,6 +325,46 @@ mod tests {
         assert!(matches!(
             short_args.command,
             Some(Command::CloneSchema { verbose: true, .. })
+        ));
+    }
+
+    /// Parse `--sudo-as-login` on `clone-schema` and confirm it defaults to `None`.
+    #[test]
+    fn parses_clone_schema_sudo_as_login_flag() {
+        let default_args = Arguments::try_parse_from([
+            "fake-sg",
+            "clone-schema",
+            "--server",
+            "https://example.com",
+            "--output",
+            "out.sqlite",
+        ])
+        .unwrap();
+        assert!(matches!(
+            default_args.command,
+            Some(Command::CloneSchema {
+                sudo_as_login: None,
+                ..
+            })
+        ));
+
+        let sudo_args = Arguments::try_parse_from([
+            "fake-sg",
+            "clone-schema",
+            "--server",
+            "https://example.com",
+            "--output",
+            "out.sqlite",
+            "--sudo-as-login",
+            "alice",
+        ])
+        .unwrap();
+        assert!(matches!(
+            sudo_args.command,
+            Some(Command::CloneSchema {
+                sudo_as_login: Some(login),
+                ..
+            }) if login == "alice"
         ));
     }
 
