@@ -1249,7 +1249,8 @@ mod tests {
             }
         });
         let (schema, warnings) = parse_schema(&official, &entities, &javascript).unwrap();
-        assert!(warnings.iter().any(|warning| warning.contains("summary")));
+        // Computed fields are expected to have no column, so they are not warned about.
+        assert!(!warnings.iter().any(|warning| warning.contains("summary")));
         schema
     }
 
