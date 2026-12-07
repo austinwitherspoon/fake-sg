@@ -300,7 +300,7 @@ reference sections replay green.
   map engine output to `{"id","type","attributes":{"name","links","status"},
   "links":{"self"}}`; no pagination links.
 - [x] Settle how `_text_search` applies `sort` and `page`.
-- [ ] `GET /schema` and `GET /schema/{entity}` (path kept as given) with
+- [x] `GET /schema` and `GET /schema/{entity}` (path kept as given) with
   `project_id`.
 - [ ] `GET /schema/{entity}/fields[/{field}]` field records with `project_id`
   affecting `visible` and `valid_values`.

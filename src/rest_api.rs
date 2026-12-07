@@ -17,6 +17,7 @@ mod inflect;
 mod jwt;
 mod params;
 mod query;
+mod schema;
 mod search;
 mod secrets;
 mod token;
@@ -320,6 +321,21 @@ async fn dispatch(
         {
             let media = query_media(&headers, content_type(accept));
             return query::summarize(context, segment, body, media, content_type(accept)).await;
+        }
+        ["schema"] if method == Method::GET || head => {
+            return schema::list_entities(prefix, uri.query(), context, content_type(accept), head)
+                .await;
+        }
+        ["schema", segment] if !segment.is_empty() && (method == Method::GET || head) => {
+            return schema::get_entity(
+                prefix,
+                segment,
+                uri.query(),
+                context,
+                content_type(accept),
+                head,
+            )
+            .await;
         }
         _ => {}
     }
