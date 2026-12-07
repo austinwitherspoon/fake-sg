@@ -615,6 +615,7 @@ pub(super) fn copy(
         {
             states.push(RecordState::Retired);
         }
+        let mut omitted = BTreeSet::new();
         for state in states {
             let mut page = 1u64;
             loop {
@@ -624,7 +625,8 @@ pub(super) fn copy(
                     .and_then(Value::as_array)
                     .ok_or_else(|| io::Error::other(format!("read {name}: missing entities")))?;
                 for row in rows {
-                    let record = validate_record(name, row, &fields)?;
+                    let record = validate_record(name, row)?;
+                    warn_omitted_fields(name, &record, &fields, &mut omitted, warnings);
                     if selected.is_some() && layouts.contains_key(name) {
                         pending.push((
                             name,
@@ -676,7 +678,7 @@ pub(super) fn copy(
             let mut inserted = false;
             for (name, entity, row, retired, fields) in pending {
                 if connection_endpoints_copied(&row, &layouts[name], &copied)? {
-                    let record = validate_record(name, &row, &fields)?;
+                    let record = validate_record(name, &row)?;
                     insert_record(database, name, entity, &record, retired, &fields)?;
                     if !retired {
                         edges.collect(name, entity, &record)?;
@@ -1123,12 +1125,8 @@ fn reference(value: &Value) -> schema::Result<(SqlValue, SqlValue)> {
     Ok((SqlValue::Text(kind.to_owned()), SqlValue::Integer(id)))
 }
 
-/// Validate the identity and requested fields even when a record will be filtered out.
-fn validate_record<'a>(
-    entity_name: &str,
-    row: &'a Value,
-    requested_fields: &[&str],
-) -> schema::Result<ValidatedRecord<'a>> {
+/// Validate the identity of a source record even when it will be filtered out.
+fn validate_record<'a>(entity_name: &str, row: &'a Value) -> schema::Result<ValidatedRecord<'a>> {
     let fields = row
         .as_object()
         .ok_or_else(|| io::Error::other(format!("read {entity_name}: record is not an object")))?;
@@ -1140,15 +1138,24 @@ fn validate_record<'a>(
     if fields.get("type").and_then(Value::as_str) != Some(entity_name) {
         return Err(io::Error::other(format!("read {entity_name}: invalid record type")).into());
     }
-    for name in requested_fields {
-        if !fields.contains_key(*name) {
-            return Err(io::Error::other(format!(
-                "read {entity_name}: record is missing field {name}"
-            ))
-            .into());
+    Ok(ValidatedRecord { id, fields })
+}
+
+/// Record a one-time warning for any requested field omitted by the source server.
+fn warn_omitted_fields<'a>(
+    entity_name: &str,
+    record: &ValidatedRecord<'_>,
+    requested_fields: &[&'a str],
+    omitted: &mut BTreeSet<&'a str>,
+    warnings: &mut Vec<String>,
+) {
+    for &field in requested_fields {
+        if !record.fields.contains_key(field) && omitted.insert(field) {
+            warnings.push(format!(
+                "{entity_name}.{field} was omitted by the source server; its values could not be copied"
+            ));
         }
     }
-    Ok(ValidatedRecord { id, fields })
 }
 
 /// Insert one source record using only the schema's physical column mappings.
@@ -1171,12 +1178,6 @@ fn insert_record(
             continue;
         }
         let Some(value) = object.get(name) else {
-            if !is_computed(&field.data_type, field.javascript_schema()) {
-                return Err(io::Error::other(format!(
-                    "read {entity_name}: record is missing field {name}"
-                ))
-                .into());
-            }
             continue;
         };
         match &field.storage {
@@ -1564,7 +1565,7 @@ mod tests {
         {
             let id = (index + 1) as i64;
             let row = json!({"id": id, "type": "Note", "meta": value});
-            let record = validate_record("Note", &row, &["meta"]).unwrap();
+            let record = validate_record("Note", &row).unwrap();
             insert_record(&transaction, "Note", &entity, &record, false, &["meta"]).unwrap();
             let stored: String = transaction
                 .query_row("SELECT meta FROM Note WHERE id = ?", [id], |row| row.get(0))
@@ -1603,7 +1604,7 @@ mod tests {
         let row = json!({
             "id": 1, "type": "Asset", "length": "-1-13", "meta": "text", "password_proxy": "*******",
         });
-        let record = validate_record("Asset", &row, &fields).unwrap();
+        let record = validate_record("Asset", &row).unwrap();
         insert_record(&transaction, "Asset", &entity, &record, false, &fields).unwrap();
         let stored: (i64, String, Option<String>) = transaction
             .query_row(
@@ -1614,9 +1615,62 @@ mod tests {
             .unwrap();
         assert_eq!(stored, (-3, "\"text\"".to_owned(), None));
         let other = json!({"id": 2, "type": "Asset", "length": "10+05", "meta": null, "password_proxy": null});
-        let record = validate_record("Asset", &other, &fields).unwrap();
+        let record = validate_record("Asset", &other).unwrap();
         let error =
             insert_record(&transaction, "Asset", &entity, &record, false, &fields).unwrap_err();
         assert!(error.to_string().contains("format `10-05`"), "{error}");
+    }
+
+    /// Warn once and store NULL when the source server omits a requested field from read rows.
+    #[test]
+    fn omitted_source_field_warns_once_and_inserts_null() {
+        let field = |kind: &str, column: &str| Field {
+            display_column_id: None,
+            data_type: FieldType::new(kind, Metadata::new(Some(json!({})), None, None)).unwrap(),
+            display_name: None,
+            description: None,
+            storage: FieldStorage::Scalar(column.into()),
+        };
+        let entity = Entity {
+            fields: BTreeMap::from([
+                ("code".into(), field("text", "code")),
+                ("sg_asset_type".into(), field("list", "sg_asset_type")),
+            ]),
+            ..Entity::default()
+        };
+        let mut database = Connection::open_in_memory().unwrap();
+        database
+            .execute(
+                "CREATE TABLE Asset (id INTEGER PRIMARY KEY, code TEXT, sg_asset_type TEXT)",
+                [],
+            )
+            .unwrap();
+        let transaction = database.transaction().unwrap();
+        let fields = ["code", "sg_asset_type"];
+        let mut omitted = BTreeSet::new();
+        let mut warnings = Vec::new();
+        for (id, code) in [(1, "Hero"), (2, "Prop")] {
+            let row = json!({"id": id, "type": "Asset", "code": code});
+            let record = validate_record("Asset", &row).unwrap();
+            warn_omitted_fields("Asset", &record, &fields, &mut omitted, &mut warnings);
+            insert_record(&transaction, "Asset", &entity, &record, false, &fields).unwrap();
+        }
+        assert_eq!(
+            warnings,
+            vec![
+                "Asset.sg_asset_type was omitted by the source server; its values could not be copied"
+            ]
+        );
+        let stored: Vec<(i64, String, Option<String>)> = transaction
+            .prepare("SELECT id, code, sg_asset_type FROM Asset ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            stored,
+            vec![(1, "Hero".to_owned(), None), (2, "Prop".to_owned(), None)]
+        );
     }
 }

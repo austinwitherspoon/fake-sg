@@ -1510,6 +1510,30 @@ def test_unreadable_dynamic_field_warns_and_other_fields_are_copied(
         ]
 
 
+def test_omitted_field_warns_once_and_other_fields_are_copied(
+    shotgun_site, tmp_path, capfd
+):
+    """Warn once and leave NULL when the source server omits a requested field."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["records"] = {
+        ("Project", "active"): [
+            {"type": "Project", "id": 1, "name": "First", "users": []},
+            {"type": "Project", "id": 2, "name": "Second", "users": []},
+        ],
+    }
+    output = tmp_path / "omitted.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    stderr = capfd.readouterr().err
+    assert stderr.count("Project.sg_custom was omitted by the source server") == 1
+    with sqlite3.connect(output) as db:
+        assert db.execute('SELECT name, sg_custom FROM "Project" ORDER BY id').fetchall() == [
+            ("First", None),
+            ("Second", None),
+        ]
+
+
 def test_hidden_shared_join_preserves_distinct_sources(shotgun_site, tmp_path):
     """Copy links into a hidden join when multiple source types share one target type."""
     import fake_sg
