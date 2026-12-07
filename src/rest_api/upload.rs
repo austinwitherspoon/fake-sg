@@ -3,12 +3,14 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
-    http::{StatusCode, header},
+    body::Bytes,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde_json::{Map, Value, json};
 
 use crate::{
+    file_storage::{PendingUpload, SQLITE_FILE_LIMIT},
     preferences::SitePreferences,
     schema::{self, FieldType, Schema},
     shotgun_api::{OpContext, identity},
@@ -22,6 +24,9 @@ use super::{
 
 /// Lifetime in seconds for signed REST upload URLs, matching the reference server.
 const UPLOAD_URL_EXPIRATION_SECONDS: i64 = 15;
+
+/// Lifetime in seconds for pending uploaded bytes awaiting completion.
+const PENDING_UPLOAD_TTL_SECONDS: i64 = 3600;
 
 /// Return the current Unix timestamp in seconds.
 fn now_unix_secs() -> Result<i64, String> {
@@ -334,6 +339,204 @@ pub(super) async fn start(
         }
         Err(error) => {
             eprintln!("REST upload start task failed: {error}");
+            error::server_error(content_type)
+        }
+    }
+}
+
+/// Handle `PUT /entity/{entity}/{id}[/{field}]/_upload?...`.
+///
+/// Verifies the signed query parameters, rejects multipart form bodies, enforces
+/// the SQLite file size limit, and stores the raw bytes in `_fake_sg_pending_uploads`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn transfer(
+    prefix: &'static str,
+    segment: &str,
+    record_id: i64,
+    field_name: Option<&str>,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: Bytes,
+    context: OpContext,
+    content_type: &'static str,
+) -> Response {
+    let mut filename: Option<String> = None;
+    let mut user_id_raw: Option<String> = None;
+    let mut user_type: Option<String> = None;
+    let mut expiration_raw: Option<String> = None;
+    let mut signature: Option<String> = None;
+    if let Some(query) = query {
+        for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+            match key.as_ref() {
+                "filename" => filename = Some(value.into_owned()),
+                "user_id" => user_id_raw = Some(value.into_owned()),
+                "user_type" => user_type = Some(value.into_owned()),
+                "expiration" => expiration_raw = Some(value.into_owned()),
+                "signature" => signature = Some(value.into_owned()),
+                _ => {}
+            }
+        }
+    }
+
+    let mut missing = Map::new();
+    for (key, value) in [
+        ("filename", filename.as_deref()),
+        ("user_id", user_id_raw.as_deref()),
+        ("user_type", user_type.as_deref()),
+        ("expiration", expiration_raw.as_deref()),
+        ("signature", signature.as_deref()),
+    ] {
+        if value.is_none_or(str::is_empty) {
+            missing.insert(key.into(), json!([format!("{key} is missing")]));
+        }
+    }
+    if !missing.is_empty() {
+        return invalid_params(missing).render(content_type, false);
+    }
+
+    let request_content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let media_type = request_content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media_type.starts_with("multipart/") || body.is_empty() {
+        return upload_error("File missing. The file must be uploaded as the body of the request.")
+            .render(content_type, false);
+    }
+
+    if let Some(limit) = context.options.file_storage.size_limit()
+        && body.len() > limit
+    {
+        return RestError {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            code: 103,
+            title: format!(
+                "Upload is larger than the {} MiB limit for files stored in SQLite; \
+                 start fake-sg with a file storage directory to upload larger files",
+                SQLITE_FILE_LIMIT / (1024 * 1024)
+            ),
+            source: json!({}),
+            detail: Value::Null,
+            id: Some(json!(1)),
+            crud_error_uuid: false,
+        }
+        .render(content_type, false);
+    }
+
+    let filename = filename.expect("checked non-empty");
+    let user_id_raw = user_id_raw.expect("checked non-empty");
+    let user_type = user_type.expect("checked non-empty");
+    let expiration_raw = expiration_raw.expect("checked non-empty");
+    let signature = signature.expect("checked non-empty");
+    let segment = segment.to_owned();
+    let field_name = field_name.map(str::to_owned);
+
+    let result =
+        tokio::task::spawn_blocking(move || -> Result<Value, Result<Box<RestError>, String>> {
+            let schema = context
+                .schema
+                .read()
+                .map_err(|error| Err(error.to_string()))?;
+            let conn = context
+                .database
+                .open_read_only()
+                .map_err(|error| Err(error.to_string()))?;
+            let preferences =
+                SitePreferences::load(&conn).map_err(|error| Err(error.to_string()))?;
+            drop(conn);
+            let (_entity_type, canonical_plural, _upload_type) =
+                resolve_upload_target(&schema, &preferences, &segment, field_name.as_deref())
+                    .map_err(Ok)?;
+
+            let complete_upload = match field_name.as_deref() {
+                Some(field) => {
+                    format!("{prefix}/entity/{canonical_plural}/{record_id}/{field}/_upload")
+                }
+                None => format!("{prefix}/entity/{canonical_plural}/{record_id}/_upload"),
+            };
+
+            let (Ok(user_id), Ok(expiration)) =
+                (user_id_raw.parse::<i64>(), expiration_raw.parse::<i64>())
+            else {
+                return Err(Ok(Box::new(upload_error("Signature did not match"))));
+            };
+            let now = now_unix_secs().map_err(Err)?;
+            let valid = secrets::verify_upload(
+                &context.database,
+                &UploadSignatureParams {
+                    path: &complete_upload,
+                    expiration,
+                    filename: &filename,
+                    user_id,
+                    user_type: &user_type,
+                },
+                &signature,
+                now,
+            )
+            .map_err(|error| Err(error.to_string()))?;
+            if !valid {
+                return Err(Ok(Box::new(upload_error("Signature did not match"))));
+            }
+
+            let upload_id = super::token::new_uuid().map_err(|error| Err(error.to_string()))?;
+            let inferred_type = mime_guess::from_path(&filename)
+                .first_or_octet_stream()
+                .essence_str()
+                .to_owned();
+            let pending = PendingUpload {
+                upload_id: upload_id.clone(),
+                user_type,
+                user_id,
+                path: complete_upload.clone(),
+                filename: filename.clone(),
+                content_type: inferred_type,
+                bytes: body.to_vec(),
+                created_at: now,
+            };
+
+            let conn = context
+                .database
+                .open_read_write()
+                .map_err(|error| Err(error.to_string()))?;
+            conn.busy_timeout(Duration::from_secs(5))
+                .map_err(|error| Err(error.to_string()))?;
+            context
+                .options
+                .file_storage
+                .prune_expired_pending(&conn, now.saturating_sub(PENDING_UPLOAD_TTL_SECONDS))
+                .map_err(|error| Err(error.to_string()))?;
+            context
+                .options
+                .file_storage
+                .store_pending(&conn, &pending)
+                .map_err(|error| Err(error.to_string()))?;
+
+            Ok(json!({
+                "data": {
+                    "upload_id": upload_id,
+                    "original_filename": filename,
+                },
+                "links": {
+                    "complete_upload": complete_upload,
+                }
+            }))
+        })
+        .await;
+
+    match result {
+        Ok(Ok(body)) => json_response(StatusCode::OK, content_type, body, false),
+        Ok(Err(Ok(rest_error))) => rest_error.render(content_type, false),
+        Ok(Err(Err(error))) => {
+            eprintln!("REST upload transfer failed: {error}");
+            error::server_error(content_type)
+        }
+        Err(error) => {
+            eprintln!("REST upload transfer task failed: {error}");
             error::server_error(content_type)
         }
     }
@@ -777,5 +980,158 @@ mod tests {
             body["errors"][0]["title"],
             "Failed to abort S3 multipart upload"
         );
+    }
+
+    /// Verify signed PUT transfer, bad/expired signatures, missing params, and multipart rejection.
+    #[tokio::test]
+    async fn signed_put_stores_pending_upload_and_rejects_invalid_requests() {
+        let (app, dir, token) = test_app();
+
+        // Missing query params
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/v1.1/entity/assets/1/_upload")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from("hello"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["errors"][0]["title"], "Request Parameters invalid.");
+        assert_eq!(
+            body["errors"][0]["source"]["signature"],
+            json!(["signature is missing"])
+        );
+
+        // Start upload to obtain signed URL
+        let start = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1.1/entity/assets/1/sg_creative_brief/_upload?filename=synthetic.txt")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::OK);
+        let start_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(start.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let signed_url = start_body["links"]["upload"].as_str().unwrap();
+        let signed_path = signed_url
+            .strip_prefix("http://127.0.0.1:8080")
+            .unwrap()
+            .to_owned();
+
+        // Multipart body rejection
+        let multipart = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(&signed_path)
+                    .header(
+                        header::CONTENT_TYPE,
+                        "multipart/form-data; boundary=synthetic",
+                    )
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from("--synthetic--\r\n"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(multipart.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(multipart.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["errors"][0]["id"], 1);
+        assert_eq!(
+            body["errors"][0]["title"],
+            "File missing. The file must be uploaded as the body of the request."
+        );
+
+        // Bad signature rejection
+        let bad_sig = signed_path.replace("signature=", "signature=tampered");
+        let bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(&bad_sig)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from("synthetic REST upload"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(bad.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["errors"][0]["id"], 1);
+        assert_eq!(body["errors"][0]["title"], "Signature did not match");
+
+        // Valid signed PUT without Authorization header succeeds and stores pending bytes
+        let put = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(&signed_path)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::ACCEPT, "application/json")
+                    .body(Body::from("synthetic REST upload"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(put.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let upload_id = body["data"]["upload_id"].as_str().unwrap();
+        assert_eq!(upload_id.len(), 36);
+        assert_eq!(&upload_id[14..15], "1");
+        assert_eq!(body["data"]["original_filename"], "synthetic.txt");
+        assert_eq!(
+            body["links"]["complete_upload"],
+            "/api/v1.1/entity/assets/1/sg_creative_brief/_upload"
+        );
+
+        // Verify pending upload is stored in SQLite and take_pending removes it
+        let conn = rusqlite::Connection::open(dir.path().join("test.sqlite")).unwrap();
+        let storage = crate::file_storage::FileStorage::Sqlite;
+        let pending = storage.take_pending(&conn, upload_id).unwrap().unwrap();
+        assert_eq!(pending.bytes, b"synthetic REST upload");
+        assert_eq!(pending.content_type, "text/plain");
+        assert!(storage.take_pending(&conn, upload_id).unwrap().is_none());
     }
 }

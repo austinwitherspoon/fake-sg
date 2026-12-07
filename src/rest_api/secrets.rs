@@ -54,10 +54,6 @@ pub(super) fn sign_upload(
 }
 
 /// Verify a REST upload URL signature and expiration without creating secrets.
-#[allow(
-    dead_code,
-    reason = "Upload endpoints will use upload signing in Phase 6"
-)]
 pub(super) fn verify_upload(
     database: &Database,
     params: &UploadSignatureParams<'_>,

@@ -64,6 +64,18 @@ pub enum StoredFile {
     Path(PathBuf),
 }
 
+/// Metadata and bytes for an uploaded REST file awaiting completion.
+pub struct PendingUpload {
+    pub upload_id: String,
+    pub user_type: String,
+    pub user_id: i64,
+    pub path: String,
+    pub filename: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+    pub created_at: i64,
+}
+
 impl FileStorage {
     /// Use `path` as the storage directory, creating it if needed.
     ///
@@ -247,6 +259,121 @@ impl FileStorage {
         })
     }
 
+    /// Return the file that holds a pending REST upload's bytes in directory storage.
+    fn pending_path(root: &Path, upload_id: &str) -> PathBuf {
+        root.join("pending").join(upload_id)
+    }
+
+    /// Remove pending uploads older than `cutoff` from SQLite and directory storage.
+    pub fn prune_expired_pending(
+        &self,
+        connection: &Connection,
+        cutoff: i64,
+    ) -> schema::Result<()> {
+        if !table_exists(connection, "_fake_sg_pending_uploads")? {
+            return Ok(());
+        }
+        if let Self::Directory(root) = self {
+            let mut stmt = connection
+                .prepare("SELECT upload_id FROM _fake_sg_pending_uploads WHERE created_at <= ?1")?;
+            let ids: Vec<String> = stmt
+                .query_map([cutoff], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            for id in ids {
+                let _ = fs::remove_file(Self::pending_path(root, &id));
+            }
+        }
+        connection.execute(
+            "DELETE FROM _fake_sg_pending_uploads WHERE created_at <= ?1",
+            [cutoff],
+        )?;
+        Ok(())
+    }
+
+    /// Store a pending REST upload in `_fake_sg_pending_uploads` (and directory storage if configured).
+    pub fn store_pending(
+        &self,
+        connection: &Connection,
+        pending: &PendingUpload,
+    ) -> schema::Result<()> {
+        ensure_pending_table(connection)?;
+        let stored: &[u8] = match self {
+            Self::Sqlite => &pending.bytes,
+            Self::Directory(root) => {
+                let path = Self::pending_path(root, &pending.upload_id);
+                write_file(&path, Contents::Bytes(pending.bytes.clone()))?;
+                &[]
+            }
+        };
+        connection.execute(
+            "INSERT OR REPLACE INTO _fake_sg_pending_uploads \
+             (upload_id, user_type, user_id, path, filename, content_type, contents, created_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (
+                &pending.upload_id,
+                &pending.user_type,
+                pending.user_id,
+                &pending.path,
+                &pending.filename,
+                &pending.content_type,
+                stored,
+                pending.created_at,
+            ),
+        )?;
+        Ok(())
+    }
+
+    /// Look up and remove a pending REST upload by `upload_id`.
+    #[allow(
+        dead_code,
+        reason = "Used by REST upload completion in the next commit"
+    )]
+    pub fn take_pending(
+        &self,
+        connection: &Connection,
+        upload_id: &str,
+    ) -> schema::Result<Option<PendingUpload>> {
+        if !table_exists(connection, "_fake_sg_pending_uploads")? {
+            return Ok(None);
+        }
+        let row: Option<PendingUpload> = connection
+            .query_row(
+                "SELECT user_type, user_id, path, filename, content_type, contents, created_at \
+                 FROM _fake_sg_pending_uploads WHERE upload_id = ?1",
+                [upload_id],
+                |row| {
+                    Ok(PendingUpload {
+                        upload_id: upload_id.to_owned(),
+                        user_type: row.get(0)?,
+                        user_id: row.get(1)?,
+                        path: row.get(2)?,
+                        filename: row.get(3)?,
+                        content_type: row.get(4)?,
+                        bytes: row.get(5)?,
+                        created_at: row.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut pending) = row else {
+            return Ok(None);
+        };
+        connection.execute(
+            "DELETE FROM _fake_sg_pending_uploads WHERE upload_id = ?1",
+            [upload_id],
+        )?;
+        if let Self::Directory(root) = self {
+            let file_path = Self::pending_path(root, upload_id);
+            pending.bytes = match fs::read(&file_path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let _ = fs::remove_file(&file_path);
+        }
+        Ok(Some(pending))
+    }
+
     /// Pick the bytes this storage serves: nonempty SQLite bytes, or an existing file.
     fn located(&self, bytes: Vec<u8>, path: impl FnOnce(&Path) -> PathBuf) -> Option<StoredFile> {
         match self {
@@ -268,6 +395,22 @@ pub fn ensure_tables(connection: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS _fake_sg_thumbnails (
             id INTEGER PRIMARY KEY AUTOINCREMENT, entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
             filmstrip INTEGER NOT NULL, content_type TEXT NOT NULL, contents BLOB NOT NULL
+        );",
+    )
+}
+
+/// Create the pending REST upload table if this database lacks it.
+pub fn ensure_pending_table(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _fake_sg_pending_uploads (
+            upload_id TEXT PRIMARY KEY,
+            user_type TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            path TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            contents BLOB NOT NULL,
+            created_at INTEGER NOT NULL
         );",
     )
 }

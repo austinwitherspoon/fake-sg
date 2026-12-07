@@ -3,6 +3,7 @@
 use axum::{
     Extension, Router,
     body::Bytes,
+    extract::DefaultBodyLimit,
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::any,
@@ -36,6 +37,7 @@ pub(crate) fn routes() -> Router {
         .route("/api/v2", any(dispatch))
         .route("/api/v2/", any(dispatch))
         .route("/api/v2/{*path}", any(dispatch))
+        .layer(DefaultBodyLimit::disable())
 }
 
 /// Handle the unauthenticated info route and unmatched REST paths.
@@ -326,6 +328,24 @@ async fn dispatch(
                 .await;
             }
         }
+        ["entity", segment, id, "_upload"]
+            if inflect::is_entity_segment(segment) && is_record_id(id) && method == Method::PUT =>
+        {
+            if let Ok(record_id) = id.parse::<i64>() {
+                return upload::transfer(
+                    prefix,
+                    segment,
+                    record_id,
+                    None,
+                    uri.query(),
+                    &headers,
+                    body,
+                    context,
+                    content_type(accept),
+                )
+                .await;
+            }
+        }
         ["entity", segment, id, "_upload", "multipart"]
             if inflect::is_entity_segment(segment)
                 && is_record_id(id)
@@ -356,6 +376,27 @@ async fn dispatch(
                     context,
                     content_type(accept),
                     head,
+                )
+                .await;
+            }
+        }
+        ["entity", segment, id, field, "_upload"]
+            if inflect::is_entity_segment(segment)
+                && is_record_id(id)
+                && !field.is_empty()
+                && method == Method::PUT =>
+        {
+            if let Ok(record_id) = id.parse::<i64>() {
+                return upload::transfer(
+                    prefix,
+                    segment,
+                    record_id,
+                    Some(field),
+                    uri.query(),
+                    &headers,
+                    body,
+                    context,
+                    content_type(accept),
                 )
                 .await;
             }
@@ -795,7 +836,7 @@ fn requires_authentication(method: &Method, route: &str) -> bool {
             read || (post
                 && (*field == "_upload" || (*entity == "human_users" && *field == "follow")))
                 || (put
-                    && (matches!(*field, "unfollow" | "_upload")
+                    && (*field == "unfollow"
                         || (*entity == "projects" && *field == "_update_last_accessed")))
         }
         ["entity", entity, record, "relationships", field]
@@ -814,7 +855,7 @@ fn requires_authentication(method: &Method, route: &str) -> bool {
         ["entity", entity, record, field, "_upload"]
             if entity_name(entity) && id(record) && name(field) =>
         {
-            read || post || put
+            read || post
         }
         ["entity", entity, record, field, "_upload", "multipart"]
             if entity_name(entity) && id(record) && name(field) =>
