@@ -8,8 +8,29 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     preferences::SitePreferences,
-    shotgun_api::{OpContext, op_schema_entity_read, op_schema_field_read},
+    shotgun_api::{OpContext, op_schema_entity_read, op_schema_field_create, op_schema_field_read},
 };
+
+/// Creatable field data types accepted by `POST /schema/{entity}/fields`.
+const CREATABLE_DATA_TYPES: &[&str] = &[
+    "checkbox",
+    "color",
+    "currency",
+    "date",
+    "date_time",
+    "duration",
+    "entity",
+    "float",
+    "footage",
+    "list",
+    "multi_entity",
+    "number",
+    "percent",
+    "status_list",
+    "text",
+    "timecode",
+    "url",
+];
 
 use super::{error::RestError, inflect, run_op};
 
@@ -276,6 +297,105 @@ pub(super) async fn get_field(
     )
 }
 
+/// Handle `POST /schema/{entity}/fields` returning 201 and a `name_underscored` self link.
+pub(super) async fn create_field(
+    prefix: &'static str,
+    segment: &str,
+    context: OpContext,
+    body: &[u8],
+    content_type: &'static str,
+) -> Response {
+    let Some(entity_type) = resolve_segment(&context, segment) else {
+        return super::error::unknown_entity_type(segment).render(content_type, false);
+    };
+    let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(body) else {
+        return parameter_invalid(json!({"body": ["Invalid JSON body"]}), content_type, false);
+    };
+    let mut errors = Map::new();
+    let data_type = match object.get("data_type").and_then(Value::as_str) {
+        None => {
+            errors.insert("data_type".into(), json!(["data_type is missing"]));
+            None
+        }
+        Some(kind) if CREATABLE_DATA_TYPES.contains(&kind) => Some(kind.to_owned()),
+        Some(_) => {
+            errors.insert("data_type".into(), json!(["data_type is not valid"]));
+            None
+        }
+    };
+    let properties = match object.get("properties") {
+        None => {
+            errors.insert("properties".into(), json!(["properties is missing"]));
+            None
+        }
+        Some(Value::Array(items)) => Some(items.clone()),
+        Some(_) => {
+            errors.insert("properties".into(), json!(["properties must be an array"]));
+            None
+        }
+    };
+    if !errors.is_empty() {
+        return parameter_invalid(Value::Object(errors), content_type, false);
+    }
+    let underscored = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        schema
+            .entities
+            .get(&entity_type)
+            .and_then(|e| e.name_underscored())
+            .map(str::to_owned)
+            .unwrap_or_else(|| entity_type.to_ascii_lowercase())
+    };
+    let properties = properties.expect("validated properties");
+    let has_name = properties.iter().any(|item| {
+        item.as_object()
+            .and_then(|obj| obj.get("property_name"))
+            .and_then(Value::as_str)
+            == Some("name")
+    });
+    if !has_name {
+        return RestError {
+            status: StatusCode::BAD_REQUEST,
+            code: 103,
+            title: "API schema_field_create() missing required 'properties' [\"name\"]".into(),
+            source: json!({}),
+            detail: Value::Null,
+            id: None,
+            crud_error_uuid: false,
+        }
+        .render(content_type, false);
+    }
+    let create_params = json!({
+        "type": entity_type,
+        "data_type": data_type.expect("validated data_type"),
+        "properties": Value::Array(properties),
+    });
+    let entity_for_read = entity_type.clone();
+    let result = match run_op(context, content_type, false, move |ctx| {
+        let field_name = op_schema_field_create(ctx, Some(&create_params), None)?;
+        let Some(field_name) = field_name.as_str().map(str::to_owned) else {
+            return Ok(json!({"field_name": "", "data": Value::Null}));
+        };
+        let read_params = json!({"type": entity_for_read, "field_name": field_name});
+        let fields = op_schema_field_read(ctx, Some(&read_params))?;
+        let data = fields.get(&field_name).cloned().unwrap_or(Value::Null);
+        Ok(json!({"field_name": field_name, "data": data}))
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let field_name = result["field_name"].as_str().unwrap_or_default();
+    let self_link = format!("{prefix}/schema/{underscored}/fields/{field_name}");
+    json_response(
+        StatusCode::CREATED,
+        content_type,
+        false,
+        json!({"data": result["data"], "links": {"self": self_link}}),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     //! Verify REST schema entity and field endpoints through the full router.
@@ -294,17 +414,9 @@ mod tests {
     };
 
     /// Build a temporary site with Project and Asset schema metadata and a bearer token.
-    async fn test_app() -> (axum::Router, String, tempfile::NamedTempFile) {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let connection = rusqlite::Connection::open(file.path()).unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE \"Project\" (id INTEGER PRIMARY KEY, name TEXT);
-                 CREATE TABLE \"Asset\" (id INTEGER PRIMARY KEY, code TEXT);
-                 INSERT INTO \"Project\" VALUES (1, 'Demo');",
-            )
-            .unwrap();
-        drop(connection);
+    async fn test_app() -> (axum::Router, String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schema.sqlite");
 
         let mut schema = Schema::default();
         let mut project = Entity {
@@ -328,6 +440,16 @@ mod tests {
                 storage: FieldStorage::Scalar("id".into()),
             },
         );
+        project.fields.insert(
+            "name".into(),
+            Field {
+                display_column_id: None,
+                data_type: FieldType::new("text", Metadata::default()).unwrap(),
+                display_name: Some("Name".into()),
+                description: None,
+                storage: FieldStorage::Scalar("name".into()),
+            },
+        );
         schema.entities.insert("Project".into(), project);
 
         let mut asset = Entity {
@@ -341,6 +463,16 @@ mod tests {
             })),
             ..Default::default()
         };
+        asset.fields.insert(
+            "id".into(),
+            Field {
+                display_column_id: None,
+                data_type: FieldType::new("number", Metadata::default()).unwrap(),
+                display_name: Some("Id".into()),
+                description: None,
+                storage: FieldStorage::Scalar("id".into()),
+            },
+        );
         asset.fields.insert(
             "code".into(),
             Field {
@@ -371,10 +503,16 @@ mod tests {
             },
         );
         schema.entities.insert("Asset".into(), asset);
+        schema.write(&path).unwrap();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute("INSERT INTO \"Project\" (id, name) VALUES (1, 'Demo')", [])
+            .unwrap();
+        drop(connection);
 
         let app = crate::app(
             std::sync::Arc::new(std::sync::RwLock::new(schema)),
-            Database::file(file.path().to_owned()),
+            Database::file(path),
             ServerOptions::default(),
         );
         let token_response = app
@@ -397,7 +535,7 @@ mod tests {
             .unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         let bearer = format!("Bearer {}", body["access_token"].as_str().unwrap());
-        (app, bearer, file)
+        (app, bearer, dir)
     }
 
     /// `GET /schema` and `GET /schema/{entity}` keep the given path and validate `project_id`.
@@ -567,6 +705,71 @@ mod tests {
         assert_eq!(
             body["errors"][0]["detail"],
             "Field 'Asset.nope' does not exist."
+        );
+    }
+
+    /// `POST /schema/{entity}/fields` returns 201 with `name_underscored` self link and validates inputs.
+    #[tokio::test]
+    async fn schema_field_create_returns_201_and_validates_type_and_name() {
+        let (app, bearer, _file) = test_app().await;
+        let post = |payload: Value| {
+            let app = app.clone();
+            let bearer = bearer.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri("/api/v1.1/schema/assets/fields")
+                            .header(header::ACCEPT, "application/json")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header(header::AUTHORIZATION, &bearer)
+                            .body(Body::from(payload.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+
+        let (status, created) = post(json!({
+            "data_type": "text",
+            "properties": [{"property_name": "name", "value": "My Custom Field"}]
+        }))
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(
+            created["links"]["self"],
+            "/api/v1.1/schema/asset/fields/sg_my_custom_field"
+        );
+        assert_eq!(created["data"]["name"]["value"], "My Custom Field");
+        assert_eq!(created["data"]["data_type"]["value"], "text");
+
+        let (status, bad_type) = post(json!({
+            "data_type": "bogus",
+            "properties": [{"property_name": "name", "value": "Bad"}]
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_type["errors"][0]["source"],
+            json!({"data_type": ["data_type is not valid"]})
+        );
+
+        let (status, missing_name) = post(json!({
+            "data_type": "text",
+            "properties": []
+        }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            missing_name["errors"][0]["title"],
+            "API schema_field_create() missing required 'properties' [\"name\"]"
         );
     }
 }

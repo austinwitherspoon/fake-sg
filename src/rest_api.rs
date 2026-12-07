@@ -348,6 +348,10 @@ async fn dispatch(
             )
             .await;
         }
+        ["schema", segment, "fields"] if !segment.is_empty() && method == Method::POST => {
+            return schema::create_field(prefix, segment, context, &body, content_type(accept))
+                .await;
+        }
         ["schema", segment, "fields", field]
             if !segment.is_empty() && !field.is_empty() && (method == Method::GET || head) =>
         {

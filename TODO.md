@@ -304,7 +304,7 @@ reference sections replay green.
   `project_id`.
 - [x] `GET /schema/{entity}/fields[/{field}]` field records with `project_id`
   affecting `visible` and `valid_values`.
-- [ ] `POST /schema/{entity}/fields` (201, `name_underscored` self link,
+- [x] `POST /schema/{entity}/fields` (201, `name_underscored` self link,
   `data_type is not valid`, missing `name` fault).
 - [ ] `PUT /schema/{entity}/fields/{field}` (200, invalid property fault).
 - [ ] `DELETE /schema/{entity}/fields/{field}` (204, then 404).
