@@ -68,7 +68,7 @@ enum Command {
         /// Act as this Shotgun user login when authenticating to the source server.
         #[arg(long, env = "SHOTGUN_SUDO_AS_LOGIN")]
         sudo_as_login: Option<String>,
-        /// Copy all API-visible entity records except EventLogEntry (default: schema only).
+        /// Copy all API-visible entity records except EventLogEntry and PageHit (default: schema only).
         #[arg(long, conflicts_with = "entity_types")]
         all_data: bool,
         /// Copy records for this entity type; repeat for more types (default: schema only).

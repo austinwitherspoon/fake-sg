@@ -172,8 +172,8 @@ fn start_server(
 /// Supply either script_name and api_key or login and password. The destination
 /// must not already exist. Network, authentication, and database failures raise
 /// exceptions. By default no records are copied. Set all_data=True to copy all
-/// records (excluding EventLogEntry unless explicitly listed in entity_types),
-/// or provide a nonempty entity_types list to copy selected types.
+/// records (excluding EventLogEntry and PageHit unless explicitly listed in
+/// entity_types), or provide a nonempty entity_types list to copy selected types.
 /// These options are mutually exclusive. Selected clones omit references to
 /// records not copied and include connections between copied entities.
 /// Data copies include active records and archived projects by default; pass

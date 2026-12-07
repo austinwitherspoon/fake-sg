@@ -203,7 +203,7 @@ selected entity types.
 # Schema only (default)
 cargo run -- clone-schema --output schema.sqlite
 
-# Schema + all API-visible active records (excluding EventLogEntry)
+# Schema + all API-visible active records (excluding EventLogEntry and PageHit)
 cargo run -- clone-schema --output all.sqlite --all-data
 
 # Schema + all active and retired records

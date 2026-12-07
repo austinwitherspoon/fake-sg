@@ -1975,15 +1975,19 @@ def test_cli_clone_warns_and_continues_on_entity_permission_error(shotgun_site, 
         assert db.execute('SELECT count(*) FROM "Task"').fetchone()[0] == 0
 
 
-def test_cli_clone_excludes_event_log_entry_unless_requested(shotgun_site, tmp_path):
-    """Exclude EventLogEntry records from `--all-data` unless requested via `--entity-type`."""
+def test_cli_clone_excludes_event_log_entry_and_page_hit_unless_requested(shotgun_site, tmp_path):
+    """Exclude EventLogEntry and PageHit from `--all-data` unless requested via `--entity-type`."""
     server, requests, state = shotgun_site
     state["official"]["EventLogEntry"] = {"event_type": api_field("text")}
+    state["official"]["PageHit"] = {"url": api_field("text")}
     state["records"][("Project", "active")] = [
         {"type": "Project", "id": 1, "name": "Alpha", "sg_custom": None, "users": []},
     ]
     state["records"][("EventLogEntry", "active")] = [
         {"type": "EventLogEntry", "id": 10, "event_type": "Shotgun_Project_New"},
+    ]
+    state["records"][("PageHit", "active")] = [
+        {"type": "PageHit", "id": 20, "url": "/page/1"},
     ]
     env = os.environ.copy()
     for key in (
@@ -2012,9 +2016,11 @@ def test_cli_clone_excludes_event_log_entry_unless_requested(shotgun_site, tmp_p
         if isinstance(body, dict) and body.get("method_name") == "read"
     }
     assert "EventLogEntry" not in all_data_reads
+    assert "PageHit" not in all_data_reads
     with sqlite3.connect(all_data_output) as db:
         assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == 1
         assert db.execute('SELECT count(*) FROM "EventLogEntry"').fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM "PageHit"').fetchone()[0] == 0
 
     requests.clear()
     explicit_output = tmp_path / "explicit_events.sqlite"
@@ -2023,7 +2029,7 @@ def test_cli_clone_excludes_event_log_entry_unless_requested(shotgun_site, tmp_p
             "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
             "--server", server, "--output", str(explicit_output),
             "--script-name", "test-script", "--api-key", "test-key",
-            "--entity-type", "EventLogEntry",
+            "--entity-type", "EventLogEntry", "--entity-type", "PageHit",
         ],
         cwd=Path(__file__).resolve().parents[1],
         env=env,
@@ -2036,10 +2042,13 @@ def test_cli_clone_excludes_event_log_entry_unless_requested(shotgun_site, tmp_p
         body["params"][1]["type"] for _, body in requests
         if isinstance(body, dict) and body.get("method_name") == "read"
     }
-    assert explicit_reads == {"EventLogEntry"}
+    assert explicit_reads == {"EventLogEntry", "PageHit"}
     with sqlite3.connect(explicit_output) as db:
         assert db.execute('SELECT id, event_type FROM "EventLogEntry"').fetchall() == [
             (10, "Shotgun_Project_New"),
+        ]
+        assert db.execute('SELECT id, url FROM "PageHit"').fetchall() == [
+            (20, "/page/1"),
         ]
 
 

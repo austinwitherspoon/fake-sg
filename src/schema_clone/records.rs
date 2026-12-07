@@ -606,7 +606,7 @@ pub(super) fn copy(
             entity.official_schema.is_some()
                 && match &included {
                     Some(included) => included.contains(*name),
-                    None => name.as_str() != "EventLogEntry",
+                    None => !matches!(name.as_str(), "EventLogEntry" | "PageHit"),
                 }
         })
         .collect();
