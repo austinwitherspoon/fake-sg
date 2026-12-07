@@ -302,7 +302,7 @@ reference sections replay green.
 - [x] Settle how `_text_search` applies `sort` and `page`.
 - [x] `GET /schema` and `GET /schema/{entity}` (path kept as given) with
   `project_id`.
-- [ ] `GET /schema/{entity}/fields[/{field}]` field records with `project_id`
+- [x] `GET /schema/{entity}/fields[/{field}]` field records with `project_id`
   affecting `visible` and `valid_values`.
 - [ ] `POST /schema/{entity}/fields` (201, `name_underscored` self link,
   `data_type is not valid`, missing `name` fault).

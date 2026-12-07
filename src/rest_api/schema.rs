@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     preferences::SitePreferences,
-    shotgun_api::{OpContext, op_schema_entity_read},
+    shotgun_api::{OpContext, op_schema_entity_read, op_schema_field_read},
 };
 
 use super::{error::RestError, inflect, run_op};
@@ -159,6 +159,115 @@ pub(super) async fn get_entity(
         return super::error::unknown_entity_type(segment).render(content_type, head);
     };
     let self_link = schema_self_link(format!("{prefix}/schema/{segment}"), project_id);
+    json_response(
+        StatusCode::OK,
+        content_type,
+        head,
+        json!({"data": data, "links": {"self": self_link}}),
+    )
+}
+
+/// Return the reference's 404 fault for an unknown schema field.
+fn unknown_field_error(
+    entity_type: &str,
+    field: &str,
+    content_type: &'static str,
+    head: bool,
+) -> Response {
+    RestError {
+        status: StatusCode::NOT_FOUND,
+        code: 103,
+        title: "Not Found".into(),
+        source: Value::Null,
+        detail: json!(format!("Field '{entity_type}.{field}' does not exist.")),
+        id: None,
+        crud_error_uuid: false,
+    }
+    .render(content_type, head)
+}
+
+/// Handle `GET /schema/{entity}/fields` with optional `project_id`.
+pub(super) async fn list_fields(
+    prefix: &'static str,
+    segment: &str,
+    query: Option<&str>,
+    context: OpContext,
+    content_type: &'static str,
+    head: bool,
+) -> Response {
+    let project_id = match parse_project_id(query) {
+        Ok(id) => id,
+        Err(source) => return parameter_invalid(source, content_type, head),
+    };
+    let Some(entity_type) = resolve_segment(&context, segment) else {
+        return super::error::unknown_entity_type(segment).render(content_type, head);
+    };
+    let mut params = project_params(project_id);
+    params.insert("type".into(), json!(entity_type));
+    let params = Value::Object(params);
+    let data = match run_op(context, content_type, head, move |ctx| {
+        op_schema_field_read(ctx, Some(&params))
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let self_link = schema_self_link(format!("{prefix}/schema/{segment}/fields"), project_id);
+    json_response(
+        StatusCode::OK,
+        content_type,
+        head,
+        json!({"data": data, "links": {"self": self_link}}),
+    )
+}
+
+/// Handle `GET /schema/{entity}/fields/{field}` with optional `project_id`.
+pub(super) async fn get_field(
+    prefix: &'static str,
+    segment: &str,
+    field_name: &str,
+    query: Option<&str>,
+    context: OpContext,
+    content_type: &'static str,
+    head: bool,
+) -> Response {
+    let project_id = match parse_project_id(query) {
+        Ok(id) => id,
+        Err(source) => return parameter_invalid(source, content_type, head),
+    };
+    let Some(entity_type) = resolve_segment(&context, segment) else {
+        return super::error::unknown_entity_type(segment).render(content_type, head);
+    };
+    let field_exists = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        schema
+            .entities
+            .get(&entity_type)
+            .is_some_and(|entity| entity.fields.contains_key(field_name))
+    };
+    if !field_exists {
+        return unknown_field_error(&entity_type, field_name, content_type, head);
+    }
+    let mut params = project_params(project_id);
+    params.insert("type".into(), json!(entity_type));
+    params.insert("field_name".into(), json!(field_name));
+    let params = Value::Object(params);
+    let fields = match run_op(context, content_type, head, move |ctx| {
+        op_schema_field_read(ctx, Some(&params))
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let Some(data) = fields.get(field_name).cloned() else {
+        return unknown_field_error(&entity_type, field_name, content_type, head);
+    };
+    let self_link = schema_self_link(
+        format!("{prefix}/schema/{segment}/fields/{field_name}"),
+        project_id,
+    );
     json_response(
         StatusCode::OK,
         content_type,
@@ -384,6 +493,80 @@ mod tests {
         assert_eq!(
             body["errors"][0]["detail"],
             "Entity type 'nonsense' does not exist."
+        );
+    }
+
+    /// `GET /schema/{entity}/fields[/{field}]` returns field records, honors `project_id`, and 404s unknown fields.
+    #[tokio::test]
+    async fn schema_field_read_endpoints_return_records_and_404_missing_fields() {
+        let (app, bearer, _file) = test_app().await;
+
+        let list = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1.1/schema/assets/fields?project_id=1")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(list.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["links"]["self"],
+            "/api/v1.1/schema/assets/fields?project_id=1"
+        );
+        assert_eq!(body["data"]["code"]["data_type"]["value"], "text");
+
+        let single = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1.1/schema/assets/fields/code")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(single.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["links"]["self"], "/api/v1.1/schema/assets/fields/code");
+        assert_eq!(body["data"]["entity_type"]["value"], "Asset");
+
+        let missing = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1.1/schema/assets/fields/nope")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(missing.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["errors"][0]["code"], 103);
+        assert_eq!(
+            body["errors"][0]["detail"],
+            "Field 'Asset.nope' does not exist."
         );
     }
 }

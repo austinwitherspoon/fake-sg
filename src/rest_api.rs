@@ -337,6 +337,31 @@ async fn dispatch(
             )
             .await;
         }
+        ["schema", segment, "fields"] if !segment.is_empty() && (method == Method::GET || head) => {
+            return schema::list_fields(
+                prefix,
+                segment,
+                uri.query(),
+                context,
+                content_type(accept),
+                head,
+            )
+            .await;
+        }
+        ["schema", segment, "fields", field]
+            if !segment.is_empty() && !field.is_empty() && (method == Method::GET || head) =>
+        {
+            return schema::get_field(
+                prefix,
+                segment,
+                field,
+                uri.query(),
+                context,
+                content_type(accept),
+                head,
+            )
+            .await;
+        }
         _ => {}
     }
     // The reference validates query parameters before this media check.
