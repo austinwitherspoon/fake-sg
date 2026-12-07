@@ -296,7 +296,7 @@ reference sections replay green.
 
 - [x] `POST /entity/{entity}/_summarize`: `filters`, `summary_fields`,
   `grouping`, `options`; enum validation tree; `{"data":{summaries, groups}}`.
-- [ ] `POST /entity/_text_search`: `text`, `entity_types`, `sort`, `page`;
+- [x] `POST /entity/_text_search`: `text`, `entity_types`, `sort`, `page`;
   map engine output to `{"id","type","attributes":{"name","links","status"},
   "links":{"self"}}`; no pagination links.
 - [ ] Settle how `_text_search` applies `sort` and `page`.

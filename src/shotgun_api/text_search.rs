@@ -64,9 +64,18 @@ fn text_search_in_transaction(
             ruby_value(params_val)
         )));
     };
-    if raw_text.chars().count() < 3 {
+    let min_len = if params_obj
+        .get("_fake_sg_rest")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        2
+    } else {
+        3
+    };
+    if raw_text.chars().count() < min_len {
         return Err(fault(format!(
-            "API query_display_name_cache() query text too short! must be 3 or more characters :\n{}",
+            "API query_display_name_cache() query text too short! must be {min_len} or more characters :\n{}",
             ruby_value(params_val)
         )));
     }

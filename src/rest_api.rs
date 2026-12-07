@@ -311,6 +311,10 @@ async fn dispatch(
             let media = query_media(&headers, content_type(accept));
             return entity::search(context, read_request(segment), query, body, media).await;
         }
+        ["entity", "_text_search"] if method == Method::POST => {
+            let media = query_media(&headers, content_type(accept));
+            return query::text_search(prefix, context, body, media, content_type(accept)).await;
+        }
         ["entity", segment, "_summarize"]
             if inflect::is_entity_segment(segment) && method == Method::POST =>
         {

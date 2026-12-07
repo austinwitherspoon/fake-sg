@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     preferences::SitePreferences,
-    shotgun_api::{OpContext, op_summarize},
+    shotgun_api::{OpContext, op_summarize, op_text_search},
 };
 
 use super::{
@@ -312,6 +312,183 @@ pub(super) async fn summarize(
         .into_response()
 }
 
+/// Parse and validate optional `_text_search` `page` bounds (`size` in 1..=5000, `number` >= 1).
+fn parse_text_search_page(body: &Map<String, Value>) -> Result<(usize, usize), Value> {
+    let Some(page) = body.get("page") else {
+        return Ok((500, 1));
+    };
+    if page.is_null() {
+        return Ok((500, 1));
+    }
+    let Some(obj) = page.as_object() else {
+        return Err(json!({"page": ["page must be a hash"]}));
+    };
+    let mut page_errors = Map::new();
+    let mut size: usize = 500;
+    if let Some(raw_size) = obj.get("size") {
+        match raw_size
+            .as_i64()
+            .or_else(|| raw_size.as_f64().map(|v| v as i64))
+            .or_else(|| raw_size.as_str().and_then(|s| s.parse::<i64>().ok()))
+        {
+            None => {
+                page_errors.insert("size".into(), json!(["size must be an integer"]));
+            }
+            Some(v) if v <= 0 => {
+                page_errors.insert("size".into(), json!(["size must be greater than 0"]));
+            }
+            Some(v) if v > 5000 => {
+                page_errors.insert("size".into(), json!(["size must be less than 5000"]));
+            }
+            Some(v) => size = v as usize,
+        }
+    }
+    let mut number: usize = 1;
+    if let Some(raw_number) = obj.get("number") {
+        match raw_number
+            .as_i64()
+            .or_else(|| raw_number.as_f64().map(|v| v as i64))
+            .or_else(|| raw_number.as_str().and_then(|s| s.parse::<i64>().ok()))
+        {
+            None => {
+                page_errors.insert("number".into(), json!(["number must be an integer"]));
+            }
+            Some(v) if v <= 0 => {
+                page_errors.insert("number".into(), json!(["number must be greater than 0"]));
+            }
+            Some(v) => number = v as usize,
+        }
+    }
+    if !page_errors.is_empty() {
+        return Err(json!({"page": Value::Object(page_errors)}));
+    }
+    Ok((size, number))
+}
+
+/// Handle `POST /entity/_text_search` through the shared text-search engine.
+pub(super) async fn text_search(
+    prefix: &'static str,
+    context: OpContext,
+    body: Bytes,
+    media: Result<FilterMedia, Response>,
+    content_type: &'static str,
+) -> Response {
+    let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(&body) else {
+        return super::error::server_error(content_type);
+    };
+    let mut errors = Map::new();
+    let text = match object.get("text").and_then(Value::as_str) {
+        Some(text) => Some(text.to_owned()),
+        None => {
+            errors.insert("text".into(), json!(["text is missing"]));
+            None
+        }
+    };
+    let entity_types_map = match object.get("entity_types") {
+        Some(Value::Object(map)) => Some(map),
+        None => {
+            errors.insert("entity_types".into(), json!(["entity_types is missing"]));
+            None
+        }
+        Some(_) => {
+            errors.insert(
+                "entity_types".into(),
+                json!(["entity_types must be a hash"]),
+            );
+            None
+        }
+    };
+    let page = match parse_text_search_page(&object) {
+        Ok(page) => Some(page),
+        Err(Value::Object(page_err)) => {
+            errors.extend(page_err);
+            None
+        }
+        Err(_) => None,
+    };
+    if !errors.is_empty() {
+        return parameter_invalid(Value::Object(errors), content_type);
+    }
+    let media = match media {
+        Ok(media) => media,
+        Err(response) => return response,
+    };
+    let mut translated_types = Map::new();
+    for (etype, raw_filter) in entity_types_map.expect("validated entity_types") {
+        let engine_filter = match search::engine_filters(raw_filter, media) {
+            Ok(filter) => filter,
+            Err(failure) => return render_failure(failure, content_type),
+        };
+        translated_types.insert(etype.clone(), engine_filter);
+    }
+    let (page_size, page_number) = page.expect("validated page");
+    let max_results = page_size.saturating_mul(page_number);
+    let params = json!({
+        "text": text.expect("validated text"),
+        "entity_types": Value::Object(translated_types),
+        "max_results": max_results,
+        "_fake_sg_rest": true,
+    });
+    let schema = context.schema.clone();
+    let result = match run_op(context, content_type, false, move |ctx| {
+        op_text_search(ctx, Some(&params))
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let matches = result
+        .get("matches")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let start = page_size.saturating_mul(page_number - 1);
+    let schema = schema.read().unwrap_or_else(|e| e.into_inner());
+    let mut items = Vec::new();
+    for item in matches.into_iter().skip(start).take(page_size) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+        let entity_type = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+        let plural = schema
+            .entities
+            .get(entity_type)
+            .and_then(|e| e.name_pluralized_underscored())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}s", entity_type.to_ascii_lowercase()));
+        let mut attrs = Map::new();
+        attrs.insert(
+            "name".into(),
+            obj.get("name").cloned().unwrap_or(Value::Null),
+        );
+        attrs.insert(
+            "links".into(),
+            obj.get("links").cloned().unwrap_or_else(|| json!([])),
+        );
+        attrs.insert(
+            "status".into(),
+            obj.get("status").cloned().unwrap_or(Value::Null),
+        );
+        let mut entry = Map::new();
+        entry.insert("id".into(), id.clone());
+        entry.insert("type".into(), json!(entity_type));
+        entry.insert("attributes".into(), Value::Object(attrs));
+        entry.insert(
+            "links".into(),
+            json!({"self": format!("{prefix}/entity/{plural}/{id}")}),
+        );
+        items.push(Value::Object(entry));
+    }
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, content_type)],
+        json!({"data": items}).to_string(),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     //! Verify REST `_summarize` validation, grouping, and aggregation through the router.
@@ -349,12 +526,13 @@ mod tests {
                 "CREATE TABLE \"Shot\" (
                      id INTEGER PRIMARY KEY,
                      code TEXT,
+                     cached_display_name TEXT,
                      sg_cut_duration INTEGER,
                      sg_status_list TEXT
                  );
-                 INSERT INTO \"Shot\" VALUES (1, 'sh010', 10, 'ip');
-                 INSERT INTO \"Shot\" VALUES (2, 'sh020', 25, 'ip');
-                 INSERT INTO \"Shot\" VALUES (3, 'sh030', 15, 'fin');",
+                 INSERT INTO \"Shot\" VALUES (1, 'sh010', 'sh010', 10, 'ip');
+                 INSERT INTO \"Shot\" VALUES (2, 'sh020', 'sh020', 25, 'ip');
+                 INSERT INTO \"Shot\" VALUES (3, 'sh030', 'sh030', 15, 'fin');",
             )
             .unwrap();
         drop(connection);
@@ -370,6 +548,10 @@ mod tests {
         };
         shot.fields.insert("id".into(), field("number", "id"));
         shot.fields.insert("code".into(), field("text", "code"));
+        shot.fields.insert(
+            "cached_display_name".into(),
+            field("text", "cached_display_name"),
+        );
         shot.fields
             .insert("sg_cut_duration".into(), field("number", "sg_cut_duration"));
         shot.fields.insert(
@@ -500,6 +682,49 @@ mod tests {
         assert_eq!(
             body["errors"][0]["source"]["grouping"]["0"]["direction"],
             json!(["direction must be one of: asc, desc"])
+        );
+    }
+
+    /// `_text_search` maps engine matches to REST item envelopes with no pagination links.
+    #[tokio::test]
+    async fn text_search_maps_matches_without_pagination_links() {
+        let (app, bearer, _file) = test_app().await;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/entity/_text_search")
+                    .header(header::ACCEPT, "application/json")
+                    .header(
+                        header::CONTENT_TYPE,
+                        "application/vnd+shotgun.api3_array+json",
+                    )
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(
+                        json!({"text": "sh", "entity_types": {"Shot": []}}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["data"]
+        );
+        let data = body["data"].as_array().unwrap();
+        assert_eq!(data.len(), 3);
+        let first = &data[0];
+        assert_eq!(first["type"], "Shot");
+        assert!(first["attributes"]["name"].is_string());
+        assert!(first["attributes"]["links"].is_array());
+        assert_eq!(
+            first["links"]["self"],
+            format!("/api/v1.1/entity/shots/{}", first["id"])
         );
     }
 }
