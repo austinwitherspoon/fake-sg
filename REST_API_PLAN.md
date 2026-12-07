@@ -1473,6 +1473,20 @@ The existing "every capture is listed" test is extended to the REST pickle.
 12. Image URLs: the reference returned its configured host. Confirm JSON-RPC
     does the same, so both front ends can stay on the request origin.
 
+Read-only follow-up checks against the development site in `.env` confirmed
+that a session-token grant returns the expected claim names, refresh ignores a
+valid sudo scope, CORS echoes the supplied origin on preflight and normal
+responses, and record URLs accept a trailing slash. The `page[size]` boundary,
+default ID ordering, request-validation precedence, and expired-token detail
+are already asserted by the sanitized REST fixture. `.xml` and `.yml` spec
+paths returned 406 with `Accept: application/json`, while `.json` and `.yaml`
+were available; `GET /entity/_batch` returned 404. The sampled JSON-RPC image
+URL was absolute but did not match the `.env` server origin. Script-grant
+claims could not be checked because script credentials were not configured.
+No preference or entity writes were made to settle the remaining write-dependent
+questions: a site that accepts `/preferences/update`, retired-user bearer
+faults, and REST-vs-JSON-RPC EventLogEntry side effects.
+
 ---
 
 ## 9. Risks

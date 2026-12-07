@@ -21,6 +21,7 @@ mod query;
 mod schema;
 mod search;
 mod secrets;
+mod site;
 mod token;
 mod upload;
 mod write;
@@ -174,6 +175,19 @@ async fn dispatch(
         && let Some(response) = validate_entity_write_body(&headers, &body, content_type(accept))
     {
         return response;
+    }
+    if site::is_route(&method, route) {
+        return site::dispatch(
+            &method,
+            route,
+            rest_path.map_or("/api/v1.1", |path| path.prefix),
+            uri.query(),
+            &body,
+            context,
+            content_type(accept),
+            accept,
+        )
+        .await;
     }
     if let Some(rest_path) = rest_path {
         let parts: Vec<_> = rest_path.route.split('/').collect();

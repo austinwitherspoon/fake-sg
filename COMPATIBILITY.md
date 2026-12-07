@@ -68,6 +68,39 @@ differences.
 | `export_page` | Supported | Exports configured Page layouts as CSV when `enable_export_csv_api` is `yes`; see [Page export layouts](UNOFFICIAL_APIS.md#page-export-layouts). |
 | `update_project_last_accessed` | Supported | Stores access times for the effective caller or requested HumanUser without changing the Project record. |
 
+### REST API
+
+REST is served on the same port under `/api/v1.1`; requests other than token
+grants use a bearer access token. The implemented route groups are:
+
+| Route | Status | Differences from Shotgun |
+| --- | --- | --- |
+| `GET /`, `POST /auth/access_token` | Supported | Info values describe fake-sg; JWT keys and refresh-token state are stored in the database. |
+| `GET /entity/{entity}`, `POST /entity/{entity}/_search` | Supported | Uses the shared read engine; REST query values follow REST coercion and response-envelope rules. |
+| `POST /entity/{entity}`, `PUT`/`DELETE /entity/{entity}/{id}`, `POST ...?revive=true`, `POST /entity/_batch` | Supported | Uses the shared write engine and transaction behavior; unsupported field types retain their API faults. |
+| `GET /entity/{entity}/{id}`, `GET .../relationships/{field}`, `GET .../{field}?alt=...` | Supported | Image and attachment downloads require bytes stored by fake-sg or downloaded during cloning. |
+| `POST /entity/{entity}/_summarize`, `POST /entity/_text_search` | Supported | Uses the shared summarize and text-search engines with REST envelopes. |
+| `GET /schema`, `GET /schema/{entity}`, `GET /schema/{entity}/fields[/{field}]`, schema field `POST`/`PUT`/`DELETE` and revive | Supported | Uses the shared schema operations; a field revive has no JSON-RPC equivalent. |
+| `GET`/`PUT`/`POST .../_upload`, thumbnail and filmstrip uploads | Partial | SQLite uploads have a 64 MiB limit; directory storage is unlimited. S3 multipart is not supported. |
+| `POST /transcode/attachment_metadata/{id}` | Supported | A successful update returns the reference single-space response body. |
+| `POST /entity/human_users/{id}/follow`, `PUT /entity/{entity}/{id}/unfollow` | Supported | Uses the shared follow engine and returns `204`. |
+| `GET /entity/{entity}/{id}/followers`, `GET /entity/human_users/{id}/following` | Supported | Follower links use CamelCase types; filters include entity type and project. |
+| `GET /entity/{entity}/{id}/activity_stream`, `GET /entity/notes/{id}/thread_contents` | Supported | Uses the shared activity and Note-thread engines, including `entity_fields[...]`. |
+| `POST /hierarchy/_expand`, `POST /hierarchy/_search` | Supported | Uses the shared navigation engine; code 107 faults use REST's `source: null` shape. |
+| `PUT /entity/projects/{id}/_update_last_accessed` | Supported | Uses the shared project-access operation. |
+| `GET /preferences`, `PUT /preferences/update` | Supported | Preference updates return the reference code 111 fault. |
+| `GET`, `PUT /schedule/work_day_rules` | Supported | Uses the shared schedule engine and returns date-range self links. |
+| `GET /license_info` | Supported | Returns the reference 401/code 110 response on non-Identity sites. |
+| `/subscription_seat/user_subscriptions` | Supported | Returns the reference 404 by default; `user_subscriptions=True` enables the local store and per-user 207 results. |
+| `GET /exports/page/{id}[/{layout}].csv` | Supported | Exports configured Page layouts; a retired Page returns the reference 422 `text/csv` fault. |
+| `GET /spec.json`, `GET /spec.yaml` | Partial | Cloning stores available documents and serves them with server URLs rewritten to the request origin; an absent document returns 404. |
+| Other paths and methods | Unsupported | Return the generic REST not-found response. |
+
+As noted in [REST API plan §2.10](REST_API_PLAN.md#210-differences-that-are-fine-to-keep),
+REST URLs are derived from the request origin rather than the configured
+reference host. Random identifiers and signatures need only have the correct
+shape.
+
 ### Notes, activity, navigation, and exports
 
 The note-thread, activity, navigation, and export methods are replay-tested

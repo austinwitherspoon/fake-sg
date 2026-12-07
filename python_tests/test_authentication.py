@@ -8,6 +8,8 @@ and role-based sudo checks, which the snapshot can't show.
 """
 
 import base64
+import hashlib
+import hmac
 import json
 import re
 import sqlite3
@@ -228,6 +230,13 @@ def test_rest_token_grants_use_shared_credentials_and_sessions(database):
     caller_claims = claims(password["access_token"])
     assert caller_claims["user"] == {"type": "HumanUser", "id": 900001}
     assert caller_claims["auth_type"] == "login"
+    request = Request(
+        f"{second}/api/v1/preferences",
+        headers={"Accept": "application/json", "Authorization": f"Bearer {password['access_token']}"},
+    )
+    with urlopen(request) as response:
+        assert response.status == 200
+        assert isinstance(json.load(response)["data"], dict)
     status, rejected = grant(first, grant_type="password", username=CALLER_LOGIN, password="wrong")
     assert status == 400 and rejected["errors"][0]["code"] == 102
     status, script_token = grant(first, grant_type="client_credentials", client_id="rest-script", client_secret="rest-key")
@@ -265,6 +274,59 @@ def test_rest_token_grants_use_shared_credentials_and_sessions(database):
     assert rejected["errors"][0]["detail"] == "Token invalid"
     status, _ = grant(first, grant_type="refresh_token", refresh_token=refreshed["refresh_token"])
     assert status == 200
+
+
+def test_rest_bearer_tokens_reject_tampering_and_expiration(database):
+    """Return distinct REST faults for a tampered token and a correctly signed expired token."""
+    import fake_sg
+
+    url = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    request = Request(
+        f"{url}/api/v1/auth/access_token",
+        data=urlencode({
+            "grant_type": "password", "username": CALLER_LOGIN, "password": CALLER_PASSWORD,
+        }).encode(),
+        headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with urlopen(request) as response:
+        access_token = json.load(response)["access_token"]
+
+    header, payload, signature = access_token.split(".")
+    tampered_signature = ("A" if signature[0] != "A" else "B") + signature[1:]
+    tampered_token = f"{header}.{payload}.{tampered_signature}"
+
+    with sqlite3.connect(database) as connection:
+        key = connection.execute(
+            "SELECT value FROM _fake_sg_secrets WHERE name = 'jwt'"
+        ).fetchone()[0]
+    expired_claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    expired_claims["exp"] = 0
+    encoded_payload = base64.urlsafe_b64encode(
+        json.dumps(expired_claims, separators=(",", ":")).encode()
+    ).rstrip(b"=").decode()
+    unsigned = f"{header}.{encoded_payload}"
+    expired_signature = base64.urlsafe_b64encode(
+        hmac.new(key, unsigned.encode(), hashlib.sha256).digest()
+    ).rstrip(b"=").decode()
+    expired_token = f"{unsigned}.{expired_signature}"
+
+    def bearer_response(token):
+        """Return the status and JSON body for one authenticated REST request."""
+        request = Request(
+            f"{url}/api/v1/preferences",
+            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+        )
+        try:
+            response = urlopen(request)
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.status, json.load(response)
+
+    status, tampered = bearer_response(tampered_token)
+    assert status == 401 and tampered["errors"][0]["detail"] == "Token invalid"
+    status, expired = bearer_response(expired_token)
+    assert status == 401 and expired["errors"][0]["detail"] == "Token Expired"
 
 
 def grant_role(database: Path, sudo: bool) -> None:

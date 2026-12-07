@@ -153,6 +153,41 @@ fail startup immediately. The server listens on `0.0.0.0` so containers and
 other local tools can reach it. **This is a test server—do not expose it to
 untrusted networks.**
 
+### REST API
+
+The REST API is available on the same port under `/api/v1.1`. Exchange
+credentials for a bearer token, then send it with REST requests:
+
+```python
+import json
+import os
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+base = "http://127.0.0.1:3000/api/v1.1"
+form = urlencode({
+    "grant_type": "password",
+    "username": os.environ["SHOTGUN_LOGIN"],
+    "password": os.environ["SHOTGUN_PASSWORD"],
+}).encode()
+token_request = Request(
+    f"{base}/auth/access_token",
+    data=form,
+    headers={"Content-Type": "application/x-www-form-urlencoded"},
+)
+access_token = json.load(urlopen(token_request))["access_token"]
+query = urlencode({"filter[name]": "Demo"})
+request = Request(
+    f"{base}/entity/projects?{query}",
+    headers={"Authorization": f"Bearer {access_token}"},
+)
+print(json.load(urlopen(request))["data"])
+```
+
+The cloned `spec.json` and `spec.yaml` documents are available at
+`/api/v1.1/spec.json` and `/api/v1.1/spec.yaml` when the source site provided
+them.
+
 ## Cloning a Shotgun site
 
 You can clone just the schema (no records), all API-visible records, or only

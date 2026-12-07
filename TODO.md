@@ -333,77 +333,94 @@ reference sections replay green.
 
 ## Phase 7: Social, navigation, site endpoints (§2.9)
 
-- [ ] `POST /entity/human_users/{id}/follow` (`entity`/`record_id` items,
+- [x] `POST /entity/human_users/{id}/follow` (`entity`/`record_id` items,
   204).
-- [ ] `PUT /entity/{entity}/{id}/unfollow` (`user_id`, 204).
-- [ ] `GET /entity/{entity}/{id}/followers` with CamelCase type links and no
+- [x] `PUT /entity/{entity}/{id}/unfollow` (`user_id`, 204).
+- [x] `GET /entity/{entity}/{id}/followers` with CamelCase type links and no
   top-level links.
-- [ ] `GET /entity/human_users/{id}/following` with `entity` and
+- [x] `GET /entity/human_users/{id}/following` with `entity` and
   `project_id` filters.
-- [ ] `GET /entity/{entity}/{id}/activity_stream` with `limit`, `min_id`,
+- [x] `GET /entity/{entity}/{id}/activity_stream` with `limit`, `min_id`,
   `max_id`, and `entity_fields[...]`.
-- [ ] `GET /entity/notes/{id}/thread_contents` with `entity_fields[...]`.
-- [ ] `POST /hierarchy/_expand` and `POST /hierarchy/_search`. Their code 107
+- [x] `GET /entity/notes/{id}/thread_contents` with `entity_fields[...]`.
+- [x] `POST /hierarchy/_expand` and `POST /hierarchy/_search`. Their code 107
   faults need `source: null`, and `Uncaught exception!` messages drop that
   prefix in the REST title.
-- [ ] `PUT /entity/projects/{id}/_update_last_accessed`.
-- [ ] `GET /preferences` with `prefs` filtering and `links.self` only when
+- [x] `PUT /entity/projects/{id}/_update_last_accessed`.
+- [x] `GET /preferences` with `prefs` filtering and `links.self` only when
   filtered.
-- [ ] `PUT /preferences/update` returning 400 code 111.
-- [ ] `GET` and `PUT /schedule/work_day_rules` (`recalculate_field`, date
+- [x] `PUT /preferences/update` returning 400 code 111.
+- [x] `GET` and `PUT /schedule/work_day_rules` (`recalculate_field`, date
   range self link).
-- [ ] `GET /license_info` returning 401 code 110.
-- [ ] Subscription routes returning 404 code -1 by default; serve the local
-  store when `user_subscriptions=True` (207 on partial failure, to verify).
-- [ ] `GET /exports/page/{id}[/{layout}].{format}` CSV and the 422
+- [x] `GET /license_info` returning 401 code 110.
+- [x] Subscription routes returning 404 code -1 by default; serve the local
+  store when `user_subscriptions=True` (207 on partial failure).
+- [x] `GET /exports/page/{id}[/{layout}].{format}` CSV and the 422
   `text/csv` retired-page fault.
 
 ### Spec from the clone (§4.10)
 
-- [ ] `clone_schema` fetches `spec.json`, `spec.yaml`, and `/api/v1.1/`
+- [x] `clone_schema` fetches `spec.json`, `spec.yaml`, and `/api/v1.1/`
   into `_fake_sg_rest_metadata`, with warnings on failure.
-- [ ] `GET /spec.{json,yaml}` serves the stored document with server URLs
+- [x] `GET /spec.{json,yaml}` serves the stored document with server URLs
   rewritten to the request origin, and the reference 404 when absent.
 
 ## Tests (§6)
 
 - [ ] `python_tests/test_rest_api.py`: start fake-sg from `build_database`,
   run each `REST_SECTIONS` capture function through `RestShotgun`, and compare
-  with the REST pickle.
+  with the REST pickle. Existing split replays cover protocol, reads, uploads,
+  social/site routes, and cloned REST metadata; mutation capture sections still
+  need an end-to-end fake-sg replay harness. A record replay attempt also
+  exposed missing source-specific inferred Connection routing in the standard
+  test schema (`Asset._fake_sg_addressings_cc_connections`), so the harness
+  needs an appropriate fixture before those cases can be compared reliably.
 - [ ] Replay REST-only sections literally (placeholders, normalized body,
-  status, content type).
-- [ ] HTTP checks: auth on/off, token tampering and expiry, token acceptance
+  status, content type). Protocol, read, and upload cases have focused literal
+  replays; replaying every REST-only capture section remains open.
+- [x] HTTP checks: auth on/off, token tampering and expiry, token acceptance
   across two servers sharing a database, `in_memory`, and the REST upload
   size limit.
-- [ ] Rust unit tests for bracket parsing and dry-validation message trees.
-- [ ] Keep REST test helpers in a plain helper module.
+- [x] Rust unit tests for bracket parsing and dry-validation message trees.
+- [x] Keep REST test helpers in a plain helper module.
 
 ## Documentation (§7)
 
-- [ ] `COMPATIBILITY.md`: REST API section with a per-endpoint status table
+- [x] `COMPATIBILITY.md`: REST API section with a per-endpoint status table
   and the §2.10 differences.
-- [ ] `README.md`: REST served under `/api/v1.1` on the same port, with a
+- [x] `README.md`: REST served under `/api/v1.1` on the same port, with a
   short token-and-query example.
-- [ ] `AGENTS.md`: REST layout, shared operations, structured `Fault`,
+- [x] `AGENTS.md`: REST layout, shared operations, structured `Fault`,
   secrets table, REST fixtures, and capture flags, as each part ships.
-- [ ] `PYTHON_MODULE_DOC`: one paragraph on REST access.
-- [ ] Regenerate `TEST_QUERIES.md`.
+- [x] `PYTHON_MODULE_DOC`: one paragraph on REST access.
+- [x] Regenerate `TEST_QUERIES.md`.
 
 ## Open questions to settle on the reference site (§8)
 
-- [ ] Expired-token and retired-user 401 bodies; script and session grant
-  claim sets; whether `scope` works with refresh.
-- [ ] Order of auth, content-type, JSON, and parameter checks.
-- [ ] Exact `page[size]` upper bound.
-- [ ] Default list ordering with no `sort`.
+- [x] Expired-token 401 body (`Token Expired` in the capture), session grant
+  claim set (confirmed on the live site), and whether `scope` works with
+  refresh (a valid sudo scope was ignored).
+- [ ] Script-grant claim set; script credentials were not configured.
+- [ ] Retired-user bearer 401 body; no valid token for a retired user was
+  available for a non-mutating probe.
+- [x] Order of auth, content-type, JSON, and parameter checks (captured cases
+  assert each validation boundary).
+- [x] Exact `page[size]` upper bound: 5000 succeeds; 5001 fails with 400.
+- [x] Default list ordering with no `sort`: captured records are ordered by
+  ascending IDs.
 - [x] Whether `_text_search` honors `sort` and `page`.
 - [x] `multi_entity_update_modes` in `PUT` (§2.8).
 - [x] Filmstrip upload type, transcode success body, and upload URL
   `expiration` window.
-- [ ] CORS headers on `OPTIONS` and normal responses.
-- [ ] `PUT /preferences/update` on a site that allows it.
-- [ ] Unexported routes: other `spec` formats, `/entity/{e}/{id}/`, and
-  `GET /entity/_batch`.
+- [x] CORS headers on `OPTIONS` and normal responses (live preflight and info
+  probes echoed the supplied origin).
+- [ ] `PUT /preferences/update` on a site that allows it; the available
+  self-hosted site returns code 111, and no preference write was attempted.
+- [x] Unexported routes: `.xml` and `.yml` specs, a record trailing slash,
+  and `GET /entity/_batch` were probed; only `.json`/`.yaml` and the trailing
+  slash record route succeeded.
 - [ ] Whether REST writes the same EventLogEntry and activity records as
-  JSON-RPC.
-- [ ] Whether JSON-RPC image URLs also use the configured host.
+  JSON-RPC; this requires reference-site writes, so it remains unverified.
+- [x] Whether JSON-RPC image URLs also use the configured host: a live
+  JSON-RPC image URL was an absolute thumbnail route but did not match the
+  `.env` server origin.

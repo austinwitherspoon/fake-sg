@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import pytest
@@ -223,5 +224,40 @@ def test_rest_upload_directory_storage_and_pending_cleanup(tmp_path) -> None:
         assert not pending_dir.exists() or list(pending_dir.iterdir()) == []
     finally:
         setup.delete("Asset", asset["id"])
+        setup.delete("Project", project["id"])
+        setup.close()
+
+
+def test_rest_sqlite_upload_size_limit(tmp_path) -> None:
+    """Reject REST upload bodies larger than the SQLite file-storage limit."""
+    from fake_sg import start_server
+
+    database = tmp_path / "rest-large-upload.sqlite"
+    build_database(database)
+    port = start_server(str(database))
+    base = f"http://127.0.0.1:{port}"
+    setup = Shotgun(base, login=CALLER_LOGIN, password="not-checked")
+    rest = RestShotgun(base, login=CALLER_LOGIN, password="not-checked")
+    project = setup.create("Project", {"name": f"REST large upload {uuid4().hex}"})
+    try:
+        started = rest.raw(
+            "GET", f"/entity/projects/{project['id']}/_upload", query=[("filename", "oversized.bin")],
+        )
+        assert started.status == 200
+        upload_url = started.json()["links"]["upload"]
+        parsed_upload_url = urlsplit(upload_url)
+        upload_path = parsed_upload_url.path + "?" + parsed_upload_url.query
+        transferred = rest.raw(
+            "PUT",
+            upload_path,
+            body=bytes(64 * 1024 * 1024 + 1),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert transferred.status == 413
+        error = transferred.json()["errors"][0]
+        assert error["code"] == 103
+        assert "64 MiB limit" in error["title"]
+        assert error["source"] == {}
+    finally:
         setup.delete("Project", project["id"])
         setup.close()

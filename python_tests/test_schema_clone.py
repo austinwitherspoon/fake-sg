@@ -99,7 +99,7 @@ def shotgun_site():
     requests = []
     state = {
         "mode": "success", "official": official, "javascript": javascript,
-        "records": {}, "page_size": 500, "downloads": {},
+        "records": {}, "page_size": 500, "downloads": {}, "rest_metadata": False,
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -113,6 +113,15 @@ def shotgun_site():
             data = json.dumps(value).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def respond_document(self, body, content_type, status=200):
+            """Send a REST document with its requested media type."""
+            data = body.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -194,7 +203,25 @@ def shotgun_site():
             """Supply relationship metadata while retaining unrelated site data separately."""
             requests.append((self.path, self.headers.get("Cookie")))
             path = urlsplit(self.path).path
-            if path in state["downloads"]:
+            if path in {"/site/spec.json", "/site/spec.yaml", "/site/api/v1.1/"}:
+                if not state["rest_metadata"]:
+                    self.respond({}, 404)
+                    return
+                origin = f"http://{self.headers['Host']}"
+                documents = {
+                    "/site/spec.json": (
+                        json.dumps({"servers": [{"url": f"{origin}/site/api/v1.1"}]}),
+                        "application/json",
+                    ),
+                    "/site/spec.yaml": (
+                        f"servers:\n  - url: {origin}/site/api/v1.1\n",
+                        "text/yaml",
+                    ),
+                    "/site/api/v1.1/": (json.dumps({"api_version": "1.1"}), "application/json"),
+                }
+                document, content_type = documents[path]
+                self.respond_document(document, content_type)
+            elif path in state["downloads"]:
                 body, content_type = state["downloads"][path]
                 self.send_response(200)
                 self.send_header("Content-Type", content_type)
@@ -989,6 +1016,9 @@ def test_python_clone_preserves_schema_and_relationships(shotgun_site, tmp_path,
         "/site/api3/json",
         "/site/api3/json",
         "/site/page/reload_schema",
+        "/site/spec.json",
+        "/site/spec.yaml",
+        "/site/api/v1.1/",
         "/site/api3/json",
         "/site/preferences/get_prefs",
         "/site/api3/json",
@@ -1030,9 +1060,37 @@ def test_python_clone_preserves_schema_and_relationships(shotgun_site, tmp_path,
         assert db.execute('SELECT count(*) FROM "ProjectUserConnection"').fetchone()[0] == 0
         assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == 0
         assert db.execute('SELECT "field""name" FROM "Weird""Entity"').fetchall() == []
-        assert b"must not be copied" not in output.read_bytes()
-        assert b"test-token" not in output.read_bytes()
-        assert b"secret" not in output.read_bytes()
+    assert b"must not be copied" not in output.read_bytes()
+    assert b"test-token" not in output.read_bytes()
+    assert b"secret" not in output.read_bytes()
+
+
+def test_clone_fetches_and_serves_rest_metadata(shotgun_site, tmp_path):
+    """Persist public REST metadata and rewrite cloned specs for the local server."""
+    import fake_sg
+
+    from urllib.request import urlopen
+
+    server, _requests, state = shotgun_site
+    state["rest_metadata"] = True
+    output = tmp_path / "rest-metadata.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret")
+    with sqlite3.connect(output) as database:
+        rows = database.execute(
+            "SELECT path, content_type, body, source_origin FROM _fake_sg_rest_metadata ORDER BY path"
+        ).fetchall()
+    assert [row[0] for row in rows] == ["api/v1.1/", "spec.json", "spec.yaml"]
+    assert rows[0][2] == '{"api_version": "1.1"}'
+
+    port = fake_sg.start_server(str(output))
+    origin = f"http://127.0.0.1:{port}"
+    with urlopen(f"{origin}/api/v1.1/spec.json") as response:
+        document = json.loads(response.read())
+    assert document["servers"][0]["url"] == f"{origin}/site/api/v1.1"
+    with urlopen(f"{origin}/api/v1.1/spec.yaml") as response:
+        yaml = response.read().decode()
+    assert f"{origin}/site/api/v1.1" in yaml
+    assert rows[0][3] not in yaml
 
 
 def test_clone_merges_connection_records_and_paginates(shotgun_site, tmp_path):

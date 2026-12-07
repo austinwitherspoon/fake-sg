@@ -157,6 +157,7 @@ pub fn clone_schema_with_files(
     };
     let source = Source::new(server, credentials)?;
     let (schema, mut warnings) = source.fetch_schema()?;
+    let rest_metadata = source.fetch_rest_metadata(&mut warnings);
     let site_preferences = source.fetch_preferences(&mut warnings);
     let permission_data = if schema.entities.contains_key("PermissionRuleSet") {
         source.fetch_permissions(&mut warnings)
@@ -166,6 +167,7 @@ pub fn clone_schema_with_files(
     let permission_fields = permission_data
         .as_ref()
         .and_then(|data| source.fetch_permission_fields(data, &mut warnings));
+    let rest_source_origin = source.base.origin().ascii_serialization();
     let hours_per_day = if schema.entities.get("Task").is_some_and(|entity| {
         ["start_date", "due_date", "duration"]
             .iter()
@@ -205,6 +207,21 @@ pub fn clone_schema_with_files(
         None
     };
     let store_preferences = |database: &rusqlite::Transaction<'_>| -> schema::Result<()> {
+        database.execute_batch(
+            "CREATE TABLE _fake_sg_rest_metadata (
+                path TEXT PRIMARY KEY,
+                content_type TEXT NOT NULL,
+                body TEXT NOT NULL,
+                source_origin TEXT NOT NULL
+            )",
+        )?;
+        for (path, content_type, body) in &rest_metadata {
+            database.execute(
+                "INSERT INTO _fake_sg_rest_metadata (path, content_type, body, source_origin) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![path, content_type, body, rest_source_origin],
+            )?;
+        }
         if let Some(data) = &permission_data {
             permissions::store(database, data)?;
         }
@@ -710,6 +727,47 @@ impl Source {
             .ok_or_else(|| io::Error::other("reload_schema response is missing schema"))?;
 
         parse_schema(&official, &entities, schema)
+    }
+
+    /// Fetch public REST specifications and API metadata, warning when unavailable.
+    fn fetch_rest_metadata(&self, warnings: &mut Vec<String>) -> Vec<(String, String, String)> {
+        let mut documents = Vec::new();
+        for path in ["spec.json", "spec.yaml", "api/v1.1/"] {
+            let response = self
+                .base
+                .join(path)
+                .map_err(|error| error.to_string())
+                .and_then(|url| {
+                    self.client
+                        .get(url)
+                        .send()
+                        .map_err(reqwest::Error::without_url)
+                        .map_err(|error| error.to_string())
+                });
+            match response {
+                Ok(response) if response.status().is_success() => {
+                    let content_type = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("application/octet-stream")
+                        .to_owned();
+                    match response.text().map_err(reqwest::Error::without_url) {
+                        Ok(body) => documents.push((path.to_owned(), content_type, body)),
+                        Err(error) => warnings
+                            .push(format!("REST metadata {path} could not be read: {error}")),
+                    }
+                }
+                Ok(response) => warnings.push(format!(
+                    "REST metadata {path} returned HTTP {}",
+                    response.status()
+                )),
+                Err(error) => {
+                    warnings.push(format!("REST metadata {path} request failed: {error}"))
+                }
+            }
+        }
+        documents
     }
 
     /// Fetch and sanitize all site preferences from `/preferences/get_prefs`,
