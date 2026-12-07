@@ -604,9 +604,10 @@ pub(super) fn copy(
         .iter()
         .filter(|(name, entity)| {
             entity.official_schema.is_some()
-                && included
-                    .as_ref()
-                    .is_none_or(|included| included.contains(*name))
+                && match &included {
+                    Some(included) => included.contains(*name),
+                    None => name.as_str() != "EventLogEntry",
+                }
         })
         .collect();
     let total_tables = tables_to_copy.len();

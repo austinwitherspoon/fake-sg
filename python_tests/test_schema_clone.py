@@ -1975,6 +1975,74 @@ def test_cli_clone_warns_and_continues_on_entity_permission_error(shotgun_site, 
         assert db.execute('SELECT count(*) FROM "Task"').fetchone()[0] == 0
 
 
+def test_cli_clone_excludes_event_log_entry_unless_requested(shotgun_site, tmp_path):
+    """Exclude EventLogEntry records from `--all-data` unless requested via `--entity-type`."""
+    server, requests, state = shotgun_site
+    state["official"]["EventLogEntry"] = {"event_type": api_field("text")}
+    state["records"][("Project", "active")] = [
+        {"type": "Project", "id": 1, "name": "Alpha", "sg_custom": None, "users": []},
+    ]
+    state["records"][("EventLogEntry", "active")] = [
+        {"type": "EventLogEntry", "id": 10, "event_type": "Shotgun_Project_New"},
+    ]
+    env = os.environ.copy()
+    for key in (
+        "SHOTGUN_SERVER", "SHOTGUN_LOGIN", "SHOTGUN_PASSWORD",
+        "SHOTGUN_SCRIPT_NAME", "SHOTGUN_API_KEY", "SHOTGUN_SUDO_AS_LOGIN",
+    ):
+        env.pop(key, None)
+
+    all_data_output = tmp_path / "all_data.sqlite"
+    all_data_result = subprocess.run(
+        [
+            "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
+            "--server", server, "--output", str(all_data_output),
+            "--script-name", "test-script", "--api-key", "test-key",
+            "--all-data",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert all_data_result.returncode == 0, all_data_result.stderr
+    all_data_reads = {
+        body["params"][1]["type"] for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "read"
+    }
+    assert "EventLogEntry" not in all_data_reads
+    with sqlite3.connect(all_data_output) as db:
+        assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM "EventLogEntry"').fetchone()[0] == 0
+
+    requests.clear()
+    explicit_output = tmp_path / "explicit_events.sqlite"
+    explicit_result = subprocess.run(
+        [
+            "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
+            "--server", server, "--output", str(explicit_output),
+            "--script-name", "test-script", "--api-key", "test-key",
+            "--entity-type", "EventLogEntry",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert explicit_result.returncode == 0, explicit_result.stderr
+    explicit_reads = {
+        body["params"][1]["type"] for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "read"
+    }
+    assert explicit_reads == {"EventLogEntry"}
+    with sqlite3.connect(explicit_output) as db:
+        assert db.execute('SELECT id, event_type FROM "EventLogEntry"').fetchall() == [
+            (10, "Shotgun_Project_New"),
+        ]
+
+
 @pytest.mark.parametrize("storage_mode", ["sqlite", "directory"])
 def test_clone_downloads_attachments_images_and_filmstrips(
     shotgun_site, tmp_path, storage_mode

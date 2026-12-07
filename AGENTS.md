@@ -253,7 +253,8 @@ SQLite file; `in_memory=True` / `--in-memory` loads the on-disk database into an
 ephemeral in-memory SQLite copy without modifying the source file.
 `fake_sg.clone_schema` creates a new SQLite database with the full schema.
 It copies no records by default; `all_data=True` copies all API-visible active
-records, `entity_types` selects types, and `include_retired=True` (CLI:
+records except `EventLogEntry`, `entity_types` selects types (including
+`EventLogEntry` when explicitly requested), and `include_retired=True` (CLI:
 `--include-retired`) also copies retired records. The CLI uses `--all-data`
 or repeated `--entity-type` flags. Selected copies discard references to
 uncopied records and automatically include connections between copied endpoints.
