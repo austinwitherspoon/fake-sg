@@ -8,7 +8,10 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     preferences::SitePreferences,
-    shotgun_api::{OpContext, op_schema_entity_read, op_schema_field_create, op_schema_field_read},
+    shotgun_api::{
+        OpContext, op_schema_entity_read, op_schema_field_create, op_schema_field_read,
+        op_schema_field_update,
+    },
 };
 
 /// Creatable field data types accepted by `POST /schema/{entity}/fields`.
@@ -396,6 +399,80 @@ pub(super) async fn create_field(
     )
 }
 
+/// Handle `PUT /schema/{entity}/fields/{field}` returning 200 with the updated field record.
+pub(super) async fn update_field(
+    prefix: &'static str,
+    segment: &str,
+    field_name: &str,
+    context: OpContext,
+    body: &[u8],
+    content_type: &'static str,
+) -> Response {
+    let Some(entity_type) = resolve_segment(&context, segment) else {
+        return super::error::unknown_entity_type(segment).render(content_type, false);
+    };
+    let field_exists = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        schema
+            .entities
+            .get(&entity_type)
+            .is_some_and(|entity| entity.fields.contains_key(field_name))
+    };
+    if !field_exists {
+        return unknown_field_error(&entity_type, field_name, content_type, false);
+    }
+    let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(body) else {
+        return parameter_invalid(json!({"body": ["Invalid JSON body"]}), content_type, false);
+    };
+    let properties = match object.get("properties") {
+        None => {
+            return parameter_invalid(
+                json!({"properties": ["properties is missing"]}),
+                content_type,
+                false,
+            );
+        }
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => {
+            return parameter_invalid(
+                json!({"properties": ["properties must be an array"]}),
+                content_type,
+                false,
+            );
+        }
+    };
+    let mut update_params = Map::new();
+    update_params.insert("type".into(), json!(entity_type));
+    update_params.insert("field_name".into(), json!(field_name));
+    update_params.insert("properties".into(), Value::Array(properties));
+    if let Some(project_id) = object.get("project_id").and_then(Value::as_i64) {
+        update_params.insert(
+            "project_entity".into(),
+            json!({"type": "Project", "id": project_id}),
+        );
+    }
+    let update_params = Value::Object(update_params);
+    let read_params = json!({"type": entity_type, "field_name": field_name});
+    let field_for_read = field_name.to_owned();
+    let data = match run_op(context, content_type, false, move |ctx| {
+        op_schema_field_update(ctx, Some(&update_params), None)?;
+        let fields = op_schema_field_read(ctx, Some(&read_params))?;
+        Ok(fields.get(&field_for_read).cloned().unwrap_or(Value::Null))
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let self_link = format!("{prefix}/schema/{segment}/fields/{field_name}");
+    json_response(
+        StatusCode::OK,
+        content_type,
+        false,
+        json!({"data": data, "links": {"self": self_link}}),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     //! Verify REST schema entity and field endpoints through the full router.
@@ -770,6 +847,93 @@ mod tests {
         assert_eq!(
             missing_name["errors"][0]["title"],
             "API schema_field_create() missing required 'properties' [\"name\"]"
+        );
+    }
+
+    /// `PUT /schema/{entity}/fields/{field}` updates field properties and reports invalid property faults.
+    #[tokio::test]
+    async fn schema_field_update_returns_200_and_reports_invalid_property() {
+        let (app, bearer, _file) = test_app().await;
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/schema/assets/fields")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(
+                        json!({
+                            "data_type": "text",
+                            "properties": [{"property_name": "name", "value": "Editable Field"}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        let updated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/v1.1/schema/assets/fields/sg_editable_field")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(
+                        json!({
+                            "properties": [{"property_name": "description", "value": "Updated desc"}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(updated.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["data"]["description"]["value"], "Updated desc");
+        assert_eq!(
+            body["links"]["self"],
+            "/api/v1.1/schema/assets/fields/sg_editable_field"
+        );
+
+        let invalid = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/api/v1.1/schema/assets/fields/sg_editable_field")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(
+                        json!({
+                            "properties": [{"property_name": "bogus", "value": "x"}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(invalid.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            body["errors"][0]["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("API schema_field_update() invalid property 'bogus':")
         );
     }
 }

@@ -366,6 +366,19 @@ async fn dispatch(
             )
             .await;
         }
+        ["schema", segment, "fields", field]
+            if !segment.is_empty() && !field.is_empty() && method == Method::PUT =>
+        {
+            return schema::update_field(
+                prefix,
+                segment,
+                field,
+                context,
+                &body,
+                content_type(accept),
+            )
+            .await;
+        }
         _ => {}
     }
     // The reference validates query parameters before this media check.

@@ -306,7 +306,7 @@ reference sections replay green.
   affecting `visible` and `valid_values`.
 - [x] `POST /schema/{entity}/fields` (201, `name_underscored` self link,
   `data_type is not valid`, missing `name` fault).
-- [ ] `PUT /schema/{entity}/fields/{field}` (200, invalid property fault).
+- [x] `PUT /schema/{entity}/fields/{field}` (200, invalid property fault).
 - [ ] `DELETE /schema/{entity}/fields/{field}` (204, then 404).
 - [ ] New field revive in `schema_ops` and
   `POST /schema/{entity}/fields/{field}?revive=true` (204).
