@@ -8,59 +8,44 @@ use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::{
+    preferences::SitePreferences,
     schema::{FieldType, Schema},
     shotgun_api::{OpContext, op_read, op_write},
 };
 
-use super::{error::RestError, run_op};
+use super::{error::RestError, inflect, run_op};
 
 /// Resolve a REST entity path segment to a routable canonical entity type name.
-pub(super) fn resolve_entity<'a>(schema: &'a Schema, segment: &str) -> Option<&'a str> {
-    let normalized = normalize_entity_key(segment);
-    for (name, entity) in &schema.entities {
-        if entity.official_schema.is_none() {
-            continue;
-        }
-        if name == segment {
-            return Some(name.as_str());
-        }
-        if let Some(js) = entity.javascript_schema.as_ref() {
-            if js
-                .get("name_pluralized_underscored")
-                .and_then(Value::as_str)
-                == Some(segment)
-                || js.get("name_underscored").and_then(Value::as_str) == Some(segment)
-            {
-                return Some(name.as_str());
-            }
-            if js
-                .get("name_pluralized_underscored")
-                .and_then(Value::as_str)
-                .is_some_and(|value| normalize_entity_key(value) == normalized)
-                || js
-                    .get("name_underscored")
-                    .and_then(Value::as_str)
-                    .is_some_and(|value| normalize_entity_key(value) == normalized)
-            {
-                return Some(name.as_str());
-            }
-        }
-        if normalize_entity_key(name) == normalized
-            || normalize_entity_key(&format!("{name}s")) == normalized
-        {
-            return Some(name.as_str());
-        }
-    }
-    None
+pub(super) fn resolve_entity<'a>(
+    schema: &'a Schema,
+    preferences: &SitePreferences,
+    segment: &str,
+) -> Option<&'a str> {
+    inflect::resolve_entity_type(schema, preferences, segment)
 }
 
-/// Normalize an entity segment for case- and underscore-insensitive matching.
-fn normalize_entity_key(value: &str) -> String {
-    value
-        .chars()
-        .filter(|ch| *ch != '_')
-        .flat_map(char::to_lowercase)
-        .collect()
+/// Load site preferences away from the async runtime before resolving routable entities.
+async fn load_site_preferences(
+    context: &OpContext,
+    content_type: &'static str,
+) -> Result<SitePreferences, Response> {
+    let database = context.database.clone();
+    match tokio::task::spawn_blocking(move || {
+        let connection = database.open_read_only()?;
+        SitePreferences::load(&connection)
+    })
+    .await
+    {
+        Ok(Ok(preferences)) => Ok(preferences),
+        Ok(Err(error)) => {
+            eprintln!("REST write preference lookup failed: {error}");
+            Err(super::error::server_error(content_type))
+        }
+        Err(error) => {
+            eprintln!("REST write preference lookup task failed: {error}");
+            Err(super::error::server_error(content_type))
+        }
+    }
 }
 
 /// Return the canonical plural URL segment for an entity type.
@@ -321,9 +306,15 @@ pub(super) async fn create(
     content_type: &'static str,
 ) -> Response {
     let requested_fields = parse_options_fields(query);
+    let preferences = match load_site_preferences(&context, content_type).await {
+        Ok(preferences) => preferences,
+        Err(response) => return response,
+    };
     let (entity_type, return_fields) = {
         let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-        let Some(entity_type) = resolve_entity(&schema, entity_path).map(str::to_owned) else {
+        let Some(entity_type) =
+            resolve_entity(&schema, &preferences, entity_path).map(str::to_owned)
+        else {
             return unknown_entity_error(entity_path, content_type);
         };
         let fields = resolve_return_fields(&schema, &entity_type, requested_fields.as_deref());
@@ -379,9 +370,15 @@ pub(super) async fn update(
     content_type: &'static str,
 ) -> Response {
     let requested_fields = parse_options_fields(query);
+    let preferences = match load_site_preferences(&context, content_type).await {
+        Ok(preferences) => preferences,
+        Err(response) => return response,
+    };
     let (entity_type, return_fields) = {
         let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-        let Some(entity_type) = resolve_entity(&schema, entity_path).map(str::to_owned) else {
+        let Some(entity_type) =
+            resolve_entity(&schema, &preferences, entity_path).map(str::to_owned)
+        else {
             return unknown_entity_error(entity_path, content_type);
         };
         let fields = resolve_return_fields(&schema, &entity_type, requested_fields.as_deref());
@@ -477,9 +474,15 @@ pub(super) async fn delete(
     context: OpContext,
     content_type: &'static str,
 ) -> Response {
+    let preferences = match load_site_preferences(&context, content_type).await {
+        Ok(preferences) => preferences,
+        Err(response) => return response,
+    };
     let entity_type = {
         let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-        let Some(entity_type) = resolve_entity(&schema, entity_path).map(str::to_owned) else {
+        let Some(entity_type) =
+            resolve_entity(&schema, &preferences, entity_path).map(str::to_owned)
+        else {
             return unknown_entity_error(entity_path, content_type);
         };
         entity_type
@@ -548,9 +551,15 @@ pub(super) async fn revive(
             return parameter_invalid(json!({"revive": ["revive must be true"]}), content_type);
         }
     }
+    let preferences = match load_site_preferences(&context, content_type).await {
+        Ok(preferences) => preferences,
+        Err(response) => return response,
+    };
     let (entity_type, plural) = {
         let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-        let Some(entity_type) = resolve_entity(&schema, entity_path).map(str::to_owned) else {
+        let Some(entity_type) =
+            resolve_entity(&schema, &preferences, entity_path).map(str::to_owned)
+        else {
             return unknown_entity_error(entity_path, content_type);
         };
         let plural = plural_path(&schema, &entity_type);
@@ -591,6 +600,7 @@ struct BatchItem {
 /// Validate a REST `_batch` body and convert each request into a typed `BatchItem`.
 fn parse_batch_requests(
     schema: &Schema,
+    preferences: &SitePreferences,
     object: &Map<String, Value>,
     content_type: &'static str,
 ) -> Result<Vec<BatchItem>, Response> {
@@ -653,7 +663,7 @@ fn parse_batch_requests(
         let Some(entity_schema) = schema
             .entities
             .get(&entity)
-            .filter(|e| e.official_schema.is_some())
+            .filter(|e| e.official_schema.is_some() && preferences.is_entity_enabled(&entity))
         else {
             return Err(RestError {
                 status: StatusCode::BAD_REQUEST,
@@ -753,9 +763,13 @@ pub(super) async fn batch(
     let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(body) else {
         return super::error::server_error(content_type);
     };
+    let preferences = match load_site_preferences(&context, content_type).await {
+        Ok(preferences) => preferences,
+        Err(response) => return response,
+    };
     let (items, engine_requests, update_reads) = {
         let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-        let items = match parse_batch_requests(&schema, &object, content_type) {
+        let items = match parse_batch_requests(&schema, &preferences, &object, content_type) {
             Ok(items) => items,
             Err(response) => return response,
         };
@@ -921,6 +935,7 @@ pub(super) async fn batch(
 mod tests {
     //! Verify REST entity write routes through the full application router.
 
+    use super::*;
     use axum::{
         body::Body,
         http::{HeaderValue, Method, Request, StatusCode, header},
@@ -931,8 +946,83 @@ mod tests {
     use crate::{
         ServerOptions,
         database::Database,
+        preferences::SitePreferences,
         schema::{Entity, Field, FieldStorage, FieldType, Metadata, Schema},
     };
+
+    /// Reject mutation entity paths that the REST read resolver does not route.
+    #[test]
+    fn mutation_entity_paths_match_rest_routability() {
+        let mut schema = Schema::default();
+        schema.entities.insert(
+            "HumanUser".into(),
+            Entity {
+                official_schema: Some(json!({"name": {"value": "HumanUser"}})),
+                ..Default::default()
+            },
+        );
+        schema.entities.insert(
+            "CustomEntity01".into(),
+            Entity {
+                official_schema: Some(json!({"name": {"value": "CustomEntity01"}})),
+                ..Default::default()
+            },
+        );
+        let mut preferences = SitePreferences::default();
+
+        assert_eq!(
+            resolve_entity(&schema, &preferences, "human_users"),
+            Some("HumanUser")
+        );
+        assert_eq!(resolve_entity(&schema, &preferences, "humanuser"), None);
+        assert_eq!(
+            resolve_entity(&schema, &preferences, "custom_entity01s"),
+            Some("CustomEntity01")
+        );
+
+        preferences
+            .prefs
+            .insert("use_custom_entity01s".into(), json!({"value": "no"}));
+        assert_eq!(
+            resolve_entity(&schema, &preferences, "custom_entity01s"),
+            None
+        );
+    }
+
+    /// Reject batch writes for custom entities disabled by site preferences.
+    #[test]
+    fn batch_rejects_disabled_custom_entity_types() {
+        let mut schema = Schema::default();
+        schema.entities.insert(
+            "CustomEntity01".into(),
+            Entity {
+                official_schema: Some(json!({"name": {"value": "CustomEntity01"}})),
+                ..Default::default()
+            },
+        );
+        let mut preferences = SitePreferences::default();
+        preferences
+            .prefs
+            .insert("use_custom_entity01s".into(), json!({"value": "no"}));
+        let request = json!({
+            "requests": [{
+                "request_type": "create",
+                "entity": "CustomEntity01",
+                "data": {"name": "Disabled"},
+            }]
+        });
+
+        let response = match parse_batch_requests(
+            &schema,
+            &preferences,
+            request.as_object().unwrap(),
+            "application/json; charset=utf-8",
+        ) {
+            Ok(_) => panic!("disabled custom entity was accepted"),
+            Err(response) => response,
+        };
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
 
     /// Build a minimal field definition for REST write tests.
     fn field(data_type: &str, storage: FieldStorage) -> Field {
