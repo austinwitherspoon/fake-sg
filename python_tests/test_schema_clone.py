@@ -810,6 +810,7 @@ def test_clone_callers_and_roles_from_fake_server(shotgun_site, tmp_path):
     options = {
         "login": "tester", "password": "secret",
         "entity_types": ["HumanUser", "ApiUser", "PermissionRuleSet"],
+        "include_retired": True,
     }
     fake_sg.clone_schema(source, str(first), **options)
     port = fake_sg.start_server(str(first))
@@ -1109,7 +1110,9 @@ def test_clone_merges_connection_records_and_paginates(shotgun_site, tmp_path):
         ],
     }
     output = tmp_path / "data.sqlite"
-    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    fake_sg.clone_schema(
+        server, str(output), login="tester", password="secret", all_data=True, include_retired=True,
+    )
     with sqlite3.connect(output) as db:
         assert db.execute('SELECT id, name FROM "Project" ORDER BY id').fetchall() == [
             (11, "First"), (12, "Second"), (13, "Retired"),
@@ -1363,7 +1366,9 @@ def test_clone_preserves_retired_and_active_duplicate_connections(shotgun_site, 
         ("ProjectUserConnection", "retired"): [{**pair, "id": 2}],
     }
     output = tmp_path / "retired-duplicate.sqlite"
-    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    fake_sg.clone_schema(
+        server, str(output), login="tester", password="secret", all_data=True, include_retired=True,
+    )
     with sqlite3.connect(output) as db:
         assert db.execute('SELECT id FROM "ProjectUserConnection" ORDER BY id').fetchall() == [(1,), (2,)]
         assert db.execute(
@@ -1865,10 +1870,25 @@ def test_cli_clone_progress_and_verbose_output(shotgun_site, tmp_path):
     assert "[ 20%] Copying Project (2/5)..." in verbose_result.stdout
     assert 'sg.find("Project", retired_only=False, page=1,' in verbose_result.stdout
     assert 'sg.find("Project", retired_only=False, page=2,' in verbose_result.stdout
-    assert 'sg.find("Project", retired_only=True, page=1,' in verbose_result.stdout
-    assert "Copied Project: 3 rows (2 active, 1 retired)" in verbose_result.stdout
+    assert "retired_only=True" not in verbose_result.stdout
+    assert "Copied Project: 2 rows" in verbose_result.stdout
     assert "Copied HumanUser: 0 rows" in verbose_result.stdout
     assert "[100%] Copied 5 tables." in verbose_result.stdout
+    with sqlite3.connect(tmp_path / "verbose.sqlite") as database:
+        assert database.execute('SELECT id FROM "Project" ORDER BY id').fetchall() == [(1,), (2,)]
+        assert database.execute("SELECT count(*) FROM _fake_sg_retired_entities").fetchone() == (0,)
+
+    retired_result = run_cli("retired.sqlite", ["--verbose", "--include-retired"])
+    assert retired_result.returncode == 0, retired_result.stderr
+    assert 'sg.find("Project", retired_only=True, page=1,' in retired_result.stdout
+    assert "Copied Project: 3 rows (2 active, 1 retired)" in retired_result.stdout
+    with sqlite3.connect(tmp_path / "retired.sqlite") as database:
+        assert database.execute('SELECT id FROM "Project" ORDER BY id').fetchall() == [
+            (1,), (2,), (3,),
+        ]
+        assert database.execute(
+            "SELECT entity_type, entity_id FROM _fake_sg_retired_entities"
+        ).fetchall() == [("Project", 3)]
 
 
 def test_cli_clone_sudo_as_login(shotgun_site, tmp_path):
@@ -2158,7 +2178,9 @@ def test_clone_records_retirement_times_from_event_log(shotgun_site, tmp_path, c
                   "attribute_name": "retirement_date", "new_value": "2026-03-01 00:00:00 UTC"}},
     ]
     output = tmp_path / "retirement-times.sqlite"
-    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    fake_sg.clone_schema(
+        server, str(output), login="tester", password="secret", all_data=True, include_retired=True,
+    )
     with sqlite3.connect(output) as database:
         assert database.execute(
             "SELECT entity_type, entity_id, retired_at FROM _fake_sg_retirement_times"
@@ -2175,7 +2197,9 @@ def test_clone_records_retirement_times_from_event_log(shotgun_site, tmp_path, c
     state["mode"] = "event-log-fault"
     output = tmp_path / "unreadable-event-log.sqlite"
     capfd.readouterr()
-    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    fake_sg.clone_schema(
+        server, str(output), login="tester", password="secret", all_data=True, include_retired=True,
+    )
     assert "EventLogEntry could not be read" in capfd.readouterr().err
     with sqlite3.connect(output) as database:
         assert database.execute("SELECT count(*) FROM _fake_sg_retired_entities").fetchone() == (2,)
@@ -2221,7 +2245,9 @@ def test_reviving_cloned_project_restores_records_retired_with_it(shotgun_site, 
         ],
     }
     output = tmp_path / "project-revival.sqlite"
-    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    fake_sg.clone_schema(
+        server, str(output), login="tester", password="secret", all_data=True, include_retired=True,
+    )
     port = fake_sg.start_server(str(output))
     clone = Shotgun(f"http://127.0.0.1:{port}", script_name="tester", api_key="secret")
     try:

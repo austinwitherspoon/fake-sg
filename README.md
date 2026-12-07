@@ -203,10 +203,13 @@ selected entity types.
 # Schema only (default)
 cargo run -- clone-schema --output schema.sqlite
 
-# Schema + all API-visible records
+# Schema + all API-visible active records
 cargo run -- clone-schema --output all.sqlite --all-data
 
-# Schema + records for specific entity types
+# Schema + all active and retired records
+cargo run -- clone-schema --output all-with-retired.sqlite --all-data --include-retired
+
+# Schema + active records for specific entity types
 cargo run -- clone-schema --output selected.sqlite --entity-type Project --entity-type HumanUser
 
 # Copy records and download attachments and thumbnails into SQLite

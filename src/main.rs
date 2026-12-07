@@ -74,6 +74,9 @@ enum Command {
         /// Copy records for this entity type; repeat for more types (default: schema only).
         #[arg(long = "entity-type")]
         entity_types: Vec<String>,
+        /// Also copy retired entity records (default: active records only).
+        #[arg(long)]
+        include_retired: bool,
         /// Download Attachment files, thumbnails, and filmstrips into SQLite.
         #[arg(long, conflicts_with = "file_storage")]
         download_files: bool,
@@ -208,6 +211,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             sudo_as_login,
             all_data,
             entity_types,
+            include_retired,
             download_files,
             file_storage,
             account_passwords,
@@ -239,6 +243,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 &output,
                 &credentials,
                 &selection,
+                include_retired,
                 &account_passwords,
                 download_files || file_storage.is_some(),
                 file_storage.as_deref(),
@@ -378,6 +383,45 @@ mod tests {
                 sudo_as_login: Some(login),
                 ..
             }) if login == "alice"
+        ));
+    }
+
+    /// Parse `--include-retired` on `clone-schema` and confirm it defaults to `false`.
+    #[test]
+    fn parses_clone_schema_include_retired_flag() {
+        let default_args = Arguments::try_parse_from([
+            "fake-sg",
+            "clone-schema",
+            "--server",
+            "https://example.com",
+            "--output",
+            "out.sqlite",
+        ])
+        .unwrap();
+        assert!(matches!(
+            default_args.command,
+            Some(Command::CloneSchema {
+                include_retired: false,
+                ..
+            })
+        ));
+
+        let retired_args = Arguments::try_parse_from([
+            "fake-sg",
+            "clone-schema",
+            "--server",
+            "https://example.com",
+            "--output",
+            "out.sqlite",
+            "--include-retired",
+        ])
+        .unwrap();
+        assert!(matches!(
+            retired_args.command,
+            Some(Command::CloneSchema {
+                include_retired: true,
+                ..
+            })
         ));
     }
 

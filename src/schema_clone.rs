@@ -145,6 +145,7 @@ pub fn clone_schema_with_data(
         output,
         credentials,
         selection,
+        false,
         account_passwords,
         false,
         None,
@@ -230,13 +231,17 @@ pub(crate) fn is_permission_fault(error: &(dyn Error + Send + Sync + 'static)) -
 
 /// Clone schema and records, optionally downloading their file fields.
 ///
-/// SQLite storage keeps files up to 64 MiB. A storage directory removes that
-/// limit and must be new or empty so cloned bytes cannot overwrite other files.
+/// Active records are copied by default; set `include_retired` to `true` to
+/// also copy retired records. SQLite storage keeps files up to 64 MiB. A
+/// storage directory removes that limit and must be new or empty so cloned
+/// bytes cannot overwrite other files.
+#[allow(clippy::too_many_arguments)]
 pub fn clone_schema_with_files(
     server: &str,
     output: &Path,
     credentials: &Credentials,
     selection: &DataSelection,
+    include_retired: bool,
     account_passwords: &AccountPasswords,
     download_files: bool,
     file_storage: Option<&Path>,
@@ -246,6 +251,7 @@ pub fn clone_schema_with_files(
         output,
         credentials,
         selection,
+        include_retired,
         account_passwords,
         download_files,
         file_storage,
@@ -264,6 +270,7 @@ pub fn clone_schema_with_progress(
     output: &Path,
     credentials: &Credentials,
     selection: &DataSelection,
+    include_retired: bool,
     account_passwords: &AccountPasswords,
     download_files: bool,
     file_storage: Option<&Path>,
@@ -445,7 +452,14 @@ pub fn clone_schema_with_progress(
             });
             schema.write_with(output, |database| {
                 store_preferences(database)?;
-                records::copy(&source, &schema, database, &mut warnings, None)?;
+                records::copy(
+                    &source,
+                    &schema,
+                    database,
+                    &mut warnings,
+                    None,
+                    include_retired,
+                )?;
                 if let Some(storage) = &file_storage {
                     source.report(CloneProgress::Status {
                         message: "Downloading files...",
@@ -482,7 +496,14 @@ pub fn clone_schema_with_progress(
             });
             schema.write_with(output, |database| {
                 store_preferences(database)?;
-                records::copy(&source, &schema, database, &mut warnings, Some(entities))?;
+                records::copy(
+                    &source,
+                    &schema,
+                    database,
+                    &mut warnings,
+                    Some(entities),
+                    include_retired,
+                )?;
                 if let Some(storage) = &file_storage {
                     source.report(CloneProgress::Status {
                         message: "Downloading files...",

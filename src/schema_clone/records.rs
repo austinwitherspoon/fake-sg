@@ -571,13 +571,15 @@ fn prune_legacy_links(
     Ok(())
 }
 
-/// Read all API-visible entity types and insert their active and retired records.
+/// Read API-visible entity types and insert their active records, plus retired
+/// records when `include_retired` is true.
 pub(super) fn copy(
     source: &Source,
     schema: &Schema,
     database: &Transaction<'_>,
     warnings: &mut Vec<String>,
     selected: Option<&BTreeSet<String>>,
+    include_retired: bool,
 ) -> schema::Result<()> {
     let routes = routes(schema)?;
     let layouts = layouts(&routes);
@@ -625,12 +627,13 @@ pub(super) fn copy(
             .map(|(name, _)| name.as_str())
             .collect();
         let mut states = vec![RecordState::Active];
-        if entity
-            .javascript_schema
-            .as_ref()
-            .and_then(|v| v.get("retireable"))
-            .and_then(Value::as_bool)
-            != Some(false)
+        if include_retired
+            && entity
+                .javascript_schema
+                .as_ref()
+                .and_then(|v| v.get("retireable"))
+                .and_then(Value::as_bool)
+                != Some(false)
         {
             states.push(RecordState::Retired);
         }

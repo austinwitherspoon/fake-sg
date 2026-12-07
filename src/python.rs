@@ -175,7 +175,8 @@ fn start_server(
 /// records, or provide a nonempty entity_types list to copy selected types.
 /// These options are mutually exclusive. Selected clones omit references to
 /// records not copied and include connections between copied entities.
-/// Data copies include active and retired records and archived projects.
+/// Data copies include active records and archived projects by default; pass
+/// include_retired=True to also copy retired records.
 /// Cloned permission catalogs are enforced for copied callers, so copy users,
 /// scripts, and PermissionRuleSet records with them.
 /// If the source denies permission catalog access, cloning warns and skips it.
@@ -196,7 +197,7 @@ fn start_server(
 /// loads the schema; find/find_one and mutation support are partial.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
-#[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None, sudo_as_login=None, all_data=false, entity_types=None, account_passwords=None, download_files=false, file_storage=None))]
+#[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None, sudo_as_login=None, all_data=false, entity_types=None, include_retired=false, account_passwords=None, download_files=false, file_storage=None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "The Python API exposes credentials, data selection, and file storage as keywords"
@@ -212,6 +213,7 @@ fn clone_schema(
     sudo_as_login: Option<String>,
     all_data: bool,
     entity_types: Option<Vec<String>>,
+    include_retired: bool,
     account_passwords: Option<std::collections::BTreeMap<String, String>>,
     download_files: bool,
     file_storage: Option<String>,
@@ -235,6 +237,7 @@ fn clone_schema(
                 std::path::Path::new(&output),
                 &credentials,
                 &selection,
+                include_retired,
                 &account_passwords,
                 download_files || file_storage.is_some(),
                 file_storage.as_deref().map(std::path::Path::new),
