@@ -66,13 +66,31 @@ pub(super) enum Projection<'a> {
     },
 }
 
-/// Look up an entity's cached display name, returning `None` if the referenced row is missing.
+/// Look up an entity's cached display name for links.
+///
+/// Returns `None` if the referenced row is missing and an empty string when
+/// the row exists but its cached display name is null (an empty Reply, a
+/// custom non-project entity), as the source names such links.
 pub(in crate::shotgun_api) fn lookup_display_name(
     schema: &Schema,
     database: &Connection,
     kind: &str,
     id: i64,
 ) -> ReadResult<Option<String>> {
+    Ok(stored_display_name(schema, database, kind, id)?.map(Option::unwrap_or_default))
+}
+
+/// Read an entity's stored cached display name without the link fallback.
+///
+/// The outer `None` means the referenced row is missing; the inner `None`
+/// means the row exists with a null display name. Summaries use this to
+/// group such records under a null value, as the source does.
+pub(in crate::shotgun_api) fn stored_display_name(
+    schema: &Schema,
+    database: &Connection,
+    kind: &str,
+    id: i64,
+) -> ReadResult<Option<Option<String>>> {
     if !schema.entities.contains_key(kind) {
         if kind == "DisplayColumn" {
             let has_table: bool = database.query_row(
@@ -87,24 +105,20 @@ pub(in crate::shotgun_api) fn lookup_display_name(
                         [id],
                         |row| row.get::<_, String>(0),
                     )
-                    .optional()?);
+                    .optional()?
+                    .map(Some));
             }
         }
         return Ok(None);
     }
     let column = schema::quote(display_column(schema, kind)?);
-    let display: Option<Option<String>> = database
+    Ok(database
         .query_row(
             &format!("SELECT {column} FROM {} WHERE id = ?1", schema::quote(kind)),
             [id],
             |row| row.get(0),
         )
-        .optional()?;
-    // Reply links name an empty reply with an empty string, unlike its null display field.
-    if kind == "Reply" {
-        return Ok(display.map(Option::unwrap_or_default));
-    }
-    Ok(display.flatten())
+        .optional()?)
 }
 
 /// Read the template Task ID of a linked Task, if the schema stores one.

@@ -457,13 +457,18 @@ fn set_routing(
 }
 
 /// Generate join tables and metadata for relationships missing an explicit join.
+///
+/// With `only`, just those fields are given connections; the rest of the
+/// schema is already routed (see [`route_added_fields`]).
 pub(super) fn create_hidden_connections(
     schema: &mut Schema,
     warnings: &mut Vec<String>,
+    only: Option<&BTreeSet<FieldKey>>,
 ) -> Result<()> {
     let fields = read_fields(schema);
     for field in fields.values().filter(|field| {
-        field.is_multi_entity()
+        only.is_none_or(|only| only.contains(&field.key()))
+            && field.is_multi_entity()
             && field.join().is_none()
             && field.javascript().is_some_and(|js| {
                 ["reverse_of", "parent_of"]
@@ -496,7 +501,10 @@ pub(super) fn create_hidden_connections(
     let mut processed = BTreeSet::new();
     let mut reused_joins = BTreeSet::new();
     for field in &candidates {
-        if field.join().is_some() || processed.contains(&field.key()) {
+        if field.join().is_some()
+            || processed.contains(&field.key())
+            || only.is_some_and(|only| !only.contains(&field.key()))
+        {
             continue;
         }
         let Some(group) = relationship_group(field, &candidates)? else {
@@ -812,6 +820,68 @@ pub(super) fn route_exposed_connections(schema: &mut Schema) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Route multi-entity fields added to an already-routed schema.
+///
+/// Enabling an entity type at runtime adds fields such as `tags` (through
+/// `Tagging`), `attachments` (through `AttachmentLink`), and addressings
+/// (with no exposed join). This gives them the same routing a clone would:
+/// hidden relationships among `added` get their own connection entities,
+/// exposed joins reuse the endpoints of fields already routed through them,
+/// and those endpoints then accept the new owner type. Returns warnings for
+/// fields that could not be routed.
+pub(crate) fn route_added_fields(
+    schema: &mut Schema,
+    added: &BTreeSet<FieldKey>,
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    create_hidden_connections(schema, &mut warnings, Some(added))?;
+    route_exposed_connections(schema)?;
+    for (entity, name) in added {
+        let Some(field) = schema
+            .entities
+            .get(entity)
+            .and_then(|owner| owner.fields.get(name))
+        else {
+            continue;
+        };
+        let FieldType::MultiEntity(metadata) = &field.data_type else {
+            continue;
+        };
+        let (Some(join), Some(source)) = (
+            metadata.inferred_connection()?.map(str::to_owned),
+            metadata.inferred_source_field()?.map(str::to_owned),
+        ) else {
+            if !is_computed(&field.data_type, field.javascript_schema()) {
+                warnings.push(format!("{entity}.{name} could not be routed"));
+            }
+            continue;
+        };
+        let Some(endpoint) = schema
+            .entities
+            .get_mut(&join)
+            .and_then(|join| join.fields.get_mut(&source))
+        else {
+            continue;
+        };
+        let Some(mut inferred) = endpoint.inferred_schema().cloned() else {
+            continue;
+        };
+        let key = format!("{entity}.{name}");
+        if let Some(Value::Array(types)) = inferred.get_mut("allowed_entity_types")
+            && !types.iter().any(|item| item == entity.as_str())
+        {
+            types.push(json!(entity));
+        }
+        if let Some(Value::Array(inverse)) = inferred.get_mut("inverse_association")
+            && !inverse.iter().any(|item| *item == key)
+        {
+            inverse.push(json!(key));
+        }
+        endpoint.set_inferred_schema(inferred);
+    }
+    Ok(warnings)
 }
 
 /// Identify dynamic reverse collections that derive from single-entity references.

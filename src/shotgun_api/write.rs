@@ -1,6 +1,6 @@
 //! Apply Shotgun mutations atomically to the cloned SQLite database.
 
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params_from_iter,
@@ -891,27 +891,103 @@ fn reorder_update_links(value: &mut Value) {
     }
 }
 
-/// Return the identifier field and label used by source-generated ID-based defaults.
-fn generated_identifier(entity_type: &str) -> Option<(&'static str, &str)> {
+/// Return the identifier field the source fills with `New <label> <id>` when a create omits it.
+///
+/// Updates also refuse to set this field empty, and most of these types copy
+/// it into `cached_display_name` (see [`caches_identifier`]).
+fn generated_identifier(entity_type: &str) -> Option<&'static str> {
     match entity_type {
-        "Asset" | "Shot" | "Version" | "Sequence" | "Episode" | "Playlist" | "Level" | "Cut"
-        | "Performer" | "Composition" | "Group" | "TaskTemplate" | "Department"
-        | "FilesystemLocation" | "Contract" => Some(("code", entity_type)),
-        "Project" | "Tag" => Some(("name", entity_type)),
-        "PublishedFile" => Some(("code", "Published File")),
-        "PipelineConfiguration" => Some(("code", "Pipeline Configuration")),
-        "CutItem" => Some(("code", "Cut Item")),
-        "MocapPass" => Some(("code", "Mocap Pass")),
-        "MocapSetup" => Some(("code", "Mocap Setup")),
-        "MocapTake" => Some(("code", "Mocap Take")),
-        "MocapTakeRange" => Some(("code", "Mocap Take Range")),
-        "Routine" => Some(("code", "Mocap Routine")),
-        "SavedFilter" => Some(("code", entity_type)),
-        "RvLicense" => Some(("code", "Rv License")),
-        "PublishedFileType" => Some(("code", "Published File Type")),
-        "Task" => Some(("content", entity_type)),
+        "Asset"
+        | "Shot"
+        | "Version"
+        | "Sequence"
+        | "Episode"
+        | "Playlist"
+        | "Level"
+        | "Cut"
+        | "Performer"
+        | "Composition"
+        | "Group"
+        | "TaskTemplate"
+        | "Department"
+        | "FilesystemLocation"
+        | "Contract"
+        | "PublishedFile"
+        | "PipelineConfiguration"
+        | "CutItem"
+        | "MocapPass"
+        | "MocapSetup"
+        | "MocapTake"
+        | "MocapTakeRange"
+        | "Routine"
+        | "SavedFilter"
+        | "RvLicense"
+        | "PublishedFileType"
+        | "Scene" => Some("code"),
+        "Project" | "Tag" => Some("name"),
+        "Task" => Some("content"),
+        _ if custom_category(entity_type).is_some() => Some("code"),
         _ => None,
     }
+}
+
+/// Return the type label the source uses in generated `New <label> <id>` identifiers.
+///
+/// Custom types use their display name (`Custom Entity75`), as the reference does.
+fn generated_label<'a>(entity_type: &'a str, entity: &'a schema::Entity) -> Cow<'a, str> {
+    let label = match entity_type {
+        "PublishedFile" => "Published File",
+        "PipelineConfiguration" => "Pipeline Configuration",
+        "CutItem" => "Cut Item",
+        "MocapPass" => "Mocap Pass",
+        "MocapSetup" => "Mocap Setup",
+        "MocapTake" => "Mocap Take",
+        "MocapTakeRange" => "Mocap Take Range",
+        "Routine" => "Mocap Routine",
+        "RvLicense" => "Rv License",
+        "PublishedFileType" => "Published File Type",
+        _ if custom_category(entity_type).is_some() => {
+            let official = entity
+                .official_schema
+                .as_ref()
+                .and_then(|official| official.pointer("/name/value"));
+            let javascript = entity
+                .javascript_schema
+                .as_ref()
+                .and_then(|javascript| javascript.get("display_name"));
+            return official
+                .or(javascript)
+                .and_then(Value::as_str)
+                .map_or(Cow::Borrowed(entity_type), |name| {
+                    Cow::Owned(name.to_owned())
+                });
+        }
+        _ => entity_type,
+    };
+    Cow::Borrowed(label)
+}
+
+/// Return the category prefix of a numbered custom entity type such as `CustomEntity07`.
+fn custom_category(entity_type: &str) -> Option<&'static str> {
+    [
+        "CustomNonProjectEntity",
+        "CustomThreadedEntity",
+        "CustomEntity",
+    ]
+    .into_iter()
+    .find(|prefix| {
+        entity_type.strip_prefix(prefix).is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    })
+}
+
+/// Report whether a type copies its generated identifier into `cached_display_name`.
+///
+/// Departments and custom non-project types keep their cached display name
+/// empty on the reference, so links to them have no name.
+fn caches_identifier(entity_type: &str) -> bool {
+    entity_type != "Department" && custom_category(entity_type) != Some("CustomNonProjectEntity")
 }
 
 /// Identify entity types that require a Project field when they are created.
@@ -1674,8 +1750,7 @@ fn create_with_schedule_mode(
             && mandatory
             && default.is_none()
             && !supplied.contains(field_name.as_str())
-            && generated_identifier(name).map(|(identifier, _)| identifier)
-                != Some(field_name.as_str())
+            && generated_identifier(name) != Some(field_name.as_str())
             && !(name == "HumanUser" && field_name == "name")
             && !(name == "Note" && field_name == "subject")
             && !(name == "Reply" && field_name == "content")
@@ -1697,15 +1772,16 @@ fn create_with_schedule_mode(
     }
     let table = schema::quote(name);
     let id = next_id(transaction, name)?;
-    if let Some((identifier, label)) = generated_identifier(name)
+    if let Some(identifier) = generated_identifier(name)
         && !supplied.contains(identifier)
         && let Some(field) = entity.fields.get(identifier)
         && let Some(column) = field.storage.scalar_column()
         && !defaults.iter().any(|(existing, _)| *existing == column)
     {
+        let label = generated_label(name, entity);
         let value = SqlValue::Text(format!("New {label} {id}"));
         defaults.push((column, value.clone()));
-        if name != "Department"
+        if caches_identifier(name)
             && let Some(display) = entity
                 .fields
                 .get("cached_display_name")
@@ -2469,8 +2545,7 @@ fn update_with(
         if !creating && requires_project(name) && field_name == "project" && value.is_null() {
             return Err(missing_update_project_fault(name));
         }
-        if (name != "Task"
-            && generated_identifier(name).is_some_and(|(identifier, _)| identifier == field_name)
+        if (name != "Task" && generated_identifier(name) == Some(field_name)
             || name == "Department" && field_name == "name")
             && (value.is_null()
                 || value
@@ -2932,7 +3007,8 @@ fn update_with(
                 "Attachment" => Some("display_name"),
                 "LocalStorage" => Some("code"),
                 "WorkDayRule" => Some("description"),
-                _ => generated_identifier(name).map(|(field, _)| field),
+                _ if caches_identifier(name) => generated_identifier(name),
+                _ => None,
             };
             if display_source == Some(field_name)
                 && let Some(display) = entity

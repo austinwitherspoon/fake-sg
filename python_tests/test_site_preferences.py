@@ -1318,3 +1318,184 @@ def test_absent_preference_tables_use_defaults(tmp_path: Path) -> None:
     shot = sg.create("Shot", {"code": "SH010", "project": project, "sg_footage": 165})
     assert shot["sg_footage"] == "10-05"
     assert sg.preferences_read() == {}
+
+
+def _add_disabled_custom_types(db_path: Path, *entity_types: str) -> None:
+    """Add never-enabled custom entity types the way a clone stores them.
+
+    Each type gets JavaScript naming metadata, an ``id``-only table, no field
+    rows, and a ``use_<plural>`` preference set to ``"no"``.
+    """
+    conn = sqlite3.connect(db_path)
+    try:
+        for entity_type in entity_types:
+            prefix, number = entity_type[:-2], entity_type[-2:]
+            words = {
+                "CustomEntity": "Custom Entity",
+                "CustomNonProjectEntity": "Custom Non Project Entity",
+                "CustomThreadedEntity": "Custom Threaded Entity",
+            }[prefix]
+            singular = words.lower().replace(" ", "_") + number
+            javascript = {
+                "name": entity_type,
+                "name_underscored": singular,
+                "name_pluralized_underscored": f"{singular}s",
+                "display_name": f"{words}{number}",
+                "enabled": False,
+                "fields_sorted_by_display_name": [],
+            }
+            conn.execute(
+                "INSERT INTO _fake_sg_entities (name, official_schema, javascript_schema, "
+                "inferred_schema, javascript_position) "
+                "VALUES (?, NULL, ?, NULL, (SELECT count(*) FROM _fake_sg_entities))",
+                (entity_type, json.dumps(javascript)),
+            )
+            conn.execute(f'CREATE TABLE "{entity_type}" ("id" INTEGER PRIMARY KEY)')
+            entry = {
+                "value": "no", "default_value": "no", "options": ["yes", "no"],
+                "display_name": f"Use {words}{number}", "description": None,
+            }
+            conn.execute(
+                "INSERT INTO _fake_sg_site_preferences_data (key, entry_json) VALUES (?, ?)",
+                (f"use_{singular}s", json.dumps(entry)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.fixture()
+def enablement_env(tmp_path: Path):
+    """Start a server whose site has disabled, never-enabled custom entity types."""
+    from fake_sg import start_server
+
+    db_path = tmp_path / "enable.sqlite"
+    _build_preferences_db(db_path)
+    _add_disabled_custom_types(
+        db_path, "CustomEntity01", "CustomNonProjectEntity01", "CustomThreadedEntity01"
+    )
+    port = start_server(str(db_path))
+    url = f"http://127.0.0.1:{port}"
+    return url, Shotgun(url, script_name="test", api_key="key"), db_path
+
+
+def test_enabling_custom_entity_creates_default_fields(enablement_env) -> None:
+    """Enabling a never-used custom type gives it the reference's default fields.
+
+    The new fields are stored in SQLite, accept writes and filters, and survive
+    a server restart.
+    """
+    from fake_sg import start_server
+
+    url, sg, db_path = enablement_env
+    assert "CustomEntity01" not in sg.schema_entity_read()
+
+    status, _ = _update_prefs(url, use_custom_entity01s="yes")
+    assert status == 200
+    assert sg.schema_entity_read()["CustomEntity01"]["name"]["value"] == "Custom Entity01"
+    fields = sg.schema_field_read("CustomEntity01")
+    assert {"code", "description", "project", "sg_status_list", "tags", "created_at"} <= set(fields)
+    assert fields["project"]["properties"]["valid_types"]["value"] == ["Project"]
+    assert fields["code"]["name"]["value"] == "Custom Entity01 Name"
+
+    project = sg.create("Project", {"name": "Enablement"})
+    record = sg.create("CustomEntity01", {"code": "first", "project": project, "description": "d"})
+    found = sg.find("CustomEntity01", [["code", "is", "first"]], ["code", "description", "project"])
+    assert [(row["id"], row["description"], row["project"]["id"]) for row in found] == [
+        (record["id"], "d", project["id"])
+    ]
+
+    restarted = Shotgun(f"http://127.0.0.1:{start_server(str(db_path))}", script_name="test", api_key="key")
+    assert restarted.find_one("CustomEntity01", [["id", "is", record["id"]]], ["code"])["code"] == "first"
+
+
+def test_disabling_entity_hides_it_and_keeps_records(enablement_env) -> None:
+    """Disabling a type hides it and its dependent fields; re-enabling restores both.
+
+    Records stay in SQLite while the type is off, and the HumanUser email
+    preference fields that threaded types add keep their values.
+    """
+    url, sg, db_path = enablement_env
+    _update_prefs(url, use_custom_threaded_entity01s="yes")
+    project = sg.create("Project", {"name": "Threads"})
+    user = sg.create("HumanUser", {"firstname": "Pat"})
+    record = sg.create(
+        "CustomThreadedEntity01",
+        {"code": "thread", "project": project, "sg_contents": "hello"},
+    )
+    assert "email_custom_threaded_entity01s" in sg.schema_field_read("HumanUser")
+    sg.update("HumanUser", user["id"], {"email_custom_threaded_entity01s": True})
+
+    _update_prefs(url, use_custom_threaded_entity01s="no")
+    assert "CustomThreadedEntity01" not in sg.schema_entity_read()
+    with pytest.raises(Fault, match="invalid/missing string entity 'type'"):
+        sg.find("CustomThreadedEntity01", [], ["code"])
+    assert "email_custom_threaded_entity01s" not in sg.schema_field_read("HumanUser")
+    conn = sqlite3.connect(db_path)
+    try:
+        assert conn.execute('SELECT count(*) FROM "CustomThreadedEntity01"').fetchone()[0] == 1
+    finally:
+        conn.close()
+
+    _update_prefs(url, use_custom_threaded_entity01s="yes")
+    found = sg.find("CustomThreadedEntity01", [], ["code", "sg_contents", "project"])
+    assert [(row["id"], row["code"], row["sg_contents"]) for row in found] == [
+        (record["id"], "thread", "hello")
+    ]
+    restored = sg.find_one("HumanUser", [["id", "is", user["id"]]], ["email_custom_threaded_entity01s"])
+    assert restored["email_custom_threaded_entity01s"] is True
+
+
+def test_enabled_custom_types_generate_names(enablement_env) -> None:
+    """Custom types name records like the reference once enabled.
+
+    A create without ``code`` gets ``New <display name> <id>``, the code is
+    copied into ``cached_display_name`` (link names), and clearing it faults.
+    Custom non-project types get the generated code but keep no cached name.
+    """
+    url, sg, _ = enablement_env
+    _update_prefs(url, use_custom_entity01s="yes", use_custom_non_project_entity01s="yes")
+    project = sg.create("Project", {"name": "Names"})
+
+    unnamed = sg.create("CustomEntity01", {"project": project}, ["code", "cached_display_name"])
+    expected = f"New Custom Entity01 {unnamed['id']}"
+    assert (unnamed["code"], unnamed["cached_display_name"]) == (expected, expected)
+    named = sg.create("CustomEntity01", {"project": project, "code": "first"})
+    sg.update("CustomEntity01", named["id"], {"code": "renamed"})
+    found = sg.find_one("CustomEntity01", [["id", "is", named["id"]]], ["cached_display_name"])
+    assert found["cached_display_name"] == "renamed"
+    for empty in ("", None):
+        with pytest.raises(Fault, match=r"Cannot set identifier field to empty\. \(CustomEntity01\)"):
+            sg.update("CustomEntity01", named["id"], {"code": empty})
+
+    plain = sg.create("CustomNonProjectEntity01", {"description": "d"}, ["code", "cached_display_name"])
+    assert plain["code"] == f"New Custom Non Project Entity01 {plain['id']}"
+    assert plain["cached_display_name"] is None
+    with pytest.raises(Fault, match="Cannot set identifier field to empty"):
+        sg.update("CustomNonProjectEntity01", plain["id"], {"code": ""})
+
+
+def test_links_to_unnamed_records_have_empty_names(enablement_env) -> None:
+    """Links to a record with a null cached display name are named ``""``.
+
+    The reference names a ``Task.entity`` link to a custom non-project record
+    this way, while summarize still groups it under an empty name and a null
+    value.
+    """
+    url, sg, _ = enablement_env
+    _update_prefs(url, use_custom_non_project_entity01s="yes")
+    project = sg.create("Project", {"name": "Unnamed links"})
+    record = sg.create("CustomNonProjectEntity01", {"code": "plain"})
+    task = sg.create(
+        "Task",
+        {"project": project, "content": "linked", "entity": {"type": "CustomNonProjectEntity01", "id": record["id"]}},
+        ["entity"],
+    )
+    expected = {"type": "CustomNonProjectEntity01", "id": record["id"], "name": ""}
+    assert task["entity"] == expected
+    assert sg.find_one("Task", [["id", "is", task["id"]]], ["entity"])["entity"] == expected
+    grouped = sg.summarize(
+        "Task", [["id", "is", task["id"]]], [{"field": "id", "type": "count"}],
+        grouping=[{"field": "entity", "type": "exact", "direction": "asc"}],
+    )
+    assert [(group["group_name"], group["group_value"]) for group in grouped["groups"]] == [("", None)]

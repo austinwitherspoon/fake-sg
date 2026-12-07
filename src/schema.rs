@@ -30,7 +30,18 @@ pub struct Schema {
     /// an entry, or fields missing from its entry, fall back to alphabetical
     /// order; see [`Schema::ordered_fields`].
     pub field_order: BTreeMap<String, Vec<String>>,
+    /// Fields hidden because an entity type they link to is disabled, by owner type and name.
+    ///
+    /// Shotgun retires fields such as `Shot.sg_scene` while their target
+    /// type's `use_*` site preference is off and revives them when it is
+    /// turned back on. These fields keep their SQLite columns and catalog rows
+    /// (marked with [`DISABLED_WITH`] in their inferred metadata) so stored
+    /// values survive, but they are not part of their entity's `fields`.
+    pub disabled_fields: BTreeMap<String, BTreeMap<String, Field>>,
 }
+
+/// Inferred-metadata key naming the disabled entity type that hides a field.
+pub(crate) const DISABLED_WITH: &str = "fake_sg_disabled_with";
 
 impl Schema {
     /// Return an entity type's field names in the source's order.
@@ -58,6 +69,23 @@ impl Schema {
             }
         }
         ordered
+    }
+
+    /// Return the physical SQLite columns of an entity type's table.
+    ///
+    /// Includes the columns of its [`Schema::disabled_fields`], which keep
+    /// their stored values while hidden.
+    pub(crate) fn table_columns(
+        &self,
+        entity_type: &str,
+    ) -> Result<BTreeMap<String, &'static str>> {
+        let fields = self
+            .entities
+            .get(entity_type)
+            .into_iter()
+            .flat_map(|entity| &entity.fields);
+        let hidden = self.disabled_fields.get(entity_type).into_iter().flatten();
+        columns(fields.chain(hidden))
     }
 }
 
@@ -301,11 +329,13 @@ fn parse_metadata(value: Option<String>) -> Result<Option<Value>> {
         .transpose()?)
 }
 
-/// Build the physical columns described by an entity's fields.
-fn columns(entity: &Entity) -> Result<BTreeMap<String, &'static str>> {
+/// Build the physical columns described by an entity table's fields.
+fn columns<'a>(
+    fields: impl IntoIterator<Item = (&'a String, &'a Field)>,
+) -> Result<BTreeMap<String, &'static str>> {
     let mut columns = BTreeMap::from([("id".to_owned(), "INTEGER")]);
     let mut names = BTreeMap::from([("id".to_owned(), "id".to_owned())]);
-    for (field_name, field) in &entity.fields {
+    for (field_name, field) in fields {
         let storage_columns: Vec<(&str, &'static str)> = match &field.storage {
             FieldStorage::None => Vec::new(),
             FieldStorage::Scalar(name) => {
@@ -394,7 +424,7 @@ impl Schema {
             .map(|(position, name)| (name.as_str(), position))
             .collect();
         for (name, entity) in &self.entities {
-            let fields = columns(entity)?;
+            let fields = self.table_columns(name)?;
             let definitions = fields
                 .iter()
                 .map(|(column, data_type)| {
@@ -416,13 +446,10 @@ impl Schema {
             )?;
             // Row order records the source's field order for `load`.
             for field_name in self.ordered_fields(name) {
-                let field = &entity.fields[field_name];
-                let (value_column, entity_type_column, entity_id_column) =
-                    field.storage.to_columns();
-                transaction.execute(
-                    "INSERT INTO _fake_sg_display_columns (entity_type, name, display_column_id, data_type, display_name, description, value_column, entity_type_column, entity_id_column, official_schema, javascript_schema, inferred_schema) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                    params![name, field_name, field.display_column_id, field.data_type.as_str(), field.display_name, field.description, value_column, entity_type_column, entity_id_column, field.official_schema().map(Value::to_string), field.javascript_schema().map(Value::to_string), field.inferred_schema().map(Value::to_string)],
-                )?;
+                insert_field_row(&transaction, name, field_name, &entity.fields[field_name])?;
+            }
+            for (field_name, field) in self.disabled_fields.get(name).into_iter().flatten() {
+                insert_field_row(&transaction, name, field_name, field)?;
             }
         }
         populate(&transaction)?;
@@ -442,6 +469,7 @@ impl Schema {
         let mut entities = BTreeMap::new();
         let mut javascript_order = Vec::new();
         let mut field_order: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let loaded_disabled;
         {
             let mut statement = transaction.prepare("SELECT name, official_schema, javascript_schema, inferred_schema, javascript_position FROM _fake_sg_entities ORDER BY javascript_position, name")?;
             let rows = statement.query_map([], |row| {
@@ -477,6 +505,7 @@ impl Schema {
                 "SELECT entity_type, name, display_column_id, data_type, display_name, description, value_column, entity_type_column, entity_id_column, official_schema, javascript_schema, inferred_schema FROM _fake_sg_display_columns ORDER BY rowid",
             )?;
             let mut rows = statement.query([])?;
+            let mut disabled_fields: BTreeMap<String, BTreeMap<String, Field>> = BTreeMap::new();
             while let Some(row) = rows.next()? {
                 let entity_name: String = row.get(0)?;
                 let field_name: String = row.get(1)?;
@@ -502,17 +531,30 @@ impl Schema {
                 let entity = entities.get_mut(&entity_name).ok_or_else(|| {
                     io::Error::other(format!("field {entity_name}.{field_name} has no entity"))
                 })?;
-                if entity.fields.insert(field_name.clone(), field).is_some() {
+                field_order
+                    .entry(entity_name.clone())
+                    .or_default()
+                    .push(field_name.clone());
+                let hidden = field
+                    .inferred_schema()
+                    .is_some_and(|inferred| inferred.get(DISABLED_WITH).is_some());
+                let fields = if hidden {
+                    disabled_fields.entry(entity_name.clone()).or_default()
+                } else {
+                    &mut entity.fields
+                };
+                if fields.insert(field_name.clone(), field).is_some() {
                     return Err(io::Error::other(format!(
                         "duplicate field {entity_name}.{field_name}"
                     ))
                     .into());
                 }
-                field_order.entry(entity_name).or_default().push(field_name);
             }
+            loaded_disabled = disabled_fields;
         }
         for (name, entity) in &entities {
-            let expected = columns(entity)?;
+            let hidden = loaded_disabled.get(name).into_iter().flatten();
+            let expected = columns(entity.fields.iter().chain(hidden))?;
             let mut statement =
                 transaction.prepare(&format!("PRAGMA table_info({})", quote(name)))?;
             let mut actual = BTreeMap::new();
@@ -547,6 +589,211 @@ impl Schema {
             entities,
             javascript_order,
             field_order,
+            disabled_fields: loaded_disabled,
         })
+    }
+
+    /// Save every difference from `previous` into an open database in place.
+    ///
+    /// Used when a running server changes its schema as a whole, such as when
+    /// enabling an entity type adds its default fields. New entity types get
+    /// tables, existing tables get any new columns, and catalog rows are
+    /// inserted, updated, or deleted to match. Updated rows keep their
+    /// position, so the recorded field order survives; new rows follow the
+    /// schema's field order. Columns are never dropped, so a field moved to
+    /// [`Schema::disabled_fields`] keeps its stored values.
+    pub(crate) fn save_changes(
+        &self,
+        previous: &Schema,
+        transaction: &Transaction<'_>,
+    ) -> Result<()> {
+        for (name, entity) in &self.entities {
+            let old = previous.entities.get(name);
+            let wanted = self.table_columns(name)?;
+            if let Some(old) = old {
+                let existing: Vec<String> = transaction
+                    .prepare(&format!("PRAGMA table_info({})", quote(name)))?
+                    .query_map([], |row| row.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for (column, data_type) in &wanted {
+                    if !existing
+                        .iter()
+                        .any(|item| item.eq_ignore_ascii_case(column))
+                    {
+                        transaction.execute_batch(&format!(
+                            "ALTER TABLE {} ADD COLUMN {} {data_type}",
+                            quote(name),
+                            quote(column)
+                        ))?;
+                    }
+                }
+                if (
+                    &old.official_schema,
+                    &old.javascript_schema,
+                    &old.inferred_schema,
+                ) != (
+                    &entity.official_schema,
+                    &entity.javascript_schema,
+                    &entity.inferred_schema,
+                ) {
+                    transaction.execute(
+                        "UPDATE _fake_sg_entities SET official_schema = ?2, javascript_schema = ?3, inferred_schema = ?4 WHERE name = ?1",
+                        params![name, entity.official_schema.as_ref().map(Value::to_string), entity.javascript_schema.as_ref().map(Value::to_string), entity.inferred_schema.as_ref().map(Value::to_string)],
+                    )?;
+                }
+            } else {
+                let definitions = wanted
+                    .iter()
+                    .map(|(column, data_type)| {
+                        if column == "id" {
+                            "\"id\" INTEGER PRIMARY KEY".to_owned()
+                        } else {
+                            format!("{} {data_type}", quote(column))
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                transaction.execute_batch(&format!(
+                    "CREATE TABLE {} ({})",
+                    quote(name),
+                    definitions.join(", ")
+                ))?;
+                let position = self
+                    .javascript_order
+                    .iter()
+                    .position(|item| item == name)
+                    .map(|position| position as i64);
+                transaction.execute(
+                    "INSERT INTO _fake_sg_entities (name, official_schema, javascript_schema, inferred_schema, javascript_position) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![name, entity.official_schema.as_ref().map(Value::to_string), entity.javascript_schema.as_ref().map(Value::to_string), entity.inferred_schema.as_ref().map(Value::to_string), position],
+                )?;
+            }
+            let hidden = self.disabled_fields.get(name);
+            let old_hidden = previous.disabled_fields.get(name);
+            let current = self
+                .ordered_fields(name)
+                .into_iter()
+                .map(|field_name| (field_name, &entity.fields[field_name]))
+                .chain(hidden.into_iter().flatten().map(|(n, f)| (n.as_str(), f)));
+            for (field_name, field) in current {
+                let before = old
+                    .and_then(|entity| entity.fields.get(field_name))
+                    .or_else(|| old_hidden.and_then(|fields| fields.get(field_name)));
+                match before {
+                    None => insert_field_row(transaction, name, field_name, field)?,
+                    Some(before) if before != field => {
+                        update_field_row(transaction, name, field_name, field)?;
+                    }
+                    Some(_) => {}
+                }
+            }
+            for field_name in old
+                .into_iter()
+                .flat_map(|entity| entity.fields.keys())
+                .chain(old_hidden.into_iter().flat_map(|fields| fields.keys()))
+            {
+                if !entity.fields.contains_key(field_name)
+                    && !hidden.is_some_and(|fields| fields.contains_key(field_name))
+                {
+                    transaction.execute(
+                        "DELETE FROM _fake_sg_display_columns WHERE entity_type = ?1 AND name = ?2",
+                        params![name, field_name],
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Insert one field's catalog row into `_fake_sg_display_columns`.
+fn insert_field_row(
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    field_name: &str,
+    field: &Field,
+) -> Result<()> {
+    let (value_column, entity_type_column, entity_id_column) = field.storage.to_columns();
+    transaction.execute(
+        "INSERT INTO _fake_sg_display_columns (entity_type, name, display_column_id, data_type, display_name, description, value_column, entity_type_column, entity_id_column, official_schema, javascript_schema, inferred_schema) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![entity_type, field_name, field.display_column_id, field.data_type.as_str(), field.display_name, field.description, value_column, entity_type_column, entity_id_column, field.official_schema().map(Value::to_string), field.javascript_schema().map(Value::to_string), field.inferred_schema().map(Value::to_string)],
+    )?;
+    Ok(())
+}
+
+/// Replace one existing field's catalog row in place, keeping its row order.
+fn update_field_row(
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    field_name: &str,
+    field: &Field,
+) -> Result<()> {
+    let (value_column, entity_type_column, entity_id_column) = field.storage.to_columns();
+    transaction.execute(
+        "UPDATE _fake_sg_display_columns SET display_column_id = ?3, data_type = ?4, display_name = ?5, description = ?6, value_column = ?7, entity_type_column = ?8, entity_id_column = ?9, official_schema = ?10, javascript_schema = ?11, inferred_schema = ?12 WHERE entity_type = ?1 AND name = ?2",
+        params![entity_type, field_name, field.display_column_id, field.data_type.as_str(), field.display_name, field.description, value_column, entity_type_column, entity_id_column, field.official_schema().map(Value::to_string), field.javascript_schema().map(Value::to_string), field.inferred_schema().map(Value::to_string)],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod save_changes_tests {
+    //! Check that in-place schema changes persist and reload with hidden fields.
+
+    use super::*;
+
+    /// Build a field stored in one column (a number for `id`, otherwise text).
+    fn text_field(column: &str, inferred: Option<Value>) -> Field {
+        let data_type = if column == "id" { "number" } else { "text" };
+        Field {
+            display_column_id: None,
+            data_type: FieldType::new(data_type, Metadata::new(None, None, inferred)).unwrap(),
+            display_name: None,
+            description: None,
+            storage: FieldStorage::Scalar(column.to_owned()),
+        }
+    }
+
+    /// New entities, new fields, and disabled fields survive `save_changes` and `load`.
+    #[test]
+    fn saved_changes_reload_with_disabled_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("schema.sqlite");
+        let mut schema = Schema::default();
+        let mut asset = Entity::default();
+        asset.fields.insert("id".into(), text_field("id", None));
+        asset.fields.insert("code".into(), text_field("code", None));
+        schema.entities.insert("Asset".into(), asset);
+        schema.write(&path).unwrap();
+        let previous = Schema::load(&path).unwrap();
+
+        let mut changed = previous.clone();
+        let mut scene = Entity::default();
+        scene.fields.insert("id".into(), text_field("id", None));
+        changed.entities.insert("Scene".into(), scene);
+        let asset = changed.entities.get_mut("Asset").unwrap();
+        asset
+            .fields
+            .insert("sg_new".into(), text_field("sg_new", None));
+        changed
+            .disabled_fields
+            .entry("Asset".into())
+            .or_default()
+            .insert(
+                "scenes_link".into(),
+                text_field(
+                    "scenes_link",
+                    Some(serde_json::json!({DISABLED_WITH: "Scene"})),
+                ),
+            );
+        let mut database = Connection::open(&path).unwrap();
+        let transaction = database.transaction().unwrap();
+        changed.save_changes(&previous, &transaction).unwrap();
+        transaction.commit().unwrap();
+        drop(database);
+
+        let reloaded = Schema::load(&path).unwrap();
+        assert_eq!(reloaded.entities, changed.entities);
+        assert_eq!(reloaded.disabled_fields, changed.disabled_fields);
+        assert_eq!(reloaded.ordered_fields("Asset"), ["code", "id", "sg_new"]);
     }
 }

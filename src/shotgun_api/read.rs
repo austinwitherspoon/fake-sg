@@ -26,7 +26,9 @@ pub(super) use filter::{
     valid_date, valid_datetime,
 };
 use project::{Projection, script_key_mask};
-pub(super) use project::{decode_scalar_value, lookup_display_name, multi_values};
+pub(super) use project::{
+    decode_scalar_value, lookup_display_name, multi_values, stored_display_name,
+};
 pub(super) use sort::text_sort_key;
 use sort::{compare_sort_values, json_to_sort_sql_value, shotgun_lower, sort_expression};
 pub(super) use validate::ReadStyle;

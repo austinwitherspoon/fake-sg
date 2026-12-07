@@ -477,7 +477,19 @@ impl SitePreferences {
         connection: &mut Connection,
         updates: &[(String, String)],
     ) -> schema::Result<()> {
-        let mut current = Self::load(connection)?;
+        let transaction = connection.transaction()?;
+        Self::apply_updates_in(&transaction, updates)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Apply preference updates like [`SitePreferences::apply_updates`] inside
+    /// a caller's transaction, so other changes can commit with them.
+    pub fn apply_updates_in(
+        transaction: &Transaction<'_>,
+        updates: &[(String, String)],
+    ) -> schema::Result<()> {
+        let mut current = Self::load(transaction)?;
         let mut changed = false;
         let mut updated_hours: Option<f64> = None;
 
@@ -504,19 +516,17 @@ impl SitePreferences {
             return Ok(());
         }
 
-        let transaction = connection.transaction()?;
-        current.write_to_transaction(&transaction)?;
+        current.write_to_transaction(transaction)?;
         if let Some(hours) = updated_hours
-            && table_exists(&transaction, LEGACY_PREFS_TABLE)?
+            && table_exists(transaction, LEGACY_PREFS_TABLE)?
         {
             transaction.execute(
-                    &format!(
-                        "INSERT OR REPLACE INTO {LEGACY_PREFS_TABLE} (name, value) VALUES ('hours_per_day', ?1)"
-                    ),
-                    [hours],
-                )?;
+                &format!(
+                    "INSERT OR REPLACE INTO {LEGACY_PREFS_TABLE} (name, value) VALUES ('hours_per_day', ?1)"
+                ),
+                [hours],
+            )?;
         }
-        transaction.commit()?;
         Ok(())
     }
 
@@ -896,7 +906,7 @@ fn parse_csv_list(raw: &str) -> Vec<String> {
 }
 
 /// Return candidate `use_<plural>` preference keys for a PascalCase Shotgun entity type.
-fn entity_use_pref_keys(entity_type: &str) -> Vec<String> {
+pub(crate) fn entity_use_pref_keys(entity_type: &str) -> Vec<String> {
     let snake = pascal_to_snake(entity_type);
     let mut keys = Vec::with_capacity(3);
     keys.push(format!("use_{snake}s"));

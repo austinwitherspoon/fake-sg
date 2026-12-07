@@ -26,8 +26,9 @@ use super::{
     read::{
         ReadError, ReadResult, SqlExpr, archived_project_predicate, compile_visible_filter_value,
         dotted::{DottedPath, PathError, scalar_through},
-        entity_columns, fault, field, has_retired_table, lookup_display_name, multi_route,
-        multi_values, register_read_functions, ruby_value, scalar_column, valid_entity_types,
+        entity_columns, fault, field, has_retired_table, multi_route, multi_values,
+        register_read_functions, ruby_value, scalar_column, stored_display_name,
+        valid_entity_types,
     },
 };
 
@@ -1093,7 +1094,12 @@ fn cached_display_name(
     if let Some(cached) = cache.get(&key) {
         return Ok(cached.clone());
     }
-    let name = lookup_display_name(schema, transaction, kind, id)?;
+    // Records with a null display name group under a null value (observed for
+    // custom non-project types); empty Replies keep an empty name.
+    let name = match stored_display_name(schema, transaction, kind, id)? {
+        Some(None) if kind == "Reply" => Some(String::new()),
+        stored => stored.flatten(),
+    };
     cache.insert(key, name.clone());
     Ok(name)
 }

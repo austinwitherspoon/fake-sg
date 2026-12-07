@@ -1200,7 +1200,7 @@ fn parse_schema(
         schema.entities.insert(entity.to_owned(), entity_schema);
     }
     schema.javascript_order = js_entities.keys().cloned().collect();
-    connections::create_hidden_connections(&mut schema, &mut warnings)?;
+    connections::create_hidden_connections(&mut schema, &mut warnings, None)?;
     connections::route_exposed_connections(&mut schema)?;
     // Complete each order with inferred fields so it matches what a reload reads back.
     schema.field_order = schema
