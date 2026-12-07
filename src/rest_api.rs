@@ -379,6 +379,11 @@ async fn dispatch(
             )
             .await;
         }
+        ["schema", segment, "fields", field]
+            if !segment.is_empty() && !field.is_empty() && method == Method::DELETE =>
+        {
+            return schema::delete_field(segment, field, context, content_type(accept)).await;
+        }
         _ => {}
     }
     // The reference validates query parameters before this media check.

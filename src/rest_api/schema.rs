@@ -9,8 +9,8 @@ use serde_json::{Map, Value, json};
 use crate::{
     preferences::SitePreferences,
     shotgun_api::{
-        OpContext, op_schema_entity_read, op_schema_field_create, op_schema_field_read,
-        op_schema_field_update,
+        OpContext, op_schema_entity_read, op_schema_field_create, op_schema_field_delete,
+        op_schema_field_read, op_schema_field_update,
     },
 };
 
@@ -471,6 +471,37 @@ pub(super) async fn update_field(
         false,
         json!({"data": data, "links": {"self": self_link}}),
     )
+}
+
+/// Handle `DELETE /schema/{entity}/fields/{field}` returning 204, then 404 on repeat.
+pub(super) async fn delete_field(
+    segment: &str,
+    field_name: &str,
+    context: OpContext,
+    content_type: &'static str,
+) -> Response {
+    let Some(entity_type) = resolve_segment(&context, segment) else {
+        return super::error::unknown_entity_type(segment).render(content_type, false);
+    };
+    let field_exists = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        schema
+            .entities
+            .get(&entity_type)
+            .is_some_and(|entity| entity.fields.contains_key(field_name))
+    };
+    if !field_exists {
+        return unknown_field_error(&entity_type, field_name, content_type, false);
+    }
+    let params = json!({"type": entity_type, "field_name": field_name});
+    if let Err(response) = run_op(context, content_type, false, move |ctx| {
+        op_schema_field_delete(ctx, Some(&params), None)
+    })
+    .await
+    {
+        return response;
+    }
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[cfg(test)]
@@ -934,6 +965,77 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .starts_with("API schema_field_update() invalid property 'bogus':")
+        );
+    }
+
+    /// `DELETE /schema/{entity}/fields/{field}` returns 204 first, then 404 on a second delete.
+    #[tokio::test]
+    async fn schema_field_delete_returns_204_then_404() {
+        let (app, bearer, _file) = test_app().await;
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/schema/assets/fields")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(
+                        json!({
+                            "data_type": "text",
+                            "properties": [{"property_name": "name", "value": "Disposable Field"}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v1.1/schema/assets/fields/sg_disposable_field")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::NO_CONTENT);
+        assert!(
+            axum::body::to_bytes(first.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let second = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v1.1/schema/assets/fields/sg_disposable_field")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(second.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["errors"][0]["code"], 103);
+        assert_eq!(
+            body["errors"][0]["detail"],
+            "Field 'Asset.sg_disposable_field' does not exist."
         );
     }
 }
