@@ -308,7 +308,7 @@ reference sections replay green.
   `data_type is not valid`, missing `name` fault).
 - [x] `PUT /schema/{entity}/fields/{field}` (200, invalid property fault).
 - [x] `DELETE /schema/{entity}/fields/{field}` (204, then 404).
-- [ ] New field revive in `schema_ops` and
+- [x] New field revive in `schema_ops` and
   `POST /schema/{entity}/fields/{field}?revive=true` (204).
 
 ## Phase 6: Files (§2.9 uploads)

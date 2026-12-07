@@ -10,7 +10,7 @@ use crate::{
     preferences::SitePreferences,
     shotgun_api::{
         OpContext, op_schema_entity_read, op_schema_field_create, op_schema_field_delete,
-        op_schema_field_read, op_schema_field_update,
+        op_schema_field_read, op_schema_field_revive, op_schema_field_update,
     },
 };
 
@@ -496,6 +496,51 @@ pub(super) async fn delete_field(
     let params = json!({"type": entity_type, "field_name": field_name});
     if let Err(response) = run_op(context, content_type, false, move |ctx| {
         op_schema_field_delete(ctx, Some(&params), None)
+    })
+    .await
+    {
+        return response;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// Handle `POST /schema/{entity}/fields/{field}?revive=true` returning 204.
+pub(super) async fn revive_field(
+    segment: &str,
+    field_name: &str,
+    query: Option<&str>,
+    context: OpContext,
+    content_type: &'static str,
+) -> Response {
+    let revive_value = query.and_then(|query| {
+        form_urlencoded::parse(query.as_bytes())
+            .filter(|(key, _)| key == "revive")
+            .map(|(_, value)| value.into_owned())
+            .last()
+    });
+    match revive_value.as_deref() {
+        None => {
+            return parameter_invalid(
+                json!({"revive": ["revive is missing"]}),
+                content_type,
+                false,
+            );
+        }
+        Some("true") => {}
+        Some(_) => {
+            return parameter_invalid(
+                json!({"revive": ["revive must be true"]}),
+                content_type,
+                false,
+            );
+        }
+    }
+    let Some(entity_type) = resolve_segment(&context, segment) else {
+        return super::error::unknown_entity_type(segment).render(content_type, false);
+    };
+    let field = field_name.to_owned();
+    if let Err(response) = run_op(context, content_type, false, move |ctx| {
+        op_schema_field_revive(ctx, &entity_type, &field)
     })
     .await
     {
@@ -1037,5 +1082,108 @@ mod tests {
             body["errors"][0]["detail"],
             "Field 'Asset.sg_disposable_field' does not exist."
         );
+    }
+
+    /// `POST /schema/{entity}/fields/{field}?revive=true` restores a deleted custom field and returns 204.
+    #[tokio::test]
+    async fn schema_field_revive_restores_deleted_field_and_validates_query() {
+        let (app, bearer, _file) = test_app().await;
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/schema/assets/fields")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::from(
+                        json!({
+                            "data_type": "text",
+                            "properties": [{"property_name": "name", "value": "Revivable Field"}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        let deleted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/api/v1.1/schema/assets/fields/sg_revivable_field")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+        for (query, message) in [
+            ("", "revive is missing"),
+            ("?revive=false", "revive must be true"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!(
+                            "/api/v1.1/schema/assets/fields/sg_revivable_field{query}"
+                        ))
+                        .header(header::ACCEPT, "application/json")
+                        .header(header::AUTHORIZATION, &bearer)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["errors"][0]["source"], json!({"revive": [message]}));
+        }
+
+        let revived = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1.1/schema/assets/fields/sg_revivable_field?revive=true")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revived.status(), StatusCode::NO_CONTENT);
+
+        let read_back = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1.1/schema/assets/fields/sg_revivable_field")
+                    .header(header::ACCEPT, "application/json")
+                    .header(header::AUTHORIZATION, &bearer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_back.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(read_back.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["data"]["name"]["value"], "Revivable Field");
     }
 }

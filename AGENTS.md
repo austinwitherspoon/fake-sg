@@ -117,8 +117,10 @@ planned features as already implemented.
   links in `statuses` (`no_bubble_source`, or `blocked_entity` for a retired
   first link target). Entity write endpoints (`POST /entity/{e}`,
   `PUT /entity/{e}/{id}`, `DELETE /entity/{e}/{id}`, revive, and
-  `POST /entity/_batch`) are implemented in `src/rest_api/write.rs`. Other
-  REST data endpoints are not yet implemented; see `TODO.md` and
+  `POST /entity/_batch`) are implemented in `src/rest_api/write.rs`,
+  `_summarize` and `_text_search` in `src/rest_api/query.rs`, and schema read,
+  create, update, delete, and field revive endpoints in `src/rest_api/schema.rs`.
+  Other REST data endpoints are not yet implemented; see `TODO.md` and
   `REST_API_PLAN.md`. `python_tests/test_rest_protocol.py` replays the
   captured `rest_protocol` cases that do not need record reads, and
   `python_tests/test_rest_reads.py` replays the captured read cases.

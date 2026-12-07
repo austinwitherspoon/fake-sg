@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     identity::Claim,
-    read::{ReadResult, fault, ruby_value},
+    read::{ReadError, ReadResult, fault, ruby_value},
 };
 use crate::{
     database::Database,
@@ -27,6 +27,8 @@ use crate::{
 const PROJECT_VISIBILITY_TABLE: &str = "_fake_sg_project_field_visibility";
 /// Auxiliary SQLite table recording deleted custom fields so recreating the same name faults.
 const RETIRED_FIELDS_TABLE: &str = "_fake_sg_retired_fields";
+/// Auxiliary SQLite table preserving retired custom field metadata so REST revival can restore it.
+const RETIRED_FIELD_SNAPSHOTS_TABLE: &str = "_fake_sg_retired_field_snapshots";
 
 /// Data types listed in Shotgun's `schema_field_create` valid-types fault.
 const VALID_CREATABLE_TYPES: &[&str] = &[
@@ -950,6 +952,21 @@ fn ensure_auxiliary_tables(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS {RETIRED_FIELDS_TABLE} (
             entity_type TEXT NOT NULL,
             field_name TEXT NOT NULL,
+            PRIMARY KEY (entity_type, field_name)
+        );
+        CREATE TABLE IF NOT EXISTS {RETIRED_FIELD_SNAPSHOTS_TABLE} (
+            entity_type TEXT NOT NULL,
+            field_name TEXT NOT NULL,
+            display_column_id INTEGER,
+            data_type TEXT NOT NULL,
+            display_name TEXT,
+            description TEXT,
+            value_column TEXT,
+            entity_type_column TEXT,
+            entity_id_column TEXT,
+            official_schema TEXT,
+            javascript_schema TEXT,
+            inferred_schema TEXT,
             PRIMARY KEY (entity_type, field_name)
         );"
     ))
@@ -2426,6 +2443,30 @@ pub(super) fn schema_field_delete(
         ),
         params![&entity_type, &field_name],
     )?;
+    let (value_column, entity_type_column, entity_id_column) = field.storage.to_columns();
+    tx.execute(
+        &format!(
+            "INSERT OR REPLACE INTO {RETIRED_FIELD_SNAPSHOTS_TABLE} \
+             (entity_type, field_name, display_column_id, data_type, display_name, description, \
+              value_column, entity_type_column, entity_id_column, \
+              official_schema, javascript_schema, inferred_schema) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+        ),
+        params![
+            &entity_type,
+            &field_name,
+            field.display_column_id,
+            field.data_type.as_str(),
+            &field.display_name,
+            &field.description,
+            value_column,
+            entity_type_column,
+            entity_id_column,
+            field.official_schema().map(Value::to_string),
+            field.javascript_schema().map(Value::to_string),
+            field.inferred_schema().map(Value::to_string),
+        ],
+    )?;
 
     tx.execute(
         "DELETE FROM _fake_sg_display_columns WHERE entity_type = ?1 AND name = ?2",
@@ -2525,5 +2566,159 @@ pub(super) fn schema_field_delete(
         schema.entities.remove(&conn_name);
     }
 
+    Ok(Value::Bool(true))
+}
+
+/// Revive a previously deleted custom field, restoring its SQLite column(s) and schema metadata.
+pub(super) fn schema_field_revive(
+    schema: &mut Schema,
+    database: &Database,
+    entity_type: &str,
+    field_name: &str,
+) -> ReadResult<Value> {
+    if schema
+        .entities
+        .get(entity_type)
+        .is_some_and(|entity| entity.fields.contains_key(field_name))
+    {
+        return Ok(Value::Bool(false));
+    }
+    let mut conn = database.open_read_write()?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure_auxiliary_tables(&tx)?;
+
+    type SnapshotRow = (
+        Option<i64>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let snapshot: Option<SnapshotRow> = tx
+        .query_row(
+            &format!(
+                "SELECT display_column_id, data_type, display_name, description, \
+                        value_column, entity_type_column, entity_id_column, \
+                        official_schema, javascript_schema, inferred_schema \
+                 FROM {RETIRED_FIELD_SNAPSHOTS_TABLE} \
+                 WHERE entity_type = ?1 AND field_name = ?2"
+            ),
+            params![entity_type, field_name],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                    row.get(9)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        display_column_id,
+        data_type,
+        display_name,
+        description,
+        value_column,
+        entity_type_column,
+        entity_id_column,
+        official_json,
+        javascript_json,
+        inferred_json,
+    )) = snapshot
+    else {
+        let detail = format!("Field '{entity_type}.{field_name}' does not exist.");
+        return Err(ReadError::Structured(Box::new(super::fault::Fault {
+            code: 103,
+            omit_rpc_code: false,
+            message: detail.clone(),
+            summary: Some("Not Found".into()),
+            field: None,
+            detail: Some(detail),
+            kind: super::fault::FaultKind::NotFound,
+        })));
+    };
+    let parse_json = |raw: Option<String>| -> ReadResult<Option<Value>> {
+        match raw {
+            Some(text) => Ok(Some(
+                serde_json::from_str(&text).map_err(|e| ReadError::Internal(Box::new(e)))?,
+            )),
+            None => Ok(None),
+        }
+    };
+    let metadata = crate::schema::Metadata {
+        official: parse_json(official_json)?,
+        javascript: parse_json(javascript_json)?,
+        inferred: parse_json(inferred_json)?,
+    };
+    let field_type = FieldType::new(&data_type, metadata).map_err(ReadError::Internal)?;
+    let storage = match (value_column, entity_type_column, entity_id_column) {
+        (Some(col), None, None) => FieldStorage::Scalar(col),
+        (None, Some(type_col), Some(id_col)) => FieldStorage::EntityRef {
+            type_column: type_col,
+            id_column: id_col,
+        },
+        _ => FieldStorage::None,
+    };
+    let restored = Field {
+        display_column_id,
+        data_type: field_type,
+        display_name,
+        description,
+        storage: storage.clone(),
+    };
+
+    match &storage {
+        FieldStorage::None => {}
+        FieldStorage::Scalar(col) => {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {} ADD COLUMN {}",
+                schema::quote(entity_type),
+                schema::quote(col)
+            ))?;
+        }
+        FieldStorage::EntityRef {
+            type_column,
+            id_column,
+        } => {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {} ADD COLUMN {}; \
+                 ALTER TABLE {} ADD COLUMN {};",
+                schema::quote(entity_type),
+                schema::quote(type_column),
+                schema::quote(entity_type),
+                schema::quote(id_column),
+            ))?;
+        }
+    }
+
+    upsert_display_column(&tx, entity_type, field_name, &restored)?;
+    tx.execute(
+        &format!("DELETE FROM {RETIRED_FIELDS_TABLE} WHERE entity_type = ?1 AND field_name = ?2"),
+        params![entity_type, field_name],
+    )?;
+    tx.execute(
+        &format!(
+            "DELETE FROM {RETIRED_FIELD_SNAPSHOTS_TABLE} WHERE entity_type = ?1 AND field_name = ?2"
+        ),
+        params![entity_type, field_name],
+    )?;
+    tx.commit()?;
+
+    if let Some(ent) = schema.entities.get_mut(entity_type) {
+        ent.fields.insert(field_name.to_owned(), restored);
+    }
     Ok(Value::Bool(true))
 }

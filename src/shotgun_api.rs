@@ -776,6 +776,19 @@ pub(crate) fn op_schema_field_delete(
     )
 }
 
+/// Revive a previously retired custom schema field for the REST API.
+pub(crate) fn op_schema_field_revive(
+    context: &OpContext,
+    entity_type: &str,
+    field_name: &str,
+) -> Result<Value, fault::OpError> {
+    let mut schema = context.schema.write().unwrap_or_else(|e| e.into_inner());
+    operation_result(
+        schema_ops::schema_field_revive(&mut schema, &context.database, entity_type, field_name),
+        103,
+    )
+}
+
 /// Read work schedules through the shared schedule engine.
 pub(crate) fn op_work_schedule_read(
     context: &OpContext,
