@@ -13,17 +13,9 @@ use crate::{credentials, database::Database};
 pub(super) const JWT_KEY: &str = "jwt";
 
 /// Secret name for HMAC-SHA256 REST upload URL signatures.
-#[allow(
-    dead_code,
-    reason = "Upload endpoints will use upload signing in Phase 6"
-)]
 pub(super) const UPLOAD_KEY: &str = "upload";
 
 /// Canonical fields bound into a signed REST upload URL.
-#[allow(
-    dead_code,
-    reason = "Upload endpoints will use upload signing in Phase 6"
-)]
 pub(super) struct UploadSignatureParams<'a> {
     pub path: &'a str,
     pub expiration: i64,
@@ -33,10 +25,6 @@ pub(super) struct UploadSignatureParams<'a> {
 }
 
 /// Build an HMAC-SHA256 authenticator over the length-prefixed upload parameters.
-#[allow(
-    dead_code,
-    reason = "Upload endpoints will use upload signing in Phase 6"
-)]
 fn upload_mac(
     key: &[u8],
     params: &UploadSignatureParams<'_>,
@@ -56,10 +44,6 @@ fn upload_mac(
 }
 
 /// Sign REST upload URL parameters with the database's persisted upload key.
-#[allow(
-    dead_code,
-    reason = "Upload endpoints will use upload signing in Phase 6"
-)]
 pub(super) fn sign_upload(
     database: &Database,
     params: &UploadSignatureParams<'_>,

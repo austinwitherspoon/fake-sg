@@ -21,6 +21,7 @@ mod schema;
 mod search;
 mod secrets;
 mod token;
+mod upload;
 mod write;
 
 /// Register REST version prefixes, including the reference's unknown-version response.
@@ -305,6 +306,75 @@ async fn dispatch(
                 query,
             };
             return entity::file_field(context, request, (*field).to_owned()).await;
+        }
+        ["entity", segment, id, "_upload"]
+            if inflect::is_entity_segment(segment)
+                && is_record_id(id)
+                && (method == Method::GET || head) =>
+        {
+            if let Ok(record_id) = id.parse::<i64>() {
+                return upload::start(
+                    prefix,
+                    segment,
+                    record_id,
+                    None,
+                    uri.query(),
+                    context,
+                    content_type(accept),
+                    head,
+                )
+                .await;
+            }
+        }
+        ["entity", segment, id, "_upload", "multipart"]
+            if inflect::is_entity_segment(segment)
+                && is_record_id(id)
+                && (method == Method::GET || head) =>
+        {
+            return upload::multipart(content_type(accept), head).await;
+        }
+        ["entity", segment, id, "_upload", "multipart_abort"]
+            if inflect::is_entity_segment(segment)
+                && is_record_id(id)
+                && method == Method::POST =>
+        {
+            return upload::multipart_abort(&body, content_type(accept)).await;
+        }
+        ["entity", segment, id, field, "_upload"]
+            if inflect::is_entity_segment(segment)
+                && is_record_id(id)
+                && !field.is_empty()
+                && (method == Method::GET || head) =>
+        {
+            if let Ok(record_id) = id.parse::<i64>() {
+                return upload::start(
+                    prefix,
+                    segment,
+                    record_id,
+                    Some(field),
+                    uri.query(),
+                    context,
+                    content_type(accept),
+                    head,
+                )
+                .await;
+            }
+        }
+        ["entity", segment, id, field, "_upload", "multipart"]
+            if inflect::is_entity_segment(segment)
+                && is_record_id(id)
+                && !field.is_empty()
+                && (method == Method::GET || head) =>
+        {
+            return upload::multipart(content_type(accept), head).await;
+        }
+        ["entity", segment, id, field, "_upload", "multipart_abort"]
+            if inflect::is_entity_segment(segment)
+                && is_record_id(id)
+                && !field.is_empty()
+                && method == Method::POST =>
+        {
+            return upload::multipart_abort(&body, content_type(accept)).await;
         }
         ["entity", segment, "_search"]
             if inflect::is_entity_segment(segment) && method == Method::POST =>
