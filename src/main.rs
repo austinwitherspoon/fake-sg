@@ -3,6 +3,7 @@
 //! Start the shared Axum server on port 3000 with a cloned SQLite schema.
 
 use std::{
+    io::{self, Write},
     path::PathBuf,
     sync::{Arc, RwLock},
 };
@@ -81,7 +82,108 @@ enum Command {
         /// or `*` for every copied account. Clones otherwise have no passwords.
         #[arg(long = "account-password", value_name = "ACCOUNT=PASSWORD")]
         account_passwords: Vec<String>,
+        /// Print individual `sg.find()` calls and row counts copied per entity type.
+        #[arg(short, long)]
+        verbose: bool,
     },
+}
+
+/// Calculate a whole-number completion percentage from completed and total table counts.
+fn progress_percent(completed: usize, total: usize) -> usize {
+    if total == 0 {
+        return 100;
+    }
+    (completed * 100) / total
+}
+
+/// Format and write one clone progress update to `writer`.
+///
+/// In default mode, schema stages, table copy progress with a rough percentage,
+/// and post-table status lines are written. In verbose mode, individual
+/// `sg.find()` calls and per-entity row totals are also written.
+fn write_clone_progress(
+    writer: &mut impl Write,
+    event: &schema_clone::CloneProgress,
+    verbose: bool,
+) -> io::Result<()> {
+    match event {
+        schema_clone::CloneProgress::ReadingSchema { stage } => {
+            writeln!(writer, "Reading {stage}...")?;
+        }
+        schema_clone::CloneProgress::WritingSchema { table_count } => {
+            let noun = if *table_count == 1 { "table" } else { "tables" };
+            writeln!(writer, "Writing schema ({table_count} {noun})...")?;
+        }
+        schema_clone::CloneProgress::CopyingTable {
+            entity_type,
+            table_index,
+            total_tables,
+        } => {
+            let percent = progress_percent(table_index.saturating_sub(1), *total_tables);
+            writeln!(
+                writer,
+                "[{percent:3}%] Copying {entity_type} ({table_index}/{total_tables})..."
+            )?;
+        }
+        schema_clone::CloneProgress::CopiedTable {
+            entity_type,
+            active_rows,
+            retired_rows,
+            ..
+        } => {
+            if verbose {
+                let total_rows = active_rows + retired_rows;
+                let noun = if total_rows == 1 { "row" } else { "rows" };
+                if *retired_rows > 0 {
+                    writeln!(
+                        writer,
+                        "  Copied {entity_type}: {total_rows} {noun} ({active_rows} active, {retired_rows} retired)"
+                    )?;
+                } else {
+                    writeln!(writer, "  Copied {entity_type}: {total_rows} {noun}")?;
+                }
+            }
+        }
+        schema_clone::CloneProgress::FinishedTables { total_tables } => {
+            let noun = if *total_tables == 1 {
+                "table"
+            } else {
+                "tables"
+            };
+            writeln!(writer, "[100%] Copied {total_tables} {noun}.")?;
+        }
+        schema_clone::CloneProgress::FindCall {
+            entity_type,
+            filter_count,
+            retired_only,
+            page,
+            field_count,
+            single_field,
+        } => {
+            if verbose {
+                let retired_literal = if *retired_only { "True" } else { "False" };
+                let fields_display = match single_field {
+                    Some(field) => format!("[\"{field}\"]"),
+                    None => field_count.to_string(),
+                };
+                if *filter_count > 0 {
+                    writeln!(
+                        writer,
+                        "  sg.find(\"{entity_type}\", filters={filter_count}, retired_only={retired_literal}, page={page}, fields={fields_display})"
+                    )?;
+                } else {
+                    writeln!(
+                        writer,
+                        "  sg.find(\"{entity_type}\", retired_only={retired_literal}, page={page}, fields={fields_display})"
+                    )?;
+                }
+            }
+        }
+        schema_clone::CloneProgress::Status { message } => {
+            writeln!(writer, "{message}")?;
+        }
+    }
+    writer.flush()
 }
 
 /// Run the requested command or the server on port 3000.
@@ -102,6 +204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             download_files,
             file_storage,
             account_passwords,
+            verbose,
         }) => {
             let credentials = schema_clone::credentials(script_name, api_key, login, password)?;
             let account_passwords = AccountPasswords::parse(account_passwords)?;
@@ -111,7 +214,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 Some(entity_types)
             };
             let selection = schema_clone::DataSelection::from_options(all_data, entity_types)?;
-            for warning in schema_clone::clone_schema_with_files(
+            let mut stdout = io::stdout();
+            let mut report_progress = |event: schema_clone::CloneProgress| {
+                let _ = write_clone_progress(&mut stdout, &event, verbose);
+            };
+            for warning in schema_clone::clone_schema_with_progress(
                 &server,
                 &output,
                 &credentials,
@@ -119,6 +226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 &account_passwords,
                 download_files || file_storage.is_some(),
                 file_storage.as_deref(),
+                Some(&mut report_progress),
             )? {
                 eprintln!("Warning: {warning}");
             }
@@ -165,5 +273,137 @@ mod tests {
         let in_memory_args =
             Arguments::try_parse_from(["fake-sg", "schema.sqlite", "--in-memory"]).unwrap();
         assert!(in_memory_args.in_memory);
+    }
+
+    /// Parse `--verbose` and `-v` on `clone-schema` and confirm verbose defaults to false.
+    #[test]
+    fn parses_clone_schema_verbose_flag() {
+        let default_args = Arguments::try_parse_from([
+            "fake-sg",
+            "clone-schema",
+            "--server",
+            "https://example.com",
+            "--output",
+            "out.sqlite",
+        ])
+        .unwrap();
+        assert!(matches!(
+            default_args.command,
+            Some(Command::CloneSchema { verbose: false, .. })
+        ));
+
+        let long_args = Arguments::try_parse_from([
+            "fake-sg",
+            "clone-schema",
+            "--server",
+            "https://example.com",
+            "--output",
+            "out.sqlite",
+            "--verbose",
+        ])
+        .unwrap();
+        assert!(matches!(
+            long_args.command,
+            Some(Command::CloneSchema { verbose: true, .. })
+        ));
+
+        let short_args = Arguments::try_parse_from([
+            "fake-sg",
+            "clone-schema",
+            "--server",
+            "https://example.com",
+            "--output",
+            "out.sqlite",
+            "-v",
+        ])
+        .unwrap();
+        assert!(matches!(
+            short_args.command,
+            Some(Command::CloneSchema { verbose: true, .. })
+        ));
+    }
+
+    /// Verify table-based progress percentages handle zero, partial, and complete counts.
+    #[test]
+    fn computes_table_progress_percent() {
+        assert_eq!(progress_percent(0, 0), 100);
+        assert_eq!(progress_percent(0, 4), 0);
+        assert_eq!(progress_percent(1, 4), 25);
+        assert_eq!(progress_percent(3, 4), 75);
+        assert_eq!(progress_percent(4, 4), 100);
+    }
+
+    /// Confirm default progress output hides `sg.find()` calls and row counts while verbose shows them.
+    #[test]
+    fn formats_clone_progress_for_default_and_verbose_modes() {
+        let events = [
+            schema_clone::CloneProgress::ReadingSchema { stage: "schema" },
+            schema_clone::CloneProgress::WritingSchema { table_count: 2 },
+            schema_clone::CloneProgress::CopyingTable {
+                entity_type: "Project".into(),
+                table_index: 1,
+                total_tables: 2,
+            },
+            schema_clone::CloneProgress::FindCall {
+                entity_type: "Project".into(),
+                filter_count: 0,
+                retired_only: false,
+                page: 1,
+                field_count: 4,
+                single_field: None,
+            },
+            schema_clone::CloneProgress::FindCall {
+                entity_type: "EventLogEntry".into(),
+                filter_count: 1,
+                retired_only: false,
+                page: 2,
+                field_count: 2,
+                single_field: None,
+            },
+            schema_clone::CloneProgress::CopiedTable {
+                entity_type: "Project".into(),
+                active_rows: 2,
+                retired_rows: 1,
+                table_index: 1,
+                total_tables: 2,
+            },
+            schema_clone::CloneProgress::FinishedTables { total_tables: 2 },
+            schema_clone::CloneProgress::Status {
+                message: "Copying retirement times...",
+            },
+        ];
+
+        let mut default_output = Vec::new();
+        for event in &events {
+            write_clone_progress(&mut default_output, event, false).unwrap();
+        }
+        let default_text = String::from_utf8(default_output).unwrap();
+        assert_eq!(
+            default_text,
+            "Reading schema...\n\
+             Writing schema (2 tables)...\n\
+             [  0%] Copying Project (1/2)...\n\
+             [100%] Copied 2 tables.\n\
+             Copying retirement times...\n"
+        );
+
+        let mut verbose_output = Vec::new();
+        for event in &events {
+            write_clone_progress(&mut verbose_output, event, true).unwrap();
+        }
+        let verbose_text = String::from_utf8(verbose_output).unwrap();
+        assert_eq!(
+            verbose_text,
+            concat!(
+                "Reading schema...\n",
+                "Writing schema (2 tables)...\n",
+                "[  0%] Copying Project (1/2)...\n",
+                "  sg.find(\"Project\", retired_only=False, page=1, fields=4)\n",
+                "  sg.find(\"EventLogEntry\", filters=1, retired_only=False, page=2, fields=2)\n",
+                "  Copied Project: 3 rows (2 active, 1 retired)\n",
+                "[100%] Copied 2 tables.\n",
+                "Copying retirement times...\n",
+            )
+        );
     }
 }

@@ -1822,6 +1822,67 @@ def test_cli_clone_supports_data_modes(
         assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == expected_projects
 
 
+def test_cli_clone_progress_and_verbose_output(shotgun_site, tmp_path):
+    """Check CLI progress updates, table percentages, and `--verbose` find/row details."""
+    server, _, state = shotgun_site
+    state["page_size"] = 1
+    state["records"][("Project", "active")] = [
+        {"type": "Project", "id": 1, "name": "Alpha", "sg_custom": None, "users": []},
+        {"type": "Project", "id": 2, "name": "Beta", "sg_custom": None, "users": []},
+    ]
+    state["records"][("Project", "retired")] = [
+        {"type": "Project", "id": 3, "name": "Old", "sg_custom": None, "users": []},
+    ]
+    env = os.environ.copy()
+    for key in (
+        "SHOTGUN_SERVER", "SHOTGUN_LOGIN", "SHOTGUN_PASSWORD",
+        "SHOTGUN_SCRIPT_NAME", "SHOTGUN_API_KEY",
+    ):
+        env.pop(key, None)
+
+    def run_cli(output_name, extra_flags):
+        """Invoke the standalone CLI clone-schema command and return its completed process."""
+        output = tmp_path / output_name
+        return subprocess.run(
+            [
+                "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
+                "--server", server, "--output", str(output),
+                "--script-name", "test-script", "--api-key", "test-key",
+                "--all-data",
+                *extra_flags,
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    default_result = run_cli("default.sqlite", [])
+    assert default_result.returncode == 0, default_result.stderr
+    assert "Reading schema..." in default_result.stdout
+    assert "Reading REST metadata..." in default_result.stdout
+    assert "Reading site preferences..." in default_result.stdout
+    assert "Writing schema (" in default_result.stdout
+    assert "[  0%] Copying HumanUser (1/5)..." in default_result.stdout
+    assert "[ 20%] Copying Project (2/5)..." in default_result.stdout
+    assert "[100%] Copied 5 tables." in default_result.stdout
+    assert "sg.find(" not in default_result.stdout
+    assert "Copied Project:" not in default_result.stdout
+
+    verbose_result = run_cli("verbose.sqlite", ["--verbose"])
+    assert verbose_result.returncode == 0, verbose_result.stderr
+    assert "Reading schema..." in verbose_result.stdout
+    assert "Writing schema (" in verbose_result.stdout
+    assert "[ 20%] Copying Project (2/5)..." in verbose_result.stdout
+    assert 'sg.find("Project", retired_only=False, page=1,' in verbose_result.stdout
+    assert 'sg.find("Project", retired_only=False, page=2,' in verbose_result.stdout
+    assert 'sg.find("Project", retired_only=True, page=1,' in verbose_result.stdout
+    assert "Copied Project: 3 rows (2 active, 1 retired)" in verbose_result.stdout
+    assert "Copied HumanUser: 0 rows" in verbose_result.stdout
+    assert "[100%] Copied 5 tables." in verbose_result.stdout
+
+
 @pytest.mark.parametrize("storage_mode", ["sqlite", "directory"])
 def test_clone_downloads_attachments_images_and_filmstrips(
     shotgun_site, tmp_path, storage_mode

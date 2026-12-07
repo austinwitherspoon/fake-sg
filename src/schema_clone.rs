@@ -4,6 +4,7 @@
 //! supplements them with hidden fields and relationship metadata.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt, io,
@@ -119,6 +120,68 @@ pub fn clone_schema_with_data(
     )
 }
 
+/// Progress update emitted while cloning a Shotgun site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloneProgress {
+    /// Reading a portion of the site schema or metadata from the source server.
+    ReadingSchema {
+        /// Plain-English description of the schema or metadata step being read.
+        stage: &'static str,
+    },
+    /// Writing the schema tables and metadata to the SQLite database.
+    WritingSchema {
+        /// Total number of entity tables defined in the schema.
+        table_count: usize,
+    },
+    /// Starting to copy records for an entity table.
+    CopyingTable {
+        /// Name of the entity type being copied.
+        entity_type: String,
+        /// 1-based index of this table among the tables being copied.
+        table_index: usize,
+        /// Total number of entity tables being copied.
+        total_tables: usize,
+    },
+    /// Finished copying records for an entity table.
+    CopiedTable {
+        /// Name of the entity type that was copied.
+        entity_type: String,
+        /// Number of active rows copied for this entity type.
+        active_rows: usize,
+        /// Number of retired rows copied for this entity type.
+        retired_rows: usize,
+        /// 1-based index of this table among the tables being copied.
+        table_index: usize,
+        /// Total number of entity tables being copied.
+        total_tables: usize,
+    },
+    /// Finished copying all requested entity tables.
+    FinishedTables {
+        /// Total number of entity tables copied.
+        total_tables: usize,
+    },
+    /// Issuing an individual Shotgun `read` (`sg.find`) API call.
+    FindCall {
+        /// Entity type being queried.
+        entity_type: String,
+        /// Number of filter conditions in the query.
+        filter_count: usize,
+        /// Whether the query requests retired records instead of active records.
+        retired_only: bool,
+        /// 1-based page number requested.
+        page: u64,
+        /// Number of fields requested.
+        field_count: usize,
+        /// Name of the single requested field when isolating a field-level read fault.
+        single_field: Option<String>,
+    },
+    /// Performing a post-table cloning step (such as retirement times, follows, files, or passwords).
+    Status {
+        /// Plain-English status message for the current step.
+        message: &'static str,
+    },
+}
+
 /// Clone schema and records, optionally downloading their file fields.
 ///
 /// SQLite storage keeps files up to 64 MiB. A storage directory removes that
@@ -131,6 +194,34 @@ pub fn clone_schema_with_files(
     account_passwords: &AccountPasswords,
     download_files: bool,
     file_storage: Option<&Path>,
+) -> schema::Result<Vec<String>> {
+    clone_schema_with_progress(
+        server,
+        output,
+        credentials,
+        selection,
+        account_passwords,
+        download_files,
+        file_storage,
+        None,
+    )
+}
+
+/// Clone schema and records while reporting progress updates to an optional observer.
+///
+/// Behaves identically to [`clone_schema_with_files`], invoking `progress` as
+/// schema metadata is read, the database schema is written, entity tables are
+/// copied, and individual `read` (`sg.find`) API calls are issued.
+#[allow(clippy::too_many_arguments)]
+pub fn clone_schema_with_progress(
+    server: &str,
+    output: &Path,
+    credentials: &Credentials,
+    selection: &DataSelection,
+    account_passwords: &AccountPasswords,
+    download_files: bool,
+    file_storage: Option<&Path>,
+    progress: Option<&mut dyn FnMut(CloneProgress)>,
 ) -> schema::Result<Vec<String>> {
     if output.exists() {
         return Err(
@@ -155,11 +246,21 @@ pub fn clone_schema_with_files(
     } else {
         None
     };
-    let source = Source::new(server, credentials)?;
+    let source = Source::with_progress(server, credentials, progress)?;
+    source.report(CloneProgress::ReadingSchema { stage: "schema" });
     let (schema, mut warnings) = source.fetch_schema()?;
+    source.report(CloneProgress::ReadingSchema {
+        stage: "REST metadata",
+    });
     let rest_metadata = source.fetch_rest_metadata(&mut warnings);
+    source.report(CloneProgress::ReadingSchema {
+        stage: "site preferences",
+    });
     let site_preferences = source.fetch_preferences(&mut warnings);
     let permission_data = if schema.entities.contains_key("PermissionRuleSet") {
+        source.report(CloneProgress::ReadingSchema {
+            stage: "permissions",
+        });
         source.fetch_permissions(&mut warnings)
     } else {
         None
@@ -202,6 +303,9 @@ pub fn clone_schema_with_files(
             .get("WorkDayRule")
             .is_some_and(|entity| entity.official_schema.is_some())
     {
+        source.report(CloneProgress::ReadingSchema {
+            stage: "workday rules",
+        });
         Some(source.global_workday_rules()?)
     } else {
         None
@@ -268,20 +372,36 @@ pub fn clone_schema_with_files(
                 warnings
                     .push("account passwords were ignored because no records were copied".into());
             }
+            source.report(CloneProgress::WritingSchema {
+                table_count: schema.entities.len(),
+            });
             schema.write_with(output, |database| {
                 store_preferences(database)?;
                 records::initialize_empty(&schema, database)
             })?
         }
-        DataSelection::All => schema.write_with(output, |database| {
-            store_preferences(database)?;
-            records::copy(&source, &schema, database, &mut warnings, None)?;
-            if let Some(storage) = &file_storage {
-                warnings.extend(files::download(&source, &schema, database, storage)?);
-            }
-            warnings.extend(account_passwords.apply(&schema, database)?);
-            Ok(())
-        })?,
+        DataSelection::All => {
+            source.report(CloneProgress::WritingSchema {
+                table_count: schema.entities.len(),
+            });
+            schema.write_with(output, |database| {
+                store_preferences(database)?;
+                records::copy(&source, &schema, database, &mut warnings, None)?;
+                if let Some(storage) = &file_storage {
+                    source.report(CloneProgress::Status {
+                        message: "Downloading files...",
+                    });
+                    warnings.extend(files::download(&source, &schema, database, storage)?);
+                }
+                if !account_passwords.is_empty() {
+                    source.report(CloneProgress::Status {
+                        message: "Applying account passwords...",
+                    });
+                }
+                warnings.extend(account_passwords.apply(&schema, database)?);
+                Ok(())
+            })?
+        }
         DataSelection::Entities(entities) => {
             if entities.is_empty() || entities.iter().any(|name| name.is_empty()) {
                 return Err(io::Error::other("entity types must not be empty").into());
@@ -298,11 +418,22 @@ pub fn clone_schema_with_files(
                     .into());
                 }
             }
+            source.report(CloneProgress::WritingSchema {
+                table_count: schema.entities.len(),
+            });
             schema.write_with(output, |database| {
                 store_preferences(database)?;
                 records::copy(&source, &schema, database, &mut warnings, Some(entities))?;
                 if let Some(storage) = &file_storage {
+                    source.report(CloneProgress::Status {
+                        message: "Downloading files...",
+                    });
                     warnings.extend(files::download(&source, &schema, database, storage)?);
+                }
+                if !account_passwords.is_empty() {
+                    source.report(CloneProgress::Status {
+                        message: "Applying account passwords...",
+                    });
                 }
                 warnings.extend(account_passwords.apply(&schema, database)?);
                 Ok(())
@@ -324,11 +455,12 @@ pub fn fetch_schema(
 }
 
 /// Authenticated HTTP client used only for cloning a Shotgun site.
-struct Source {
+struct Source<'a> {
     client: Client,
     base: Url,
     api_url: Url,
     auth: Value,
+    progress: RefCell<Option<&'a mut dyn FnMut(CloneProgress)>>,
 }
 
 /// Calendar information needed to evaluate a single global workday rule.
@@ -401,7 +533,51 @@ impl fmt::Display for ApiFault {
 
 impl Error for ApiFault {}
 
-impl Source {
+impl<'a> Source<'a> {
+    /// Emit a progress update to the configured observer, if any.
+    fn report(&self, event: CloneProgress) {
+        if let Some(observer) = self.progress.borrow_mut().as_deref_mut() {
+            observer(event);
+        }
+    }
+
+    /// Report an individual Shotgun `read` RPC call as a `CloneProgress::FindCall`.
+    fn report_find_call(&self, params: &Value) {
+        let entity_type = params
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let filter_count = params
+            .get("filters")
+            .and_then(|filters| filters.get("conditions"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let retired_only = params
+            .get("return_only")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value == "retired");
+        let page = params
+            .get("paging")
+            .and_then(|paging| paging.get("current_page"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1);
+        let fields = params.get("return_fields").and_then(Value::as_array);
+        let field_count = fields.map_or(0, Vec::len);
+        let single_field = fields
+            .filter(|list| list.len() == 1)
+            .and_then(|list| list[0].as_str())
+            .map(str::to_owned);
+        self.report(CloneProgress::FindCall {
+            entity_type,
+            filter_count,
+            retired_only,
+            page,
+            field_count,
+            single_field,
+        });
+    }
+
     /// Read every page of an API `read` request whose `paging` this adds.
     fn read_all(&self, request: &Value, what: &str) -> schema::Result<Vec<Value>> {
         let mut records = Vec::new();
@@ -662,6 +838,15 @@ impl Source {
 
     /// Validate the URL and prepare a client without exposing credentials in errors.
     fn new(server: &str, credentials: &Credentials) -> schema::Result<Self> {
+        Self::with_progress(server, credentials, None)
+    }
+
+    /// Validate the URL and prepare a client with an optional progress observer.
+    fn with_progress(
+        server: &str,
+        credentials: &Credentials,
+        progress: Option<&'a mut dyn FnMut(CloneProgress)>,
+    ) -> schema::Result<Self> {
         let mut base = Url::parse(server)?;
         if !matches!(base.scheme(), "http" | "https")
             || base.host_str().is_none()
@@ -695,6 +880,7 @@ impl Source {
             base,
             api_url,
             auth,
+            progress: RefCell::new(progress),
         })
     }
 
@@ -941,6 +1127,11 @@ impl Source {
 
     /// Send an authenticated JSON-RPC call and report HTTP or API faults explicitly.
     fn rpc(&self, method: &str, params: Option<&Value>) -> schema::Result<Value> {
+        if method == "read"
+            && let Some(params) = params
+        {
+            self.report_find_call(params);
+        }
         let mut arguments = vec![self.auth.clone()];
         if let Some(params) = params {
             arguments.push(params.clone());

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::schema::{self, Entity, FieldStorage, FieldType, Schema};
 
-use super::{ApiFault, Source, connections, is_computed};
+use super::{ApiFault, CloneProgress, Source, connections, is_computed};
 
 /// An entity identity as returned by the source API.
 type Link = (String, i64);
@@ -160,6 +160,11 @@ fn copy_retirement_times(
         }
     }
     let kinds: Vec<&String> = retired.keys().collect();
+    if !kinds.is_empty() {
+        source.report(CloneProgress::Status {
+            message: "Copying retirement times...",
+        });
+    }
     let mut latest: BTreeMap<(String, i64), (i64, i64)> = BTreeMap::new();
     for chunk in kinds.chunks(50) {
         let event_types: Vec<String> = chunk
@@ -259,6 +264,9 @@ fn copy_follows(
     if user_ids.is_empty() {
         return Ok(());
     }
+    source.report(CloneProgress::Status {
+        message: "Copying follow relationships...",
+    });
     let mut by_entity: BTreeMap<Link, BTreeSet<i64>> = BTreeMap::new();
     for user_id in user_ids {
         let response = match source.rpc(
@@ -587,15 +595,26 @@ pub(super) fn copy(
         .transpose()?;
     let mut copied: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
     let mut pending = Vec::new();
+    let mut deferred_tables: Vec<(String, usize)> = Vec::new();
     create_retirement_catalog(database)?;
-    for (name, entity) in &schema.entities {
-        if entity.official_schema.is_none()
-            || included
-                .as_ref()
-                .is_some_and(|included| !included.contains(name))
-        {
-            continue;
-        }
+    let tables_to_copy: Vec<(&String, &Entity)> = schema
+        .entities
+        .iter()
+        .filter(|(name, entity)| {
+            entity.official_schema.is_some()
+                && included
+                    .as_ref()
+                    .is_none_or(|included| included.contains(*name))
+        })
+        .collect();
+    let total_tables = tables_to_copy.len();
+    for (index, (name, entity)) in tables_to_copy.into_iter().enumerate() {
+        let table_index = index + 1;
+        source.report(CloneProgress::CopyingTable {
+            entity_type: name.clone(),
+            table_index,
+            total_tables,
+        });
         let mut fields: Vec<&str> = entity
             .fields
             .iter()
@@ -615,6 +634,12 @@ pub(super) fn copy(
         {
             states.push(RecordState::Retired);
         }
+        let deferred_connection = selected.is_some() && layouts.contains_key(name);
+        if deferred_connection {
+            deferred_tables.push((name.clone(), table_index));
+        }
+        let mut active_rows = 0usize;
+        let mut retired_rows = 0usize;
         let mut omitted = BTreeSet::new();
         for state in states {
             let mut page = 1u64;
@@ -627,7 +652,7 @@ pub(super) fn copy(
                 for row in rows {
                     let record = validate_record(name, row)?;
                     warn_omitted_fields(name, &record, &fields, &mut omitted, warnings);
-                    if selected.is_some() && layouts.contains_key(name) {
+                    if deferred_connection {
                         pending.push((
                             name,
                             entity,
@@ -638,7 +663,10 @@ pub(super) fn copy(
                         continue;
                     }
                     insert_record(database, name, entity, &record, state.is_retired(), &fields)?;
-                    if !state.is_retired() {
+                    if state.is_retired() {
+                        retired_rows += 1;
+                    } else {
+                        active_rows += 1;
                         edges.collect(name, entity, &record)?;
                     }
                     if selected.is_some() {
@@ -671,8 +699,18 @@ pub(super) fn copy(
                 page += 1;
             }
         }
+        if !deferred_connection {
+            source.report(CloneProgress::CopiedTable {
+                entity_type: name.clone(),
+                active_rows,
+                retired_rows,
+                table_index,
+                total_tables,
+            });
+        }
     }
     if selected.is_some() {
+        let mut deferred_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         loop {
             let mut remaining = Vec::new();
             let mut inserted = false;
@@ -680,7 +718,11 @@ pub(super) fn copy(
                 if connection_endpoints_copied(&row, &layouts[name], &copied)? {
                     let record = validate_record(name, &row)?;
                     insert_record(database, name, entity, &record, retired, &fields)?;
-                    if !retired {
+                    let counts = deferred_counts.entry(name.clone()).or_default();
+                    if retired {
+                        counts.1 += 1;
+                    } else {
+                        counts.0 += 1;
                         edges.collect(name, entity, &record)?;
                     }
                     copied.entry(name.clone()).or_default().insert(record.id);
@@ -694,7 +736,18 @@ pub(super) fn copy(
             }
             pending = remaining;
         }
+        for (name, table_index) in deferred_tables {
+            let (active_rows, retired_rows) = deferred_counts.get(&name).copied().unwrap_or((0, 0));
+            source.report(CloneProgress::CopiedTable {
+                entity_type: name,
+                active_rows,
+                retired_rows,
+                table_index,
+                total_tables,
+            });
+        }
     }
+    source.report(CloneProgress::FinishedTables { total_tables });
     for (join, inferred) in edges.inferred {
         let entity = schema.entities.get(&join).ok_or_else(|| {
             io::Error::other(format!(
