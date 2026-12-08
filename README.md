@@ -194,8 +194,8 @@ them.
 
 ## Cloning a Shotgun site
 
-You can clone just the schema (no records), all API-visible records, or only
-selected entity types.
+You can clone just the schema (plus `Status` records used by status fields),
+all API-visible records, or only selected entity types.
 
 ### From the command line
 

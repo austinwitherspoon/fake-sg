@@ -432,6 +432,10 @@ pub fn clone_schema_with_progress(
         }
         Ok(())
     };
+    let has_status = schema
+        .entities
+        .get("Status")
+        .is_some_and(|entity| entity.official_schema.is_some());
     match selection {
         DataSelection::SchemaOnly => {
             if !account_passwords.is_empty() {
@@ -443,7 +447,19 @@ pub fn clone_schema_with_progress(
             });
             schema.write_with(output, |database| {
                 store_preferences(database)?;
-                records::initialize_empty(&schema, database)
+                if has_status {
+                    let status_only = BTreeSet::from(["Status".to_owned()]);
+                    records::copy(
+                        &source,
+                        &schema,
+                        database,
+                        &mut warnings,
+                        Some(&status_only),
+                        include_retired,
+                    )
+                } else {
+                    records::initialize_empty(&schema, database)
+                }
             })?
         }
         DataSelection::All => {
@@ -491,6 +507,10 @@ pub fn clone_schema_with_progress(
                     .into());
                 }
             }
+            let mut entities_to_copy = entities.clone();
+            if has_status {
+                entities_to_copy.insert("Status".to_owned());
+            }
             source.report(CloneProgress::WritingSchema {
                 table_count: schema.entities.len(),
             });
@@ -501,7 +521,7 @@ pub fn clone_schema_with_progress(
                     &schema,
                     database,
                     &mut warnings,
-                    Some(entities),
+                    Some(&entities_to_copy),
                     include_retired,
                 )?;
                 if let Some(storage) = &file_storage {

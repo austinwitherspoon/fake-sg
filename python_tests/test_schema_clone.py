@@ -2052,6 +2052,56 @@ def test_cli_clone_excludes_event_log_entry_and_page_hit_unless_requested(shotgu
         ]
 
 
+def test_cli_clone_always_clones_status_entity(shotgun_site, tmp_path):
+    """Always copy Status records across schema-only, selected-type, and all-data clones."""
+    server, requests, state = shotgun_site
+    state["official"]["Status"] = {
+        "code": api_field("text"),
+        "name": api_field("text"),
+    }
+    state["records"][("Status", "active")] = [
+        {"type": "Status", "id": 1, "code": "ip", "name": "In Progress"},
+        {"type": "Status", "id": 2, "code": "fin", "name": "Final"},
+    ]
+    state["records"][("Project", "active")] = [
+        {"type": "Project", "id": 10, "name": "Alpha", "sg_custom": None, "users": []},
+    ]
+    env = os.environ.copy()
+    for key in (
+        "SHOTGUN_SERVER", "SHOTGUN_LOGIN", "SHOTGUN_PASSWORD",
+        "SHOTGUN_SCRIPT_NAME", "SHOTGUN_API_KEY", "SHOTGUN_SUDO_AS_LOGIN",
+    ):
+        env.pop(key, None)
+
+    for label, flags, expected_projects in [
+        ("schema_only", [], 0),
+        ("selected", ["--entity-type", "Project"], 1),
+        ("all_data", ["--all-data"], 1),
+    ]:
+        requests.clear()
+        output = tmp_path / f"{label}.sqlite"
+        result = subprocess.run(
+            [
+                "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
+                "--server", server, "--output", str(output),
+                "--script-name", "test-script", "--api-key", "test-key",
+                *flags,
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        with sqlite3.connect(output) as db:
+            assert db.execute('SELECT id, code, name FROM "Status" ORDER BY id').fetchall() == [
+                (1, "ip", "In Progress"),
+                (2, "fin", "Final"),
+            ]
+            assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == expected_projects
+
+
 @pytest.mark.parametrize("storage_mode", ["sqlite", "directory"])
 def test_clone_downloads_attachments_images_and_filmstrips(
     shotgun_site, tmp_path, storage_mode

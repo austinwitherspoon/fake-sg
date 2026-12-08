@@ -174,7 +174,9 @@ fn start_server(
 /// exceptions. By default no records are copied. Set all_data=True to copy all
 /// records (excluding EventLogEntry and PageHit unless explicitly listed in
 /// entity_types), or provide a nonempty entity_types list to copy selected types.
-/// These options are mutually exclusive. Selected clones omit references to
+/// Status records are always copied when available in the schema, even for
+/// schema-only and selected-type clones. These options are mutually exclusive.
+/// Selected clones omit references to
 /// records not copied and include connections between copied entities.
 /// Data copies include active records and archived projects by default; pass
 /// include_retired=True to also copy retired records.
