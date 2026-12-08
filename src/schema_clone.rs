@@ -88,6 +88,9 @@ pub fn credentials(
 pub const DEFAULT_EXCLUDED_ENTITY_TYPES: &[&str] =
     &["EventLogEntry", "Page", "PageHit", "PageSetting"];
 
+/// Maximum number of records requested per paginated `read` call during cloning.
+const CLONE_READ_PAGE_SIZE: u64 = 5000;
+
 /// Select whether to clone no records, all records, or records of specific entity types.
 pub enum DataSelection {
     SchemaOnly,
@@ -706,7 +709,8 @@ impl<'a> Source<'a> {
         let mut page = 1u64;
         loop {
             let mut params = request.clone();
-            params["paging"] = json!({"entities_per_page": 500, "current_page": page});
+            params["paging"] =
+                json!({"entities_per_page": CLONE_READ_PAGE_SIZE, "current_page": page});
             params["return_paging_info"] = json!(true);
             let result = self.rpc("read", Some(&params))?;
             let entities = result

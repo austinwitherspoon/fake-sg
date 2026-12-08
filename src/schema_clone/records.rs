@@ -999,7 +999,7 @@ fn read_page(
                 "return_fields": fields,
                 "filters": {"logical_operator": "and", "conditions": []},
                 "return_only": state.as_str(),
-                "paging": {"entities_per_page": 500, "current_page": page},
+                "paging": {"entities_per_page": super::CLONE_READ_PAGE_SIZE, "current_page": page},
                 "return_paging_info": true,
             })),
         )

@@ -99,7 +99,7 @@ def shotgun_site():
     requests = []
     state = {
         "mode": "success", "official": official, "javascript": javascript,
-        "records": {}, "page_size": 500, "downloads": {}, "rest_metadata": False,
+        "records": {}, "page_size": 5000, "downloads": {}, "rest_metadata": False,
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -1132,6 +1132,7 @@ def test_clone_merges_connection_records_and_paginates(shotgun_site, tmp_path):
             )
     reads = [body["params"][1] for _, body in requests if isinstance(body, dict)
              and body.get("method_name") == "read"]
+    assert {r["paging"]["entities_per_page"] for r in reads} == {5000}
     assert [r["paging"]["current_page"] for r in reads
             if r["type"] == "Project" and r["return_only"] == "active"] == [1, 2]
 
