@@ -4,7 +4,7 @@
 
 use std::{
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
@@ -50,9 +50,12 @@ enum Command {
         /// Shotgun server base URL.
         #[arg(long, env = "SHOTGUN_SERVER")]
         server: String,
-        /// New SQLite file to create; existing files are not overwritten.
+        /// New SQLite file to create. If the file exists, prompt before overwriting.
         #[arg(long)]
         output: PathBuf,
+        /// Overwrite an existing output file without prompting.
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
         /// Shotgun script name.
         #[arg(long, env = "SHOTGUN_SCRIPT_NAME")]
         script_name: Option<String>,
@@ -210,6 +213,34 @@ fn write_clone_progress(
     writer.flush()
 }
 
+/// Ask whether an existing clone output file should be overwritten.
+fn confirm_output_overwrite(output: &Path) -> io::Result<bool> {
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    loop {
+        write!(
+            stdout,
+            "Output file {} already exists. Overwrite? [y/N]: ",
+            output.display()
+        )?;
+        stdout.flush()?;
+        let mut answer = String::new();
+        let bytes = io::stdin().read_line(&mut answer)?;
+        if bytes == 0 {
+            return Ok(false);
+        }
+        let normalized = answer.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "y" | "yes" => return Ok(true),
+            "" | "n" | "no" => return Ok(false),
+            _ => {
+                writeln!(stderr, "Please answer y or n.")?;
+                stderr.flush()?;
+            }
+        }
+    }
+}
+
 /// Run the requested command or the server on port 3000.
 ///
 /// Return startup or serving errors so the process reports failures to the user.
@@ -219,6 +250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Some(Command::CloneSchema {
             server,
             output,
+            yes,
             script_name,
             api_key,
             login,
@@ -234,6 +266,21 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             account_passwords,
             verbose,
         }) => {
+            if output.exists() {
+                if !output.is_file() {
+                    return Err(io::Error::other("output path exists and is not a file").into());
+                }
+                let overwrite = if yes {
+                    true
+                } else {
+                    confirm_output_overwrite(&output)?
+                };
+                if !overwrite {
+                    eprintln!("Canceled: existing output file was not overwritten.");
+                    return Ok(());
+                }
+                std::fs::remove_file(&output)?;
+            }
             let credentials =
                 schema_clone::credentials(script_name, api_key, login, password, sudo_as_login)?;
             let account_passwords = AccountPasswords::parse(account_passwords)?;
@@ -370,6 +417,54 @@ mod tests {
         assert!(matches!(
             short_args.command,
             Some(Command::CloneSchema { verbose: true, .. })
+        ));
+    }
+
+    /// Parse `--yes` and `-y` on `clone-schema` and confirm yes defaults to false.
+    #[test]
+    fn parses_clone_schema_yes_flag() {
+        let default_args = Arguments::try_parse_from([
+            "fake-sg",
+            "clone-schema",
+            "--server",
+            "https://example.com",
+            "--output",
+            "out.sqlite",
+        ])
+        .unwrap();
+        assert!(matches!(
+            default_args.command,
+            Some(Command::CloneSchema { yes: false, .. })
+        ));
+
+        let long_args = Arguments::try_parse_from([
+            "fake-sg",
+            "clone-schema",
+            "--server",
+            "https://example.com",
+            "--output",
+            "out.sqlite",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(
+            long_args.command,
+            Some(Command::CloneSchema { yes: true, .. })
+        ));
+
+        let short_args = Arguments::try_parse_from([
+            "fake-sg",
+            "clone-schema",
+            "--server",
+            "https://example.com",
+            "--output",
+            "out.sqlite",
+            "-y",
+        ])
+        .unwrap();
+        assert!(matches!(
+            short_args.command,
+            Some(Command::CloneSchema { yes: true, .. })
         ));
     }
 

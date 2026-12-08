@@ -935,20 +935,19 @@ fn read_page(
             let mut failed_row_ids_by_field: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
             for field in &failed {
                 let mut failed_row_ids = BTreeSet::new();
-                let mut first_error_text: Option<String> = None;
                 for row_id in &page_ids {
                     let row_result = request_row_field(*row_id, field);
                     if is_read_fault(&row_result) {
-                        if first_error_text.is_none()
-                            && let Err(error) = &row_result
-                        {
-                            first_error_text = Some(error.to_string());
-                        }
+                        let error_text = row_result
+                            .as_ref()
+                            .err()
+                            .map(|error| error.to_string())
+                            .unwrap_or_else(|| "No source error message was captured.".to_owned());
                         failed_row_ids.insert(*row_id);
                         source.report(CloneProgress::RowWarning {
                             message: format!(
-                                "{entity}.{field} failed for row id {row_id} on {} page {page}; value could not be copied",
-                                state.as_str()
+                                "{entity}.{field} failed for row id {row_id} on {} page {page}; value could not be copied. Source error: {error_text}",
+                                state.as_str(),
                             ),
                         });
                     } else {
@@ -957,10 +956,8 @@ fn read_page(
                 }
 
                 let failed_row_count = failed_row_ids.len();
-                let first_error_text = first_error_text
-                    .unwrap_or_else(|| "No source error message was captured.".to_owned());
                 warnings.push(format!(
-                    "{entity}.{field} errored out while reading on the source shotgun server for {failed_row_count} rows; these values were skipped. First source error: {first_error_text}"
+                    "{entity}.{field} errored out while reading on the source shotgun server for {failed_row_count} rows; these values were skipped."
                 ));
                 failed_row_ids_by_field.insert(*field, failed_row_ids);
             }

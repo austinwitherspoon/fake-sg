@@ -1556,7 +1556,6 @@ def test_row_specific_read_fault_warns_with_count_and_keeps_nonbroken_values(
         "Project.sg_custom errored out while reading on the source shotgun server for 1 rows; "
         "these values were skipped."
     ) in stderr
-    assert "First source error:" in stderr
     assert "Project.sg_custom failed for row id 1" not in stderr
     with sqlite3.connect(output) as db:
         assert db.execute('SELECT id, name, sg_custom FROM "Project" ORDER BY id').fetchall() == [
@@ -1995,20 +1994,19 @@ def test_cli_verbose_shows_each_failed_row_warning(shotgun_site, tmp_path):
         "Project.sg_custom errored out while reading on the source shotgun server for 1 rows; "
         "these values were skipped."
     ) in default_result.stderr
-    assert "First source error:" in default_result.stderr
     assert "Project.sg_custom failed for row id 1" not in default_result.stdout
     assert "Project.sg_custom failed for row id 1" not in default_result.stderr
 
     verbose_result = run_cli("row-verbose.sqlite", ["--verbose"])
     assert verbose_result.returncode == 0, verbose_result.stderr
     assert (
-        "Warning: Project.sg_custom failed for row id 1 on active page 1; value could not be copied"
+        "Warning: Project.sg_custom failed for row id 1 on active page 1; value could not be copied. Source error:"
     ) in verbose_result.stdout
+    assert "API read() CRUD ERROR #10" in verbose_result.stdout
     assert (
         "Project.sg_custom errored out while reading on the source shotgun server for 1 rows; "
         "these values were skipped."
     ) in verbose_result.stderr
-    assert "First source error:" in verbose_result.stderr
 
 
 def test_cli_clone_sudo_as_login(shotgun_site, tmp_path):
@@ -2361,6 +2359,82 @@ def test_cli_clone_always_clones_status_entity(shotgun_site, tmp_path):
                 (2, "fin", "Final"),
             ]
             assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == expected_projects
+
+
+def test_cli_clone_prompts_before_overwriting_output_file(shotgun_site, tmp_path):
+    """Prompt for overwrite when output exists and allow bypass with `-y`."""
+    server, _, state = shotgun_site
+    state["records"] = {
+        ("Project", "active"): [
+            {"type": "Project", "id": 1, "name": "Copied", "sg_custom": None, "users": []},
+        ],
+    }
+    env = os.environ.copy()
+    for key in (
+        "SHOTGUN_SERVER", "SHOTGUN_LOGIN", "SHOTGUN_PASSWORD",
+        "SHOTGUN_SCRIPT_NAME", "SHOTGUN_API_KEY", "SHOTGUN_SUDO_AS_LOGIN",
+    ):
+        env.pop(key, None)
+
+    output = tmp_path / "existing.sqlite"
+    output.write_text("do not overwrite")
+
+    decline_result = subprocess.run(
+        [
+            "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
+            "--server", server, "--output", str(output),
+            "--script-name", "test-script", "--api-key", "test-key",
+            "--all-data",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        input="n\n",
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert decline_result.returncode == 0, decline_result.stderr
+    assert "Overwrite? [y/N]:" in decline_result.stdout
+    assert "Canceled: existing output file was not overwritten." in decline_result.stderr
+    assert output.read_text() == "do not overwrite"
+
+    accept_result = subprocess.run(
+        [
+            "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
+            "--server", server, "--output", str(output),
+            "--script-name", "test-script", "--api-key", "test-key",
+            "--all-data",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        input="y\n",
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert accept_result.returncode == 0, accept_result.stderr
+    assert "Overwrite? [y/N]:" in accept_result.stdout
+    with sqlite3.connect(output) as db:
+        assert db.execute('SELECT id FROM "Project"').fetchall() == [(1,)]
+
+    output.write_text("overwrite without prompt")
+    yes_result = subprocess.run(
+        [
+            "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
+            "--server", server, "--output", str(output),
+            "--script-name", "test-script", "--api-key", "test-key",
+            "--all-data", "-y",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert yes_result.returncode == 0, yes_result.stderr
+    assert "Overwrite? [y/N]:" not in yes_result.stdout
+    with sqlite3.connect(output) as db:
+        assert db.execute('SELECT id FROM "Project"').fetchall() == [(1,)]
 
 
 @pytest.mark.parametrize("storage_mode", ["sqlite", "directory"])
