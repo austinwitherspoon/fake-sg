@@ -248,7 +248,7 @@ pub enum CloneProgress {
         /// Name of the single requested field when isolating a field-level read fault.
         single_field: Option<String>,
     },
-    /// Performing a post-table cloning step (such as retirement times, follows, files, or passwords).
+    /// Performing a post-table cloning step (such as retirement times, files, or passwords).
     Status {
         /// Plain-English status message for the current step.
         message: &'static str,
