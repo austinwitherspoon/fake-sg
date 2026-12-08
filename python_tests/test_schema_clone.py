@@ -1437,6 +1437,30 @@ def test_unresolved_relationship_aborts_without_losing_links(shotgun_site, tmp_p
     assert not output.exists()
 
 
+def test_unresolved_single_reverse_field_does_not_abort_all_data_clone(shotgun_site, tmp_path, capfd):
+    """Allow an all-data clone when a reverse_of field's forward entity is disabled."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["official"]["Project"]["sg_disabled_children"] = api_field("multi_entity")
+    state["javascript"]["Project"]["sg_disabled_children"] = {
+        "data_type": "multi_entity",
+        "allowed_entity_types": ["DisabledEntity"],
+        "reverse_of": {"entity_type_name": "DisabledEntity", "name": "sg_project"},
+    }
+    state["records"] = {
+        ("Project", "active"): [{
+            "type": "Project", "id": 1, "name": "P", "sg_custom": None, "users": [],
+            "sg_disabled_children": [{"type": "DisabledEntity", "id": 42}],
+        }],
+    }
+    output = tmp_path / "disabled-reverse.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    assert "Project.sg_disabled_children has an unresolved reverse field" in capfd.readouterr().err
+    with sqlite3.connect(output) as db:
+        assert db.execute('SELECT id, name FROM "Project"').fetchall() == [(1, "P")]
+
+
 def test_clone_preserves_scalar_and_entity_values(shotgun_site, tmp_path):
     """Keep JSON, dates, booleans, nulls, and polymorphic entity references."""
     import fake_sg

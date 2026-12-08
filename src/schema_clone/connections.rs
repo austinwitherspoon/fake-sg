@@ -885,19 +885,17 @@ pub(crate) fn route_added_fields(
 }
 
 /// Identify dynamic reverse collections that derive from single-entity references.
+///
+/// Matches [`is_single_reverse`] for fields without a join table, including
+/// explicit `reverse_of`/`parent_of` fields whose forward entity is disabled
+/// or omitted from the schema, so record cloning does not abort expecting a
+/// connection table.
 pub(super) fn single_reverse_fields(schema: &Schema) -> BTreeSet<FieldKey> {
     let fields = read_fields(schema);
     fields
         .values()
         .filter(|field| {
-            field.is_multi_entity()
-                && (field
-                    .references()
-                    .iter()
-                    .any(|key| fields.get(key).is_some_and(Field::is_entity))
-                    || fields.values().any(|other| {
-                        other.is_entity() && other.references().contains(&field.key())
-                    }))
+            field.is_multi_entity() && field.join().is_none() && is_single_reverse(field, &fields)
         })
         .map(Field::key)
         .collect()
