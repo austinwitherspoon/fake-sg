@@ -1,8 +1,9 @@
 """Check URL template fields, which fill a JavaScript-schema template from each record on read.
 
-The reference capture (``capture_field_type_mutations``) covers the common
-value types, writes, filters, sorts, dotted reads, and summarize faults over
-JSON-RPC and REST. These tests add the rendering rules seen on the reference
+The reference capture (``capture_field_type_mutations``, replayed by
+``test_standard_mutations.py`` and ``test_rest_field_types.py``) covers the
+common value types, writes, filters, sorts, dotted reads, and summarize faults
+over JSON-RPC and REST. These tests add the rendering rules seen on the reference
 site that the capture can't hold in one template: footage, number, percent,
 duration, and text values, numeric formatting edge cases, templates on other
 entity types, and the tokens that make the whole value null.
@@ -10,18 +11,13 @@ entity types, and the tokens that make the whole value null.
 
 from __future__ import annotations
 
-import pickle
 from datetime import datetime
-from pathlib import Path
 
 import pytest
 from shotgun_api3 import Shotgun
 
-from scripts.capture_shotgun_queries import FOOTAGE_FIELD, TIMECODE_FIELD, capture_field_type_mutations
-from scripts.shotgun_rest_client import RestShotgun
+from scripts.capture_shotgun_queries import FOOTAGE_FIELD, TIMECODE_FIELD
 from test_standard_mutations import CALLER_LOGIN, build_database, custom_field, url_template_field
-
-TEST_DATA = Path(__file__).parent / "test_data"
 
 ASSET_TEMPLATES = {
     "sg_fake_sg_url_template_numbers": (
@@ -146,28 +142,3 @@ def test_other_entity_types_print_their_own_fields(client):
         "sg_fake_sg_url_template"
     ] == "{&quot;bb&quot;:[1,2.5],&quot;a&quot;:&quot;x&#x27;y&quot;}"
 
-
-def test_rest_url_template_reference_cases(tmp_path):
-    """Match the captured REST URL template reads, write and filter faults, and summarize results."""
-    from fake_sg import start_server
-
-    with (TEST_DATA / "shotgun_rest_queries.pkl").open("rb") as stream:
-        expected = [
-            case for case in pickle.load(stream)["field_type_mutations"]
-            if case["label"].startswith("url_template")
-        ]
-    path = tmp_path / "schema.sqlite"
-    build_database(path)
-    base = f"http://127.0.0.1:{start_server(str(path))}"
-    setup = Shotgun(base, login=CALLER_LOGIN, password="not-checked", convert_datetimes_to_utc=False)
-    rest = RestShotgun(base, login=CALLER_LOGIN, password="not-checked")
-    try:
-        actual = capture_field_type_mutations(rest, [], create_fields=False, setup_client=setup)
-    finally:
-        setup.close()
-    keys = ("label", "outcome", "result", "message")
-    actual = [
-        {key: case[key] for key in keys if key in case}
-        for case in actual if case["label"].startswith("url_template")
-    ]
-    assert actual == [{key: case[key] for key in keys if key in case} for case in expected]

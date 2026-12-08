@@ -239,8 +239,9 @@ planned features as already implemented.
   the snapshot's `note_mutations`, `entity_mutations`, `task_dependency_mutations`,
   `dotted_queries`, `field_type_mutations`, `summarize_queries`, `text_search_queries`,
   and `page_settings_queries`;
-  `python_tests/test_url_template.py` checks `url_template` rendering and replays
-  the REST `url_template_*` cases,
+  `python_tests/test_rest_field_types.py` replays the REST `field_type_mutations`
+  section and checks REST-only value rules, `python_tests/test_url_template.py`
+  checks `url_template` rendering,
   `python_tests/test_authentication.py` replays `authentication_queries`,
   `python_tests/test_follow_subscriptions.py` replays `subscription_queries`, and
   `python_tests/test_permission_queries.py` replays `permission_queries`. Recapture these standalone

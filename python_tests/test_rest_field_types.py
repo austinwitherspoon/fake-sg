@@ -1,6 +1,8 @@
-"""Check REST value rules for less common field types that differ from JSON-RPC.
+"""Replay the REST field-type capture and check REST value rules that differ from JSON-RPC.
 
-The cases come from the reference site: REST comparison filters require
+The replay runs the reference's ``field_type_mutations`` capture over REST
+against fake-sg and compares it with ``shotgun_rest_queries.pkl``. The focused
+cases come from the reference site: REST comparison filters require
 plain decimal strings on numeric fields, timecode writes report the class
 list on both transports, and REST single-record creates refuse strings for
 JSONB fields that JSON-RPC and REST batch requests store.
@@ -8,12 +10,17 @@ JSONB fields that JSON-RPC and REST batch requests store.
 
 from __future__ import annotations
 
+import pickle
+from pathlib import Path
+
 import pytest
 from shotgun_api3 import Shotgun
 
-from scripts.capture_shotgun_queries import FOOTAGE_FIELD, TIMECODE_FIELD
+from scripts.capture_shotgun_queries import FOOTAGE_FIELD, TIMECODE_FIELD, capture_field_type_mutations
 from scripts.shotgun_rest_client import RestShotgun
 from test_standard_mutations import CALLER_LOGIN, build_database
+
+TEST_DATA = Path(__file__).parent / "test_data"
 
 
 @pytest.fixture(scope="module")
@@ -131,3 +138,24 @@ def test_rest_create_refuses_jsonb_strings(clients, asset):
     ])
     assert created[0]["meta"] == "str"
     assert rpc.create("Note", {"project": project, "subject": "s", "meta": "str"}, ["meta"])["meta"] == "str"
+
+
+def test_rest_field_type_reference_cases(tmp_path):
+    """Match every captured REST field-type read, write, filter, and summarize result and fault."""
+    from fake_sg import start_server
+
+    with (TEST_DATA / "shotgun_rest_queries.pkl").open("rb") as stream:
+        expected = pickle.load(stream)["field_type_mutations"]
+    path = tmp_path / "schema.sqlite"
+    build_database(path)
+    base = f"http://127.0.0.1:{start_server(str(path))}"
+    setup = Shotgun(base, login=CALLER_LOGIN, password="not-checked", convert_datetimes_to_utc=False)
+    rest = RestShotgun(base, login=CALLER_LOGIN, password="not-checked")
+    try:
+        actual = capture_field_type_mutations(rest, [], create_fields=False, setup_client=setup)
+    finally:
+        setup.close()
+    keys = ("label", "outcome", "result", "message")
+    assert [{key: case[key] for key in keys if key in case} for case in actual] == [
+        {key: case[key] for key in keys if key in case} for case in expected
+    ]
