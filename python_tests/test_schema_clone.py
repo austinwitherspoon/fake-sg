@@ -181,6 +181,26 @@ def shotgun_site():
                         "message": "API read() CRUD ERROR #10: Read failed",
                     })
                     return
+                if state["mode"] == "dynamic-fault-rows" and "sg_custom" in params["return_fields"]:
+                    conditions = params.get("filters", {}).get("conditions", [])
+                    requested_ids = []
+                    for condition in conditions:
+                        if condition.get("path") != "id":
+                            continue
+                        relation = condition.get("relation")
+                        values = condition.get("values", [])
+                        if relation == "is" and values:
+                            requested_ids.extend([values[0]])
+                        elif relation == "in":
+                            requested_ids.extend(values)
+                    fault_rows = set(state.get("fault_rows", []))
+                    if not requested_ids or any(row_id in fault_rows for row_id in requested_ids):
+                        self.respond({
+                            "exception": True,
+                            "error_code": 104,
+                            "message": "API read() CRUD ERROR #10: Read failed",
+                        })
+                        return
                 page = params["paging"]["current_page"]
                 size = min(state["page_size"], params["paging"]["entities_per_page"])
                 rows = state["records"].get((params["type"], params["return_only"]), [])
@@ -1514,6 +1534,37 @@ def test_unreadable_dynamic_field_warns_and_other_fields_are_copied(
         ]
 
 
+def test_row_specific_read_fault_warns_with_count_and_keeps_nonbroken_values(
+    shotgun_site, tmp_path, capfd
+):
+    """Keep healthy row values when only some rows fail a field read."""
+    import fake_sg
+
+    server, _, state = shotgun_site
+    state["mode"] = "dynamic-fault-rows"
+    state["fault_rows"] = [1]
+    state["records"] = {
+        ("Project", "active"): [
+            {"type": "Project", "id": 1, "name": "Broken", "sg_custom": "secret", "users": []},
+            {"type": "Project", "id": 2, "name": "Healthy", "sg_custom": "copied", "users": []},
+        ],
+    }
+    output = tmp_path / "row-fault.sqlite"
+    fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
+    stderr = capfd.readouterr().err
+    assert (
+        "Project.sg_custom errored out while reading on the source shotgun server for 1 rows; "
+        "these values were skipped."
+    ) in stderr
+    assert "First source error:" in stderr
+    assert "Project.sg_custom failed for row id 1" not in stderr
+    with sqlite3.connect(output) as db:
+        assert db.execute('SELECT id, name, sg_custom FROM "Project" ORDER BY id').fetchall() == [
+            (1, "Broken", None),
+            (2, "Healthy", "copied"),
+        ]
+
+
 def test_omitted_field_warns_once_and_other_fields_are_copied(
     shotgun_site, tmp_path, capfd
 ):
@@ -1900,6 +1951,64 @@ def test_cli_clone_progress_and_verbose_output(shotgun_site, tmp_path):
         assert database.execute(
             "SELECT entity_type, entity_id FROM _fake_sg_retired_entities"
         ).fetchall() == [("Project", 3)]
+
+
+def test_cli_verbose_shows_each_failed_row_warning(shotgun_site, tmp_path):
+    """Print per-row field fault warnings only in verbose CLI mode."""
+    server, _, state = shotgun_site
+    state["mode"] = "dynamic-fault-rows"
+    state["fault_rows"] = [1]
+    state["records"] = {
+        ("Project", "active"): [
+            {"type": "Project", "id": 1, "name": "Broken", "sg_custom": "secret", "users": []},
+            {"type": "Project", "id": 2, "name": "Healthy", "sg_custom": "copied", "users": []},
+        ],
+    }
+    env = os.environ.copy()
+    for key in (
+        "SHOTGUN_SERVER", "SHOTGUN_LOGIN", "SHOTGUN_PASSWORD",
+        "SHOTGUN_SCRIPT_NAME", "SHOTGUN_API_KEY", "SHOTGUN_SUDO_AS_LOGIN",
+    ):
+        env.pop(key, None)
+
+    def run_cli(output_name, extra_flags):
+        """Invoke clone-schema with script credentials and selected flags."""
+        output = tmp_path / output_name
+        return subprocess.run(
+            [
+                "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
+                "--server", server, "--output", str(output),
+                "--script-name", "test-script", "--api-key", "test-key",
+                "--all-data",
+                *extra_flags,
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    default_result = run_cli("row-default.sqlite", [])
+    assert default_result.returncode == 0, default_result.stderr
+    assert (
+        "Project.sg_custom errored out while reading on the source shotgun server for 1 rows; "
+        "these values were skipped."
+    ) in default_result.stderr
+    assert "First source error:" in default_result.stderr
+    assert "Project.sg_custom failed for row id 1" not in default_result.stdout
+    assert "Project.sg_custom failed for row id 1" not in default_result.stderr
+
+    verbose_result = run_cli("row-verbose.sqlite", ["--verbose"])
+    assert verbose_result.returncode == 0, verbose_result.stderr
+    assert (
+        "Warning: Project.sg_custom failed for row id 1 on active page 1; value could not be copied"
+    ) in verbose_result.stdout
+    assert (
+        "Project.sg_custom errored out while reading on the source shotgun server for 1 rows; "
+        "these values were skipped."
+    ) in verbose_result.stderr
+    assert "First source error:" in verbose_result.stderr
 
 
 def test_cli_clone_sudo_as_login(shotgun_site, tmp_path):

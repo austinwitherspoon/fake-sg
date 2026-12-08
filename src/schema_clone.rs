@@ -258,6 +258,14 @@ pub enum CloneProgress {
         /// Plain-English warning message.
         message: String,
     },
+    /// Row-specific warning emitted during fault recovery.
+    ///
+    /// This is intended for verbose progress output so users can inspect each
+    /// affected row while still receiving aggregate warnings in all modes.
+    RowWarning {
+        /// Plain-English row warning message.
+        message: String,
+    },
 }
 
 /// Return whether an error is a Shotgun API permission denial on `read`.

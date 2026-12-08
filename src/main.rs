@@ -201,6 +201,11 @@ fn write_clone_progress(
         schema_clone::CloneProgress::Warning { message } => {
             writeln!(writer, "Warning: {message}")?;
         }
+        schema_clone::CloneProgress::RowWarning { message } => {
+            if verbose {
+                writeln!(writer, "Warning: {message}")?;
+            }
+        }
     }
     writer.flush()
 }
@@ -632,6 +637,9 @@ mod tests {
             schema_clone::CloneProgress::Status {
                 message: "Copying retirement times...",
             },
+            schema_clone::CloneProgress::RowWarning {
+                message: "Project.sg_custom failed for row id 1 on active page 1; value could not be copied".into(),
+            },
         ];
 
         let mut default_output = Vec::new();
@@ -664,6 +672,7 @@ mod tests {
                 "  Copied Project: 3 rows (2 active, 1 retired)\n",
                 "[100%] Copied 2 tables.\n",
                 "Copying retirement times...\n",
+                "Warning: Project.sg_custom failed for row id 1 on active page 1; value could not be copied\n",
             )
         );
     }

@@ -6,7 +6,7 @@ use std::{
 };
 
 use rusqlite::{Transaction, params_from_iter, types::Value as SqlValue};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::schema::{self, Entity, FieldStorage, FieldType, Schema};
 
@@ -863,6 +863,36 @@ fn read_page(
             })),
         )
     };
+    let request_rows_for_ids = |row_ids: &[i64], fields: &[&str]| {
+        source.read_all(
+            &json!({
+                "type": entity,
+                "return_fields": fields,
+                "filters": {
+                    "logical_operator": "and",
+                    "conditions": [{"path": "id", "relation": "in", "values": row_ids}],
+                },
+                "return_only": state.as_str(),
+            }),
+            entity,
+        )
+    };
+    let request_row_field = |row_id: i64, field: &str| {
+        source.rpc(
+            "read",
+            Some(&json!({
+                "type": entity,
+                "return_fields": [field],
+                "filters": {
+                    "logical_operator": "and",
+                    "conditions": [{"path": "id", "relation": "is", "values": [row_id]}],
+                },
+                "return_only": state.as_str(),
+                "paging": {"entities_per_page": 1, "current_page": 1},
+                "return_paging_info": true,
+            })),
+        )
+    };
     match request(fields) {
         Ok(result) => Ok(result),
         Err(original) => {
@@ -891,13 +921,99 @@ fn read_page(
             if failed.is_empty() {
                 return Err(original);
             }
-            for field in &failed {
-                warnings.push(format!(
-                    "{entity}.{field} caused a source read fault; its values could not be copied"
-                ));
+
+            let id_page = request(&["id"])?;
+            let id_rows = id_page
+                .get("entities")
+                .and_then(Value::as_array)
+                .ok_or_else(|| io::Error::other(format!("read {entity}: missing entities")))?;
+            let mut page_ids = Vec::new();
+            for row in id_rows {
+                page_ids.push(validate_record(entity, row)?.id);
             }
+
+            let mut failed_row_ids_by_field: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
+            for field in &failed {
+                let mut failed_row_ids = BTreeSet::new();
+                let mut first_error_text: Option<String> = None;
+                for row_id in &page_ids {
+                    let row_result = request_row_field(*row_id, field);
+                    if is_read_fault(&row_result) {
+                        if first_error_text.is_none()
+                            && let Err(error) = &row_result
+                        {
+                            first_error_text = Some(error.to_string());
+                        }
+                        failed_row_ids.insert(*row_id);
+                        source.report(CloneProgress::RowWarning {
+                            message: format!(
+                                "{entity}.{field} failed for row id {row_id} on {} page {page}; value could not be copied",
+                                state.as_str()
+                            ),
+                        });
+                    } else {
+                        row_result?;
+                    }
+                }
+
+                let failed_row_count = failed_row_ids.len();
+                let first_error_text = first_error_text
+                    .unwrap_or_else(|| "No source error message was captured.".to_owned());
+                warnings.push(format!(
+                    "{entity}.{field} errored out while reading on the source shotgun server for {failed_row_count} rows; these values were skipped. First source error: {first_error_text}"
+                ));
+                failed_row_ids_by_field.insert(*field, failed_row_ids);
+            }
+
             fields.retain(|field| !failed.contains(field));
-            request(fields)
+            let base_result = request(fields)?;
+            let base_rows = base_result
+                .get("entities")
+                .and_then(Value::as_array)
+                .ok_or_else(|| io::Error::other(format!("read {entity}: missing entities")))?;
+            let mut rows_by_id: BTreeMap<i64, Map<String, Value>> = BTreeMap::new();
+            for row in base_rows {
+                let record = validate_record(entity, row)?;
+                rows_by_id.insert(record.id, record.fields.clone());
+            }
+
+            for (field, failed_row_ids) in failed_row_ids_by_field {
+                let readable_ids: Vec<i64> = page_ids
+                    .iter()
+                    .copied()
+                    .filter(|row_id| !failed_row_ids.contains(row_id))
+                    .collect();
+                if readable_ids.is_empty() {
+                    continue;
+                }
+                for id_chunk in readable_ids.chunks(super::CLONE_READ_PAGE_SIZE as usize) {
+                    let field_rows = request_rows_for_ids(id_chunk, &[field])?;
+                    for row in field_rows {
+                        let record = validate_record(entity, &row)?;
+                        if let Some(value) = record.fields.get(field)
+                            && let Some(base_row) = rows_by_id.get_mut(&record.id)
+                        {
+                            base_row.insert(field.to_owned(), value.clone());
+                        }
+                    }
+                }
+            }
+
+            let mut repaired_rows = Vec::with_capacity(page_ids.len());
+            for row_id in page_ids {
+                let row = rows_by_id.remove(&row_id).ok_or_else(|| {
+                    io::Error::other(format!(
+                        "read {entity}: row {row_id} was not returned after recovering source read faults"
+                    ))
+                })?;
+                repaired_rows.push(Value::Object(row));
+            }
+            let mut repaired = base_result;
+            repaired
+                .as_object_mut()
+                .ok_or_else(|| io::Error::other(format!("read {entity}: expected result object")))?
+                .insert("entities".to_owned(), Value::Array(repaired_rows));
+            Ok(repaired)
         }
     }
 }
