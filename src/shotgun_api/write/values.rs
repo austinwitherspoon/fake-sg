@@ -91,10 +91,9 @@ pub(super) fn scalar_class(
         _ => None,
     };
     if let Some(expected) = expected {
-        if matches!(
-            kind,
-            FieldType::Number(_) | FieldType::Percent(_) | FieldType::Timecode(_)
-        ) {
+        // REST reports number and percent class faults as invalid data;
+        // timecode keeps the class list on both transports.
+        if matches!(kind, FieldType::Number(_) | FieldType::Percent(_)) {
             let class = super::ruby_class(value);
             let value_text = match value {
                 Value::String(text) => text.clone(),

@@ -90,3 +90,14 @@ def test_rest_comparison_strings_that_pass(clients, asset):
     # A decimal string passes the check and still gets the timecode class fault.
     message = rest_fault(lambda: rest.find("Asset", [*base, [TIMECODE_FIELD, "greater_than", "10"]], ["id"]))
     assert f"Asset.{TIMECODE_FIELD} expected [Integer, NilClass] data type(s) but got String: \"10\"" in message
+
+
+@pytest.mark.parametrize(("value", "shown"), [(10.5, "Float: 10.5"), ("10", 'String: "10"')])
+def test_timecode_writes_report_the_class_list(clients, asset, value, shown):
+    """Report a non-integer timecode with the class list over REST, as JSON-RPC does, not as invalid data."""
+    rpc, rest = clients
+    expected = f"API update() Asset.{TIMECODE_FIELD} expected [Integer, NilClass] data type(s) but got {shown}"
+    assert expected in rest_fault(lambda: rest.update("Asset", asset["id"], {TIMECODE_FIELD: value}))
+    rpc_message = rest_fault(lambda: rpc.update("Asset", asset["id"], {TIMECODE_FIELD: value}))
+    # JSON-RPC puts the value on its own line.
+    assert expected.replace(shown, shown.replace(": ", ":\n")) in rpc_message
