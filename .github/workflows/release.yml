@@ -2,7 +2,9 @@
 #
 # Pushing a tag such as `v1.0.0` stamps that version into Cargo.toml and
 # Cargo.lock with `.github/scripts/set_version.py` (both are checked in as
-# 0.0.0; Python reads its version from Cargo.toml), runs the full CI suite,
+# 0.0.0; Python reads its version from Cargo.toml), rewrites the README's
+# relative links to GitHub URLs at the tag with
+# `.github/scripts/absolute_readme_links.py` so they work on PyPI, runs the full CI suite,
 # builds the standalone `fake-sg` CLI and abi3 Python wheels for Linux (glibc
 # and musl), macOS, and Windows on x86_64 and arm64, publishes the wheels and
 # sdist to PyPI, and creates a GitHub release listing every wheel and binary.
@@ -85,6 +87,8 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Stamp the release version
         run: python .github/scripts/set_version.py "${{ needs.version.outputs.version }}"
+      - name: Point README links at GitHub
+        run: python .github/scripts/absolute_readme_links.py "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
 
       # The stub is platform independent; generate it on the host, where a
       # shared Python library is available, so maturin packs it into the wheel.
@@ -160,6 +164,8 @@ jobs:
       - uses: actions/checkout@v5
       - name: Stamp the release version
         run: python3 .github/scripts/set_version.py "${{ needs.version.outputs.version }}"
+      - name: Point README links at GitHub
+        run: python3 .github/scripts/absolute_readme_links.py "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
       - uses: PyO3/maturin-action@v1
         with:
           command: sdist

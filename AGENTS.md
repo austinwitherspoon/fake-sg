@@ -203,7 +203,10 @@ planned features as already implemented.
   and Windows for pull requests and `main`. `release.yml` runs on `v*` tags:
   reruns CI, stamps the tag's version into `Cargo.toml` and `Cargo.lock` with
   `.github/scripts/set_version.py` (both stay `0.0.0` in source control; never
-  bump them, and the Python version is dynamic from `Cargo.toml`), builds abi3 wheels and CLI archives for Linux glibc/musl, macOS,
+  bump them, and the Python version is dynamic from `Cargo.toml`), rewrites
+  README.md's relative links to GitHub URLs at the tag with
+  `.github/scripts/absolute_readme_links.py` so they work on PyPI (keep
+  README links relative in source), builds abi3 wheels and CLI archives for Linux glibc/musl, macOS,
   and Windows on x86_64 and arm64, publishes to PyPI through trusted publishing,
   then creates the GitHub release.
 - `python_tests/`: pytest integration tests, one module per behavior.
