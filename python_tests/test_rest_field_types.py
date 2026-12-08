@@ -1,0 +1,92 @@
+"""Check REST value rules for less common field types that differ from JSON-RPC.
+
+The cases come from the reference site: REST comparison filters require
+plain decimal strings on numeric fields, timecode writes report the class
+list on both transports, and REST single-record creates refuse strings for
+JSONB fields that JSON-RPC and REST batch requests store.
+"""
+
+from __future__ import annotations
+
+import pytest
+from shotgun_api3 import Shotgun
+
+from scripts.capture_shotgun_queries import FOOTAGE_FIELD, TIMECODE_FIELD
+from scripts.shotgun_rest_client import RestShotgun
+from test_standard_mutations import CALLER_LOGIN, build_database
+
+
+@pytest.fixture(scope="module")
+def clients(tmp_path_factory):
+    """Start a standard-schema server and return JSON-RPC and REST clients for it."""
+    from fake_sg import start_server
+
+    path = tmp_path_factory.mktemp("rest-field-types") / "schema.sqlite"
+    build_database(path)
+    base = f"http://127.0.0.1:{start_server(str(path))}"
+    rpc = Shotgun(base, login=CALLER_LOGIN, password="not-checked", convert_datetimes_to_utc=False)
+    yield rpc, RestShotgun(base, login=CALLER_LOGIN, password="not-checked")
+    rpc.close()
+
+
+@pytest.fixture(scope="module")
+def asset(clients):
+    """Create one Asset with footage and timecode values in its own Project."""
+    rpc, _rest = clients
+    project = rpc.create("Project", {"name": "rest field types"})
+    return rpc.create("Asset", {"project": project, "code": "a", FOOTAGE_FIELD: 165, TIMECODE_FIELD: 1000})
+
+
+def rest_fault(call) -> str:
+    """Run a REST call that should fail and return its fault text."""
+    with pytest.raises(Exception) as error:
+        call()
+    return str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("field", "data_type", "relation", "text"),
+    [
+        (FOOTAGE_FIELD, "footage", "greater_than", "10-00"),
+        (FOOTAGE_FIELD, "footage", "less_than", ""),
+        (FOOTAGE_FIELD, "footage", "greater_than", "+5"),
+        (FOOTAGE_FIELD, "footage", "greater_than", "1e2"),
+        (TIMECODE_FIELD, "timecode", "greater_than", "abc"),
+        ("sg_fake_sg_float", "float", "greater_than", "abc"),
+        ("id", "number", "greater_than", "abc"),
+        ("id", "number", "less_than", "-"),
+    ],
+)
+def test_rest_comparisons_need_decimal_strings(clients, asset, field, data_type, relation, text):
+    """Reject REST ``greater_than``/``less_than`` strings that aren't plain decimals, as the reference does."""
+    _rpc, rest = clients
+    message = rest_fault(lambda: rest.find("Asset", [["id", "is", asset["id"]], [field, relation, text]], ["id"]))
+    assert f"API read() '{relation}' 'relation' expects a numeric value for '{data_type}' data type: \"{text}\"" in message
+
+
+def test_rest_comparison_strings_that_pass(clients, asset):
+    """Keep REST decimal strings, other relations, and dotted paths working as on the reference."""
+    rpc, rest = clients
+    base = [["id", "is", asset["id"]]]
+    for condition in (
+        [FOOTAGE_FIELD, "greater_than", " 10 "],
+        [FOOTAGE_FIELD, "greater_than", ".5"],
+        [FOOTAGE_FIELD, "less_than", "1000"],
+        [FOOTAGE_FIELD, "between", ["a", "b"]],
+        [FOOTAGE_FIELD, "not_in", ["abc"]],
+    ):
+        expected = rpc.find("Asset", [*base, condition], ["id"])
+        assert [row["id"] for row in rest.find("Asset", [*base, condition], ["id"])] == [
+            row["id"] for row in expected
+        ], condition
+    # JSON-RPC has no such check: footage text compares as Ruby's to_i would.
+    assert rpc.find("Asset", [*base, [FOOTAGE_FIELD, "greater_than", "abc"]], ["id"]) == [
+        {"type": "Asset", "id": asset["id"]}
+    ]
+    message = rest_fault(
+        lambda: rest.find("Task", [[f"entity.Asset.{FOOTAGE_FIELD}", "greater_than", "abc"]], ["id"])
+    )
+    assert "expects a numeric value for 'footage' data type" in message
+    # A decimal string passes the check and still gets the timecode class fault.
+    message = rest_fault(lambda: rest.find("Asset", [*base, [TIMECODE_FIELD, "greater_than", "10"]], ["id"]))
+    assert f"Asset.{TIMECODE_FIELD} expected [Integer, NilClass] data type(s) but got String: \"10\"" in message

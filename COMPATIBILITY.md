@@ -109,6 +109,13 @@ fails with code 103. Shotgun's REST create also fails with `insufficient
 permissions` when it sets a footage field that a `url_template` on the same
 entity references; fake-sg does not reproduce that.
 
+REST `greater_than` and `less_than` filters on numeric fields (number, `id`,
+float, currency, duration, percent, timecode, and footage, including dotted
+paths) reject strings that aren't plain decimals (optional whitespace and `-`,
+digits, at most one `.`) with `'greater_than' 'relation' expects a numeric
+value for 'footage' data type`, before converting them. JSON-RPC accepts such
+strings, so footage text like `10-00` compares by Ruby's `to_i` there.
+
 ### Notes, activity, navigation, and exports
 
 The note-thread, activity, navigation, and export methods are replay-tested

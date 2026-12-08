@@ -477,7 +477,17 @@ impl<'a> Validator<'a> {
         let kind = Kind::of(leaf.data_type);
         let (relation, values) = (condition.relation, condition.values);
         match kind {
-            Kind::Unchecked => return Ok(()),
+            // Footage values are checked while compiling the filter. A single
+            // string always passes those relation and class checks, so the
+            // REST comparison check can run here without changing fault order.
+            Kind::Unchecked => {
+                if leaf.data_type() == "footage"
+                    && let [value] = values
+                {
+                    self.rest_comparison(leaf, relation, value)?;
+                }
+                return Ok(());
+            }
             Kind::Unfilterable => {
                 return Err(unfilterable_fault(
                     leaf.entity,
@@ -555,6 +565,25 @@ impl<'a> Validator<'a> {
         Ok(())
     }
 
+    /// Reject a REST `greater_than` or `less_than` string that isn't a plain decimal.
+    ///
+    /// REST runs this check on numeric fields (including `id`, footage, and
+    /// timecode) before converting strings; JSON-RPC has no such check.
+    fn rest_comparison(&self, leaf: &Leaf<'_>, relation: &str, value: &Value) -> ReadResult<()> {
+        if self.style == ReadStyle::Rest
+            && matches!(relation, "greater_than" | "less_than")
+            && let Some(text) = value.as_str()
+            && matches!(
+                leaf.data_type(),
+                "number" | "float" | "currency" | "duration" | "percent" | "timecode" | "footage"
+            )
+            && rest_decimal(text).is_none()
+        {
+            return Err(rest_not_numeric(relation, leaf, text));
+        }
+        Ok(())
+    }
+
     /// Validate one filter value's Ruby class and format for its field kind.
     fn value(
         &mut self,
@@ -564,6 +593,7 @@ impl<'a> Validator<'a> {
         value: &Value,
     ) -> ReadResult<()> {
         let expected = |classes: &[&str]| Err(expected_classes(leaf, classes, value));
+        self.rest_comparison(leaf, relation, value)?;
         if self.style == ReadStyle::Rest
             && let Some(text) = value.as_str()
             && coerce_string(leaf.data_type(), text).is_some_and(|coerced| coerced.is_none())
@@ -899,17 +929,7 @@ pub(in crate::shotgun_api) enum ReadStyle {
 /// Percent and timecode fields are not converted, so strings still get the
 /// engine's class fault, as on the reference.
 pub(in crate::shotgun_api) fn coerce_string(data_type: &str, text: &str) -> Option<Option<Value>> {
-    let decimal = || {
-        let trimmed = text.trim_matches(|c: char| " \t\r\n\x0b\x0c".contains(c));
-        let digits = trimmed.strip_prefix('-').unwrap_or(trimmed);
-        let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-        let valid = !(whole.is_empty() && fraction.is_empty())
-            && whole
-                .bytes()
-                .chain(fraction.bytes())
-                .all(|b| b.is_ascii_digit());
-        valid.then(|| trimmed.parse::<f64>().ok()).flatten()
-    };
+    let decimal = || rest_decimal(text);
     Some(match data_type {
         "number" | "duration" => decimal().map(|value| {
             let truncated = value.trunc();
@@ -928,6 +948,41 @@ pub(in crate::shotgun_api) fn coerce_string(data_type: &str, text: &str) -> Opti
         },
         _ => return None,
     })
+}
+
+/// Parse a REST filter string written as a plain decimal number.
+///
+/// The reference accepts optional surrounding whitespace, an optional leading
+/// `-`, and digits with at most one `.` (`.5` and `5.` count); `+` signs,
+/// exponents, and hex do not.
+fn rest_decimal(text: &str) -> Option<f64> {
+    let trimmed = text.trim_matches(|c: char| " \t\r\n\x0b\x0c".contains(c));
+    let digits = trimmed.strip_prefix('-').unwrap_or(trimmed);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let valid = !(whole.is_empty() && fraction.is_empty())
+        && whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit());
+    valid.then(|| trimmed.parse::<f64>().ok()).flatten()
+}
+
+/// Describe a REST comparison filter string that isn't a plain decimal number.
+fn rest_not_numeric(relation: &str, leaf: &Leaf<'_>, text: &str) -> super::ReadError {
+    let message = format!(
+        "API read() '{relation}' 'relation' expects a numeric value for '{}' data type: {}",
+        leaf.data_type(),
+        super::super::ruby::inspect(&Value::from(text))
+    );
+    super::ReadError::Structured(Box::new(Fault {
+        code: 104,
+        omit_rpc_code: false,
+        message: message.clone(),
+        summary: Some(message),
+        field: None,
+        detail: None,
+        kind: FaultKind::Validation,
+    }))
 }
 
 /// Describe a REST filter string that cannot be converted to its field's type.
