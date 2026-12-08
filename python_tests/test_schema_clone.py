@@ -5,6 +5,7 @@ import os
 import sqlite3
 import subprocess
 import threading
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -2417,9 +2418,10 @@ def test_cli_clone_prompts_before_overwriting_output_file(shotgun_site, tmp_path
     )
     assert accept_result.returncode == 0, accept_result.stderr
     assert "Overwrite? [y/N]:" in accept_result.stdout
-    with sqlite3.connect(output) as db:
+    with closing(sqlite3.connect(output)) as db:
         assert db.execute('SELECT id FROM "Project"').fetchall() == [(1,)]
 
+    # Close the check's connection first: Windows can't replace an open database file.
     output.write_text("overwrite without prompt")
     yes_result = subprocess.run(
         [
@@ -2436,7 +2438,7 @@ def test_cli_clone_prompts_before_overwriting_output_file(shotgun_site, tmp_path
     )
     assert yes_result.returncode == 0, yes_result.stderr
     assert "Overwrite? [y/N]:" not in yes_result.stdout
-    with sqlite3.connect(output) as db:
+    with closing(sqlite3.connect(output)) as db:
         assert db.execute('SELECT id FROM "Project"').fetchall() == [(1,)]
 
 
