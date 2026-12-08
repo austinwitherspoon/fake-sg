@@ -116,6 +116,11 @@ digits, at most one `.`) with `'greater_than' 'relation' expects a numeric
 value for 'footage' data type`, before converting them. JSON-RPC accepts such
 strings, so footage text like `10-00` compares by Ruby's `to_i` there.
 
+REST `POST /entity/{entity}` creates refuse strings (even empty ones) for
+JSONB fields such as `Note.meta`, listing the serializable classes, in the
+same field order as other class faults. JSON-RPC creates and REST `_batch`
+creates store such strings as JSON strings.
+
 ### Notes, activity, navigation, and exports
 
 The note-thread, activity, navigation, and export methods are replay-tested

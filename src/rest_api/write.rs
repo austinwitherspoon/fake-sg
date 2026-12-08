@@ -10,7 +10,10 @@ use serde_json::{Map, Value, json};
 use crate::{
     preferences::SitePreferences,
     schema::{FieldType, Schema},
-    shotgun_api::{OpContext, op_read, op_write, write::rejects_as_read_only},
+    shotgun_api::{
+        OpContext, op_read, op_write,
+        write::{ValueRules, rejects_as_read_only},
+    },
 };
 
 use super::{error::RestError, inflect, run_op};
@@ -330,7 +333,7 @@ pub(super) async fn create(
     });
     let schema = context.schema.clone();
     let result = match run_op(context, content_type, false, move |ctx| {
-        op_write(ctx, "create", Some(&params), None)
+        op_write(ctx, "create", Some(&params), None, ValueRules::RestCreate)
     })
     .await
     {
@@ -428,7 +431,7 @@ pub(super) async fn update(
                 })
             });
         }
-        let updated = op_write(ctx, "update", Some(&update_params), None)?;
+        let updated = op_write(ctx, "update", Some(&update_params), None, ValueRules::Rpc)?;
         let read = op_read(ctx, Some(&read_params))?;
         let record = read
             .get("entities")
@@ -489,7 +492,7 @@ pub(super) async fn delete(
     };
     let params = json!({"type": entity_type, "id": record_id});
     let result = match run_op(context, content_type, false, move |ctx| {
-        op_write(ctx, "delete", Some(&params), None)
+        op_write(ctx, "delete", Some(&params), None, ValueRules::Rpc)
     })
     .await
     {
@@ -567,7 +570,7 @@ pub(super) async fn revive(
     };
     let params = json!({"type": entity_type, "id": record_id});
     let result = match run_op(context, content_type, false, move |ctx| {
-        op_write(ctx, "revive", Some(&params), None)
+        op_write(ctx, "revive", Some(&params), None, ValueRules::Rpc)
     })
     .await
     {
@@ -855,7 +858,7 @@ pub(super) async fn batch(
     let schema = context.schema.clone();
     let batch_params = Value::Array(engine_requests);
     let results = match run_op(context, content_type, false, move |ctx| {
-        let mut raw = op_write(ctx, "batch", Some(&batch_params), None)?;
+        let mut raw = op_write(ctx, "batch", Some(&batch_params), None, ValueRules::Rpc)?;
         if let Some(array) = raw.as_array_mut() {
             for (entry, read_params) in array.iter_mut().zip(update_reads.iter()) {
                 if let Some(read_params) = read_params

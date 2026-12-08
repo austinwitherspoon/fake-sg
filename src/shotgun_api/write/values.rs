@@ -53,6 +53,25 @@ const JSONB_CLASSES: &str = "Hash,
  String,
  NilClass";
 
+/// Reject values a REST single-record create refuses but JSON-RPC accepts.
+///
+/// Only JSONB strings differ: REST creates list the serializable classes,
+/// without `String`, and REST batch requests accept strings as JSON-RPC does.
+pub(super) fn rest_create_class(
+    entity: &str,
+    field: &str,
+    kind: &FieldType,
+    value: &Value,
+) -> Result<(), ReadError> {
+    if matches!(kind, FieldType::Jsonb(_)) && value.is_string() {
+        let classes = format!("[{SERIALIZABLE_CLASSES}]");
+        return Err(crate::shotgun_api::fault::invalid_field_type(
+            "create", entity, field, &classes, &classes, value,
+        ));
+    }
+    Ok(())
+}
+
 /// Reject scalar values whose JSON class the source does not accept for the field type.
 pub(super) fn scalar_class(
     method: &str,

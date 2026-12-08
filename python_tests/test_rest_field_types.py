@@ -101,3 +101,33 @@ def test_timecode_writes_report_the_class_list(clients, asset, value, shown):
     rpc_message = rest_fault(lambda: rpc.update("Asset", asset["id"], {TIMECODE_FIELD: value}))
     # JSON-RPC puts the value on its own line.
     assert expected.replace(shown, shown.replace(": ", ":\n")) in rpc_message
+
+
+JSONB_CLASSES = (
+    "[Hash,\n ActiveSupport::HashWithIndifferentAccess,\n ActionDispatch::Http::Parameters,\n"
+    " ActionDispatch::Http::ParamsHashWithIndifferentAccess,\n Array,\n NilClass]"
+)
+
+
+def test_rest_create_refuses_jsonb_strings(clients, asset):
+    """Refuse ``Note.meta`` strings on REST creates, in field order, but store them from REST batch and JSON-RPC."""
+    rpc, rest = clients
+    project = {"type": "Project", "id": rpc.find_one("Asset", [["id", "is", asset["id"]]], ["project"])["project"]["id"]}
+    for text in ("str", ""):
+        message = rest_fault(lambda: rest.create("Note", {"project": project, "subject": "s", "meta": text}))
+        assert f'API create() Note.meta expected {JSONB_CLASSES} data type(s) but got String: "{text}"' in message
+    # Earlier fields fault first, and the meta fault wins over a later unknown field.
+    assert "Note.subject expected [String, NilClass]" in rest_fault(
+        lambda: rest.create("Note", {"project": project, "subject": 5, "meta": "str"})
+    )
+    assert "Note.bogus doesn't exist" in rest_fault(
+        lambda: rest.create("Note", {"project": project, "bogus": 1, "meta": "str"})
+    )
+    assert "Note.meta expected" in rest_fault(
+        lambda: rest.create("Note", {"project": project, "meta": "str", "bogus": 1})
+    )
+    created = rest.batch([
+        {"request_type": "create", "entity_type": "Note", "data": {"project": project, "subject": "s", "meta": "str"}},
+    ])
+    assert created[0]["meta"] == "str"
+    assert rpc.create("Note", {"project": project, "subject": "s", "meta": "str"}, ["meta"])["meta"] == "str"

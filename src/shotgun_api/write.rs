@@ -34,10 +34,22 @@ use retire::retire;
 use upload::reject_uploaded_urls;
 pub(super) use upload::share_thumbnail;
 pub(crate) use upload::{upload, upload_thumbnail};
+
+/// Which transport's value rules a mutation follows.
+///
+/// REST single-record creates reject strings for JSONB fields such as
+/// `Note.meta`, which JSON-RPC and REST batch requests store as JSON strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValueRules {
+    /// JSON-RPC requests and every request in a REST batch.
+    Rpc,
+    /// A REST `POST /entity/{entity}` create.
+    RestCreate,
+}
 use values::{
     color_value, datetime_value, entity_type_value, footage_value, invalid_choice, jsonb_value,
-    normalized_text, password_value, scalar_class, scalar_value, script_key_value,
-    serializable_value, validate_integer_storage_range, validate_scalar_input,
+    normalized_text, password_value, rest_create_class, scalar_class, scalar_value,
+    script_key_value, serializable_value, validate_integer_storage_range, validate_scalar_input,
     validate_status_code, validate_text_length_limit, varchar_length_fault, web_url_value,
     writable_despite_schema_read_only,
 };
@@ -318,13 +330,15 @@ pub(super) fn entity_hash<'a>(
 ///
 /// The source reports unknown fields, read-only fields, update-mode keys, value
 /// classes, and malformed entity hashes in field order before it looks up the
-/// record or validates values against stored data.
+/// record or validates values against stored data. `rules` adds the REST
+/// create class checks in the same order.
 fn validate_fields(
     schema: &Schema,
     method: &str,
     name: &str,
     entity: &schema::Entity,
     fields: &[Value],
+    rules: ValueRules,
 ) -> Result<(), ReadError> {
     let creating = method == "create";
     for entry in fields {
@@ -425,7 +439,12 @@ fn validate_fields(
                     value,
                 ));
             }
-            kind => scalar_class(method, name, field_name, kind, value)?,
+            kind => {
+                scalar_class(method, name, field_name, kind, value)?;
+                if rules == ValueRules::RestCreate {
+                    rest_create_class(name, field_name, kind, value)?;
+                }
+            }
         }
     }
     Ok(())
@@ -1195,6 +1214,7 @@ fn current_actor(transaction: &Transaction<'_>) -> Result<Option<(String, i64)>,
 }
 
 /// Execute a mutation in an immediate transaction so concurrent writes serialize.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write(
     schema: &Schema,
     database: &Database,
@@ -1203,6 +1223,7 @@ pub(super) fn write(
     origin: Option<&str>,
     claim: Option<&Claim>,
     session_uuid: Option<&str>,
+    rules: ValueRules,
 ) -> Result<Value, ReadError> {
     let mut database = database.open_read_write()?;
     database.busy_timeout(Duration::from_secs(5))?;
@@ -1219,7 +1240,7 @@ pub(super) fn write(
         .and_then(|()| {
             kept_tags = keep_tag_list_tags(schema, &transaction, method, params)?;
             transaction.execute_batch("SAVEPOINT fake_sg_request")?;
-            mutate(schema, &transaction, method, params, origin)
+            mutate(schema, &transaction, method, params, origin, rules)
         });
     match result {
         Ok(result) => {
@@ -1409,6 +1430,7 @@ fn apply_work_schedule_update(
         }),
         request.mode,
         false,
+        ValueRules::Rpc,
     )?;
     Ok(json!({
         "date": request.date,
@@ -1481,6 +1503,7 @@ fn mutate(
     method: &str,
     params: &Value,
     origin: Option<&str>,
+    rules: ValueRules,
 ) -> Result<Value, ReadError> {
     if matches!(method, "create" | "update") {
         reject_uploaded_urls(schema, transaction, params, origin)?;
@@ -1488,7 +1511,14 @@ fn mutate(
     let result = match method {
         "delete" | "revive" => retire(schema, transaction, method, params),
         "update" => update(schema, transaction, params, false, true),
-        "create" => create(schema, transaction, params, true),
+        "create" => create_with_schedule_mode(
+            schema,
+            transaction,
+            params,
+            super::schedule::RecalculateMode::DueDate,
+            true,
+            rules,
+        ),
         "batch" => batch(schema, transaction, params, origin),
         _ => Err(fault(format!("Mutation {method:?} is not implemented"))),
     };
@@ -1542,7 +1572,15 @@ fn batch(
         if let Some(object) = request.as_object_mut() {
             object.shift_remove("request_type");
         }
-        match mutate(schema, transaction, method, &request, origin) {
+        // REST batch requests follow the JSON-RPC value rules.
+        match mutate(
+            schema,
+            transaction,
+            method,
+            &request,
+            origin,
+            ValueRules::Rpc,
+        ) {
             Ok(result) => results.push(result),
             Err(error) => return Err(batch_fault(index, error)),
         }
@@ -1611,6 +1649,7 @@ fn create(
         params,
         super::schedule::RecalculateMode::DueDate,
         check_permissions,
+        ValueRules::Rpc,
     )
 }
 
@@ -1621,6 +1660,7 @@ fn create_with_schedule_mode(
     params: &Value,
     schedule_mode: super::schedule::RecalculateMode,
     check_permissions: bool,
+    rules: ValueRules,
 ) -> Result<Value, ReadError> {
     let prefs = SitePreferences::load(transaction)?;
     let (translated, tag_list) = translate_tag_list(schema, transaction, params, &prefs)?;
@@ -1637,7 +1677,7 @@ fn create_with_schedule_mode(
             )));
         }
     };
-    validate_fields(schema, "create", name, entity, fields)?;
+    validate_fields(schema, "create", name, entity, fields, rules)?;
     if name == "Note"
         && fields.iter().any(|entry| {
             entry.get("field_name").and_then(Value::as_str) == Some("client_note")
@@ -2397,7 +2437,7 @@ fn update_with(
             ))
         })?;
     if !creating {
-        validate_fields(schema, method, name, entity, fields)?;
+        validate_fields(schema, method, name, entity, fields, ValueRules::Rpc)?;
     }
     let exists: bool = transaction.query_row(
         &format!(
@@ -4418,9 +4458,15 @@ mod tests {
         );
         for (method, rest_classes) in [("create", "[Array]"), ("update", "[Array, Hash]")] {
             let fields = [json!({"field_name": "shots", "value": null})];
-            let ReadError::Structured(fault) =
-                validate_fields(&Schema::default(), method, "Asset", &entity, &fields).unwrap_err()
-            else {
+            let ReadError::Structured(fault) = validate_fields(
+                &Schema::default(),
+                method,
+                "Asset",
+                &entity,
+                &fields,
+                ValueRules::Rpc,
+            )
+            .unwrap_err() else {
                 panic!("expected a structured fault");
             };
             assert_eq!(

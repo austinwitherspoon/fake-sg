@@ -604,11 +604,14 @@ pub(crate) async fn stored_file_response(
 }
 
 /// Run a mutation through the shared engine with caller and session attribution.
+///
+/// `rules` picks the transport's value rules; see [`write::ValueRules`].
 pub(crate) fn op_write(
     context: &OpContext,
     method: &str,
     params: Option<&Value>,
     session_uuid: Option<&str>,
+    rules: write::ValueRules,
 ) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     operation_result(
@@ -620,6 +623,7 @@ pub(crate) fn op_write(
             context.origin.as_deref(),
             context.claim.as_ref(),
             session_uuid,
+            rules,
         ),
         104,
     )
@@ -1021,7 +1025,13 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                 options,
             };
             let result = tokio::task::spawn_blocking(move || {
-                let value = op_write(&context, method, params.as_ref(), session_uuid.as_deref())?;
+                let value = op_write(
+                    &context,
+                    method,
+                    params.as_ref(),
+                    session_uuid.as_deref(),
+                    write::ValueRules::Rpc,
+                )?;
                 let url_options = upload::UrlOptions::load(&context.database)?;
                 Ok::<_, fault::OpError>((value, url_options))
             })

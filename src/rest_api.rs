@@ -2318,7 +2318,15 @@ mod tests {
             make_ctx(admin_claim),
             "application/json; charset=utf-8",
             false,
-            move |ctx| crate::shotgun_api::op_write(ctx, "create", Some(&create_project), None),
+            move |ctx| {
+                crate::shotgun_api::op_write(
+                    ctx,
+                    "create",
+                    Some(&create_project),
+                    None,
+                    crate::shotgun_api::write::ValueRules::Rpc,
+                )
+            },
         )
         .await
         .unwrap();
@@ -2379,7 +2387,15 @@ mod tests {
                 make_ctx(claim),
                 "application/json; charset=utf-8",
                 false,
-                move |ctx| crate::shotgun_api::op_write(ctx, "create", Some(&create_project), None),
+                move |ctx| {
+                    crate::shotgun_api::op_write(
+                        ctx,
+                        "create",
+                        Some(&create_project),
+                        None,
+                        crate::shotgun_api::write::ValueRules::Rpc,
+                    )
+                },
             )
             .await
             .unwrap_err();
