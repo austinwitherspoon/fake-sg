@@ -72,8 +72,15 @@ enum Command {
         #[arg(long, conflicts_with_all = ["all_data_for_real", "entity_types"])]
         all_data: bool,
         /// Copy all API-visible entity records including default-excluded types (EventLogEntry, Page, PageHit, PageSetting).
-        #[arg(long, conflicts_with_all = ["all_data", "entity_types"])]
+        #[arg(long, conflicts_with_all = ["all_data", "entity_types", "skip_entity_types"])]
         all_data_for_real: bool,
+        /// Skip copying records for this entity type when using `--all-data` (adds to default-excluded types); repeat for more types.
+        #[arg(
+            long = "skip-entity-type",
+            requires = "all_data",
+            conflicts_with_all = ["all_data_for_real", "entity_types"]
+        )]
+        skip_entity_types: Vec<String>,
         /// Copy records for this entity type; repeat for more types (default: schema only).
         #[arg(long = "entity-type")]
         entity_types: Vec<String>,
@@ -214,6 +221,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             sudo_as_login,
             all_data,
             all_data_for_real,
+            skip_entity_types,
             entity_types,
             include_retired,
             download_files,
@@ -229,10 +237,16 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             } else {
                 Some(entity_types)
             };
+            let skip_entity_types = if skip_entity_types.is_empty() {
+                None
+            } else {
+                Some(skip_entity_types)
+            };
             let selection = schema_clone::DataSelection::from_options(
                 all_data,
                 all_data_for_real,
                 entity_types,
+                skip_entity_types,
             )?;
             let mut stdout = io::stdout();
             let mut stderr = io::stderr();
@@ -495,6 +509,76 @@ mod tests {
                 "--all-data-for-real",
                 "--entity-type",
                 "Page",
+            ])
+            .is_err()
+        );
+    }
+
+    /// Parse `--skip-entity-type` with `--all-data` and verify it conflicts with other modes.
+    #[test]
+    fn parses_clone_schema_skip_entity_type_flag() {
+        let args = Arguments::try_parse_from([
+            "fake-sg",
+            "clone-schema",
+            "--server",
+            "https://example.com",
+            "--output",
+            "out.sqlite",
+            "--all-data",
+            "--skip-entity-type",
+            "Version",
+            "--skip-entity-type",
+            "Note",
+        ])
+        .unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Command::CloneSchema {
+                all_data: true,
+                ref skip_entity_types,
+                ..
+            }) if skip_entity_types == &vec!["Version".to_owned(), "Note".to_owned()]
+        ));
+
+        assert!(
+            Arguments::try_parse_from([
+                "fake-sg",
+                "clone-schema",
+                "--server",
+                "https://example.com",
+                "--output",
+                "out.sqlite",
+                "--all-data-for-real",
+                "--skip-entity-type",
+                "Version",
+            ])
+            .is_err()
+        );
+        assert!(
+            Arguments::try_parse_from([
+                "fake-sg",
+                "clone-schema",
+                "--server",
+                "https://example.com",
+                "--output",
+                "out.sqlite",
+                "--skip-entity-type",
+                "Version",
+            ])
+            .is_err()
+        );
+        assert!(
+            Arguments::try_parse_from([
+                "fake-sg",
+                "clone-schema",
+                "--server",
+                "https://example.com",
+                "--output",
+                "out.sqlite",
+                "--entity-type",
+                "Project",
+                "--skip-entity-type",
+                "Version",
             ])
             .is_err()
         );

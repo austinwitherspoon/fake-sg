@@ -2,16 +2,15 @@
 
 import json
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
 import pytest
-
 from web_session import web_open
 
 
@@ -1056,9 +1055,9 @@ def test_python_clone_preserves_schema_and_relationships(shotgun_site, tmp_path,
 
 def test_clone_fetches_and_serves_rest_metadata(shotgun_site, tmp_path):
     """Persist public REST metadata and rewrite cloned specs for the local server."""
-    import fake_sg
-
     from urllib.request import urlopen
+
+    import fake_sg
 
     server, _requests, state = shotgun_site
     state["rest_metadata"] = True
@@ -2090,6 +2089,108 @@ def test_cli_clone_default_excluded_entities_and_all_data_for_real(shotgun_site,
         assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == 1
         for entity_type in excluded:
             assert db.execute(f'SELECT count(*) FROM "{entity_type}"').fetchone()[0] == 1
+
+
+def test_cli_clone_skip_entity_type_adds_to_default_exclusions(shotgun_site, tmp_path):
+    """Skip extra entity types alongside default exclusions with `--all-data --skip-entity-type`."""
+    server, requests, state = shotgun_site
+    state["official"]["EventLogEntry"] = {"event_type": api_field("text")}
+    state["official"]["Task"] = {"content": api_field("text")}
+    state["records"][("Project", "active")] = [
+        {"type": "Project", "id": 1, "name": "Alpha", "sg_custom": None, "users": []},
+    ]
+    state["records"][("HumanUser", "active")] = [
+        {"type": "HumanUser", "id": 2, "projects": []},
+    ]
+    state["records"][("Task", "active")] = [
+        {"type": "Task", "id": 3, "content": "Animate"},
+    ]
+    state["records"][("EventLogEntry", "active")] = [
+        {"type": "EventLogEntry", "id": 10, "event_type": "Shotgun_Project_New"},
+    ]
+    env = os.environ.copy()
+    for key in (
+        "SHOTGUN_SERVER",
+        "SHOTGUN_LOGIN",
+        "SHOTGUN_PASSWORD",
+        "SHOTGUN_SCRIPT_NAME",
+        "SHOTGUN_API_KEY",
+        "SHOTGUN_SUDO_AS_LOGIN",
+    ):
+        env.pop(key, None)
+
+    output = tmp_path / "skipped.sqlite"
+    result = subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--quiet",
+            "--bin",
+            "fake-sg",
+            "--",
+            "clone-schema",
+            "--server",
+            server,
+            "--output",
+            str(output),
+            "--script-name",
+            "test-script",
+            "--api-key",
+            "test-key",
+            "--all-data",
+            "--skip-entity-type",
+            "Task",
+            "--skip-entity-type",
+            "HumanUser",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    reads = {
+        body["params"][1]["type"]
+        for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "read"
+    }
+    assert "Project" in reads
+    assert reads.isdisjoint({"EventLogEntry", "Task", "HumanUser"})
+    with sqlite3.connect(output) as db:
+        assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM "Task"').fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM "HumanUser"').fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM "EventLogEntry"').fetchone()[0] == 0
+
+    conflict_result = subprocess.run(
+        [
+            "cargo",
+            "run",
+            "--quiet",
+            "--bin",
+            "fake-sg",
+            "--",
+            "clone-schema",
+            "--server",
+            server,
+            "--output",
+            str(tmp_path / "conflict.sqlite"),
+            "--script-name",
+            "test-script",
+            "--api-key",
+            "test-key",
+            "--all-data-for-real",
+            "--skip-entity-type",
+            "Task",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert conflict_result.returncode != 0
 
 
 def test_cli_clone_always_clones_status_entity(shotgun_site, tmp_path):

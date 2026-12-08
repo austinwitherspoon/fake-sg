@@ -94,8 +94,12 @@ const CLONE_READ_PAGE_SIZE: u64 = 5000;
 /// Select whether to clone no records, all records, or records of specific entity types.
 pub enum DataSelection {
     SchemaOnly,
-    /// Copy all API-visible entity types except [`DEFAULT_EXCLUDED_ENTITY_TYPES`].
-    All,
+    /// Copy all API-visible entity types except [`DEFAULT_EXCLUDED_ENTITY_TYPES`]
+    /// and any additional `skipped` entity types.
+    All {
+        /// Additional entity types to skip alongside [`DEFAULT_EXCLUDED_ENTITY_TYPES`].
+        skipped: BTreeSet<String>,
+    },
     /// Copy all API-visible entity types including [`DEFAULT_EXCLUDED_ENTITY_TYPES`].
     AllIncludingExcluded,
     Entities(BTreeSet<String>),
@@ -107,20 +111,39 @@ impl DataSelection {
         all_data: bool,
         all_data_for_real: bool,
         entities: Option<Vec<String>>,
+        skip_entities: Option<Vec<String>>,
     ) -> Result<Self, &'static str> {
-        match (all_data, all_data_for_real, entities) {
-            (true, true, _) => Err("all_data and all_data_for_real cannot be combined"),
-            (true, false, Some(_)) => Err("all_data and entity_types cannot be combined"),
-            (false, true, Some(_)) => Err("all_data_for_real and entity_types cannot be combined"),
-            (true, false, None) => Ok(Self::All),
-            (false, true, None) => Ok(Self::AllIncludingExcluded),
-            (false, false, None) => Ok(Self::SchemaOnly),
-            (false, false, Some(entities))
+        match (all_data, all_data_for_real, entities, skip_entities) {
+            (true, true, _, _) => Err("all_data and all_data_for_real cannot be combined"),
+            (true, false, Some(_), _) => Err("all_data and entity_types cannot be combined"),
+            (false, true, Some(_), _) => {
+                Err("all_data_for_real and entity_types cannot be combined")
+            }
+            (false, true, None, Some(_)) => {
+                Err("all_data_for_real and skip_entity_types cannot be combined")
+            }
+            (false, false, _, Some(_)) => Err("skip_entity_types can only be used with all_data"),
+            (true, false, None, None) => Ok(Self::All {
+                skipped: BTreeSet::new(),
+            }),
+            (true, false, None, Some(skipped))
+                if !skipped.is_empty() && skipped.iter().all(|e| !e.is_empty()) =>
+            {
+                Ok(Self::All {
+                    skipped: skipped.into_iter().collect(),
+                })
+            }
+            (true, false, None, Some(_)) => {
+                Err("skip_entity_types must contain at least one nonempty entity type")
+            }
+            (false, true, None, None) => Ok(Self::AllIncludingExcluded),
+            (false, false, None, None) => Ok(Self::SchemaOnly),
+            (false, false, Some(entities), None)
                 if !entities.is_empty() && entities.iter().all(|e| !e.is_empty()) =>
             {
                 Ok(Self::Entities(entities.into_iter().collect()))
             }
-            (false, false, Some(_)) => {
+            (false, false, Some(_), None) => {
                 Err("entity_types must contain at least one nonempty entity type")
             }
         }
@@ -427,10 +450,11 @@ pub fn clone_schema_with_progress(
                 "INSERT INTO _fake_sg_site_preferences (name, value) VALUES ('hours_per_day', ?1)",
                 [hours],
             )?;
-            let complete_rules = matches!(
-                selection,
-                DataSelection::All | DataSelection::AllIncludingExcluded
-            );
+            let complete_rules = match selection {
+                DataSelection::AllIncludingExcluded => true,
+                DataSelection::All { skipped } => !skipped.contains("WorkDayRule"),
+                DataSelection::SchemaOnly | DataSelection::Entities(_) => false,
+            };
             database.execute(
                 "INSERT INTO _fake_sg_site_preferences (name, value) VALUES ('workday_rules_complete', ?1)",
                 [i64::from(complete_rules)],
@@ -470,22 +494,34 @@ pub fn clone_schema_with_progress(
                 store_preferences(database)?;
                 if has_status {
                     let status_only = BTreeSet::from(["Status".to_owned()]);
+                    let no_exclusions = BTreeSet::new();
                     records::copy(
                         &source,
                         &schema,
                         database,
                         &mut warnings,
                         Some(&status_only),
+                        &no_exclusions,
                         include_retired,
-                        false,
                     )
                 } else {
                     records::initialize_empty(&schema, database)
                 }
             })?
         }
-        DataSelection::All | DataSelection::AllIncludingExcluded => {
-            let include_excluded = matches!(selection, DataSelection::AllIncludingExcluded);
+        DataSelection::All { .. } | DataSelection::AllIncludingExcluded => {
+            let excluded = match selection {
+                DataSelection::All { skipped } => {
+                    let mut excluded: BTreeSet<String> = DEFAULT_EXCLUDED_ENTITY_TYPES
+                        .iter()
+                        .map(|name| (*name).to_owned())
+                        .collect();
+                    excluded.extend(skipped.iter().cloned());
+                    excluded
+                }
+                DataSelection::AllIncludingExcluded => BTreeSet::new(),
+                _ => unreachable!(),
+            };
             source.report(CloneProgress::WritingSchema {
                 table_count: schema.entities.len(),
             });
@@ -497,8 +533,8 @@ pub fn clone_schema_with_progress(
                     database,
                     &mut warnings,
                     None,
+                    &excluded,
                     include_retired,
-                    include_excluded,
                 )?;
                 if let Some(storage) = &file_storage {
                     source.report(CloneProgress::Status {
@@ -540,14 +576,15 @@ pub fn clone_schema_with_progress(
             });
             schema.write_with(output, |database| {
                 store_preferences(database)?;
+                let no_exclusions = BTreeSet::new();
                 records::copy(
                     &source,
                     &schema,
                     database,
                     &mut warnings,
                     Some(&entities_to_copy),
+                    &no_exclusions,
                     include_retired,
-                    false,
                 )?;
                 if let Some(storage) = &file_storage {
                     source.report(CloneProgress::Status {
@@ -1846,5 +1883,42 @@ mod tests {
             message: "Read denied".to_owned(),
         });
         assert!(!is_permission_fault(generic_103.as_ref()));
+    }
+
+    /// Validate `DataSelection::from_options` combinations for `skip_entity_types`.
+    #[test]
+    fn validates_skip_entity_types_selection_options() {
+        let selection = DataSelection::from_options(
+            true,
+            false,
+            None,
+            Some(vec!["Version".to_owned(), "Note".to_owned()]),
+        )
+        .unwrap();
+        assert!(matches!(
+            selection,
+            DataSelection::All { ref skipped }
+                if skipped == &BTreeSet::from(["Note".to_owned(), "Version".to_owned()])
+        ));
+
+        assert!(
+            DataSelection::from_options(false, true, None, Some(vec!["Version".to_owned()]))
+                .is_err()
+        );
+        assert!(
+            DataSelection::from_options(false, false, None, Some(vec!["Version".to_owned()]))
+                .is_err()
+        );
+        assert!(
+            DataSelection::from_options(
+                false,
+                false,
+                Some(vec!["Project".to_owned()]),
+                Some(vec!["Version".to_owned()]),
+            )
+            .is_err()
+        );
+        assert!(DataSelection::from_options(true, false, None, Some(vec![])).is_err());
+        assert!(DataSelection::from_options(true, false, None, Some(vec![String::new()])).is_err());
     }
 }
