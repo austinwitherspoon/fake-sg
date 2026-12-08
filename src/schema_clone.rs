@@ -931,7 +931,12 @@ impl<'a> Source<'a> {
         credentials: &Credentials,
         progress: Option<&'a mut dyn FnMut(CloneProgress)>,
     ) -> schema::Result<Self> {
-        let mut base = Url::parse(server)?;
+        let mut base = Url::parse(server).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("server URL is invalid: {error}"),
+            )
+        })?;
         if !matches!(base.scheme(), "http" | "https")
             || base.host_str().is_none()
             || !base.username().is_empty()
