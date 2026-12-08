@@ -1527,7 +1527,10 @@ def test_unreadable_dynamic_field_warns_and_other_fields_are_copied(
     }
     output = tmp_path / "data.sqlite"
     fake_sg.clone_schema(server, str(output), login="tester", password="secret", all_data=True)
-    assert "Project.sg_custom caused a source read fault" in capfd.readouterr().err
+    assert (
+        "Project.sg_custom errored out while reading on the source shotgun server for 1 rows; "
+        "these values were skipped."
+    ) in capfd.readouterr().err
     with sqlite3.connect(output) as db:
         assert db.execute('SELECT name, sg_custom FROM "Project"').fetchall() == [
             ("Copied", None),

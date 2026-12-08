@@ -932,7 +932,7 @@ fn read_page(
                 page_ids.push(validate_record(entity, row)?.id);
             }
 
-            let mut failed_row_ids_by_field: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
+            let mut failed_row_ids_by_field: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
             for field in &failed {
                 let mut failed_row_ids = BTreeSet::new();
                 for row_id in &page_ids {
@@ -959,11 +959,15 @@ fn read_page(
                 warnings.push(format!(
                     "{entity}.{field} errored out while reading on the source shotgun server for {failed_row_count} rows; these values were skipped."
                 ));
-                failed_row_ids_by_field.insert(*field, failed_row_ids);
+                failed_row_ids_by_field.insert((*field).to_owned(), failed_row_ids);
             }
 
-            fields.retain(|field| !failed.contains(field));
-            let base_result = request(fields)?;
+            let base_fields: Vec<&str> = fields
+                .iter()
+                .copied()
+                .filter(|field| !failed.contains(field))
+                .collect();
+            let base_result = request(&base_fields)?;
             let base_rows = base_result
                 .get("entities")
                 .and_then(Value::as_array)
@@ -974,7 +978,7 @@ fn read_page(
                 rows_by_id.insert(record.id, record.fields.clone());
             }
 
-            for (field, failed_row_ids) in failed_row_ids_by_field {
+            for (field, failed_row_ids) in &failed_row_ids_by_field {
                 let readable_ids: Vec<i64> = page_ids
                     .iter()
                     .copied()
@@ -984,7 +988,7 @@ fn read_page(
                     continue;
                 }
                 for id_chunk in readable_ids.chunks(super::CLONE_READ_PAGE_SIZE as usize) {
-                    let field_rows = request_rows_for_ids(id_chunk, &[field])?;
+                    let field_rows = request_rows_for_ids(id_chunk, &[field.as_str()])?;
                     for row in field_rows {
                         let record = validate_record(entity, &row)?;
                         if let Some(value) = record.fields.get(field)
@@ -992,6 +996,15 @@ fn read_page(
                         {
                             base_row.insert(field.to_owned(), value.clone());
                         }
+                    }
+                }
+            }
+
+            // Explicitly clear any failed row values so over-returned source fields are not copied.
+            for (field, failed_row_ids) in &failed_row_ids_by_field {
+                for row_id in failed_row_ids {
+                    if let Some(base_row) = rows_by_id.get_mut(row_id) {
+                        base_row.insert(field.clone(), Value::Null);
                     }
                 }
             }
