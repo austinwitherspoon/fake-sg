@@ -3,8 +3,11 @@
 //! Start the shared Axum server on port 3000 with a cloned SQLite schema.
 
 use std::{
+    error::Error,
+    fmt,
     io::{self, Write},
     path::{Path, PathBuf},
+    process::ExitCode,
     sync::{Arc, RwLock},
 };
 
@@ -241,11 +244,93 @@ fn confirm_output_overwrite(output: &Path) -> io::Result<bool> {
     }
 }
 
+/// Any error the CLI can report.
+type BoxError = Box<dyn Error + Send + Sync>;
+
+/// An error that says what the CLI was doing, wrapping the underlying cause.
+#[derive(Debug)]
+struct ContextError {
+    message: String,
+    source: BoxError,
+}
+
+impl fmt::Display for ContextError {
+    /// Show only the CLI's description; [`error_report`] appends the causes.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl Error for ContextError {
+    /// Expose the wrapped cause so the report can include it.
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// Attach a human-readable description of the failed step to an error.
+trait Context<T> {
+    /// Wrap a failure in a [`ContextError`] whose message `message` builds.
+    fn context(self, message: impl FnOnce() -> String) -> Result<T, BoxError>;
+}
+
+impl<T, E: Into<BoxError>> Context<T> for Result<T, E> {
+    /// Wrap the error, if any, leaving successful values unchanged.
+    fn context(self, message: impl FnOnce() -> String) -> Result<T, BoxError> {
+        self.map_err(|source| {
+            Box::new(ContextError {
+                message: message(),
+                source: source.into(),
+            }) as BoxError
+        })
+    }
+}
+
+/// Render an error and its chain of causes as one readable line.
+///
+/// Each cause's display text is joined with `: `. A cause whose text already
+/// appears in the report is skipped, since many errors repeat their source in
+/// their own message. A SQLite failure that has its own message ends the
+/// report, because its cause is only SQLite's generic result-code text.
+fn error_report(error: &(dyn Error + 'static)) -> String {
+    let mut report = error.to_string();
+    let mut current = error;
+    while let Some(cause) = next_cause(current) {
+        let text = cause.to_string();
+        if !text.is_empty() && !report.contains(&text) {
+            report.push_str(": ");
+            report.push_str(&text);
+        }
+        current = cause;
+    }
+    report
+}
+
+/// Return the cause [`error_report`] should show after `error`, if any.
+fn next_cause<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a (dyn Error + 'static)> {
+    if let Some(rusqlite::Error::SqliteFailure(_, Some(_))) = error.downcast_ref() {
+        return None;
+    }
+    error.source()
+}
+
+/// Run the CLI and print any failure as a readable message instead of Rust's
+/// debug output, exiting with a failure status.
+fn main() -> ExitCode {
+    match run(Arguments::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {}", error_report(error.as_ref()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Run the requested command or the server on port 3000.
 ///
-/// Return startup or serving errors so the process reports failures to the user.
-fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let arguments = Arguments::parse();
+/// Return startup or serving errors, described for the user, so `main` can
+/// report them.
+fn run(arguments: Arguments) -> Result<(), BoxError> {
     match arguments.command {
         Some(Command::CloneSchema {
             server,
@@ -268,18 +353,25 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }) => {
             if output.exists() {
                 if !output.is_file() {
-                    return Err(io::Error::other("output path exists and is not a file").into());
+                    return Err(format!(
+                        "output path {} exists and is not a file",
+                        output.display()
+                    )
+                    .into());
                 }
                 let overwrite = if yes {
                     true
                 } else {
-                    confirm_output_overwrite(&output)?
+                    confirm_output_overwrite(&output)
+                        .context(|| "could not ask whether to overwrite the output file".into())?
                 };
                 if !overwrite {
                     eprintln!("Canceled: existing output file was not overwritten.");
                     return Ok(());
                 }
-                std::fs::remove_file(&output)?;
+                std::fs::remove_file(&output).context(|| {
+                    format!("could not remove existing output file {}", output.display())
+                })?;
             }
             let credentials =
                 schema_clone::credentials(script_name, api_key, login, password, sudo_as_login)?;
@@ -322,7 +414,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 download_files || file_storage.is_some(),
                 file_storage.as_deref(),
                 Some(&mut report_progress),
-            )? {
+            )
+            .context(|| "could not clone the site".into())?
+            {
                 if !printed_warnings.contains(&warning) {
                     eprintln!("Warning: {warning}");
                 }
@@ -331,24 +425,53 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         None => {
             let path = arguments.database.ok_or("a schema database is required")?;
-            let schema = Arc::new(RwLock::new(Schema::load(&path)?));
+            if !path.exists() {
+                return Err(format!(
+                    "schema database {} does not exist; create one with `fake-sg clone-schema`",
+                    path.display()
+                )
+                .into());
+            }
+            let schema = Schema::load(&path)
+                .context(|| format!("could not load schema database {}", path.display()))?;
+            let schema = Arc::new(RwLock::new(schema));
             let database = if arguments.in_memory {
-                Database::in_memory(&path)?
+                Database::in_memory(&path).context(|| {
+                    format!(
+                        "could not copy schema database {} into memory",
+                        path.display()
+                    )
+                })?
             } else {
-                Database::file(path.canonicalize()?)
+                Database::file(path.canonicalize().context(|| {
+                    format!("could not resolve schema database path {}", path.display())
+                })?)
             };
-            tokio::runtime::Runtime::new()?.block_on(async {
-                let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
-                println!("fake-sg listening on {}", listener.local_addr()?);
+            let file_storage = match arguments.file_storage {
+                Some(path) => FileStorage::directory(&path).context(|| {
+                    format!("could not use file storage directory {}", path.display())
+                })?,
+                None => FileStorage::default(),
+            };
+            let runtime = tokio::runtime::Runtime::new()
+                .context(|| "could not start the async runtime".into())?;
+            runtime.block_on(async {
+                let address = "0.0.0.0:3000";
+                let listener = tokio::net::TcpListener::bind(address)
+                    .await
+                    .context(|| format!("could not listen on {address}"))?;
+                let local_address = listener
+                    .local_addr()
+                    .context(|| "could not read the server's listening address".into())?;
+                println!("fake-sg listening on {local_address}");
                 let options = ServerOptions {
                     authentication: arguments.authentication,
-                    file_storage: match arguments.file_storage {
-                        Some(path) => FileStorage::directory(&path)?,
-                        None => FileStorage::default(),
-                    },
+                    file_storage,
                     user_subscriptions: arguments.user_subscriptions,
                 };
-                axum::serve(listener, app(schema, database, options)).await
+                axum::serve(listener, app(schema, database, options))
+                    .await
+                    .context(|| "server stopped with an error".into())
             })?;
         }
     }
@@ -360,6 +483,39 @@ mod tests {
     //! Verify CLI flag parsing for the standalone server.
 
     use super::*;
+
+    /// Join context and causes with `: `, using display text rather than debug output.
+    #[test]
+    fn error_report_joins_context_and_causes() {
+        let result: Result<(), io::Error> = Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "output file already exists",
+        ));
+        let error = result
+            .context(|| "could not clone the site".into())
+            .unwrap_err();
+        assert_eq!(
+            error_report(error.as_ref()),
+            "could not clone the site: output file already exists"
+        );
+        let plain: BoxError = "account passwords must use ACCOUNT=PASSWORD".into();
+        assert_eq!(
+            error_report(plain.as_ref()),
+            "account passwords must use ACCOUNT=PASSWORD"
+        );
+    }
+
+    /// Skip a cause whose text the report already contains.
+    #[test]
+    fn error_report_skips_repeated_causes() {
+        let result: Result<(), BoxError> = Err("disk full".into());
+        let inner = result.context(|| "write failed: disk full".into());
+        let error = inner.context(|| "could not save".into()).unwrap_err();
+        assert_eq!(
+            error_report(error.as_ref()),
+            "could not save: write failed: disk full"
+        );
+    }
 
     /// Parse `--in-memory` and confirm it defaults to false.
     #[test]
