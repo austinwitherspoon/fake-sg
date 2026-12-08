@@ -660,6 +660,7 @@ def test_cloned_follows_preserve_active_state_and_order(tmp_path: Path):
         login="caller-user",
         password="secret",
         entity_types=["Project", "Shot", "Tag", "HumanUser"],
+        include_retired=True,
     )
     clone_port = fake_sg.start_server(str(clone_db))
     clone_sg = Shotgun(f"http://127.0.0.1:{clone_port}", login="caller-user", password="secret")
