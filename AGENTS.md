@@ -199,9 +199,9 @@ planned features as already implemented.
   `fake_sg.data/scripts` so pip installs the CLI. Included in source
   distributions so their installs use the same build process. The CLI stays
   pure Rust and never depends on Python.
-- `.github/workflows/ci.yml`: lint, `cargo test`, and pytest on Linux, macOS,
-  and Windows for pull requests and `main`. `release.yml` runs on `v*` tags:
-  reruns CI, stamps the tag's version into `Cargo.toml` and `Cargo.lock` with
+- `.github/workflows/ci.yml`: lint, `cargo test`, and pytest on Linux for pull
+  requests and `main`. `release.yml` runs on `v*` tags:
+  reruns CI with `all_platforms: true` (Linux, macOS, and Windows), stamps the tag's version into `Cargo.toml` and `Cargo.lock` with
   `.github/scripts/set_version.py` (both stay `0.0.0` in source control; never
   bump them, and the Python version is dynamic from `Cargo.toml`), rewrites
   README.md's relative links to GitHub URLs at the tag with

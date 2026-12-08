@@ -1,7 +1,8 @@
 # Lint and test the Rust crate and the Python extension.
 #
-# Runs on every pull request and every push to main. The release workflow also
-# calls it, so a tagged version is only published after this suite passes.
+# Runs on Linux for every pull request and every push to main. The release
+# workflow calls it with `all_platforms: true`, which also tests Windows and
+# macOS, so a tagged version is only published after the suite passes on every OS.
 name: CI
 
 on:
@@ -9,6 +10,11 @@ on:
   push:
     branches: [main]
   workflow_call:
+    inputs:
+      all_platforms:
+        description: Test on Windows and macOS as well as Linux.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -46,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(inputs.all_platforms && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
