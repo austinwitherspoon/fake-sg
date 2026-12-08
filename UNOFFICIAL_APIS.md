@@ -847,6 +847,33 @@ The first registration returns HTTP `201`, `text/html`, and
 against the stored layout display name; a missing or null value selects the
 `body` layout.
 
+## Field configuration dialog
+
+### `POST /background_job/configure_dc` (observed, not implemented)
+
+The web app's field dialog creates and edits fields through this
+session-protected form endpoint. It is the only observed way to create a
+`url_template` field or set its template: JSON-RPC and REST
+`schema_field_create` refuse the type, and no schema property holds the
+template. The form has one `dialog_params` value holding a JSON object:
+
+- `field_owner_entity_type`: the entity type, such as `Asset`.
+- `field_data_type`: the field type, such as `url_template`.
+- `col_name`: the field to edit, or `null` to create one named from
+  `field_name` (`Fake SG X` becomes `sg_fake_sg_x`).
+- `field_name`: the display name; `field_name_prefix`: `""`.
+- `allow_recode`: `false`.
+- `url_template_template` and `url_template_link_name`: the template and link
+  text for `url_template` fields.
+
+The server applies the change in a background job, so the field and its
+template appear in `schema_field_read` and the JavaScript schema
+(`/page/reload_schema`, as `url_template_template` and
+`url_template_link_name`) some seconds later. The reference capture's
+`ensure_url_template_field` uses this request when `schema_field_create`
+refuses the type. fake-sg reads templates from cloned JavaScript schemas but
+has no way to create or edit them.
+
 ## Known hazards
 
 - `POST /permissions/new_group` with an empty `new_name` returns `500`, but it

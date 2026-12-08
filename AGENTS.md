@@ -38,6 +38,12 @@ single-entity traversal and omit paths through multi-entity links, as Shotgun
 does. `src/shotgun_api/read/dotted.rs` resolves dotted paths. Unambiguous
 single-entity reverse lookups and symmetric multi-entity links can be read and
 filtered; symmetric links are not yet verified against a real site that has one.
+`url_template` fields are computed on read from the JavaScript schema's
+`url_template_template` (`src/shotgun_api/url_template.rs`): tokens print
+values as PostgreSQL text, HTML-escaped, and any token that isn't a plain
+value field nulls the result. They are read-only, unfilterable, unsortable,
+and not summarizable; grouping on any field the JavaScript schema marks
+`no_grouping` faults, and REST `_batch` rejects read-only fields up front.
 Unsupported reads return faults.
 Basic scalar (including footage, password, serializable, color, and the
 create-only `Note.meta` JSONB field), single-entity, routed multi-entity,
@@ -151,6 +157,7 @@ planned features as already implemented.
   `read/filter.rs` compiles filters to SQL, `read/project.rs` decodes returned
   values, `read/sort.rs` orders results with Shotgun's text collation,
   `read/dotted.rs` resolves dotted paths, and `read/validate.rs` checks requests.
+  `url_template.rs` fills `url_template` fields from their template.
 - `src/shotgun_api/write.rs`: mutation transactions, CRUD, and batch ordering.
   `write/values.rs` validates and converts scalar values, `write/links.rs`
   maintains routed multi-entity links, `write/retire.rs` handles retirement,
@@ -232,6 +239,8 @@ planned features as already implemented.
   the snapshot's `note_mutations`, `entity_mutations`, `task_dependency_mutations`,
   `dotted_queries`, `field_type_mutations`, `summarize_queries`, `text_search_queries`,
   and `page_settings_queries`;
+  `python_tests/test_url_template.py` checks `url_template` rendering and replays
+  the REST `url_template_*` cases,
   `python_tests/test_authentication.py` replays `authentication_queries`,
   `python_tests/test_follow_subscriptions.py` replays `subscription_queries`, and
   `python_tests/test_permission_queries.py` replays `permission_queries`. Recapture these standalone

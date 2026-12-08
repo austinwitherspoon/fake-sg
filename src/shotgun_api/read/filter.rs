@@ -379,6 +379,7 @@ pub(super) fn filter(
                 | FieldType::SystemTaskType(_)
                 | FieldType::Calculated(_)
                 | FieldType::Summary(_)
+                | FieldType::UrlTemplate(_)
                 | FieldType::Unknown(_) => Err(fault(format!(
                     "Filtering field {name:?} is not implemented"
                 ))),
@@ -821,6 +822,7 @@ pub(super) fn scalar_filter(
         | FieldType::SystemTaskType(_)
         | FieldType::Calculated(_)
         | FieldType::Summary(_)
+        | FieldType::UrlTemplate(_)
         | FieldType::Unknown(_) => Err(fault("Dotted field type is not implemented")),
     }
 }
@@ -1429,6 +1431,7 @@ fn unfilterable(
             | FieldType::Password(_)
             | FieldType::Calculated(_)
             | FieldType::Summary(_)
+            | FieldType::UrlTemplate(_)
     ) {
         return None;
     }

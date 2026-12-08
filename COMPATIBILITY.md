@@ -101,6 +101,14 @@ REST URLs are derived from the request origin rather than the configured
 reference host. Random identifiers and signatures need only have the correct
 shape.
 
+REST `url_template` handling differs from JSON-RPC as on Shotgun: `_batch`
+rejects a write to a read-only field such as a `url_template` before running
+any request (code 104, `Invalid field: field [Asset.F] is read-only.`),
+`_summarize` silently skips `url_template` summaries, and grouping on one
+fails with code 103. Shotgun's REST create also fails with `insufficient
+permissions` when it sets a footage field that a `url_template` on the same
+entity references; fake-sg does not reproduce that.
+
 ### Notes, activity, navigation, and exports
 
 The note-thread, activity, navigation, and export methods are replay-tested
@@ -126,11 +134,29 @@ presets), result layout, and filtering match Shotgun for these field types:
 `jsonb`, `image`, `color`, `uuid`, single-entity, and multi-entity (including tags,
 addressings, and reverse links). `url`, `password` (returned as `"*******"`),
 `system_task_type`, all `serializable` fields, and computed
-`summary`, `pivot_column`, and `calculated` fields can be returned (including
+`summary`, `pivot_column`, `calculated`, and `url_template` fields can be returned (including
 across single-entity dotted paths). Computed fields remain metadata-only in
 cloned databases and are evaluated dynamically on read. Filters on `url`,
-`serializable`, `password`, `calculated`, and `summary` fields, including dotted
-paths, return Shotgun's `cannot be used in a filter` fault.
+`serializable`, `password`, `calculated`, `summary`, and `url_template` fields,
+including dotted paths, return Shotgun's `cannot be used in a filter` fault.
+
+A `url_template` field fills the template stored in its JavaScript-schema
+metadata (`url_template_template`) from the record. Each `{field}` token is
+replaced in one pass with the field's value printed as PostgreSQL prints the
+column (floats with six decimals, currency with two, checkboxes as `t`/`f`,
+date-times as `YYYY-MM-DD HH:MM:SS`, footage as frames, JSONB in PostgreSQL's
+text form, and calculated fields as their value) and HTML-escaped; nulls print
+empty. `{{code}}` prints `{value}`, and text that isn't a `{name}` token of
+letters, digits, `_`, and `.` stays literal. A token naming a link, image,
+summary, password, another `url_template`, a dotted path, or an unknown field
+makes the whole value `None`. `url_template` fields are read-only on writes,
+ignored by sorts, rejected by `summarize` summaries, and rejected for grouping
+with Shotgun's `grouping is not allowed` fault (as are other fields the
+JavaScript schema marks `no_grouping`). `schema_field_create` refuses the type
+as Shotgun does; the web app creates it through
+[`configure_dc`](UNOFFICIAL_APIS.md#post-background_jobconfigure_dc-observed-not-implemented).
+`shotgun_api3` turns `&lt;` back into `<` in returned strings; REST returns
+`&lt;`.
 
 Dotted paths (such as `entity.Shot.sg_sequence.Sequence.code`) match Shotgun:
 
@@ -166,7 +192,7 @@ referenced entities exist (retired ones count as missing), `in` matches records
 without links and `not_in` matches records with links. `Task.sibling_tasks`
 rejects `in`, `not_in`, and `None` filters with `CRUD ERROR #10`.
 
-Sorting ignores unknown fields, `summary` fields, and paths that don't resolve
+Sorting ignores unknown fields, `summary` and `url_template` fields, and paths that don't resolve
 to an allowed type, puts nulls last in both directions, breaks ties by
 ascending ID, sorts text fields using Shotgun's case-insensitive `en_US.UTF-8`
 collation (folding case so case-only variants tie, shifting punctuation, and

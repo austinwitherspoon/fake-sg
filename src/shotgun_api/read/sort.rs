@@ -236,6 +236,8 @@ pub(super) fn sort_expression(
             }
             // Values computed outside SQL can't be sorted through links.
             FieldType::Summary(_) | FieldType::Calculated(_) => Ok(None),
+            // Shotgun ignores sorts on URL template fields.
+            FieldType::UrlTemplate(_) => Ok(None),
             FieldType::Timecode(_) => Ok(Some(SqlExpr::raw(format!(
                 "CAST({alias}.{} AS INTEGER)",
                 schema::quote(scalar_column(entity, name)?)

@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     preferences::SitePreferences,
     schema::{FieldType, Schema},
-    shotgun_api::{OpContext, op_read, op_write},
+    shotgun_api::{OpContext, op_read, op_write, write::rejects_as_read_only},
 };
 
 use super::{error::RestError, inflect, run_op};
@@ -688,12 +688,29 @@ fn parse_batch_requests(
                 ));
             };
             for field_name in data.keys() {
-                if !entity_schema.fields.contains_key(field_name) {
+                let Some(field) = entity_schema.fields.get(field_name) else {
                     return Err(RestError {
                         status: StatusCode::BAD_REQUEST,
                         code: 104,
                         title: format!(
                             "Invalid field name: field [{entity}.{field_name}] does not exist or user does not have access permission."
+                        ),
+                        source: Value::Null,
+                        detail: Value::Null,
+                        id: None,
+                        crud_error_uuid: false,
+                    }
+                    .render(content_type, false));
+                };
+                // Batch checks read-only fields before running any request,
+                // with its own wording (seen for URL template fields). Fields
+                // that are only writable on create keep the engine's fault.
+                if rejects_as_read_only(&entity, field_name, field, true) {
+                    return Err(RestError {
+                        status: StatusCode::BAD_REQUEST,
+                        code: 104,
+                        title: format!(
+                            "Invalid field: field [{entity}.{field_name}] is read-only."
                         ),
                         source: Value::Null,
                         detail: Value::Null,

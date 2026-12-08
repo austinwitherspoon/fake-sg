@@ -54,6 +54,11 @@ pub(super) enum Projection<'a> {
         name: &'a str,
         metadata: &'a crate::schema::CalculatedMetadata,
     },
+    /// A URL template filled from the record's own fields on every read.
+    UrlTemplate {
+        name: &'a str,
+        metadata: &'a crate::schema::UrlTemplateMetadata,
+    },
     DottedComputed {
         name: &'a str,
         target_name: &'a str,

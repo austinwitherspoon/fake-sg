@@ -143,7 +143,8 @@ impl Kind {
             | FieldType::Serializable(_)
             | FieldType::Summary(_)
             | FieldType::Calculated(_)
-            | FieldType::Password(_) => Self::Unfilterable,
+            | FieldType::Password(_)
+            | FieldType::UrlTemplate(_) => Self::Unfilterable,
             FieldType::Addressing(_)
             | FieldType::TagList(_)
             | FieldType::Footage(_)

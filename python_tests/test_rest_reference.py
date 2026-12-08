@@ -971,8 +971,29 @@ def test_paired_field_types_match_with_documented_exceptions(rest_snapshot, snap
         "jsonb_create_7": ("<Note#8>", "<Note#6>"),
         "jsonb_create_8": ("<Note#9>", "<Note#7>"),
     }
+    # REST words these URL template faults differently, and its summarize
+    # skips the field instead of refusing it.
+    rest_messages = {
+        "url_template_batch": "Invalid field: field [Asset.sg_fake_sg_url_template] is read-only.",
+        "url_template_grouping": "Grouping is not allowed for field Asset.sg_fake_sg_url_template.",
+    }
     for label, expected in rpc.items():
         actual = rest[label]
+        if label in rest_messages:
+            assert expected["outcome"] == actual["outcome"] == "error", label
+            assert actual["message"] == rest_messages[label], label
+            continue
+        if label == "url_template_summarize":
+            assert expected["outcome"] == "error" and actual["outcome"] == "result", label
+            assert actual["result"] == {"summaries": {}, "groups": []}, label
+            continue
+        if label.startswith("url_template") and actual["outcome"] == "result":
+            # shotgun_api3 turns the escaped "&lt;" in returned strings back into "<".
+            actual = copy.deepcopy(actual)
+            for record in actual["result"] if isinstance(actual["result"], list) else [actual["result"]]:
+                for key, value in record.items():
+                    if isinstance(value, str):
+                        record[key] = value.replace("&lt;", "<")
         if label in rest_faults:
             assert expected["outcome"] == "result" and actual["outcome"] == "error", label
             if label.startswith("footage"):

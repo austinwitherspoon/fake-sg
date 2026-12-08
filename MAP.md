@@ -168,6 +168,7 @@ Enforcement of these rules on API calls is in `shotgun_api/permissions.rs`.
 | `read/sort.rs` | Shotgun text collation, null-last ordering, dotted sorts |
 | `read/project.rs` | Turns stored values into returned Shotgun values |
 | `computed.rs` | On-read `summary`, `calculated`, and `pivot_column` fields |
+| `url_template.rs` | On-read `url_template` fields filled from their JavaScript-schema template |
 | `user_state.rs` | Per-caller `read_by_current_user`, favorites, last accessed |
 | `decimal.rs` | Decimal rounding for float and currency values |
 | `footage.rs` | Footage parse, format, and filter conversion |
@@ -289,7 +290,7 @@ module.
 | Add or route a JSON-RPC method | `RpcMethod` and `dispatch` in `src/shotgun_api.rs` |
 | Add a REST route | `rest_api::dispatch` in `src/rest_api.rs`, then the matching `rest_api/*.rs` |
 | A filter operator or field type in `find` | `read/validate.rs` (faults) and `read/filter.rs` (SQL) |
-| How a returned value is formatted | `read/project.rs`, `computed.rs` for computed fields |
+| How a returned value is formatted | `read/project.rs`, `computed.rs` for computed fields, `url_template.rs` for URL templates |
 | Sort order | `read/sort.rs` |
 | Dotted fields and reverse links | `read/dotted.rs` |
 | Writing a field value | `write/values.rs`; links in `write.rs` and `write/links.rs` |

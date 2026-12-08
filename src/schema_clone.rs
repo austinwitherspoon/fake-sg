@@ -1305,10 +1305,16 @@ fn column_name(preferred: &str, used: &mut BTreeSet<String>) -> String {
 }
 
 /// Identify fields whose values are computed rather than stored.
+///
+/// URL template fields are filled from their record's other fields on every
+/// read, so clones keep only their metadata.
 fn is_computed(data_type: &FieldType, javascript: Option<&Value>) -> bool {
     matches!(
         data_type,
-        FieldType::Summary(_) | FieldType::Calculated(_) | FieldType::PivotColumn(_)
+        FieldType::Summary(_)
+            | FieldType::Calculated(_)
+            | FieldType::PivotColumn(_)
+            | FieldType::UrlTemplate(_)
     ) || javascript.is_some_and(|v| {
         v.get("query").is_some_and(|q| !q.is_null())
             || v.get("is_derived").and_then(Value::as_bool) == Some(true)
@@ -1797,6 +1803,7 @@ mod tests {
             "calculated",
             "summary",
             "pivot_column",
+            "url_template",
         ];
         let mut variants = HashSet::new();
         for name in names {

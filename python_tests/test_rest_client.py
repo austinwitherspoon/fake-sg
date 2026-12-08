@@ -2238,16 +2238,24 @@ def test_field_type_capture_records_schema_setup() -> None:
     setup = MagicMock(spec=Shotgun)
     with (
         patch.object(capture_shotgun_queries, "ensure_asset_field") as ensure,
+        patch.object(capture_shotgun_queries, "ensure_url_template_field") as ensure_template,
         patch.object(capture_shotgun_queries, "_capture_field_type_mutations", return_value=[]) as capture,
     ):
         capture_shotgun_queries.capture_field_type_mutations(client, [], setup_client=setup)
-    assert ensure.call_args_list == [
-        call(setup, capture_shotgun_queries.FOOTAGE_FIELD, "footage"),
-        call(setup, capture_shotgun_queries.TIMECODE_FIELD, "timecode"),
+    fields = [
+        (capture_shotgun_queries.FOOTAGE_FIELD, "footage"),
+        (capture_shotgun_queries.TIMECODE_FIELD, "timecode"),
+        *capture_shotgun_queries.URL_TEMPLATE_VALUE_FIELDS,
     ]
+    templates = capture_shotgun_queries.URL_TEMPLATES
+    assert ensure.call_args_list == [call(setup, name, kind) for name, kind in fields]
+    assert ensure_template.call_args_list == [call(setup, name, template) for name, template in templates.items()]
     assert capture.call_args.args[3] == [
-        {"method": "ensure_asset_field", "kwargs": {"name": capture_shotgun_queries.FOOTAGE_FIELD, "kind": "footage"}},
-        {"method": "ensure_asset_field", "kwargs": {"name": capture_shotgun_queries.TIMECODE_FIELD, "kind": "timecode"}},
+        *({"method": "ensure_asset_field", "kwargs": {"name": name, "kind": kind}} for name, kind in fields),
+        *(
+            {"method": "ensure_asset_field", "kwargs": {"name": name, "kind": "url_template", "template": template}}
+            for name, template in templates.items()
+        ),
     ]
 
 

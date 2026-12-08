@@ -318,6 +318,7 @@ pub(crate) fn scalar_type(data_type: &FieldType) -> Option<&'static str> {
         | FieldType::Calculated(_)
         | FieldType::Summary(_)
         | FieldType::PivotColumn(_)
+        | FieldType::UrlTemplate(_)
         | FieldType::Unknown(_) => None,
     }
 }

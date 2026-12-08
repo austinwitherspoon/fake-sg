@@ -923,6 +923,7 @@ pub(super) fn scalar_column<'a>(entity: &'a Entity, name: &str) -> ReadResult<&'
         | FieldType::Calculated(_)
         | FieldType::Summary(_)
         | FieldType::PivotColumn(_)
+        | FieldType::UrlTemplate(_)
         | FieldType::Unknown(_) => Err(fault(format!("Reading field {name:?} is not implemented"))),
     }
 }
@@ -1414,7 +1415,9 @@ fn read_in_transaction_with(
                 Some(FieldType::PivotColumn(_)) => {
                     fields.push(Projection::PivotColumn { name: field_name });
                 }
-                Some(FieldType::Summary(_) | FieldType::Calculated(_)) => {
+                Some(
+                    FieldType::Summary(_) | FieldType::Calculated(_) | FieldType::UrlTemplate(_),
+                ) => {
                     let target_id_index = select_columns.len();
                     select_columns.push(dotted::scalar_through(
                         &dotted.hops,
@@ -1494,6 +1497,12 @@ fn read_in_transaction_with(
                 }
                 FieldType::Calculated(metadata) => {
                     fields.push(Projection::Calculated {
+                        name: field_name,
+                        metadata,
+                    });
+                }
+                FieldType::UrlTemplate(metadata) => {
+                    fields.push(Projection::UrlTemplate {
                         name: field_name,
                         metadata,
                     });
@@ -1921,6 +1930,25 @@ fn read_in_transaction_with(
                             )?,
                         );
                     }
+                    Projection::UrlTemplate {
+                        name: field_name,
+                        metadata,
+                    } => {
+                        record.insert(
+                            (*field_name).into(),
+                            super::url_template::evaluate(
+                                schema,
+                                transaction,
+                                name,
+                                entity,
+                                record_id,
+                                metadata,
+                                &clock,
+                                has_retired_table,
+                                request.include_archived_projects,
+                            )?,
+                        );
+                    }
                     Projection::DottedComputed {
                         name: field_name,
                         target_name,
@@ -1956,6 +1984,17 @@ fn read_in_transaction_with(
                                         request.include_archived_projects,
                                     )?
                                 }
+                                FieldType::UrlTemplate(metadata) => super::url_template::evaluate(
+                                    schema,
+                                    transaction,
+                                    target_name,
+                                    target,
+                                    target_id,
+                                    metadata,
+                                    &clock,
+                                    has_retired_table,
+                                    request.include_archived_projects,
+                                )?,
                                 _ => Value::Null,
                             },
                         };

@@ -6174,6 +6174,30 @@ def _capture_dotted_queries(
 
 FOOTAGE_FIELD = "sg_fake_sg_footage"
 TIMECODE_FIELD = "sg_fake_sg_timecode"
+# Synthetic Asset fields whose values the URL templates below print.
+URL_TEMPLATE_VALUE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("sg_fake_sg_float", "float"), ("sg_fake_sg_currency", "currency"),
+    ("sg_fake_sg_checkbox", "checkbox"), ("sg_fake_sg_date", "date"),
+    ("sg_fake_sg_date_time", "date_time"),
+)
+URL_TEMPLATE_FIELD = "sg_fake_sg_url_template"
+URL_TEMPLATE_NULL_FIELD = "sg_fake_sg_url_template_null"
+URL_TEMPLATE_LINK_NAME = "Open"
+# Print the synthetic Asset's value types, plus literal braces and a brace
+# pair that isn't a token. The null template names a link field, which makes
+# the reference return null for the whole value. Footage is left out: while a
+# template names a footage field, the reference refuses REST creates that set
+# it ("Entity could not be created, insufficient permissions"), which would
+# change the footage cases above.
+URL_TEMPLATES = {
+    URL_TEMPLATE_FIELD: (
+        "https://example.com/asset/{code}?id={id}&status={sg_status_list}&type={sg_asset_type}"
+        "&desc={description}&tc={sg_fake_sg_timecode}"
+        "&f={sg_fake_sg_float}&cur={sg_fake_sg_currency}&chk={sg_fake_sg_checkbox}"
+        "&day={sg_fake_sg_date}&at={sg_fake_sg_date_time}&lit={{code}}&raw={not-a-token}"
+    ),
+    URL_TEMPLATE_NULL_FIELD: "https://example.com/asset/{code}/{project}",
+}
 
 # Footage writes accept several formats and fall back to Ruby's `to_i`.
 FOOTAGE_WRITES: tuple[Any, ...] = (
@@ -6227,26 +6251,106 @@ def ensure_asset_field(client: Shotgun, name: str, kind: str) -> None:
         raise ValueError(f"Existing synthetic field {name} has the wrong data type")
 
 
+def url_template_javascript(client: Shotgun, name: str) -> dict[str, Any] | None:
+    """Read an Asset field's JavaScript metadata, the only place that holds a URL template."""
+    request = Request(f"{client.base_url}/page/reload_schema", headers={
+        "Cookie": f"_session_id={client.get_session_token()}",
+    })
+    with urlopen(request) as response:
+        return json.load(response)["schema"]["entity_fields"]["Asset"].get(name)
+
+
+def configure_url_template(
+    client: Shotgun, name: str, display_name: str, template: str, *, existing: bool,
+) -> None:
+    """Create or edit a URL template field with the web app's field dialog request.
+
+    The web app posts ``/background_job/configure_dc`` and builds the field in
+    a background job, so this waits until the JavaScript schema shows the
+    template. ``existing`` edits the field named ``name``; otherwise the server
+    names the new field after ``display_name``.
+    """
+    params = {
+        "field_owner_entity_type": "Asset", "field_data_type": "url_template",
+        "col_name": name if existing else None, "allow_recode": False,
+        "field_name": display_name, "field_name_prefix": "",
+        "url_template_link_name": URL_TEMPLATE_LINK_NAME, "url_template_template": template,
+    }
+    request = Request(
+        f"{client.base_url}/background_job/configure_dc",
+        data=urlencode({"dialog_params": json.dumps(params)}).encode(),
+        headers={"Cookie": f"_session_id={client.get_session_token()}"}, method="POST",
+    )
+    with urlopen(request) as response:
+        response.read()
+    deadline = perf_counter() + 120
+    while perf_counter() < deadline:
+        field = url_template_javascript(client, name)
+        if field and field.get("url_template_template") == template and (
+            field.get("url_template_link_name") == URL_TEMPLATE_LINK_NAME
+        ):
+            return
+        sleep(1)
+    raise RuntimeError(f"The reference did not apply the URL template for Asset.{name}")
+
+
+def ensure_url_template_field(client: Shotgun, name: str, template: str) -> None:
+    """Find or create a synthetic Asset ``url_template`` field with one template.
+
+    The API is tried first. The reference's ``schema_field_create`` refuses
+    the ``url_template`` type and has no property for the template, so a
+    refused field is created, and any template is set, through the web app.
+    """
+    display_name = "Fake SG " + name.removeprefix("sg_fake_sg_")
+    schema = client.schema_field_read("Asset")
+    if name not in schema:
+        try:
+            created = client.schema_field_create("Asset", "url_template", display_name)
+        except Fault as error:
+            if "can't create 'url_template' data type" not in str(error):
+                raise
+            configure_url_template(client, name, display_name, template, existing=False)
+            created = name
+        if created != name:
+            raise ValueError(f"Unexpected synthetic field name: {created}")
+        schema = client.schema_field_read("Asset", name)
+    if schema[name]["data_type"]["value"] != "url_template":
+        raise ValueError(f"Existing synthetic field {name} has the wrong data type")
+    field = url_template_javascript(client, name)
+    if not field or field.get("url_template_template") != template or (
+        field.get("url_template_link_name") != URL_TEMPLATE_LINK_NAME
+    ):
+        configure_url_template(client, name, display_name, template, existing=True)
+
+
 def capture_field_type_mutations(
     client: Shotgun, private_values: list[str | None], create_fields: bool = True,
     setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
     """Capture writes, reads, and filters for less common field types.
 
-    This covers footage, timecode, color fields other than ``Task.color``,
-    serializable fields such as ``RvLicense.meta``, the create-only
-    ``Note.meta`` JSONB field, and ``HumanUser`` passwords, plus the faults for
-    filters on types that can't be filtered. Unless ``create_fields`` is off,
-    as it is for replays on servers without schema methods, it first creates the
-    synthetic Asset footage and timecode fields if they are missing.
+    This covers footage, timecode, URL templates, color fields other than
+    ``Task.color``, serializable fields such as ``RvLicense.meta``, the
+    create-only ``Note.meta`` JSONB field, and ``HumanUser`` passwords, plus
+    the faults for filters on types that can't be filtered. Unless
+    ``create_fields`` is off, as it is for replays on servers without schema
+    methods, it first creates the synthetic Asset footage, timecode, and URL
+    template fields, and the value fields the templates print, if they are
+    missing.
     """
     setup = rpc_setup_client(client, setup_client)
     schema_setup = []
     if create_fields:
-        for field, kind in ((FOOTAGE_FIELD, "footage"), (TIMECODE_FIELD, "timecode")):
+        for field, kind in ((FOOTAGE_FIELD, "footage"), (TIMECODE_FIELD, "timecode"), *URL_TEMPLATE_VALUE_FIELDS):
             ensure_asset_field(setup, field, kind)
             if isinstance(client, RestShotgun):
                 schema_setup.append({"method": "ensure_asset_field", "kwargs": {"name": field, "kind": kind}})
+        for field, template in URL_TEMPLATES.items():
+            ensure_url_template_field(setup, field, template)
+            if isinstance(client, RestShotgun):
+                schema_setup.append({"method": "ensure_asset_field", "kwargs": {
+                    "name": field, "kind": "url_template", "template": template,
+                }})
     previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
     shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
     try:
@@ -6346,6 +6450,56 @@ def _capture_field_type_mutations(
             run(f"dotted_filter_{label}", lambda condition=condition: client.find(
                 "Task", [["id", "is", task["id"]], condition], ["content"],
             ))
+
+        # URL templates are filled from each record on read, can't be written,
+        # filtered, summarized, or grouped, and sorts on them are ignored.
+        url_asset = create_setup("Asset", {
+            "project": project, "code": "url a&b<c>\"d'e f/g?h#i%j+k", "description": "x > y",
+            "sg_status_list": "ip", FOOTAGE_FIELD: 165, TIMECODE_FIELD: -7, "sg_fake_sg_float": 1.5,
+            "sg_fake_sg_currency": 2.25, "sg_fake_sg_checkbox": True, "sg_fake_sg_date": "2024-02-03",
+            "sg_fake_sg_date_time": datetime(2024, 2, 3, 4, 5, 6),
+        })
+        url_fields = list(URL_TEMPLATES)
+        run("url_template_schema", lambda: client.schema_field_read("Asset", URL_TEMPLATE_FIELD))
+        run("url_template_read", lambda: client.find_one("Asset", [["id", "is", url_asset["id"]]], url_fields))
+        run("url_template_read_unset", lambda: client.find_one("Asset", [["id", "is", asset["id"]]], url_fields))
+        run("url_template_create", lambda: recorder.create(
+            "Asset", {"project": project, "code": "url create"}, url_fields,
+        ))
+        run("url_template_order", lambda: client.find(
+            "Asset", [["project", "is", project]], ["code"],
+            order=[{"field_name": URL_TEMPLATE_FIELD, "direction": "desc"}],
+        ))
+        run("url_template_dotted", lambda: client.find(
+            "Task", [["id", "is", task["id"]]], [f"entity.Asset.{URL_TEMPLATE_FIELD}"],
+        ))
+        for label, value in (("text", "x"), ("null", None)):
+            run(f"url_template_update_{label}", lambda value=value: client.update(
+                "Asset", url_asset["id"], {URL_TEMPLATE_FIELD: value},
+            ))
+        run("url_template_create_value", lambda: recorder.create(
+            "Asset", {"project": project, "code": "url value", URL_TEMPLATE_FIELD: "x"},
+        ))
+        run("url_template_batch", lambda: client.batch([{
+            "request_type": "update", "entity_type": "Asset", "entity_id": url_asset["id"],
+            "data": {URL_TEMPLATE_FIELD: "x"},
+        }]))
+        for label, condition in (
+            ("is_null", ["is", None]), ("is", ["is", "x"]), ("contains", ["contains", "x"]), ("in", ["in", ["x"]]),
+        ):
+            run(f"url_template_filter_{label}", lambda condition=condition: find_asset(
+                [[URL_TEMPLATE_FIELD, *condition]], ["code"],
+            ))
+        run("url_template_dotted_filter", lambda: client.find(
+            "Task", [["id", "is", task["id"]], [f"entity.Asset.{URL_TEMPLATE_FIELD}", "is", None]], ["content"],
+        ))
+        run("url_template_summarize", lambda: client.summarize(
+            "Asset", [["project", "is", project]], [{"field": URL_TEMPLATE_FIELD, "type": "count"}],
+        ))
+        run("url_template_grouping", lambda: client.summarize(
+            "Asset", [["project", "is", project]], [{"field": "id", "type": "count"}],
+            grouping=[{"field": URL_TEMPLATE_FIELD, "type": "exact", "direction": "asc"}],
+        ))
 
         # Status codes are unique, even among retired ones, and limited to six
         # characters, so each run uses a random code and records a placeholder.

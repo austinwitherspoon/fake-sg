@@ -236,6 +236,7 @@ field_types! {
     Calculated(CalculatedMetadata) => "calculated",
     Summary(SummaryMetadata) => "summary",
     PivotColumn(PivotColumnMetadata) => "pivot_column",
+    UrlTemplate(UrlTemplateMetadata) => "url_template",
 }
 
 impl UnknownMetadata {
@@ -490,6 +491,28 @@ impl MultiEntityMetadata {
         string(
             self.metadata.inferred_property("fake_sg_target_field")?,
             "fake_sg_target_field",
+        )
+    }
+}
+
+impl UrlTemplateMetadata {
+    /// Read the URL template whose `{field}` tokens are filled from each record.
+    ///
+    /// Only the JavaScript schema carries the template; the official schema
+    /// has no property for it.
+    pub fn template(&self) -> Result<Option<&str>> {
+        string(
+            self.metadata.javascript_property("url_template_template")?,
+            "url_template_template",
+        )
+    }
+
+    /// Read the link label the web app shows for the generated URL.
+    pub fn link_name(&self) -> Result<Option<&str>> {
+        string(
+            self.metadata
+                .javascript_property("url_template_link_name")?,
+            "url_template_link_name",
         )
     }
 }

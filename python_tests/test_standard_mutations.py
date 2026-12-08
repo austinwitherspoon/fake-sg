@@ -7,8 +7,9 @@ standard (non-custom) fields for common entity types made with
 ``capture_task_dependency_mutations``, ``capture_dotted_queries``, and
 ``capture_field_type_mutations`` in the trusted reference snapshot, along with
 summarize, text_search, and Page and PageSetting captures. The field type
-capture also needs the synthetic Asset footage and timecode fields, which are
-added here because the fixture leaves out custom fields.
+capture also needs the synthetic Asset footage, timecode, and URL template
+fields and the value fields the templates print, which are added here because
+the fixture leaves out custom fields.
 """
 
 import json
@@ -19,7 +20,8 @@ import pytest
 from shotgun_api3 import Shotgun, ShotgunError
 
 from scripts.capture_shotgun_queries import (
-    FOOTAGE_FIELD, TIMECODE_FIELD, NoteMutationRecorder, capture_dotted_queries,
+    FOOTAGE_FIELD, TIMECODE_FIELD, URL_TEMPLATE_LINK_NAME, URL_TEMPLATE_VALUE_FIELDS, URL_TEMPLATES,
+    NoteMutationRecorder, capture_dotted_queries,
     capture_entity_mutations, capture_field_type_mutations, capture_note_mutations,
     capture_page_settings_queries, capture_summarize_queries, capture_task_dependency_mutations,
     capture_text_search_queries,
@@ -52,7 +54,7 @@ def metadata(value):
     return None if value is None else json.dumps(value)
 
 
-def custom_field(name: str, kind: str) -> dict:
+def custom_field(name: str, kind: str, default=None) -> dict:
     """Describe one editable synthetic Asset field the way the schema fixture does."""
     return {
         "name": name, "data_type": kind, "value_column": name,
@@ -60,23 +62,68 @@ def custom_field(name: str, kind: str) -> dict:
         "official_schema": {
             "data_type": {"value": kind, "editable": False}, "editable": {"value": True, "editable": False},
             "entity_type": {"value": "Asset", "editable": False}, "name": {"value": name, "editable": True},
-            "properties": {"default_value": {"value": None, "editable": False}},
+            "properties": {"default_value": {"value": default, "editable": False}},
         },
         "javascript_schema": {"data_type": kind, "entity_type": "Asset", "field_type": "dynamic", "name": name},
         "inferred_schema": None,
     }
 
 
-def build_database(path: Path, skip: frozenset[str] = frozenset()) -> None:
+def url_template_field(name: str, template: str, entity_type: str = "Asset") -> dict:
+    """Describe a synthetic URL template field with the reference's metadata.
+
+    The field stores no column. Its template lives only in the JavaScript
+    schema, as on the reference site.
+    """
+    display_name = "Fake SG " + name.removeprefix("sg_fake_sg_")
+    return {
+        "name": name, "data_type": "url_template", "value_column": None,
+        "entity_type_column": None, "entity_id_column": None,
+        "official_schema": {
+            "custom_metadata": {"editable": True, "value": ""},
+            "data_type": {"editable": False, "value": "url_template"},
+            "description": {"editable": True, "value": ""},
+            "editable": {"editable": False, "value": False},
+            "entity_type": {"editable": False, "value": entity_type},
+            "mandatory": {"editable": False, "value": False},
+            "name": {"editable": True, "value": display_name},
+            "properties": {
+                "default_value": {"editable": False, "value": None},
+                "summary_default": {"editable": True, "value": "none"},
+            },
+            "ui_value_displayable": {"editable": False, "value": True},
+            "unique": {"editable": False, "value": False},
+            "visible": {"editable": True, "value": True},
+        },
+        "javascript_schema": {
+            "configurable": True, "custom_metadata": None, "data_type": "url_template", "description": None,
+            "display_name": display_name, "editor_properties": {}, "entity_type": entity_type,
+            "field_type": "dynamic", "grid_column": True, "image_use_query": False, "is_aggregate": False,
+            "is_derived": False, "name": name, "no_filtering": True, "no_grouping": True, "no_sorting": True,
+            "no_summary": True, "read_only": True, "summary_default": "none",
+            "url_template_link_name": URL_TEMPLATE_LINK_NAME, "url_template_template": template,
+        },
+        "inferred_schema": None,
+    }
+
+
+def build_database(
+    path: Path, skip: frozenset[str] = frozenset(), extra_fields: dict[str, list[dict]] | None = None,
+) -> None:
     """Create an empty schema database from the exported standard-field subset.
 
     ``skip`` leaves out entity types a test defines itself, such as a
-    hand-built ``EventLogEntry``.
+    hand-built ``EventLogEntry``. ``extra_fields`` adds field descriptions,
+    such as ``custom_field`` results, to the named entity types.
     """
     schema = json.loads((TEST_DATA / "standard_schema.json").read_text(encoding="utf-8"))
     schema = {name: entity for name, entity in schema.items() if name not in skip}
+    for entity_type, fields in (extra_fields or {}).items():
+        schema[entity_type]["fields"] += fields
     schema["Asset"]["fields"] += [
         custom_field(FOOTAGE_FIELD, "footage"), custom_field(TIMECODE_FIELD, "timecode"),
+        *(custom_field(name, kind, False if kind == "checkbox" else None) for name, kind in URL_TEMPLATE_VALUE_FIELDS),
+        *(url_template_field(name, template) for name, template in URL_TEMPLATES.items()),
     ]
     with sqlite3.connect(path) as database:
         database.executescript("""

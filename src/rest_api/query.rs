@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     preferences::SitePreferences,
+    schema::FieldType,
     shotgun_api::{OpContext, op_summarize, op_text_search},
 };
 
@@ -283,10 +284,29 @@ pub(super) async fn summarize(
         Err(failure) => return render_failure(failure, content_type),
     };
     let entity_type = resolved_entity.expect("validated entity");
+    // REST leaves URL template fields out of the summaries instead of
+    // refusing them as JSON-RPC does.
+    let summary_fields = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        let fields = schema
+            .entities
+            .get(&entity_type)
+            .map(|entity| &entity.fields);
+        input
+            .summary_fields
+            .into_iter()
+            .filter(|item| {
+                let name = item.get("field").and_then(Value::as_str);
+                !name
+                    .and_then(|name| fields?.get(name))
+                    .is_some_and(|field| matches!(field.data_type, FieldType::UrlTemplate(_)))
+            })
+            .collect()
+    };
     let mut params = Map::new();
     params.insert("type".into(), json!(entity_type));
     params.insert("filters".into(), engine_filters);
-    params.insert("summaries".into(), Value::Array(input.summary_fields));
+    params.insert("summaries".into(), Value::Array(summary_fields));
     if let Some(grouping) = input.grouping {
         params.insert("grouping".into(), Value::Array(grouping));
     }

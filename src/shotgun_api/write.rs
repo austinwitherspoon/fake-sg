@@ -86,6 +86,39 @@ fn decimal_overflow_fault(creating: bool, name: &str, field: &str) -> ReadError 
     }
 }
 
+/// Report whether a field can only be set when its record is created.
+///
+/// `Note.meta` is create-only on the source even though its metadata only
+/// says it isn't editable.
+fn is_create_only(entity: &str, field_name: &str, field: &schema::Field) -> bool {
+    field
+        .javascript_schema()
+        .and_then(|schema| schema.get("create_only"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        || (entity, field_name) == ("Note", "meta")
+}
+
+/// Report whether Shotgun refuses an API write to a field as read only.
+///
+/// Fields whose official schema says `editable: false` are read only, except
+/// create-only fields while creating and the fields Shotgun writes anyway.
+pub(crate) fn rejects_as_read_only(
+    entity: &str,
+    field_name: &str,
+    field: &schema::Field,
+    creating: bool,
+) -> bool {
+    !(creating && is_create_only(entity, field_name, field))
+        && !writable_despite_schema_read_only(entity, field_name)
+        && field
+            .official_schema()
+            .and_then(|schema| schema.get("editable"))
+            .and_then(|editable| editable.get("value"))
+            .and_then(Value::as_bool)
+            == Some(false)
+}
+
 /// Report a project-scoped record whose project is being cleared.
 fn missing_update_project_fault(name: &str) -> ReadError {
     super::fault::crud_failure(
@@ -306,15 +339,7 @@ fn validate_fields(
             .fields
             .get(field_name)
             .ok_or_else(|| unknown_field_fault(method, name, field_name, entry))?;
-        // `Note.meta` is create-only on the source even though its metadata
-        // only says it isn't editable.
-        let create_only = field
-            .javascript_schema()
-            .and_then(|schema| schema.get("create_only"))
-            .and_then(Value::as_bool)
-            == Some(true)
-            || (name, field_name) == ("Note", "meta");
-        if create_only && !creating {
+        if is_create_only(name, field_name, field) && !creating {
             return Err(readonly_field_fault(
                 "update",
                 name,
@@ -323,15 +348,7 @@ fn validate_fields(
                 entry,
             ));
         }
-        if !(creating && create_only)
-            && !writable_despite_schema_read_only(name, field_name)
-            && field
-                .official_schema()
-                .and_then(|schema| schema.get("editable"))
-                .and_then(|editable| editable.get("value"))
-                .and_then(Value::as_bool)
-                == Some(false)
-        {
+        if rejects_as_read_only(name, field_name, field, creating) {
             return Err(readonly_field_fault(
                 method,
                 name,

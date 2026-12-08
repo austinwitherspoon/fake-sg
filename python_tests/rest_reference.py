@@ -21,8 +21,8 @@ from urllib.request import HTTPSHandler, Request, build_opener
 from uuid import uuid4
 
 from scripts.capture_shotgun_queries import (
-    CaptureRequestTrace, RawRpcRecorder, normalize_export_csv_ids, retire_rest_seed_record,
-    scope_navigation_children,
+    URL_TEMPLATE_VALUE_FIELDS, URL_TEMPLATES, CaptureRequestTrace, RawRpcRecorder,
+    normalize_export_csv_ids, retire_rest_seed_record, scope_navigation_children,
 )
 from scripts.shotgun_rest_client import RestResponse, RestShotgun, RestUntranslatable, _NoRedirect, _capture_body, _entity_path
 from shotgun_api3 import Shotgun, ShotgunError
@@ -1547,10 +1547,14 @@ def replay_rest_cases(
                 return
             if method == "ensure_asset_field":
                 kwargs = action["kwargs"]
-                if (kwargs.get("name"), kwargs.get("kind")) not in {
+                supported = {
                     ("sg_fake_sg_footage", "footage"), ("sg_fake_sg_timecode", "timecode"),
-                }:
+                    *URL_TEMPLATE_VALUE_FIELDS, *((name, "url_template") for name in URL_TEMPLATES),
+                }
+                if (kwargs.get("name"), kwargs.get("kind")) not in supported:
                     raise ValueError("Unsupported synthetic field requirement")
+                if kwargs["kind"] == "url_template" and kwargs.get("template") != URL_TEMPLATES[kwargs["name"]]:
+                    raise ValueError(f"Synthetic URL template differs for {kwargs['name']}")
                 fields = setup_client.schema_field_read("Asset", kwargs["name"])
                 if fields.get(kwargs["name"], {}).get("data_type", {}).get("value") != kwargs["kind"]:
                     raise ValueError(f"Required synthetic Asset field is missing or has the wrong type: {kwargs['name']}")

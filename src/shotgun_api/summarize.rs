@@ -626,6 +626,39 @@ fn summarize_in_transaction(
         }
         let resolved =
             resolve_field_ref(schema, entity_name, entity, field_name, item, "Grouping")?;
+        // The JavaScript schema's `no_grouping` flag (URL template, image,
+        // summary, password, and serializable fields) refuses grouping before
+        // the grouping type is checked.
+        if resolved
+            .leaf_type
+            .and_then(|leaf| {
+                leaf.metadata()
+                    .javascript_property("no_grouping")
+                    .ok()
+                    .flatten()
+            })
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return Err(ReadError::Structured(Box::new(Fault {
+                code: 104,
+                omit_rpc_code: false,
+                message: format!(
+                    "API summarize() grouping is not allowed for {}.{}:
+{}",
+                    resolved.owner,
+                    resolved.leaf,
+                    ruby_value(item)
+                ),
+                summary: Some(format!(
+                    "Grouping is not allowed for field {}.{}.",
+                    resolved.owner, resolved.leaf
+                )),
+                field: None,
+                detail: None,
+                kind: FaultKind::Validation,
+            })));
+        }
         let kind = FieldKind::from_field_type(resolved.leaf_type);
         let dt_name = FieldKind::data_type_name(resolved.leaf_type);
 

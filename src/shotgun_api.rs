@@ -43,6 +43,7 @@ mod summarize;
 mod text_search;
 pub(crate) mod upload;
 mod url;
+mod url_template;
 mod user_state;
 mod web;
 pub(crate) mod write;
