@@ -1975,19 +1975,27 @@ def test_cli_clone_warns_and_continues_on_entity_permission_error(shotgun_site, 
         assert db.execute('SELECT count(*) FROM "Task"').fetchone()[0] == 0
 
 
-def test_cli_clone_excludes_event_log_entry_and_page_hit_unless_requested(shotgun_site, tmp_path):
-    """Exclude EventLogEntry and PageHit from `--all-data` unless requested via `--entity-type`."""
+def test_cli_clone_default_excluded_entities_and_all_data_for_real(shotgun_site, tmp_path):
+    """Exclude EventLogEntry, Page, PageHit, and PageSetting from `--all-data` unless requested."""
     server, requests, state = shotgun_site
     state["official"]["EventLogEntry"] = {"event_type": api_field("text")}
+    state["official"]["Page"] = {"name": api_field("text")}
     state["official"]["PageHit"] = {"url": api_field("text")}
+    state["official"]["PageSetting"] = {"name": api_field("text")}
     state["records"][("Project", "active")] = [
         {"type": "Project", "id": 1, "name": "Alpha", "sg_custom": None, "users": []},
     ]
     state["records"][("EventLogEntry", "active")] = [
         {"type": "EventLogEntry", "id": 10, "event_type": "Shotgun_Project_New"},
     ]
+    state["records"][("Page", "active")] = [
+        {"type": "Page", "id": 15, "name": "Shots"},
+    ]
     state["records"][("PageHit", "active")] = [
         {"type": "PageHit", "id": 20, "url": "/page/1"},
+    ]
+    state["records"][("PageSetting", "active")] = [
+        {"type": "PageSetting", "id": 25, "name": "Default"},
     ]
     env = os.environ.copy()
     for key in (
@@ -1995,6 +2003,8 @@ def test_cli_clone_excludes_event_log_entry_and_page_hit_unless_requested(shotgu
         "SHOTGUN_SCRIPT_NAME", "SHOTGUN_API_KEY", "SHOTGUN_SUDO_AS_LOGIN",
     ):
         env.pop(key, None)
+
+    excluded = {"EventLogEntry", "Page", "PageHit", "PageSetting"}
 
     all_data_output = tmp_path / "all_data.sqlite"
     all_data_result = subprocess.run(
@@ -2015,12 +2025,11 @@ def test_cli_clone_excludes_event_log_entry_and_page_hit_unless_requested(shotgu
         body["params"][1]["type"] for _, body in requests
         if isinstance(body, dict) and body.get("method_name") == "read"
     }
-    assert "EventLogEntry" not in all_data_reads
-    assert "PageHit" not in all_data_reads
+    assert all_data_reads.isdisjoint(excluded)
     with sqlite3.connect(all_data_output) as db:
         assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == 1
-        assert db.execute('SELECT count(*) FROM "EventLogEntry"').fetchone()[0] == 0
-        assert db.execute('SELECT count(*) FROM "PageHit"').fetchone()[0] == 0
+        for entity_type in excluded:
+            assert db.execute(f'SELECT count(*) FROM "{entity_type}"').fetchone()[0] == 0
 
     requests.clear()
     explicit_output = tmp_path / "explicit_events.sqlite"
@@ -2029,7 +2038,10 @@ def test_cli_clone_excludes_event_log_entry_and_page_hit_unless_requested(shotgu
             "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
             "--server", server, "--output", str(explicit_output),
             "--script-name", "test-script", "--api-key", "test-key",
-            "--entity-type", "EventLogEntry", "--entity-type", "PageHit",
+            "--entity-type", "EventLogEntry",
+            "--entity-type", "Page",
+            "--entity-type", "PageHit",
+            "--entity-type", "PageSetting",
         ],
         cwd=Path(__file__).resolve().parents[1],
         env=env,
@@ -2042,14 +2054,41 @@ def test_cli_clone_excludes_event_log_entry_and_page_hit_unless_requested(shotgu
         body["params"][1]["type"] for _, body in requests
         if isinstance(body, dict) and body.get("method_name") == "read"
     }
-    assert explicit_reads == {"EventLogEntry", "PageHit"}
+    assert explicit_reads == excluded
     with sqlite3.connect(explicit_output) as db:
         assert db.execute('SELECT id, event_type FROM "EventLogEntry"').fetchall() == [
             (10, "Shotgun_Project_New"),
         ]
-        assert db.execute('SELECT id, url FROM "PageHit"').fetchall() == [
-            (20, "/page/1"),
-        ]
+        assert db.execute('SELECT id, name FROM "Page"').fetchall() == [(15, "Shots")]
+        assert db.execute('SELECT id, url FROM "PageHit"').fetchall() == [(20, "/page/1")]
+        assert db.execute('SELECT id, name FROM "PageSetting"').fetchall() == [(25, "Default")]
+
+    requests.clear()
+    for_real_output = tmp_path / "all_data_for_real.sqlite"
+    for_real_result = subprocess.run(
+        [
+            "cargo", "run", "--quiet", "--bin", "fake-sg", "--", "clone-schema",
+            "--server", server, "--output", str(for_real_output),
+            "--script-name", "test-script", "--api-key", "test-key",
+            "--all-data-for-real",
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert for_real_result.returncode == 0, for_real_result.stderr
+    for_real_reads = {
+        body["params"][1]["type"] for _, body in requests
+        if isinstance(body, dict) and body.get("method_name") == "read"
+    }
+    assert excluded.issubset(for_real_reads)
+    assert "Project" in for_real_reads
+    with sqlite3.connect(for_real_output) as db:
+        assert db.execute('SELECT count(*) FROM "Project"').fetchone()[0] == 1
+        for entity_type in excluded:
+            assert db.execute(f'SELECT count(*) FROM "{entity_type}"').fetchone()[0] == 1
 
 
 def test_cli_clone_always_clones_status_entity(shotgun_site, tmp_path):

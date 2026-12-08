@@ -573,6 +573,9 @@ fn prune_legacy_links(
 
 /// Read API-visible entity types and insert their active records, plus retired
 /// records when `include_retired` is true.
+///
+/// When `selected` is `None`, [`super::DEFAULT_EXCLUDED_ENTITY_TYPES`] are
+/// skipped unless `include_excluded` is `true`.
 pub(super) fn copy(
     source: &Source,
     schema: &Schema,
@@ -580,6 +583,7 @@ pub(super) fn copy(
     warnings: &mut Vec<String>,
     selected: Option<&BTreeSet<String>>,
     include_retired: bool,
+    include_excluded: bool,
 ) -> schema::Result<()> {
     let routes = routes(schema)?;
     let layouts = layouts(&routes);
@@ -606,7 +610,10 @@ pub(super) fn copy(
             entity.official_schema.is_some()
                 && match &included {
                     Some(included) => included.contains(*name),
-                    None => !matches!(name.as_str(), "EventLogEntry" | "PageHit"),
+                    None => {
+                        include_excluded
+                            || !super::DEFAULT_EXCLUDED_ENTITY_TYPES.contains(&name.as_str())
+                    }
                 }
         })
         .collect();

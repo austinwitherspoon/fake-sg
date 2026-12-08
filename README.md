@@ -203,8 +203,11 @@ all API-visible records, or only selected entity types.
 # Schema only (default)
 cargo run -- clone-schema --output schema.sqlite
 
-# Schema + all API-visible active records (excluding EventLogEntry and PageHit)
+# Schema + all API-visible active records (excluding EventLogEntry, Page, PageHit, and PageSetting)
 cargo run -- clone-schema --output all.sqlite --all-data
+
+# Schema + all API-visible active records including EventLogEntry, Page, PageHit, and PageSetting
+cargo run -- clone-schema --output everything.sqlite --all-data-for-real
 
 # Schema + all active and retired records
 cargo run -- clone-schema --output all-with-retired.sqlite --all-data --include-retired

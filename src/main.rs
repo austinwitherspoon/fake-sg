@@ -68,9 +68,12 @@ enum Command {
         /// Act as this Shotgun user login when authenticating to the source server.
         #[arg(long, env = "SHOTGUN_SUDO_AS_LOGIN")]
         sudo_as_login: Option<String>,
-        /// Copy all API-visible entity records except EventLogEntry and PageHit (default: schema only).
-        #[arg(long, conflicts_with = "entity_types")]
+        /// Copy all API-visible entity records except default-excluded types (EventLogEntry, Page, PageHit, PageSetting).
+        #[arg(long, conflicts_with_all = ["all_data_for_real", "entity_types"])]
         all_data: bool,
+        /// Copy all API-visible entity records including default-excluded types (EventLogEntry, Page, PageHit, PageSetting).
+        #[arg(long, conflicts_with_all = ["all_data", "entity_types"])]
+        all_data_for_real: bool,
         /// Copy records for this entity type; repeat for more types (default: schema only).
         #[arg(long = "entity-type")]
         entity_types: Vec<String>,
@@ -210,6 +213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             password,
             sudo_as_login,
             all_data,
+            all_data_for_real,
             entity_types,
             include_retired,
             download_files,
@@ -225,7 +229,11 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             } else {
                 Some(entity_types)
             };
-            let selection = schema_clone::DataSelection::from_options(all_data, entity_types)?;
+            let selection = schema_clone::DataSelection::from_options(
+                all_data,
+                all_data_for_real,
+                entity_types,
+            )?;
             let mut stdout = io::stdout();
             let mut stderr = io::stderr();
             let mut printed_warnings = std::collections::BTreeSet::new();
@@ -423,6 +431,73 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// Parse `--all-data-for-real` and verify it conflicts with `--all-data` and `--entity-type`.
+    #[test]
+    fn parses_clone_schema_all_data_for_real_flag() {
+        let default_args = Arguments::try_parse_from([
+            "fake-sg",
+            "clone-schema",
+            "--server",
+            "https://example.com",
+            "--output",
+            "out.sqlite",
+        ])
+        .unwrap();
+        assert!(matches!(
+            default_args.command,
+            Some(Command::CloneSchema {
+                all_data_for_real: false,
+                ..
+            })
+        ));
+
+        let for_real_args = Arguments::try_parse_from([
+            "fake-sg",
+            "clone-schema",
+            "--server",
+            "https://example.com",
+            "--output",
+            "out.sqlite",
+            "--all-data-for-real",
+        ])
+        .unwrap();
+        assert!(matches!(
+            for_real_args.command,
+            Some(Command::CloneSchema {
+                all_data_for_real: true,
+                ..
+            })
+        ));
+
+        assert!(
+            Arguments::try_parse_from([
+                "fake-sg",
+                "clone-schema",
+                "--server",
+                "https://example.com",
+                "--output",
+                "out.sqlite",
+                "--all-data",
+                "--all-data-for-real",
+            ])
+            .is_err()
+        );
+        assert!(
+            Arguments::try_parse_from([
+                "fake-sg",
+                "clone-schema",
+                "--server",
+                "https://example.com",
+                "--output",
+                "out.sqlite",
+                "--all-data-for-real",
+                "--entity-type",
+                "Page",
+            ])
+            .is_err()
+        );
     }
 
     /// Verify table-based progress percentages handle zero, partial, and complete counts.

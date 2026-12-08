@@ -82,10 +82,19 @@ pub fn credentials(
     }
 }
 
+/// Entity types excluded from default `--all-data` / `all_data=True` clones
+/// unless explicitly requested via `--entity-type` / `entity_types` or
+/// `--all-data-for-real` / `all_data_for_real=True`.
+pub const DEFAULT_EXCLUDED_ENTITY_TYPES: &[&str] =
+    &["EventLogEntry", "Page", "PageHit", "PageSetting"];
+
 /// Select whether to clone no records, all records, or records of specific entity types.
 pub enum DataSelection {
     SchemaOnly,
+    /// Copy all API-visible entity types except [`DEFAULT_EXCLUDED_ENTITY_TYPES`].
     All,
+    /// Copy all API-visible entity types including [`DEFAULT_EXCLUDED_ENTITY_TYPES`].
+    AllIncludingExcluded,
     Entities(BTreeSet<String>),
 }
 
@@ -93,18 +102,24 @@ impl DataSelection {
     /// Validate optional data-selection arguments before contacting the source site.
     pub fn from_options(
         all_data: bool,
+        all_data_for_real: bool,
         entities: Option<Vec<String>>,
     ) -> Result<Self, &'static str> {
-        match (all_data, entities) {
-            (true, Some(_)) => Err("all_data and entity_types cannot be combined"),
-            (true, None) => Ok(Self::All),
-            (false, None) => Ok(Self::SchemaOnly),
-            (false, Some(entities))
+        match (all_data, all_data_for_real, entities) {
+            (true, true, _) => Err("all_data and all_data_for_real cannot be combined"),
+            (true, false, Some(_)) => Err("all_data and entity_types cannot be combined"),
+            (false, true, Some(_)) => Err("all_data_for_real and entity_types cannot be combined"),
+            (true, false, None) => Ok(Self::All),
+            (false, true, None) => Ok(Self::AllIncludingExcluded),
+            (false, false, None) => Ok(Self::SchemaOnly),
+            (false, false, Some(entities))
                 if !entities.is_empty() && entities.iter().all(|e| !e.is_empty()) =>
             {
                 Ok(Self::Entities(entities.into_iter().collect()))
             }
-            (false, Some(_)) => Err("entity_types must contain at least one nonempty entity type"),
+            (false, false, Some(_)) => {
+                Err("entity_types must contain at least one nonempty entity type")
+            }
         }
     }
 }
@@ -409,7 +424,10 @@ pub fn clone_schema_with_progress(
                 "INSERT INTO _fake_sg_site_preferences (name, value) VALUES ('hours_per_day', ?1)",
                 [hours],
             )?;
-            let complete_rules = matches!(selection, DataSelection::All);
+            let complete_rules = matches!(
+                selection,
+                DataSelection::All | DataSelection::AllIncludingExcluded
+            );
             database.execute(
                 "INSERT INTO _fake_sg_site_preferences (name, value) VALUES ('workday_rules_complete', ?1)",
                 [i64::from(complete_rules)],
@@ -456,13 +474,15 @@ pub fn clone_schema_with_progress(
                         &mut warnings,
                         Some(&status_only),
                         include_retired,
+                        false,
                     )
                 } else {
                     records::initialize_empty(&schema, database)
                 }
             })?
         }
-        DataSelection::All => {
+        DataSelection::All | DataSelection::AllIncludingExcluded => {
+            let include_excluded = matches!(selection, DataSelection::AllIncludingExcluded);
             source.report(CloneProgress::WritingSchema {
                 table_count: schema.entities.len(),
             });
@@ -475,6 +495,7 @@ pub fn clone_schema_with_progress(
                     &mut warnings,
                     None,
                     include_retired,
+                    include_excluded,
                 )?;
                 if let Some(storage) = &file_storage {
                     source.report(CloneProgress::Status {
@@ -523,6 +544,7 @@ pub fn clone_schema_with_progress(
                     &mut warnings,
                     Some(&entities_to_copy),
                     include_retired,
+                    false,
                 )?;
                 if let Some(storage) = &file_storage {
                     source.report(CloneProgress::Status {

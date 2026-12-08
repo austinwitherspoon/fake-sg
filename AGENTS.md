@@ -254,11 +254,13 @@ ephemeral in-memory SQLite copy without modifying the source file.
 `fake_sg.clone_schema` creates a new SQLite database with the full schema.
 It always copies `Status` records when `Status` is in the schema, even for
 schema-only and selected-type clones; otherwise it copies no records by default,
-`all_data=True` copies all API-visible active records except `EventLogEntry`
-and `PageHit`, `entity_types` selects types (including `EventLogEntry` and
-`PageHit` when explicitly requested), and `include_retired=True` (CLI:
-`--include-retired`) also copies retired records. The CLI uses `--all-data` or
-repeated `--entity-type` flags. Selected copies discard references to
+`all_data=True` copies all API-visible active records except
+`DEFAULT_EXCLUDED_ENTITY_TYPES` (`EventLogEntry`, `Page`, `PageHit`,
+`PageSetting`), `all_data_for_real=True` (CLI: `--all-data-for-real`) copies
+all API-visible active records including those four types, `entity_types`
+selects types (including any of those four when explicitly requested), and
+`include_retired=True` (CLI: `--include-retired`) also copies retired records.
+The CLI uses `--all-data`, `--all-data-for-real`, or repeated `--entity-type` flags. Selected copies discard references to
 uncopied records and automatically include connections between copied endpoints.
 Data copies include archived projects. Retired copies get their retirement
 second from the source's `Shotgun_{Type}_Retirement` events, which Project

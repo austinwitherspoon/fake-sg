@@ -172,8 +172,9 @@ fn start_server(
 /// Supply either script_name and api_key or login and password. The destination
 /// must not already exist. Network, authentication, and database failures raise
 /// exceptions. By default no records are copied. Set all_data=True to copy all
-/// records (excluding EventLogEntry and PageHit unless explicitly listed in
-/// entity_types), or provide a nonempty entity_types list to copy selected types.
+/// records (excluding EventLogEntry, Page, PageHit, and PageSetting unless
+/// all_data_for_real=True or explicitly listed in entity_types), or provide a
+/// nonempty entity_types list to copy selected types.
 /// Status records are always copied when available in the schema, even for
 /// schema-only and selected-type clones. These options are mutually exclusive.
 /// Selected clones omit references to
@@ -200,7 +201,7 @@ fn start_server(
 /// loads the schema; find/find_one and mutation support are partial.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
-#[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None, sudo_as_login=None, all_data=false, entity_types=None, include_retired=false, account_passwords=None, download_files=false, file_storage=None))]
+#[pyo3(signature = (server, output, *, script_name=None, api_key=None, login=None, password=None, sudo_as_login=None, all_data=false, all_data_for_real=false, entity_types=None, include_retired=false, account_passwords=None, download_files=false, file_storage=None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "The Python API exposes credentials, data selection, and file storage as keywords"
@@ -215,6 +216,7 @@ fn clone_schema(
     password: Option<String>,
     sudo_as_login: Option<String>,
     all_data: bool,
+    all_data_for_real: bool,
     entity_types: Option<Vec<String>>,
     include_retired: bool,
     account_passwords: Option<std::collections::BTreeMap<String, String>>,
@@ -231,8 +233,9 @@ fn clone_schema(
             .map_err(PyValueError::new_err)?;
     let account_passwords = AccountPasswords::new(account_passwords.unwrap_or_default())
         .map_err(PyValueError::new_err)?;
-    let selection = schema_clone::DataSelection::from_options(all_data, entity_types)
-        .map_err(PyValueError::new_err)?;
+    let selection =
+        schema_clone::DataSelection::from_options(all_data, all_data_for_real, entity_types)
+            .map_err(PyValueError::new_err)?;
     let warnings = py
         .detach(|| {
             schema_clone::clone_schema_with_files(
