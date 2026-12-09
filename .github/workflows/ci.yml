@@ -65,5 +65,9 @@ jobs:
         run: cargo test --locked
       - name: Build the Python extension
         run: uv sync --locked
+      # Each test module starts its own server, so whole files run in parallel
+      # (--dist loadfile) without building any module's site twice. Windows
+      # runners stay serial: four workers there took 14.5 minutes against
+      # 9.5 serially.
       - name: Python tests
-        run: uv run --no-sync pytest python_tests
+        run: uv run --no-sync pytest python_tests ${{ runner.os != 'Windows' && '-n auto --dist loadfile' || '' }}

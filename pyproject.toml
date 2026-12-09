@@ -13,6 +13,7 @@ readme = "README.md"
 [dependency-groups]
 dev = [
     "pytest>=8",
+    "pytest-xdist>=3.8.0",
     "python-dotenv>=1.2.4",
     "shotgun-api3>=3.10.5",
 ]
