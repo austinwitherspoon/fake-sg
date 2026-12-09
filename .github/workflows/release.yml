@@ -9,6 +9,10 @@
 # standalone `fake-sg` CLI and abi3 Python wheels for Linux (glibc and musl),
 # macOS, and Windows on x86_64 and arm64, publishes the wheels and
 # sdist to PyPI, and creates a GitHub release listing every wheel and binary.
+# A release created first in GitHub's Releases page (which pushes its new tag
+# and so starts this workflow) is updated instead: the built files are
+# uploaded to it and its title and notes are replaced with the ones a pushed
+# tag would get.
 # Each wheel carries
 # the native CLI in its scripts directory, so `pip install fake-sg` also puts
 # `fake-sg` on PATH. Nothing is published unless CI and every build pass.
@@ -228,7 +232,7 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
 
   github-release:
-    name: Create GitHub release
+    name: Create or update GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [version, pypi]
     runs-on: ubuntu-latest
@@ -269,13 +273,28 @@ jobs:
             echo
             echo "Checksums: [SHA256SUMS]($url/SHA256SUMS)"
           } > ../notes.md
-      - name: Create the release
+      # `gh release edit` cannot generate notes, so both paths ask GitHub for
+      # them and append them to ours, as `gh release create --generate-notes`
+      # would. A release made in GitHub's Releases page already exists when
+      # this runs; its files, title, notes, and prerelease flag are replaced.
+      - name: Create or update the release
         run: |
-          prerelease=()
-          [[ "$TAG" == *-* ]] && prerelease=(--prerelease)
-          gh release create "$TAG" assets/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "$TAG" \
-            --notes-file notes.md \
-            --generate-notes \
-            "${prerelease[@]}"
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            -f tag_name="$TAG" --jq .body > generated.md
+          { cat notes.md; echo; echo; cat generated.md; } > body.md
+          prerelease=false
+          [[ "$TAG" == *-* ]] && prerelease=true
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" assets/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --notes-file body.md \
+              --prerelease="$prerelease"
+          else
+            gh release create "$TAG" assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TAG" \
+              --notes-file body.md \
+              --prerelease="$prerelease"
+          fi

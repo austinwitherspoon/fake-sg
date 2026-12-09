@@ -217,7 +217,8 @@ planned features as already implemented.
   `.github/scripts/absolute_readme_links.py` so they work on PyPI (keep
   README links relative in source), builds abi3 wheels and CLI archives for Linux glibc/musl, macOS,
   and Windows on x86_64 and arm64, publishes to PyPI through trusted publishing,
-  then creates the GitHub release.
+  then creates the GitHub release, or, when the release was made first in
+  GitHub's Releases page, uploads to it and replaces its title and notes.
 - `python_tests/`: pytest integration tests, one module per behavior.
   `conftest.py` loads the reference snapshot and builds the shared synthetic
   site (`client`) and permission callers (`permission_clients`); each module
