@@ -89,7 +89,9 @@ jobs:
           - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, manylinux: "2_28" }
           - { runner: ubuntu-latest, target: x86_64-unknown-linux-musl, manylinux: musllinux_1_2 }
           - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, manylinux: musllinux_1_2 }
-          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+          # Cross-compiled on Apple Silicon, which is much faster than the Intel
+          # runners. The smoke test runs the x86_64 wheel and CLI under Rosetta.
+          - { runner: macos-latest, target: x86_64-apple-darwin, python-arch: x64 }
           - { runner: macos-latest, target: aarch64-apple-darwin }
           - { runner: windows-latest, target: x86_64-pc-windows-msvc }
           - { runner: windows-11-arm, target: aarch64-pc-windows-msvc }
@@ -106,6 +108,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+          architecture: ${{ matrix.python-arch }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -154,9 +157,17 @@ jobs:
         run: |
           python -m venv smoke
           if [[ "$RUNNER_OS" == Windows ]]; then bin=smoke/Scripts; else bin=smoke/bin; fi
-          "$bin/python" -m pip install --no-index --find-links dist fake-sg
+          # The x86_64 macOS build runs on Apple Silicon. Its universal2 Python
+          # starts as arm64 unless asked otherwise, so run it as x86_64 under
+          # Rosetta, and check that it is, so pip accepts the x86_64 wheel.
+          python=("$bin/python")
+          if [[ "$TARGET" == x86_64-apple-darwin && "$(uname -m)" == arm64 ]]; then
+            python=(arch -x86_64 "$bin/python")
+            "${python[@]}" -c "import platform; assert platform.machine() == 'x86_64', platform.machine()"
+          fi
+          "${python[@]}" -m pip install --no-index --find-links dist fake-sg
           "$bin/$EXE" --help
-          "$bin/python" -c "import fake_sg; assert callable(fake_sg.start_server)"
+          "${python[@]}" -c "import fake_sg; assert callable(fake_sg.start_server)"
 
       - name: Smoke-test the wheel (musl)
         if: ${{ contains(matrix.target, 'musl') }}
