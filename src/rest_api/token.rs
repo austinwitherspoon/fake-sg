@@ -235,9 +235,9 @@ fn issue(
             .and_then(Value::as_str)
             .map(str::to_owned);
         let claim = match (kind, sudo_login.is_some()) {
-            ("HumanUser" | "ApiUser", true) => identity::Claim::Human(name.to_owned()),
-            ("HumanUser", false) => identity::Claim::Human(name.to_owned()),
-            ("ApiUser", false) => identity::Claim::Script(name.to_owned()),
+            ("HumanUser" | "ApiUser", true) => identity::Claim::human(name),
+            ("HumanUser", false) => identity::Claim::human(name),
+            ("ApiUser", false) => identity::Claim::script(name),
             _ => return fault(StatusCode::UNAUTHORIZED, 102, "Unauthorized"),
         };
         (

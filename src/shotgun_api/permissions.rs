@@ -14,6 +14,15 @@ fn has_permission_data(database: &Connection) -> ReadResult<bool> {
     Ok(permissions::has_data(database)?)
 }
 
+/// Tell whether the request's caller was taken on trust and matched no user record.
+fn unchecked_caller(database: &Connection) -> ReadResult<bool> {
+    Ok(database.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master          WHERE type = 'table' AND name = '_fake_sg_unchecked_caller')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 /// One caller's cloned rule set, shared by human and script permission checks.
 pub(super) struct ReadPermissions {
     role: Value,
@@ -56,6 +65,11 @@ pub(super) fn assigned_role(
 
 impl ReadPermissions {
     /// Resolve the caller's role when permission metadata is present.
+    ///
+    /// Returns `None`, allowing everything, when there is no permission data
+    /// or when authentication is off and the claimed caller has no record
+    /// (`temp._fake_sg_unchecked_caller`, set by `write::initialize_actor`).
+    /// Any other missing caller is a fault rather than an unrestricted role.
     pub(super) fn load(schema: &schema::Schema, database: &Connection) -> ReadResult<Option<Self>> {
         if !has_permission_data(database)? {
             return Ok(None);
@@ -67,6 +81,9 @@ impl ReadPermissions {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
+        if actor.is_none() && unchecked_caller(database)? {
+            return Ok(None);
+        }
         let (kind, id) = actor.ok_or_else(|| {
             fault("Cannot evaluate permissions: caller is not present in the cloned database")
         })?;
@@ -1119,6 +1136,41 @@ mod tests {
     /// Read a selected rule's ID.
     fn id(rule: Option<&Value>) -> Option<i64> {
         rule.and_then(|rule| rule.get("id")).and_then(Value::as_i64)
+    }
+
+    /// A claimed caller with no user record gets full permissions only when
+    /// authentication is off; with it on, the missing caller still faults.
+    #[test]
+    fn unknown_caller_is_unrestricted_only_without_authentication() {
+        use crate::shotgun_api::{identity::Claim, write::initialize_actor};
+
+        let database = rusqlite::Connection::open_in_memory().unwrap();
+        database
+            .execute_batch(
+                "CREATE TABLE _fake_sg_permission_roles (set_id INTEGER, entity_type TEXT);",
+            )
+            .unwrap();
+        let schema = Schema::default();
+        for claim in [Claim::human("nobody"), Claim::script("nobody")] {
+            let unchecked = claim.clone().checked_if(false);
+            initialize_actor(&schema, &database, Some(&unchecked)).unwrap();
+            assert!(ReadPermissions::load(&schema, &database).unwrap().is_none());
+            database
+                .execute_batch(
+                    "DROP TABLE temp._fake_sg_actor; DROP TABLE temp._fake_sg_unchecked_caller;",
+                )
+                .unwrap();
+
+            let checked = claim.checked_if(true);
+            initialize_actor(&schema, &database, Some(&checked)).unwrap();
+            let Err(error) = ReadPermissions::load(&schema, &database) else {
+                panic!("a checked caller without a record must not be unrestricted");
+            };
+            assert!(format!("{error:?}").contains("caller is not present"));
+            database
+                .execute_batch("DROP TABLE temp._fake_sg_actor;")
+                .unwrap();
+        }
     }
 
     /// Entity rules beat wildcards, field rules beat entity rules, and the

@@ -88,9 +88,10 @@ port = start_server("schema.sqlite")  # Picks a free port (or pass port=3000)
 sg = Shotgun(f"http://127.0.0.1:{port}", script_name="test", api_key="test")
 ```
 
-If permission data was cloned, requests require a copied user or script with a
-matching name and an assigned cloned role; see
-[Site permissions](#site-permissions).
+If permission data was cloned, a copied user or script with a matching name
+uses its assigned cloned role. With authentication off (the default), a login
+or script name that matches no record gets full permissions, so schema-only
+clones work with any credentials; see [Site permissions](#site-permissions).
 
 By default the server accepts any password or script key for any login or
 script name, so tests can connect without stored credentials. Pass
@@ -331,9 +332,11 @@ exceptions are listed in [COMPATIBILITY.md](COMPATIBILITY.md).
 1. **Clone them.** Every clone copies both permission catalogs (people and
    scripts), including the default templates, when the cloning account can
    read the permission pages. Otherwise cloning warns and permissions are not
-   enforced. Callers must exist as records with a role, so use `--all-data`, or
-   include `HumanUser`, `ApiUser`, and `PermissionRuleSet` when selecting
-   entity types.
+   enforced. To enforce a role, its caller must exist as a record, so use
+   `--all-data`, or include `HumanUser`, `ApiUser`, and `PermissionRuleSet`
+   when selecting entity types. With authentication off, a caller with no
+   record skips permission checks entirely; with it on, unknown callers are
+   rejected.
 2. **Use them.** Permissions are enforced as soon as the server starts from a
    clone with catalogs. Connect as a copied user or script. Any password works
    unless you start the server with `authentication=True` and give accounts

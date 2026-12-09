@@ -117,10 +117,11 @@ fn verify(
         .ok_or_else(invalid)?;
     let sudo_login = claims.get("sudo_as_login").and_then(Value::as_str);
     let claim = match (kind, sudo_login) {
-        ("HumanUser" | "ApiUser", Some(_)) | ("HumanUser", None) => Claim::Human(name.to_owned()),
-        ("ApiUser", None) => Claim::Script(name.to_owned()),
+        ("HumanUser" | "ApiUser", Some(_)) | ("HumanUser", None) => Claim::human(name),
+        ("ApiUser", None) => Claim::script(name),
         _ => return Err(invalid()),
-    };
+    }
+    .checked_if(authentication);
     if authentication {
         let schema = schema
             .read()
@@ -141,7 +142,7 @@ fn verify(
         }
         if let Some(login) = sudo_login {
             let target_status =
-                identity::account_status(&schema, database, &Claim::Human(login.to_owned()))
+                identity::account_status(&schema, database, &Claim::human(login))
                     .map_err(|error| BearerError::Internal(format!("{error:?}").into()))?;
             match target_status {
                 AccountStatus::Active => {}
@@ -297,7 +298,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             verify(&schema, &database, false, &human),
-            Ok(Claim::Human(name)) if name == "alice"
+            Ok(claim) if claim.parts() == ("HumanUser", "login", "alice")
         ));
         let script = jwt::sign(
             &key,
@@ -309,7 +310,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             verify(&schema, &database, false, &script),
-            Ok(Claim::Script(name)) if name == "bot"
+            Ok(claim) if claim.parts() == ("ApiUser", "firstname", "bot")
         ));
         let sudo = jwt::sign(
             &key,
@@ -321,7 +322,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             verify(&schema, &database, false, &sudo),
-            Ok(Claim::Human(name)) if name == "bob"
+            Ok(claim) if claim.parts() == ("HumanUser", "login", "bob")
         ));
         let parts: Vec<_> = human.split('.').collect();
         let tampered = format!("{}.{}.{}", parts[0], parts[1], "A".repeat(parts[2].len()));
@@ -385,7 +386,7 @@ mod tests {
         };
         assert!(matches!(
             verify(&schema, &database, true, &sign("admin", 1, None)),
-            Ok(Claim::Human(name)) if name == "admin"
+            Ok(claim) if claim.parts() == ("HumanUser", "login", "admin")
         ));
         assert!(matches!(
             verify(&schema, &database, true, &sign("disabled_user", 2, None)),

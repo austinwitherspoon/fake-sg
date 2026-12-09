@@ -29,6 +29,8 @@ SQLite file, optionally including all records or selected entity types. Servers
 load the schema into memory at startup; find/find_one support is partial.
 Cloned permission roles are enforced for copied users and scripts; edit them
 through the site's permission web pages (see README.md, "Site permissions").
+With authentication off, a login or script name with no record gets full
+permissions, so schema-only clones accept any caller.
 By default any password or script key is accepted; pass authentication=True to
 start_server to check them against stored salted hashes. Clones have no real
 passwords, so set them with clone_schema's account_passwords or through the API.

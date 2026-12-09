@@ -1093,6 +1093,11 @@ pub(super) fn next_id(transaction: &Transaction<'_>, name: &str) -> Result<i64, 
 }
 
 /// Resolve the caller's identity into connection-local context for reads and writes.
+///
+/// A known caller is recorded in `temp._fake_sg_actor`. A caller taken on
+/// trust with authentication off (see [`Claim::checked_if`]) that matches no
+/// active user instead creates `temp._fake_sg_unchecked_caller`, which tells
+/// permission checks to allow everything rather than fault.
 pub(super) fn initialize_actor(
     schema: &Schema,
     transaction: &Connection,
@@ -1104,17 +1109,35 @@ pub(super) fn initialize_actor(
     let Some(claim) = claim else {
         return Ok(());
     };
-    let (kind, field, name) = match claim {
-        Claim::Human(name) => ("HumanUser", "login", name),
-        Claim::Script(name) => ("ApiUser", "firstname", name),
-    };
+    match claimed_user(schema, transaction, claim)? {
+        Some((kind, id)) => {
+            transaction.execute("INSERT INTO _fake_sg_actor VALUES (?1, ?2)", (kind, id))?;
+        }
+        None if claim.is_unchecked() => {
+            transaction
+                .execute_batch("CREATE TEMP TABLE _fake_sg_unchecked_caller (unused INTEGER)")?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Find the one active user record a claim names, as `(entity_type, id)`.
+///
+/// Returns `None` when no active user matches, and fails when several do.
+fn claimed_user(
+    schema: &Schema,
+    transaction: &Connection,
+    claim: &Claim,
+) -> Result<Option<(&'static str, i64)>, ReadError> {
+    let (kind, field, name) = claim.parts();
     let Some(column) = schema
         .entities
         .get(kind)
         .and_then(|entity| entity.fields.get(field))
         .and_then(|field| field.storage.scalar_column())
     else {
-        return Ok(());
+        return Ok(None);
     };
     let collation = if kind == "HumanUser" {
         " COLLATE NOCASE"
@@ -1143,10 +1166,7 @@ pub(super) fn initialize_actor(
     if ids.len() > 1 {
         return Err(fault("Caller identity matches more than one active user"));
     }
-    if let Some(id) = ids.first() {
-        transaction.execute("INSERT INTO _fake_sg_actor VALUES (?1, ?2)", (kind, id))?;
-    }
-    Ok(())
+    Ok(ids.first().map(|id| (kind, *id)))
 }
 
 /// Mark a Reply's parent Note read for the caller after the Reply is written,

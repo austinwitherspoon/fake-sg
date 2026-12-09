@@ -64,7 +64,9 @@ Clones record the source's JavaScript entity order (`javascript_position`),
 which Shotgun uses when it lists valid entity types in `entity_type` write faults.
 `info()` returns the source's keys with values describing fake-sg. Requests
 need a script key, login/password, or session credential in Shotgun's order.
-Authentication is off by default (any password works); `authentication=True` /
+Authentication is off by default (any password works, and a claimed caller with
+no user record skips permission checks: `Claim::checked_if` marks it and
+`write::initialize_actor` creates `temp._fake_sg_unchecked_caller`); `authentication=True` /
 `--authentication` checks salted PBKDF2 hashes in `HumanUser.password_proxy` and
 `ApiUser.salted_password` (`src/credentials.rs`). Sessions are stored as token
 digests in `_fake_sg_sessions` and expire per `session_expiry`

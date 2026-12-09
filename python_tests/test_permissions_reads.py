@@ -7,10 +7,13 @@ reference server.
 
 import json
 import sqlite3
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 import pytest
 from shotgun_api3 import Shotgun
-from shotgun_api3.shotgun import Fault
+from shotgun_api3.shotgun import AuthenticationFault, Fault
 
 from permission_catalog import read_permission_catalog, set_read_rules, write_permission_catalog
 
@@ -610,12 +613,93 @@ def test_assigned_project_visibility_with_retired_records(permission_clients, ki
     assert not sg.find_one("Asset", [["id", "is", 9000011]], retired_only=True)
 
 
-def test_missing_permission_caller_fails_explicitly(permission_clients):
-    """Do not treat an unknown claimed caller as an unrestricted role."""
-    clients, _ = permission_clients
-    unknown = Shotgun(clients["HumanUser"].base_url, login="unknown-caller", password="unchecked")
+def deny_assets(path):
+    """Deny reading and creating Assets in both synthetic roles."""
+    for kind in ("HumanUser", "ApiUser"):
+        set_read_rules(path, kind, "see_entity", [
+            {"id": 10, "allow": True, "parameter_1": None},
+            {"id": 42, "allow": False, "parameter_1": "Asset"},
+        ])
+        set_read_rules(path, kind, "create_entity", [
+            {"id": 12, "allow": True, "parameter_1": None},
+            {"id": 45, "allow": False, "parameter_1": "Asset"},
+        ])
+
+
+@pytest.mark.parametrize("credentials", [
+    {"login": "unknown-caller", "password": "unchecked"},
+    {"script_name": "unknown-script", "api_key": "unchecked"},
+])
+def test_unknown_caller_has_full_permissions_without_authentication(permission_clients, credentials):
+    """Give a caller with no user record full permissions when authentication is off.
+
+    A schema-only clone has permission roles but no users, so any claimed
+    login or script name is unknown. Known callers keep their roles' rules.
+    """
+    clients, path = permission_clients
+    deny_assets(path)
+    unknown = Shotgun(clients["HumanUser"].base_url, **credentials)
     try:
-        with pytest.raises(Fault, match="caller is not present in the cloned database"):
-            unknown.find("Asset", [["id", "is", 9000011]])
+        assert unknown.find_one("Asset", [["id", "is", 9000011]], ["code"])["code"] == "synthetic-asset"
+        assert unknown.summarize("Asset", [["id", "is", 9000011]], [{"field": "id", "type": "count"}])
+        project = {"type": "Project", "id": 9000015}
+        created = unknown.create("Asset", {"code": "unknown-caller-asset", "project": project})
+        unknown.update("Asset", created["id"], {"code": "unknown-caller-renamed"})
+        assert unknown.delete("Asset", created["id"])
     finally:
         unknown.close()
+    for kind, sg in clients.items():
+        with pytest.raises(Fault, match="Entity of type Asset can not be accessed by this user"):
+            sg.find("Asset", [["id", "is", 9000011]])
+        with pytest.raises(Fault, match="PermissionRule 4[25]: DENY"):
+            sg.create("Asset", {"code": f"denied-{kind}", "project": {"type": "Project", "id": 9000015}})
+
+
+def test_unknown_rest_caller_has_full_permissions_without_authentication(permission_clients):
+    """Give a REST caller with no user record full permissions when authentication is off."""
+    clients, path = permission_clients
+    deny_assets(path)
+    base_url = clients["HumanUser"].base_url
+
+    def get_asset(username):
+        """Read Asset 9000011 over REST as ``username``, returning status and body."""
+        grant = Request(
+            f"{base_url}/api/v1/auth/access_token",
+            data=urlencode({"grant_type": "password", "username": username, "password": "x"}).encode(),
+            headers={"Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+        )
+        with urlopen(grant) as response:
+            token = json.load(response)["access_token"]
+        request = Request(
+            f"{base_url}/api/v1/entity/assets/9000011",
+            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+        )
+        try:
+            response = urlopen(request)
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.status, json.load(response)
+
+    status, body = get_asset("unknown-caller")
+    assert status == 200 and body["data"]["id"] == 9000011
+    status, _ = get_asset("permission-human")
+    assert status != 200
+
+
+def test_unknown_caller_is_rejected_with_authentication(permission_clients):
+    """Keep refusing an unknown caller when authentication is on, instead of granting access."""
+    from fake_sg import start_server
+
+    _, path = permission_clients
+    url = f"http://127.0.0.1:{start_server(str(path), authentication=True)}"
+    for credentials in (
+        {"login": "unknown-caller", "password": "unchecked"},
+        {"script_name": "unknown-script", "api_key": "unchecked"},
+    ):
+        unknown = Shotgun(url, **credentials)
+        try:
+            with pytest.raises(AuthenticationFault, match="Can't authenticate"):
+                unknown.find("Asset", [["id", "is", 9000011]])
+        finally:
+            unknown.close()

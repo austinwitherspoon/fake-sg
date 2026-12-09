@@ -29,12 +29,61 @@ use crate::{
 
 /// A caller's identity, matched to user records by name for attribution and permissions.
 #[derive(Clone, Debug)]
-pub(crate) enum Claim {
-    Human(String),
-    Script(String),
+pub(crate) struct Claim {
+    /// Whether the name is a human login or a script name.
+    human: bool,
+    /// The claimed login (human) or script name.
+    name: String,
+    /// Whether the server took the name on trust because authentication is off.
+    ///
+    /// Only such a claim may name a user missing from the database, and it is
+    /// then given full permissions instead of a role.
+    unchecked: bool,
 }
 
 impl Claim {
+    /// Claim a human user by login, checked against a record unless marked otherwise.
+    pub(crate) fn human(login: impl Into<String>) -> Self {
+        Self {
+            human: true,
+            name: login.into(),
+            unchecked: false,
+        }
+    }
+
+    /// Claim a script (`ApiUser`) by name, checked against a record unless marked otherwise.
+    pub(crate) fn script(name: impl Into<String>) -> Self {
+        Self {
+            human: false,
+            name: name.into(),
+            unchecked: false,
+        }
+    }
+
+    /// Mark the claim as taken on trust when the server's authentication is off.
+    ///
+    /// Call this where a request's credential becomes the caller, so a caller
+    /// with no matching record gets full permissions only with authentication off.
+    pub(crate) fn checked_if(mut self, authentication: bool) -> Self {
+        self.unchecked = !authentication;
+        self
+    }
+
+    /// Tell whether the claim was accepted without checking it against a record.
+    pub(crate) fn is_unchecked(&self) -> bool {
+        self.unchecked
+    }
+
+    /// Tell whether the claim names a human user rather than a script.
+    pub(crate) fn is_human(&self) -> bool {
+        self.human
+    }
+
+    /// Return the claimed login or script name.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Return the user entity type this claim refers to: `HumanUser` or `ApiUser`.
     pub(crate) fn kind(&self) -> &'static str {
         self.parts().0
@@ -42,9 +91,10 @@ impl Claim {
 
     /// Return the entity type, name field, and name this claim refers to.
     pub(crate) fn parts(&self) -> (&'static str, &'static str, &str) {
-        match self {
-            Self::Human(login) => ("HumanUser", "login", login),
-            Self::Script(name) => ("ApiUser", "firstname", name),
+        if self.human {
+            ("HumanUser", "login", &self.name)
+        } else {
+            ("ApiUser", "firstname", &self.name)
         }
     }
 }
@@ -243,16 +293,18 @@ fn find_account(
     if !table_exists(database, entity)? {
         return Ok(None);
     }
-    let secret_field = match claim {
-        Claim::Human(_) => "password_proxy",
-        Claim::Script(_) => credentials::SCRIPT_KEY_FIELD,
+    let secret_field = if claim.is_human() {
+        "password_proxy"
+    } else {
+        credentials::SCRIPT_KEY_FIELD
     };
     let secret = column(secret_field).unwrap_or_else(|| "NULL".to_owned());
-    let status = match claim {
-        Claim::Human(_) => column("sg_status_list").unwrap_or_else(|| "'act'".to_owned()),
-        Claim::Script(_) => "'act'".to_owned(),
+    let status = if claim.is_human() {
+        column("sg_status_list").unwrap_or_else(|| "'act'".to_owned())
+    } else {
+        "'act'".to_owned()
     };
-    let collation = if matches!(claim, Claim::Human(_)) {
+    let collation = if claim.is_human() {
         " COLLATE NOCASE"
     } else {
         ""
@@ -292,15 +344,18 @@ fn check_secret(
     let connection = open(database)?;
     let account = find_account(schema, &connection, claim)?;
     let denied = || {
-        AuthError::Denied(match claim {
-            Claim::Human(login) => format!("Can't authenticate user '{login}'."),
-            Claim::Script(name) => format!("Can't authenticate script '{name}'"),
+        let name = claim.name();
+        AuthError::Denied(if claim.is_human() {
+            format!("Can't authenticate user '{name}'.")
+        } else {
+            format!("Can't authenticate script '{name}'")
         })
     };
     let account = account.ok_or_else(denied)?;
-    if let (Claim::Human(login), true) = (claim, account.disabled) {
+    if claim.is_human() && account.disabled {
         return Err(AuthError::Denied(format!(
-            "Can't authenticate user '{login}' because the account is disabled."
+            "Can't authenticate user '{}' because the account is disabled.",
+            claim.name()
         )));
     }
     if credentials::verify_secret(secret, account.secret.as_deref()) {
@@ -403,9 +458,10 @@ fn check_session(
         )));
     }
     let claim = match user_type.as_str() {
-        "ApiUser" => Claim::Script(user_name),
-        _ => Claim::Human(user_name),
-    };
+        "ApiUser" => Claim::script(user_name),
+        _ => Claim::human(user_name),
+    }
+    .checked_if(authentication);
     if authentication {
         let still_active = match (find_account(schema, &connection, &claim)?, user_id) {
             (Some(account), Some(id)) => account.id == id && !account.disabled,
@@ -448,12 +504,12 @@ fn authenticate(
 ) -> Result<Caller, AuthError> {
     match credential {
         Credential::Script { name, key } => {
-            let claim = Claim::Script(name.to_owned());
+            let claim = Claim::script(name).checked_if(authentication);
             let user_id = check_secret(schema, database, authentication, &claim, key)?;
             Ok(Caller { claim, user_id })
         }
         Credential::User { login, password } => {
-            let claim = Claim::Human(login.to_owned());
+            let claim = Claim::human(login).checked_if(authentication);
             let user_id = check_secret(schema, database, authentication, &claim, password)?;
             Ok(Caller { claim, user_id })
         }
@@ -528,7 +584,7 @@ pub(crate) fn sudo(
     if login.is_empty() {
         return Err(unknown());
     }
-    let claim = Claim::Human(login.to_owned());
+    let claim = Claim::human(login).checked_if(authentication);
     if !authentication {
         return Ok(Caller {
             claim,
