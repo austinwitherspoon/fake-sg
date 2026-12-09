@@ -27,7 +27,7 @@ pub mod schema_clone;
 mod python;
 
 /// Settings chosen when a server starts.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ServerOptions {
     /// Check passwords and script keys against their stored salted hashes.
     ///
@@ -47,6 +47,26 @@ pub struct ServerOptions {
     /// `Not Found`. When on, they keep subscriptions in SQLite following
     /// `shotgun_api3`'s documented contract, which no observed server shows.
     pub user_subscriptions: bool,
+    /// Let `create` set a new record's `id`, so tests can choose stable IDs.
+    ///
+    /// On by default. The reference server rejects `id` on create as read
+    /// only; fake-sg instead uses a supplied `id` when no record of that type
+    /// (active or retired) already has it, and later generated IDs continue
+    /// after it. Turn it off to fault like the reference server.
+    pub create_with_ids: bool,
+}
+
+impl Default for ServerOptions {
+    /// Use SQLite file storage, no password checks, no local subscriptions,
+    /// and allow creates to choose their record IDs.
+    fn default() -> Self {
+        Self {
+            authentication: false,
+            file_storage: file_storage::FileStorage::default(),
+            user_subscriptions: false,
+            create_with_ids: true,
+        }
+    }
 }
 
 /// Build shared web routes using the loaded schema and its SQLite database.

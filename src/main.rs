@@ -38,6 +38,10 @@ struct Arguments {
     /// a site without subscription management).
     #[arg(long)]
     user_subscriptions: bool,
+    /// Reject `id` in creates as read only, like the reference server
+    /// (default: a create may choose an unused `id`).
+    #[arg(long = "no-create-with-ids", action = clap::ArgAction::SetFalse)]
+    create_with_ids: bool,
     /// Load the database into an ephemeral in-memory copy without writing to the on-disk file.
     #[arg(long)]
     in_memory: bool,
@@ -468,6 +472,7 @@ fn run(arguments: Arguments) -> Result<(), BoxError> {
                     authentication: arguments.authentication,
                     file_storage,
                     user_subscriptions: arguments.user_subscriptions,
+                    create_with_ids: arguments.create_with_ids,
                 };
                 axum::serve(listener, app(schema, database, options))
                     .await

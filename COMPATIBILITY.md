@@ -30,7 +30,7 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `create`, `update` | Partial | Create, update-field, value-specific, and conditional update permissions are enforced. Some field types can't be written. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
+| `create`, `update` | Partial | Create, update-field, value-specific, and conditional update permissions are enforced. Some field types can't be written. By default `create` may set an unused `id` (any record of the type, active or retired, blocks it) so tests can choose stable IDs; the reference server rejects `id` as read only, which `create_with_ids=False` / `--no-create-with-ids` restores. See [Creating, updating, and deleting records](#creating-updating-and-deleting-records). |
 | `delete`, `revive` | Partial | Retirement and conditional retirement permissions are enforced. `revive()` restores Project-owned records retired before cloning, but not other cascades. See [Deleting and reviving](#deleting-and-reviving). |
 | `batch` | Partial | Batching itself matches Shotgun: requests run in order in one transaction, any fault rolls back the whole batch, and faults use Shotgun's text. Each request has the same differences as a standalone `create`, `update`, or `delete`. |
 

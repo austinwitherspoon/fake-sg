@@ -36,8 +36,10 @@ start_server to check them against stored salted hashes. Clones have no real
 passwords, so set them with clone_schema's account_passwords or through the API.
 Session tokens are always checked and expire. Like a site without subscription
 management, user subscription calls fail with "Not Found" unless
-user_subscriptions=True stores them locally. See COMPATIBILITY.md for the
-limitations.
+user_subscriptions=True stores them locally. Unlike the reference server,
+create() may set an unused "id" so tests can pick stable IDs; pass
+create_with_ids=False to reject it as read only, as the reference server does.
+See COMPATIBILITY.md for the limitations.
 The REST API is served on the same port under /api/v1.1; use an HTTP client
 with a bearer token from /auth/access_token to call supported REST routes.
 Available cloned OpenAPI documents are served at /spec.json and /spec.yaml.
@@ -51,6 +53,7 @@ Usage:
     url = f"http://127.0.0.1:{port}/"
     secure_port = start_server("schema.sqlite", authentication=True)
     subscription_port = start_server("schema.sqlite", user_subscriptions=True)
+    strict_port = start_server("schema.sqlite", create_with_ids=False)
 
     from fake_sg import clone_schema
     clone_schema(server, "schema.sqlite", login=login, password=password)
@@ -97,11 +100,15 @@ static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 /// "Not Found", as on a site without subscription management. Set
 /// user_subscriptions=True to store subscriptions locally instead, following
 /// shotgun_api3's documented contract.
+/// create() accepts an "id" field for a new record when no record of that type,
+/// active or retired, already has it; set create_with_ids=False to reject it as
+/// read only, like the reference server.
 /// Set in_memory=True to load the on-disk database into an isolated, ephemeral
 /// in-memory copy so mutations never modify the source file.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
-#[pyo3(signature = (database, port=None, *, authentication=false, file_storage=None, user_subscriptions=false, in_memory=false))]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (database, port=None, *, authentication=false, file_storage=None, user_subscriptions=false, in_memory=false, create_with_ids=true))]
 fn start_server(
     py: Python<'_>,
     database: String,
@@ -110,6 +117,7 @@ fn start_server(
     file_storage: Option<String>,
     user_subscriptions: bool,
     in_memory: bool,
+    create_with_ids: bool,
 ) -> PyResult<u16> {
     py.detach(|| -> PyResult<u16> {
         let database_path = std::path::Path::new(&database);
@@ -154,6 +162,7 @@ fn start_server(
                                 authentication,
                                 file_storage,
                                 user_subscriptions,
+                                create_with_ids,
                             },
                         ),
                     )

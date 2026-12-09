@@ -130,6 +130,17 @@ Like the reference server, a site without subscription management,
 `Not Found`. Pass `user_subscriptions=True` (or `--user-subscriptions`) to store
 subscriptions locally instead, following `shotgun_api3`'s documented contract.
 
+Unit tests often want records with known IDs, so by default `create()` accepts
+an `id` field and uses it when no record of that type, active or retired,
+already has it; a used ID faults. Later generated IDs continue after the
+highest one in use. The reference server rejects `id` on create as read only;
+pass `create_with_ids=False` (or `--no-create-with-ids`) to do the same:
+
+```python
+shot = sg.create("Shot", {"id": 1000, "code": "sh010", "project": project})
+strict_port = start_server("schema.sqlite", create_with_ids=False)
+```
+
 By default, mutations write directly to the on-disk SQLite file. Pass
 `in_memory=True` to `start_server` (or `--in-memory` on the command line) to
 load the on-disk database into an isolated, ephemeral in-memory copy instead.
@@ -148,6 +159,7 @@ cargo run -- schema.sqlite --in-memory  # Run against an ephemeral in-memory cop
 cargo run -- schema.sqlite --authentication  # Check passwords and keys
 cargo run -- schema.sqlite --file-storage uploads  # Store file bytes outside SQLite
 cargo run -- schema.sqlite --user-subscriptions  # Store user subscriptions locally
+cargo run -- schema.sqlite --no-create-with-ids  # Reject `id` on create, like Shotgun
 ```
 
 This starts the server on port `3000`. Open <http://localhost:3000/> to confirm

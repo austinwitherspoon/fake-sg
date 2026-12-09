@@ -344,6 +344,7 @@ def test_python_api_has_editor_metadata() -> None:
         "file_storage": str | None,
         "user_subscriptions": bool,
         "in_memory": bool,
+        "create_with_ids": bool,
         "return": int,
     }
     assert ast.unparse(function.args.defaults[0]) == "None"

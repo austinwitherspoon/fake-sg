@@ -1092,6 +1092,68 @@ pub(super) fn next_id(transaction: &Transaction<'_>, name: &str) -> Result<i64, 
     Ok(id)
 }
 
+/// Split a create's `id` field from the rest so the request can choose its record ID.
+///
+/// Returns the requested ID, if any, and the remaining fields. The ID must be
+/// a positive 32-bit integer, the range of the source's ID columns.
+fn take_requested_id(name: &str, fields: &[Value]) -> Result<(Option<i64>, Vec<Value>), ReadError> {
+    let mut requested = None;
+    let mut rest = Vec::with_capacity(fields.len());
+    for entry in fields {
+        if entry.get("field_name").and_then(Value::as_str) != Some("id") {
+            rest.push(entry.clone());
+            continue;
+        }
+        let id = entry
+            .get("value")
+            .and_then(Value::as_i64)
+            .filter(|id| (1..=i64::from(i32::MAX)).contains(id))
+            .ok_or_else(|| {
+                fault(format!(
+                    "API create() {name}.id must be a positive integer no greater than {}:\n{}",
+                    i32::MAX,
+                    super::read::ruby_value(entry)
+                ))
+            })?;
+        if requested.replace(id).is_some() {
+            return Err(fault("Duplicate mutation field"));
+        }
+    }
+    Ok((requested, rest))
+}
+
+/// Reserve a create's requested ID, faulting when a record of the type already has it.
+///
+/// Retired records keep their IDs, so they block reuse too. Later generated
+/// IDs continue after the highest ID in use.
+fn claim_requested_id(
+    transaction: &Transaction<'_>,
+    name: &str,
+    id: i64,
+) -> Result<i64, ReadError> {
+    initialize_id_sequence(transaction, name)?;
+    let taken: bool = transaction.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {} WHERE id = ?1)",
+            schema::quote(name)
+        ),
+        [id],
+        |row| row.get(0),
+    )?;
+    if taken {
+        return Err(super::fault::crud_failure(
+            "create",
+            6,
+            format!("Create failed for [{name}]: id {id} is already in use."),
+        ));
+    }
+    transaction.execute(
+        "UPDATE _fake_sg_id_sequences SET last_id = MAX(last_id, ?1) WHERE entity_type = ?2",
+        (id, name),
+    )?;
+    Ok(id)
+}
+
 /// Resolve the caller's identity into connection-local context for reads and writes.
 ///
 /// A known caller is recorded in `temp._fake_sg_actor`. A caller taken on
@@ -1234,6 +1296,9 @@ fn current_actor(transaction: &Transaction<'_>) -> Result<Option<(String, i64)>,
 }
 
 /// Execute a mutation in an immediate transaction so concurrent writes serialize.
+///
+/// `create_ids` lets creates choose an unused record `id` (see
+/// `ServerOptions::create_with_ids`); otherwise `id` faults as read only.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write(
     schema: &Schema,
@@ -1244,6 +1309,7 @@ pub(super) fn write(
     claim: Option<&Claim>,
     session_uuid: Option<&str>,
     rules: ValueRules,
+    create_ids: bool,
 ) -> Result<Value, ReadError> {
     let mut database = database.open_read_write()?;
     database.busy_timeout(Duration::from_secs(5))?;
@@ -1260,7 +1326,15 @@ pub(super) fn write(
         .and_then(|()| {
             kept_tags = keep_tag_list_tags(schema, &transaction, method, params)?;
             transaction.execute_batch("SAVEPOINT fake_sg_request")?;
-            mutate(schema, &transaction, method, params, origin, rules)
+            mutate(
+                schema,
+                &transaction,
+                method,
+                params,
+                origin,
+                rules,
+                create_ids,
+            )
         });
     match result {
         Ok(result) => {
@@ -1451,6 +1525,7 @@ fn apply_work_schedule_update(
         request.mode,
         false,
         ValueRules::Rpc,
+        false,
     )?;
     Ok(json!({
         "date": request.date,
@@ -1517,6 +1592,8 @@ fn duplicate_connection_revive_fault(name: &str, id: i64) -> ReadError {
 }
 
 /// Apply a single mutation within its caller's transaction.
+///
+/// `create_ids` allows a create to choose its record's `id`.
 fn mutate(
     schema: &Schema,
     transaction: &Transaction<'_>,
@@ -1524,6 +1601,7 @@ fn mutate(
     params: &Value,
     origin: Option<&str>,
     rules: ValueRules,
+    create_ids: bool,
 ) -> Result<Value, ReadError> {
     if matches!(method, "create" | "update") {
         reject_uploaded_urls(schema, transaction, params, origin)?;
@@ -1538,8 +1616,9 @@ fn mutate(
             super::schedule::RecalculateMode::DueDate,
             true,
             rules,
+            create_ids,
         ),
-        "batch" => batch(schema, transaction, params, origin),
+        "batch" => batch(schema, transaction, params, origin, create_ids),
         _ => Err(fault(format!("Mutation {method:?} is not implemented"))),
     };
     match result {
@@ -1568,11 +1647,14 @@ fn mutate(
 }
 
 /// Execute ordered batch requests in the shared transaction or roll them all back.
+///
+/// `create_ids` allows batched creates to choose their records' `id`.
 fn batch(
     schema: &Schema,
     transaction: &Transaction<'_>,
     params: &Value,
     origin: Option<&str>,
+    create_ids: bool,
 ) -> Result<Value, ReadError> {
     let calls = params.as_array().ok_or_else(|| {
         fault(format!(
@@ -1600,6 +1682,7 @@ fn batch(
             &request,
             origin,
             ValueRules::Rpc,
+            create_ids,
         ) {
             Ok(result) => results.push(result),
             Err(error) => return Err(batch_fault(index, error)),
@@ -1670,10 +1753,14 @@ fn create(
         super::schedule::RecalculateMode::DueDate,
         check_permissions,
         ValueRules::Rpc,
+        false,
     )
 }
 
 /// Create a record using the specified Task recalculation mode for new workday rules.
+///
+/// With `create_ids`, an `id` field picks the new record's ID instead of
+/// faulting as read only; see [`requested_id`].
 fn create_with_schedule_mode(
     schema: &Schema,
     transaction: &Transaction<'_>,
@@ -1681,13 +1768,14 @@ fn create_with_schedule_mode(
     schedule_mode: super::schedule::RecalculateMode,
     check_permissions: bool,
     rules: ValueRules,
+    create_ids: bool,
 ) -> Result<Value, ReadError> {
     let prefs = SitePreferences::load(transaction)?;
     let (translated, tag_list) = translate_tag_list(schema, transaction, params, &prefs)?;
     let params = &translated;
     let (name, entity) = request_entity(schema, &prefs, "create", params)?;
     let has_fields = params.get("fields").is_some();
-    let fields = match params.get("fields") {
+    let all_fields = match params.get("fields") {
         None => &[][..],
         Some(Value::Array(fields)) if !fields.is_empty() => fields.as_slice(),
         Some(_) => {
@@ -1697,6 +1785,12 @@ fn create_with_schedule_mode(
             )));
         }
     };
+    let (requested_id, without_id) = if create_ids {
+        take_requested_id(name, all_fields)?
+    } else {
+        (None, all_fields.to_vec())
+    };
+    let fields = without_id.as_slice();
     validate_fields(schema, "create", name, entity, fields, rules)?;
     if name == "Note"
         && fields.iter().any(|entry| {
@@ -1848,7 +1942,10 @@ fn create_with_schedule_mode(
         }
     }
     let table = schema::quote(name);
-    let id = next_id(transaction, name)?;
+    let id = match requested_id {
+        Some(id) => claim_requested_id(transaction, name, id)?,
+        None => next_id(transaction, name)?,
+    };
     if let Some(identifier) = generated_identifier(name)
         && !supplied.contains(identifier)
         && let Some(field) = entity.fields.get(identifier)

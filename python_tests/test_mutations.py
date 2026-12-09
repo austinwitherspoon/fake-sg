@@ -768,12 +768,16 @@ def test_scalar_mutation_type_validation(client, snapshot):
     ("Task", "split_durations", [1, 2], "[1, 2]"),
 ])
 def test_read_only_field_mutations_match_source_faults(client, snapshot, kind, field, value, ruby_value):
-    """Reject read-only fields with the source's create and update fault shapes."""
+    """Reject read-only fields with the source's create and update fault shapes.
+
+    Creates accept ``id`` by default (``create_with_ids``), so only its update
+    is checked here; ``test_create_with_ids.py`` covers the create fault.
+    """
     project = snapshot["seed"]["project"]
     data = {"project": project, "content" if kind == "Task" else "code": "read-only test"}
     record = client.create(kind, data)
     try:
-        for operation in ("create", "update"):
+        for operation in ("update",) if field == "id" else ("create", "update"):
             with pytest.raises(Fault) as error:
                 if operation == "create":
                     client.create(kind, {**data, field: value})

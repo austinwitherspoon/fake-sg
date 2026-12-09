@@ -624,6 +624,7 @@ pub(crate) fn op_write(
             context.claim.as_ref(),
             session_uuid,
             rules,
+            context.options.create_with_ids,
         ),
         104,
     )
