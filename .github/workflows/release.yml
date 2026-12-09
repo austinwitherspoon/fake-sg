@@ -5,8 +5,9 @@
 # 0.0.0; Python reads its version from Cargo.toml), rewrites the README's
 # relative links to GitHub URLs at the tag with
 # `.github/scripts/absolute_readme_links.py` so they work on PyPI, runs the full CI suite,
-# builds the standalone `fake-sg` CLI and abi3 Python wheels for Linux (glibc
-# and musl), macOS, and Windows on x86_64 and arm64, publishes the wheels and
+# generates the platform-independent Python typing stub once, builds the
+# standalone `fake-sg` CLI and abi3 Python wheels for Linux (glibc and musl),
+# macOS, and Windows on x86_64 and arm64, publishes the wheels and
 # sdist to PyPI, and creates a GitHub release listing every wheel and binary.
 # Each wheel carries
 # the native CLI in its scripts directory, so `pip install fake-sg` also puts
@@ -56,9 +57,30 @@ jobs:
           python3 .github/scripts/set_version.py "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
+  # The stub is the same on every platform, so generate it once here rather
+  # than recompiling the crate with stub-gen in every build job. It is built on
+  # the host, where a shared Python library is available.
+  stub:
+    name: Generate Python typing stub
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo run --locked --bin generate-stubs --features stub-gen
+        env:
+          PYO3_PYTHON: python
+      - uses: actions/upload-artifact@v4
+        with:
+          name: typing-stub
+          path: fake_sg.pyi
+          if-no-files-found: error
+
   build:
     name: Build ${{ matrix.target }}
-    needs: version
+    needs: [version, stub]
     strategy:
       fail-fast: false
       matrix:
@@ -92,12 +114,10 @@ jobs:
       - name: Point README links at GitHub
         run: python .github/scripts/absolute_readme_links.py "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
 
-      # The stub is platform independent; generate it on the host, where a
-      # shared Python library is available, so maturin packs it into the wheel.
-      - name: Generate Python typing stub
-        run: cargo run --locked --bin generate-stubs --features stub-gen
-        env:
-          PYO3_PYTHON: python
+      # Maturin packs the stub into the wheel from the project root.
+      - uses: actions/download-artifact@v4
+        with:
+          name: typing-stub
 
       # Linux builds the CLI inside the manylinux/musllinux container (see
       # before-script-linux) so the binary has the same portability as the wheel.
@@ -211,6 +231,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: assets
+          pattern: "{wheels-*,binaries-*,sdist}"
           merge-multiple: true
       - name: Write checksums and release notes
         working-directory: assets
