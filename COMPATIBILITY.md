@@ -445,10 +445,14 @@ and Connection rules match Shotgun. The differences are:
 
 ## Site preferences
 
-Cloning copies all site preferences from `/preferences/get_prefs` (redacting
-sensitive values such as serial keys, credentials, certificates, and email
-addresses, or falling back to `preferences_read` with a warning when web
-preferences cannot be read). `fake-sg` serves `GET|POST /preferences/get_prefs`,
+Cloning copies only the site preferences fake-sg uses from
+`/preferences/get_prefs` (falling back to `preferences_read` with a warning
+when web preferences cannot be read): the `use_*` and `display_name_*`
+families, the `has_*` link preferences, the settings listed below, and the
+preferences `preferences_read` serves by default. Others can hold credentials,
+certificates, and server addresses, so they are dropped, and email addresses
+are scrubbed from the kept values. The list is `CLONED_PREFERENCES` in
+`src/preferences.rs`; `get_prefs` and `update_prefs` on a clone see only these. `fake-sg` serves `GET|POST /preferences/get_prefs`,
 `POST /preferences/update_prefs` (including its `permissions` payload of entity
 checkbox changes),
 and JSON-RPC `preferences_read`.

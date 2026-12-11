@@ -660,7 +660,8 @@ Returns every site preference.
 ```
 
 - The test site had 880 preferences. `sorted_keys` contains the same keys as
-  `prefs`.
+  `prefs`. fake-sg clones keep only the ones it uses (`CLONED_PREFERENCES` in
+  `src/preferences.rs`), so its `get_prefs` returns that subset.
 - Each pref has `default_value`, `value`, `options`, `display_name`, and
   `description`. Feature-flag-backed prefs (listed in `ld_prefs`) also have
   `ld_value`. Some have `planned_retirement_date`.

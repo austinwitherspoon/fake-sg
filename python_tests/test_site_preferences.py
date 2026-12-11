@@ -810,9 +810,9 @@ def test_use_entity_preference_disables_entity(pref_env) -> None:
     assert len(sg.find("Asset", [], ["id"])) == 1
 
 
-def test_clone_schema_sanitizes_sensitive_preferences(tmp_path: Path) -> None:
-    """Verify cloning copies all preferences from `/preferences/get_prefs` while
-    redacting serial keys, credentials, certificates, and email addresses.
+def test_clone_schema_keeps_only_allowlisted_preferences(tmp_path: Path) -> None:
+    """Verify cloning keeps only the preferences fake-sg uses from
+    `/preferences/get_prefs`, dropping credentials, certificates, and other settings.
     """
     from fake_sg import clone_schema, start_server
 
@@ -908,11 +908,8 @@ def test_clone_schema_sanitizes_sensitive_preferences(tmp_path: Path) -> None:
     cloned_prefs = _get_prefs(f"http://127.0.0.1:{fake_port}")["prefs"]
     assert cloned_prefs["api_max_entities_per_page"]["value"] == 1234
     assert cloned_prefs["support_local_storage"]["value"] == "yes"
-    assert cloned_prefs["license"]["value"] == ""
-    assert cloned_prefs["jwt_secret_key"]["value"] == ""
-    assert cloned_prefs["email_smtp_password"]["value"] == ""
-    assert cloned_prefs["email_notifications_sender"]["value"] == ""
-    assert cloned_prefs["saml_certificate"]["value"] == []
+    for dropped in ["license", "jwt_secret_key", "email_smtp_password", "email_notifications_sender", "saml_certificate"]:
+        assert dropped not in cloned_prefs
 
     # Verify raw SQLite bytes contain none of the secret strings.
     raw_bytes = out_db.read_bytes()

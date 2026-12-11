@@ -292,7 +292,9 @@ selects types (including any of those four when explicitly requested), and
 `include_retired=True` (CLI: `--include-retired`) also copies retired records.
 The CLI uses `--all-data` (optionally with repeated `--skip-entity-type`), `--all-data-for-real`, or repeated `--entity-type` flags. Selected copies discard references to
 uncopied records and automatically include connections between copied endpoints.
-Data copies include archived projects. Retired copies get their retirement
+Data copies include archived projects. Site preferences are cloned only when
+`CLONED_PREFERENCES` in `src/preferences.rs` allows them (exact keys or `*`
+prefixes); add a key there when fake-sg starts reading it. Retired copies get their retirement
 second from the source's `Shotgun_{Type}_Retirement` events, which Project
 revival uses to restore records retired with the Project.
 Its `_fake_sg_display_columns` catalog retains official and JavaScript field

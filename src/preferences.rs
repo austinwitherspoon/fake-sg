@@ -1,8 +1,9 @@
 //! Site preferences storage, sanitization, typing, and update helpers.
 //!
 //! Stores Shotgun site preferences cloned from `/preferences/get_prefs` in
-//! SQLite while redacting sensitive values (such as serial keys, credentials,
-//! certificates, and email addresses). Provides typed accessors with Shotgun
+//! SQLite. Clones keep only the preferences fake-sg uses (see
+//! [`CLONED_PREFERENCES`]), since others can hold credentials, certificates,
+//! and server addresses, and scrub email addresses from those they keep. Provides typed accessors with Shotgun
 //! defaults so API handlers can react immediately to preference updates.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,85 +46,71 @@ pub struct SitePreferences {
     pub ld_prefs: Vec<String>,
 }
 
-/// Exact preference keys whose values must always be scrubbed during cloning.
-const SENSITIVE_EXACT_KEYS: &[&str] = &[
-    "autodesk_identity_configuration",
-    "client_whitelist_ips",
-    "email_notifications_sender",
-    "email_smtp_address",
-    "email_smtp_authentication",
-    "email_smtp_domain",
-    "email_smtp_password",
-    "email_smtp_port",
-    "email_smtp_ssl_certs",
-    "email_smtp_user_name",
-    "event_service_url",
-    "feedback_email_address",
-    "forge_token_allowed_application_ids",
-    "jwt_secret_key",
-    "ldap_auth_config_yaml",
-    "license",
-    "live_collab_server_url",
-    "media_access_key",
-    "media_secret_key",
-    "s3_config",
-    "s3_primary_bucket",
-    "s3_replication_ips",
-    "saml_certificate",
-    "saml_endpoint",
-    "saml_identity_provider_id",
-    "sg_desktop_cert",
-    "shotgun_whitelist_ips",
-    "site_metadata",
-    "sso_auth_config_yaml",
-    "sso_domain",
-    "super_awesome_support_license",
-    "support_url",
-    "transcoding_service_key",
-    "transcoding_url",
+/// Preference keys that clones keep; every other cloned preference is dropped.
+///
+/// Site preferences can hold credentials, certificates, server addresses, and
+/// other confidential settings, so clones keep only the preferences fake-sg
+/// reads or serves. A pattern ending in `*` matches every key with that prefix.
+/// Add a key here when fake-sg starts using it.
+const CLONED_PREFERENCES: &[&str] = &[
+    // Entity types: enablement, display names, and Task/Note/Version/Publish links.
+    "use_*",
+    "display_name_*",
+    "has_notes",
+    "has_publishes",
+    "has_tasks",
+    "has_versions",
+    // Server behavior.
+    "api_max_entities_per_page",
+    "bookings_link_people_to_projects",
+    "enable_export_csv_api",
+    "enable_projects_checks_on_entity_field_updates",
+    "enable_ssl_urls",
+    "enable_strong_and_multi_entity_filtering",
+    "enable_tag_list_translation",
+    "enable_task_splits_with_zero_duration",
+    "enforce_type_validation_polymorphic_multi_entities_fields",
+    "field_to_recalculate_on_task_schedule_changes",
+    "frames_per_foot",
+    "generate_events_on_join_model_deletion",
+    "media_expiration",
+    "script_default_permission_rule_set_id",
+    "session_expiry",
+    "user_default_permission_rule_set_id",
+    // `preferences_read`: its whitelists and the preferences they list by default.
+    "api_hidden_whitelisted_prefs",
+    "api_visible_whitelisted_prefs",
+    "creative_review_settings",
+    "date_component_order",
+    "duration_units",
+    "enable_rv_integration",
+    "enable_shotgun_review_for_rv",
+    "feature_service_data",
+    "format_currency_fields_decimal_options",
+    "format_currency_fields_display_dollar_sign",
+    "format_currency_fields_negative_options",
+    "format_date_fields",
+    "format_float_fields",
+    "format_float_fields_rounding",
+    "format_footage_fields",
+    "format_number_fields",
+    "format_time_hour_fields",
+    "hours_per_day",
+    "language",
+    "sgtk_server_port",
+    "support_local_storage",
+    "timecode_framerate",
+    "view_master_settings",
 ];
 
-/// Return whether a preference key or entry represents sensitive data that
-/// must be redacted when cloning a site.
-pub fn is_sensitive_preference(key: &str, entry: &Value) -> bool {
-    if SENSITIVE_EXACT_KEYS.contains(&key) {
-        return true;
-    }
-    if entry.get("options").and_then(Value::as_str) == Some("certificate") {
-        return true;
-    }
-    let lower = key.to_ascii_lowercase();
-    if lower.contains("secret")
-        || lower.contains("private_key")
-        || lower.contains("access_key")
-        || lower.contains("service_key")
-        || lower.contains("api_key")
-        || lower.contains("signing_key")
-        || lower.contains("encryption_key")
-        || lower.contains("auth_token")
-        || lower.contains("serial_key")
-        || lower.contains("serial_number")
-        || lower.contains("whitelist_ips")
-        || lower.starts_with("email_smtp_")
-        || lower.starts_with("ldap_")
-        || lower.starts_with("saml_")
-        || lower.starts_with("sso_")
-        || lower.contains("_cert")
-    {
-        return true;
-    }
-    if (lower.contains("license")
-        && !lower.starts_with("use_")
-        && !lower.starts_with("display_name_"))
-        || (lower.contains("password")
-            && !lower.starts_with("enforce_")
-            && !lower.starts_with("enable_")
-            && !lower.starts_with("password_expiration")
-            && !lower.starts_with("email_notifications_"))
-    {
-        return true;
-    }
-    false
+/// Return whether cloning keeps the preference `key`, per [`CLONED_PREFERENCES`].
+pub fn is_cloned_preference(key: &str) -> bool {
+    CLONED_PREFERENCES
+        .iter()
+        .any(|pattern| match pattern.strip_suffix('*') {
+            Some(prefix) => key.starts_with(prefix),
+            None => key == *pattern,
+        })
 }
 
 /// Check whether a string appears to contain an email address.
@@ -182,46 +169,12 @@ fn scrub_emails(text: &str) -> String {
     result
 }
 
-/// Return a safe, redacted replacement value matching the preference's option type.
-fn redacted_value(entry: &Value) -> Value {
-    match entry.get("options") {
-        Some(Value::String(kind)) if kind == "certificate" => json!([]),
-        Some(Value::String(kind)) if kind == "json_textarea" => json!("{}"),
-        Some(Value::String(kind)) if kind == "number" => entry
-            .get("default_value")
-            .cloned()
-            .unwrap_or_else(|| json!(0)),
-        _ => match entry.get("value") {
-            Some(Value::Array(_)) => json!([]),
-            Some(Value::Object(_)) => json!({}),
-            _ => json!(""),
-        },
-    }
-}
-
-/// Sanitize a single preference entry in place so no sensitive values survive cloning.
-fn sanitize_entry(key: &str, entry: &mut Value) {
-    let sensitive = is_sensitive_preference(key, entry);
+/// Scrub email addresses from a kept preference's text values in place, in
+/// case a display name or setting quotes one.
+fn scrub_entry_emails(entry: &mut Value) {
     let Some(object) = entry.as_object_mut() else {
         return;
     };
-    if sensitive {
-        let safe = redacted_value(&Value::Object(object.clone()));
-        object.insert("value".to_owned(), safe.clone());
-        if object.contains_key("ld_value") {
-            object.insert("ld_value".to_owned(), safe.clone());
-        }
-        if let Some(default_val) = object.get("default_value")
-            && let Some(text) = default_val.as_str()
-            && contains_email(text)
-        {
-            object.insert(
-                "default_value".to_owned(),
-                Value::String(scrub_emails(text)),
-            );
-        }
-        return;
-    }
     for field in ["value", "default_value", "ld_value"] {
         if let Some(text) = object.get(field).and_then(Value::as_str)
             && contains_email(text)
@@ -232,7 +185,8 @@ fn sanitize_entry(key: &str, entry: &mut Value) {
 }
 
 impl SitePreferences {
-    /// Parse and sanitize a raw `/preferences/get_prefs` JSON payload from a real site.
+    /// Parse a raw `/preferences/get_prefs` JSON payload from a real site,
+    /// keeping only [`CLONED_PREFERENCES`] and scrubbing email addresses.
     pub fn from_get_prefs_sanitized(payload: &Value) -> schema::Result<Self> {
         let prefs_map = payload
             .get("prefs")
@@ -240,8 +194,11 @@ impl SitePreferences {
             .ok_or_else(|| std::io::Error::other("get_prefs response is missing prefs object"))?;
         let mut prefs = BTreeMap::new();
         for (key, value) in prefs_map {
+            if !is_cloned_preference(key) {
+                continue;
+            }
             let mut sanitized = value.clone();
-            sanitize_entry(key, &mut sanitized);
+            scrub_entry_emails(&mut sanitized);
             prefs.insert(key.clone(), sanitized);
         }
         let sorted_keys = payload
@@ -251,6 +208,7 @@ impl SitePreferences {
                 items
                     .iter()
                     .filter_map(Value::as_str)
+                    .filter(|key| prefs.contains_key(*key))
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
             })
@@ -267,6 +225,7 @@ impl SitePreferences {
                 items
                     .iter()
                     .filter_map(Value::as_str)
+                    .filter(|key| prefs.contains_key(*key))
                     .map(str::to_owned)
                     .collect()
             })
@@ -279,10 +238,14 @@ impl SitePreferences {
         })
     }
 
-    /// Build a minimal `SitePreferences` from `preferences_read` fallback values.
+    /// Build a minimal `SitePreferences` from `preferences_read` fallback values,
+    /// keeping only [`CLONED_PREFERENCES`] and scrubbing email addresses.
     pub fn from_preferences_read_fallback(values: &Map<String, Value>) -> Self {
         let mut prefs = BTreeMap::new();
         for (key, value) in values {
+            if !is_cloned_preference(key) {
+                continue;
+            }
             let (stored_value, options) = match value {
                 Value::Bool(flag) => (
                     Value::String(if *flag { "yes" } else { "no" }.to_owned()),
@@ -299,7 +262,7 @@ impl SitePreferences {
                 "display_name": key,
                 "description": Value::Null,
             });
-            sanitize_entry(key, &mut entry);
+            scrub_entry_emails(&mut entry);
             prefs.insert(key.clone(), entry);
         }
         let sorted_keys = prefs.keys().cloned().collect();
@@ -1040,49 +1003,66 @@ mod tests {
 
     use super::*;
 
-    /// Redact serial keys, credentials, certificates, and email addresses when cloning preferences.
+    /// Keep only allowlisted preferences when cloning, scrubbing email addresses from them.
     #[test]
-    fn sanitizes_sensitive_preferences_and_emails() {
+    fn keeps_only_allowlisted_preferences() {
         let raw = json!({
             "sorted_keys": [
                 "api_max_entities_per_page",
-                "license",
+                "display_name_custom_entity01",
                 "jwt_secret_key",
-                "email_smtp_user_name",
-                "email_notifications_sender",
-                "saml_certificate",
-                "custom_template"
+                "license",
+                "s3_primary_bucket",
+                "use_custom_entity01s"
             ],
             "prefs": {
                 "api_max_entities_per_page": {"value": 5000, "default_value": 5000, "options": "number"},
-                "license": {"value": "SECRET-LICENSE-KEY-123", "default_value": "", "options": "textarea"},
+                "display_name_custom_entity01": {"value": "Ask support@studio.example", "default_value": "", "options": "text"},
                 "jwt_secret_key": {"value": "supersecret", "default_value": "", "options": "text"},
-                "email_smtp_user_name": {"value": "admin@studio.example", "default_value": "", "options": "text"},
-                "email_notifications_sender": {"value": "noreply@studio.example", "default_value": "noreply@shotgun.example", "options": "text"},
-                "saml_certificate": {"value": ["---BEGIN CERT---"], "default_value": [], "options": "certificate"},
-                "custom_template": {"value": "Contact support@studio.example for help", "default_value": "", "options": "text"}
+                "license": {"value": "SECRET-LICENSE-KEY-123", "default_value": "", "options": "textarea"},
+                "s3_primary_bucket": {"value": "studio-bucket", "default_value": "", "options": "text"},
+                "use_custom_entity01s": {"value": "yes", "default_value": "no", "options": ["yes", "no"]}
             },
             "ld_online": false,
-            "ld_prefs": []
+            "ld_prefs": ["jwt_secret_key", "use_custom_entity01s"]
         });
 
-        let sanitized = SitePreferences::from_get_prefs_sanitized(&raw).unwrap();
-        assert_eq!(sanitized.api_max_entities_per_page(), 5000);
-        assert_eq!(sanitized.raw_value("license"), Some(&json!("")));
-        assert_eq!(sanitized.raw_value("jwt_secret_key"), Some(&json!("")));
+        let cloned = SitePreferences::from_get_prefs_sanitized(&raw).unwrap();
         assert_eq!(
-            sanitized.raw_value("email_smtp_user_name"),
-            Some(&json!(""))
+            cloned.sorted_keys,
+            [
+                "api_max_entities_per_page",
+                "display_name_custom_entity01",
+                "use_custom_entity01s"
+            ]
         );
         assert_eq!(
-            sanitized.raw_value("email_notifications_sender"),
-            Some(&json!(""))
+            cloned.prefs.keys().collect::<Vec<_>>(),
+            cloned.sorted_keys.iter().collect::<Vec<_>>()
         );
-        assert_eq!(sanitized.raw_value("saml_certificate"), Some(&json!([])));
+        assert_eq!(cloned.ld_prefs, ["use_custom_entity01s"]);
+        assert_eq!(cloned.api_max_entities_per_page(), 5000);
+        assert!(cloned.is_entity_enabled("CustomEntity01"));
         assert_eq!(
-            sanitized.raw_value("custom_template"),
-            Some(&json!("Contact [redacted] for help"))
+            cloned.entity_display_name("CustomEntity01"),
+            Some("Ask [redacted]")
         );
+    }
+
+    /// Match exact allowlist keys and `*` prefixes, and nothing else.
+    #[test]
+    fn matches_cloned_preference_patterns() {
+        for key in [
+            "use_shots",
+            "display_name_shot",
+            "has_tasks",
+            "hours_per_day",
+        ] {
+            assert!(is_cloned_preference(key), "{key} should be kept");
+        }
+        for key in ["license", "email_smtp_password", "has_tasks_extra", "user"] {
+            assert!(!is_cloned_preference(key), "{key} should be dropped");
+        }
     }
 
     /// Format and parse footage values across every Shotgun format option and negative frame counts.

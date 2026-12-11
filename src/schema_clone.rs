@@ -1057,7 +1057,8 @@ impl<'a> Source<'a> {
         documents
     }
 
-    /// Fetch and sanitize all site preferences from `/preferences/get_prefs`,
+    /// Fetch the site preferences fake-sg uses from `/preferences/get_prefs`
+    /// (see `preferences::CLONED_PREFERENCES`),
     /// falling back to `preferences_read` with a warning when web preference
     /// access is unavailable (for example, non-admin credentials).
     fn fetch_preferences(&self, warnings: &mut Vec<String>) -> Option<SitePreferences> {

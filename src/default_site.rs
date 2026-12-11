@@ -50,6 +50,26 @@ mod tests {
         assert_eq!(users, 0);
     }
 
+    /// The bundled site stores only preferences a clone would keep.
+    #[test]
+    fn stores_only_cloned_preferences() {
+        let (_, database) = load().unwrap();
+        let preferences =
+            crate::preferences::SitePreferences::load(&database.open_read_only().unwrap()).unwrap();
+        assert!(preferences.prefs.contains_key("use_shots"));
+        for key in preferences
+            .prefs
+            .keys()
+            .chain(&preferences.sorted_keys)
+            .chain(&preferences.ld_prefs)
+        {
+            assert!(
+                crate::preferences::is_cloned_preference(key),
+                "{key} is not in the clone allowlist"
+            );
+        }
+    }
+
     /// Writes go to the in-memory copy, so each load starts empty again.
     #[test]
     fn each_load_is_a_fresh_copy() {
