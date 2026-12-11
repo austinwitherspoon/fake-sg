@@ -16,7 +16,7 @@ use pyo3::{
 use tokio::sync::oneshot;
 
 use crate::{
-    ServerOptions, app, credentials::AccountPasswords, database::Database,
+    ServerOptions, app, credentials::AccountPasswords, database::Database, default_site,
     file_storage::FileStorage, schema::Schema, schema_clone,
 };
 
@@ -27,6 +27,9 @@ This module starts Rust web servers so Python tests and other containers can
 use the same test session. You can clone a Shotgun site's schema into a new
 SQLite file, optionally including all records or selected entity types. Servers
 load the schema into memory at startup; find/find_one support is partial.
+Without a database, a server starts from a bundled empty site whose only
+account is the "fake-sg" script with key "secret"; it lives in memory, so
+nothing is saved when the server stops.
 Cloned permission roles are enforced for copied users and scripts; edit them
 through the site's permission web pages (see README.md, "Site permissions").
 With authentication off, a login or script name with no record gets full
@@ -47,6 +50,7 @@ Available cloned OpenAPI documents are served at /spec.json and /spec.yaml.
 Usage:
     from fake_sg import start_server
 
+    empty_port = start_server()  # bundled empty site, script "fake-sg" / "secret"
     port = start_server("schema.sqlite")
     ephemeral_port = start_server("schema.sqlite", in_memory=True)
     directory_port = start_server("schema.sqlite", file_storage="uploads")
@@ -85,6 +89,10 @@ static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 /// Start a background web server so Python tests and other containers can share it.
 ///
 /// Load the existing SQLite database's schema into memory and return the bound port.
+/// If database is None, print a notice and use the bundled empty site: a
+/// standard schema with no records except statuses and the "fake-sg" script
+/// (ApiUser) with key "secret". It is always an in-memory copy, so changes are
+/// never saved.
 /// If port is None or 0, choose a free port; otherwise
 /// use the requested port. Bind on all network interfaces before returning so
 /// callers can connect immediately. Raise a Python exception if loading or startup fails.
@@ -108,10 +116,10 @@ static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (database, port=None, *, authentication=false, file_storage=None, user_subscriptions=false, in_memory=false, create_with_ids=true))]
+#[pyo3(signature = (database=None, port=None, *, authentication=false, file_storage=None, user_subscriptions=false, in_memory=false, create_with_ids=true))]
 fn start_server(
     py: Python<'_>,
-    database: String,
+    database: Option<String>,
     port: Option<u16>,
     authentication: bool,
     file_storage: Option<String>,
@@ -120,17 +128,25 @@ fn start_server(
     create_with_ids: bool,
 ) -> PyResult<u16> {
     py.detach(|| -> PyResult<u16> {
-        let database_path = std::path::Path::new(&database);
-        let schema = Arc::new(RwLock::new(
-            Schema::load(database_path)
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
-        ));
-        let database = if in_memory {
-            Database::in_memory(database_path)
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
-        } else {
-            Database::file(database_path.canonicalize()?)
+        let (schema, database) = match database {
+            Some(database) => {
+                let database_path = std::path::Path::new(&database);
+                let schema = Schema::load(database_path)
+                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                let database = if in_memory {
+                    Database::in_memory(database_path)
+                        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+                } else {
+                    Database::file(database_path.canonicalize()?)
+                };
+                (schema, database)
+            }
+            None => {
+                eprintln!("{}", default_site::MESSAGE);
+                default_site::load().map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+            }
         };
+        let schema = Arc::new(RwLock::new(schema));
         let file_storage = match file_storage {
             Some(path) => FileStorage::directory(std::path::Path::new(&path))
                 .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,

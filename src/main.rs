@@ -1,6 +1,7 @@
 //! Standalone entry point for running the server or cloning a Shotgun site.
 //!
-//! Start the shared Axum server on port 3000 with a cloned SQLite schema.
+//! Start the shared Axum server on port 3000 with a cloned SQLite schema, or
+//! with the bundled empty site when no database is given.
 
 use std::{
     error::Error,
@@ -13,19 +14,17 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use fake_sg_core::{
-    ServerOptions, app, credentials::AccountPasswords, database::Database,
+    ServerOptions, app, credentials::AccountPasswords, database::Database, default_site,
     file_storage::FileStorage, schema::Schema, schema_clone,
 };
 
 /// Parse the optional standalone command without changing the default server behavior.
 #[derive(Parser)]
-#[command(
-    about = "Run a fake-sg server or clone a Shotgun site's schema and records",
-    subcommand_negates_reqs = true
-)]
+#[command(about = "Run a fake-sg server or clone a Shotgun site's schema and records")]
 struct Arguments {
-    /// Existing SQLite schema database to load for the server.
-    #[arg(required = true)]
+    /// Existing SQLite schema database to load for the server (default: an
+    /// empty in-memory site whose only account is the `fake-sg` script with
+    /// key `secret`).
     database: Option<PathBuf>,
     /// Check passwords and script keys against the stored salted hashes
     /// (default: accept any password or key).
@@ -318,6 +317,35 @@ fn next_cause<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a (dyn Error + '
     error.source()
 }
 
+/// Load the schema at `path` and open its database, in memory when requested.
+///
+/// Return a described error if the file is missing or unreadable.
+fn load_database(path: &Path, in_memory: bool) -> Result<(Schema, Database), BoxError> {
+    if !path.exists() {
+        return Err(format!(
+            "schema database {} does not exist; create one with `fake-sg clone-schema`",
+            path.display()
+        )
+        .into());
+    }
+    let schema = Schema::load(path)
+        .context(|| format!("could not load schema database {}", path.display()))?;
+    let database = if in_memory {
+        Database::in_memory(path).context(|| {
+            format!(
+                "could not copy schema database {} into memory",
+                path.display()
+            )
+        })?
+    } else {
+        Database::file(
+            path.canonicalize()
+                .context(|| format!("could not resolve schema database path {}", path.display()))?,
+        )
+    };
+    Ok((schema, database))
+}
+
 /// Run the CLI and print any failure as a readable message instead of Rust's
 /// debug output, exiting with a failure status.
 fn main() -> ExitCode {
@@ -428,29 +456,15 @@ fn run(arguments: Arguments) -> Result<(), BoxError> {
             println!("Created clone database: {}", output.display());
         }
         None => {
-            let path = arguments.database.ok_or("a schema database is required")?;
-            if !path.exists() {
-                return Err(format!(
-                    "schema database {} does not exist; create one with `fake-sg clone-schema`",
-                    path.display()
-                )
-                .into());
-            }
-            let schema = Schema::load(&path)
-                .context(|| format!("could not load schema database {}", path.display()))?;
-            let schema = Arc::new(RwLock::new(schema));
-            let database = if arguments.in_memory {
-                Database::in_memory(&path).context(|| {
-                    format!(
-                        "could not copy schema database {} into memory",
-                        path.display()
-                    )
-                })?
-            } else {
-                Database::file(path.canonicalize().context(|| {
-                    format!("could not resolve schema database path {}", path.display())
-                })?)
+            let (schema, database) = match arguments.database {
+                Some(path) => load_database(&path, arguments.in_memory)?,
+                None => {
+                    eprintln!("{}", default_site::MESSAGE);
+                    default_site::load()
+                        .context(|| "could not load the bundled empty site".into())?
+                }
             };
+            let schema = Arc::new(RwLock::new(schema));
             let file_storage = match arguments.file_storage {
                 Some(path) => FileStorage::directory(&path).context(|| {
                     format!("could not use file storage directory {}", path.display())
@@ -520,6 +534,14 @@ mod tests {
             error_report(error.as_ref()),
             "could not save: write failed: disk full"
         );
+    }
+
+    /// Accept a server start with no database, which uses the bundled empty site.
+    #[test]
+    fn database_is_optional() {
+        let arguments = Arguments::try_parse_from(["fake-sg"]).unwrap();
+        assert!(arguments.database.is_none());
+        assert!(arguments.command.is_none());
     }
 
     /// Parse `--in-memory` and confirm it defaults to false.

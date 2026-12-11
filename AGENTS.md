@@ -197,6 +197,8 @@ planned features as already implemented.
 - `src/schema_clone/files.rs`: optional clone-time download and URL rewriting
   for Attachment files, static images, and filmstrips.
 - `src/main.rs`: standalone `fake-sg` server and `clone-schema` command.
+- `src/default_site.rs` and `src/vanilla.db`: the bundled empty site used when
+  no database is given.
 - `src/python.rs`: PyO3 module, background server threads, exit cleanup, and
   shared Python usage documentation in `PYTHON_MODULE_DOC`.
 - `src/bin/generate_stubs.rs`: generates Python types and documentation from Rust.
@@ -256,10 +258,15 @@ planned features as already implemented.
 - `pyproject.toml`: Maturin extension build and uv test dependencies. Python
   imports the extension as `fake_sg`; there is no separate Python implementation.
 
-`fake_sg.start_server(database, port=None, *, authentication=False,
+`fake_sg.start_server(database=None, port=None, *, authentication=False,
 file_storage=None, user_subscriptions=False, in_memory=False,
 create_with_ids=True)` loads an existing schema database and returns the bound
-port. Omitted ports and port 0 choose a free port. Servers bind on all
+port. With no database (Python `None`, or no CLI argument), it prints
+`No database provided, using an empty default server.` and serves an in-memory
+copy of `src/vanilla.db`, compiled into the CLI and extension by
+`src/default_site.rs`: the standard schema with no records except statuses,
+permission and preference catalogs, and the `fake-sg` ApiUser with key `secret`.
+`src/vanilla.db` is tracked despite the `*.db` ignore rule. Omitted ports and port 0 choose a free port. Servers bind on all
 interfaces and shut down through `atexit` on normal Python exit. Forced
 termination bypasses these hooks. Files default to SQLite with a 64 MiB limit;
 `file_storage` selects a directory with no per-file limit. User subscription

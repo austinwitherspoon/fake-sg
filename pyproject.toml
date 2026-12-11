@@ -31,6 +31,7 @@ cache-keys = [
     { file = "README.md" },
     { file = "_build_backend.py" },
     { file = "src/**/*.rs" },
+    { file = "src/vanilla.db" },
 ]
 
 [tool.pytest.ini_options]

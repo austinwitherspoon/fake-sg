@@ -96,6 +96,14 @@ impl Database {
         })
     }
 
+    /// Serve an already open in-memory SQLite connection, such as the bundled
+    /// default site, so it never touches a file.
+    pub fn from_memory(connection: Connection) -> Self {
+        Self {
+            inner: DatabaseInner::InMemory(Arc::new(Mutex::new(connection))),
+        }
+    }
+
     /// Open a read-only connection to the database.
     pub fn open_read_only(&self) -> rusqlite::Result<DatabaseConnection<'_>> {
         match &self.inner {

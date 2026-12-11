@@ -63,10 +63,12 @@ Build the Python package and set up the local environment:
 uv sync
 ```
 
-### 2. Clone a Shotgun schema
+### 2. Clone a Shotgun schema (optional)
 
-`fake-sg` needs a SQLite database cloned from a real Shotgun site so it knows
-your entity types and fields.
+`fake-sg` works best with a SQLite database cloned from a real Shotgun site, so
+it knows your entity types and fields. Without one, the server starts from a
+bundled empty site with Shotgun's standard schema (see
+[the empty default site](#the-empty-default-site)).
 
 ```sh
 # Set SHOTGUN_SERVER, SHOTGUN_LOGIN, and SHOTGUN_PASSWORD in your environment.
@@ -151,9 +153,23 @@ one shared schema database and each test wants a fresh copy:
 port = start_server("schema.sqlite", in_memory=True)
 ```
 
+#### The empty default site
+
+Leave out the database to start from an empty site bundled with fake-sg. It has
+Shotgun's standard schema and no records except statuses, default permission
+roles and site preferences, and one script: `fake-sg` with key `secret`. The
+server prints `No database provided, using an empty default server.` and keeps
+the site in memory, so every start is empty and nothing is saved.
+
+```python
+port = start_server(authentication=True)
+sg = Shotgun(f"http://127.0.0.1:{port}", script_name="fake-sg", api_key="secret")
+```
+
 #### From the command line
 
 ```sh
+cargo run  # Empty in-memory default site
 cargo run -- schema.sqlite
 cargo run -- schema.sqlite --in-memory  # Run against an ephemeral in-memory copy
 cargo run -- schema.sqlite --authentication  # Check passwords and keys
@@ -165,8 +181,7 @@ cargo run -- schema.sqlite --no-create-with-ids  # Reject `id` on create, like S
 This starts the server on port `3000`. Open <http://localhost:3000/> to confirm
 it responds with `Server running`.
 
-Both entry points require an existing cloned database; missing or invalid files
-fail startup immediately. The server listens on `0.0.0.0` so containers and
+A database that is named but missing or invalid fails startup immediately. The server listens on `0.0.0.0` so containers and
 other local tools can reach it. **This is a test server—do not expose it to
 untrusted networks.**
 

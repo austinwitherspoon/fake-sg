@@ -466,6 +466,15 @@ impl Schema {
     /// tables are errors rather than incomplete in-memory schemas.
     pub fn load(path: &Path) -> Result<Self> {
         let mut database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self::load_connection(&mut database)
+    }
+
+    /// Load and validate a schema from an already open SQLite connection.
+    ///
+    /// Reads in one transaction and changes nothing, like [`Schema::load`],
+    /// so in-memory databases (such as the bundled default site) can be loaded
+    /// without a file.
+    pub fn load_connection(database: &mut Connection) -> Result<Self> {
         let transaction = database.transaction()?;
         let mut entities = BTreeMap::new();
         let mut javascript_order = Vec::new();

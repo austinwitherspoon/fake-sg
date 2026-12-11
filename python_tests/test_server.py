@@ -21,6 +21,7 @@ from xmlrpc.client import ProtocolError
 
 import pytest
 from shotgun_api3 import Shotgun
+from shotgun_api3.shotgun import AuthenticationFault
 
 
 @pytest.fixture(scope="module")
@@ -260,8 +261,6 @@ def test_server_rejects_missing_and_invalid_databases(tmp_path, schema_database)
     """Fail before serving if the requested file or its schema is invalid."""
     from fake_sg import start_server
 
-    with pytest.raises(TypeError):
-        start_server()
     missing = tmp_path / "missing.sqlite"
     with pytest.raises(RuntimeError):
         start_server(str(missing))
@@ -278,12 +277,9 @@ def test_server_rejects_missing_and_invalid_databases(tmp_path, schema_database)
         start_server(str(corrupt))
 
 
-def test_standalone_requires_a_schema_database(tmp_path):
-    """Keep the CLI from serving without a valid file while retaining clone-schema help."""
+def test_standalone_rejects_a_missing_schema_database(tmp_path):
+    """Keep the CLI from serving a named file that does not exist while retaining clone-schema help."""
     command = ["cargo", "run", "--quiet", "--bin", "fake-sg", "--"]
-    missing_argument = subprocess.run(command, capture_output=True, text=True, timeout=120)
-    assert missing_argument.returncode != 0
-    assert "DATABASE" in missing_argument.stderr
     path = tmp_path / "missing.sqlite"
     missing_file = subprocess.run(command + [str(path)], capture_output=True, text=True, timeout=120)
     assert missing_file.returncode != 0
@@ -292,6 +288,50 @@ def test_standalone_requires_a_schema_database(tmp_path):
         command + ["clone-schema", "--help"], capture_output=True, text=True, timeout=120,
     )
     assert clone_help.returncode == 0, clone_help.stderr
+
+
+def test_server_without_database_uses_empty_default_site(capfd):
+    """Serve the bundled empty site, in memory, when no database is given."""
+    from fake_sg import start_server
+
+    port = start_server(authentication=True)
+    assert "No database provided, using an empty default server." in capfd.readouterr().err
+    url = f"http://127.0.0.1:{port}"
+    client = Shotgun(url, script_name="fake-sg", api_key="secret")
+    try:
+        assert client.find("Project", []) == []
+        assert client.find("HumanUser", []) == []
+        assert client.find("ApiUser", [], ["firstname"]) == [
+            {"type": "ApiUser", "id": 1, "firstname": "fake-sg"}
+        ]
+        assert client.find("Status", [])
+        client.create("Project", {"name": "Only In Memory"})
+    finally:
+        client.close()
+    with pytest.raises(AuthenticationFault):
+        Shotgun(url, script_name="fake-sg", api_key="wrong").find("Project", [])
+
+    fresh_port = start_server()
+    fresh = Shotgun(f"http://127.0.0.1:{fresh_port}", script_name="fake-sg", api_key="secret")
+    try:
+        assert fresh.find("Project", []) == []
+    finally:
+        fresh.close()
+
+
+def test_standalone_without_database_uses_empty_default_site():
+    """Start the CLI with no database argument and report the bundled empty site."""
+    command = ["cargo", "run", "--quiet", "--bin", "fake-sg", "--"]
+    subprocess.run(command + ["--help"], capture_output=True, timeout=600, check=True)
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        first_line = process.stderr.readline()
+    finally:
+        process.kill()
+        process.communicate()
+    assert first_line.strip() == "No database provided, using an empty default server."
 
 
 def test_server_keeps_schema_after_database_is_removed(tmp_path, schema_database):
@@ -338,7 +378,7 @@ def test_python_api_has_editor_metadata() -> None:
     )
     stub_namespace = runpy.run_path(str(package.joinpath("__init__.pyi")))
     assert get_type_hints(stub_namespace["start_server"]) == {
-        "database": str,
+        "database": str | None,
         "port": int | None,
         "authentication": bool,
         "file_storage": str | None,

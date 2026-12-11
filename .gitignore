@@ -9,4 +9,4 @@ __pycache__/
 /.shotgun-seed*.json
 /.shotgun-data.json
 *.sqlite
-*.db
+*.db!/src/vanilla.db

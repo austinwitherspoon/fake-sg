@@ -17,6 +17,7 @@ mod thumbnail;
 
 pub mod credentials;
 pub mod database;
+pub mod default_site;
 pub mod file_storage;
 mod permissions;
 pub mod preferences;
