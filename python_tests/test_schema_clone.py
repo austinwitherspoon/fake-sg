@@ -748,12 +748,19 @@ def test_clone_warns_when_field_permission_data_is_inaccessible(shotgun_site, tm
         ).fetchone()
 
 
-def test_clone_callers_and_roles_from_fake_server(shotgun_site, tmp_path):
+@pytest.mark.parametrize(
+    "entity_types",
+    [["HumanUser", "ApiUser", "PermissionRuleSet"], ["HumanUser", "ApiUser"]],
+    ids=["roles-selected", "roles-implied"],
+)
+def test_clone_callers_and_roles_from_fake_server(shotgun_site, tmp_path, entity_types):
     """Reclone human and script callers, their roles, and retired roles from a fake-sg server.
 
     The source assigns users to active roles and to read-only default
     templates, and has a retired role. Every link and retired record must
     survive both clones while the fake source enforces the caller's role.
+    Cloning the permission catalogs copies PermissionRuleSet records even when
+    they are not selected, so role links are not cleared as uncopied.
     """
     import fake_sg
 
@@ -816,7 +823,7 @@ def test_clone_callers_and_roles_from_fake_server(shotgun_site, tmp_path):
     first, second = tmp_path / "callers.sqlite", tmp_path / "callers-again.sqlite"
     options = {
         "login": "tester", "password": "secret",
-        "entity_types": ["HumanUser", "ApiUser", "PermissionRuleSet"],
+        "entity_types": entity_types,
         "include_retired": True,
     }
     fake_sg.clone_schema(source, str(first), **options)

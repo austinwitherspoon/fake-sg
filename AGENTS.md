@@ -280,8 +280,10 @@ creates, including batch and REST creates, set an `id` unused by any active or
 retired record of the type (`take_requested_id` / `claim_requested_id` in
 `write.rs`); off, `id` faults as read only like the reference server.
 `fake_sg.clone_schema` creates a new SQLite database with the full schema.
-It always copies `Status` records when `Status` is in the schema, even for
-schema-only and selected-type clones; otherwise it copies no records by default,
+It always copies `Status` records when `Status` is in the schema, and
+`PermissionRuleSet` records when the permission catalogs were cloned, even for
+schema-only and selected-type clones (`always_copied_types`), so role links
+are not pruned; otherwise it copies no records by default,
 `all_data=True` copies all API-visible active records except
 `DEFAULT_EXCLUDED_ENTITY_TYPES` (`EventLogEntry`, `Page`, `PageHit`,
 `PageSetting`) and any extra types passed via `skip_entity_types`

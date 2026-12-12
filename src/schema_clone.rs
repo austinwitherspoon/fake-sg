@@ -485,10 +485,7 @@ pub fn clone_schema_with_progress(
         }
         Ok(())
     };
-    let has_status = schema
-        .entities
-        .get("Status")
-        .is_some_and(|entity| entity.official_schema.is_some());
+    let always_copied = always_copied_types(&schema, permission_data.is_some());
     match selection {
         DataSelection::SchemaOnly => {
             if !account_passwords.is_empty() {
@@ -500,15 +497,14 @@ pub fn clone_schema_with_progress(
             });
             schema.write_with(output, |database| {
                 store_preferences(database)?;
-                if has_status {
-                    let status_only = BTreeSet::from(["Status".to_owned()]);
+                if !always_copied.is_empty() {
                     let no_exclusions = BTreeSet::new();
                     records::copy(
                         &source,
                         &schema,
                         database,
                         &mut warnings,
-                        Some(&status_only),
+                        Some(&always_copied),
                         &no_exclusions,
                         include_retired,
                     )
@@ -576,9 +572,7 @@ pub fn clone_schema_with_progress(
                 }
             }
             let mut entities_to_copy = entities.clone();
-            if has_status {
-                entities_to_copy.insert("Status".to_owned());
-            }
+            entities_to_copy.extend(always_copied.iter().cloned());
             source.report(CloneProgress::WritingSchema {
                 table_count: schema.entities.len(),
             });
@@ -611,6 +605,30 @@ pub fn clone_schema_with_progress(
         }
     }
     Ok(warnings)
+}
+
+/// Return the entity types schema-only and selected-type clones copy anyway.
+///
+/// `Status` records give status fields their names and colors. When the
+/// permission catalogs were cloned, `PermissionRuleSet` records are copied too
+/// so copied users' and scripts' `permission_rule_set` links survive instead of
+/// being cleared as links to uncopied records. Only types the official API
+/// exposes are included.
+fn always_copied_types(schema: &Schema, permissions_cloned: bool) -> BTreeSet<String> {
+    let mut types = vec!["Status"];
+    if permissions_cloned {
+        types.push("PermissionRuleSet");
+    }
+    types
+        .into_iter()
+        .filter(|name| {
+            schema
+                .entities
+                .get(*name)
+                .is_some_and(|entity| entity.official_schema.is_some())
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Fetch and infer the complete schema in memory without creating a database.

@@ -222,7 +222,8 @@ them.
 
 ## Cloning a Shotgun site
 
-You can clone just the schema (plus `Status` records used by status fields),
+You can clone just the schema (plus `Status` records used by status fields,
+and `PermissionRuleSet` records when the permission catalogs are cloned),
 all API-visible records, or only selected entity types.
 
 ### From the command line
@@ -360,8 +361,9 @@ exceptions are listed in [COMPATIBILITY.md](COMPATIBILITY.md).
    scripts), including the default templates, when the cloning account can
    read the permission pages. Otherwise cloning warns and permissions are not
    enforced. To enforce a role, its caller must exist as a record, so use
-   `--all-data`, or include `HumanUser`, `ApiUser`, and `PermissionRuleSet`
-   when selecting entity types. With authentication off, a caller with no
+   `--all-data`, or include `HumanUser` and `ApiUser` when selecting entity
+   types. `PermissionRuleSet` records are copied along with the catalogs, so
+   callers keep their roles. With authentication off, a caller with no
    record skips permission checks entirely; with it on, unknown callers are
    rejected.
 2. **Use them.** Permissions are enforced as soon as the server starts from a

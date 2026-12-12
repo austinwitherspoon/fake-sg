@@ -205,14 +205,15 @@ fn start_server(
 /// skip_entity_types to skip additional entity types alongside the default
 /// exclusions; skip_entity_types cannot be combined with all_data_for_real or
 /// entity_types.
-/// Status records are always copied when available in the schema, even for
+/// Status records are always copied when available in the schema, and
+/// PermissionRuleSet records when the permission catalogs are cloned, even for
 /// schema-only and selected-type clones. These options are mutually exclusive.
 /// Selected clones omit references to
 /// records not copied and include connections between copied entities.
 /// Data copies include active records and archived projects by default; pass
 /// include_retired=True to also copy retired records.
-/// Cloned permission catalogs are enforced for copied callers, so copy users,
-/// scripts, and PermissionRuleSet records with them.
+/// Cloned permission catalogs are enforced for copied callers, so copy users
+/// and scripts with them; they keep their roles.
 /// If the source denies permission catalog access, cloning warns and skips it.
 /// Field-permission page summaries are cloned separately when available.
 /// Unreadable fields emit warnings; computed fields keep their metadata silently. Nonempty relationships without
