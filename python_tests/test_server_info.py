@@ -281,6 +281,64 @@ def test_close_discards_uncommitted_changes(server) -> None:
     assert server.sg().find("Project", []) == []
 
 
+def test_copy_starts_an_independent_server(server, tmp_path) -> None:
+    """copy() snapshots the database, schema included, into memory or a new file."""
+    sg = server.sg()
+    sg.create("Project", {"name": "Original"})
+    field = sg.schema_field_create("Project", "text", "Copy Check")
+
+    in_memory = server.copy()
+    assert in_memory.file is None and in_memory.port != server.port
+    on_disk = server.copy(tmp_path / "copy.sqlite")
+    assert on_disk.file == os.path.abspath(tmp_path / "copy.sqlite")
+    assert (tmp_path / "copy.sqlite").is_file()
+
+    for copy in (in_memory, on_disk):
+        copied = copy.sg()
+        assert [project["name"] for project in copied.find("Project", [], ["name"])] == ["Original"]
+        assert field in copied.schema_field_read("Project")
+        copied.create("Project", {"name": f"Only in {copy.port}"})
+    sg.create("Project", {"name": "Only in original"})
+    assert project_names(server.db()) == ["Original", "Only in original"]
+    assert project_names(in_memory.db()) == ["Original", f"Only in {in_memory.port}"]
+    assert project_names(on_disk.db()) == ["Original", f"Only in {on_disk.port}"]
+
+    with pytest.raises(FileExistsError):
+        server.copy(tmp_path / "copy.sqlite")
+
+
+def test_copy_keeps_server_options() -> None:
+    """A copy checks credentials when the original does."""
+    copy = start_server(authentication=True).copy()
+    with pytest.raises(AuthenticationFault):
+        copy.sg().find("Project", [])
+    assert copy.sg(script_name="fake-sg", api_key="secret").find("Project", []) == []
+
+
+def test_copy_needs_its_own_file_storage_directory(tmp_path) -> None:
+    """Files in a storage directory are copied into a new directory for the copy."""
+    sqlite_files = start_server()
+    with pytest.raises(ValueError, match="copied with the database"):
+        sqlite_files.copy(file_storage=tmp_path / "unused")
+
+    database = tmp_path / "site.sqlite"
+    shutil.copyfile(VANILLA, database)
+    original_storage = tmp_path / "original"
+    server = start_server(str(database), file_storage=str(original_storage))
+    (original_storage / "attachments").mkdir(parents=True, exist_ok=True)
+    (original_storage / "attachments" / "1").write_bytes(b"attached")
+    with pytest.raises(ValueError, match="pass file_storage"):
+        server.copy()
+    occupied = tmp_path / "occupied"
+    occupied.mkdir()
+    (occupied / "file").write_bytes(b"")
+    with pytest.raises(OSError, match="new or empty"):
+        server.copy(file_storage=occupied)
+
+    server.copy(file_storage=tmp_path / "copied")
+    assert (tmp_path / "copied" / "attachments" / "1").read_bytes() == b"attached"
+
+
 def test_sg_logs_in_as_fake_sg_without_credentials() -> None:
     """sg() logs in as "fake-sg" with a placeholder password unless given credentials."""
     open_server = start_server()

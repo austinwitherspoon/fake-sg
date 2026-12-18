@@ -76,6 +76,21 @@ pub struct PendingUpload {
     pub created_at: i64,
 }
 
+/// Copy every file and folder under `source` into the existing `destination`.
+fn copy_directory(source: &Path, destination: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            fs::create_dir_all(&target)?;
+            copy_directory(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 impl FileStorage {
     /// Use `path` as the storage directory, creating it if needed.
     ///
@@ -91,6 +106,27 @@ impl FileStorage {
             )));
         }
         Ok(Self::Directory(path.into()))
+    }
+
+    /// Return storage for a copy of the server's database.
+    ///
+    /// SQLite storage needs nothing copied, since the bytes travel with the
+    /// database. A storage directory is copied into `destination`, which must be
+    /// missing or empty, because files are named by record ID and a copy that
+    /// shared the directory would overwrite the original's files.
+    pub fn copy_to(&self, destination: &Path) -> io::Result<Self> {
+        let Self::Directory(source) = self else {
+            return Ok(Self::Sqlite);
+        };
+        if destination.exists() && fs::read_dir(destination)?.next().is_some() {
+            return Err(io::Error::other(format!(
+                "file storage directory for the copy must be new or empty: {}",
+                destination.display()
+            )));
+        }
+        fs::create_dir_all(destination)?;
+        copy_directory(source, destination)?;
+        Self::directory(destination)
     }
 
     /// Return the per-file and per-request size limit, if there is one.

@@ -5,12 +5,13 @@
 
 use std::{
     io,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
     thread::{self, JoinHandle},
 };
 
 use pyo3::{
-    exceptions::{PyImportError, PyRuntimeError, PyValueError},
+    exceptions::{PyFileExistsError, PyImportError, PyRuntimeError, PyValueError},
     prelude::*,
     types::PyDict,
 };
@@ -126,7 +127,8 @@ static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 /// database, because Python's sqlite3 module links a different SQLite library.
 /// The server sees only committed changes, and waits up to five seconds for
 /// this connection's locks before failing with "database is locked".
-/// sg() returns a shotgun_api3.Shotgun connected to the server.
+/// sg() returns a shotgun_api3.Shotgun connected to the server, and copy()
+/// starts another server on a snapshot of this one's database.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyclass)]
 #[pyclass(module = "fake_sg", frozen)]
 struct ServerInfo {
@@ -143,6 +145,8 @@ struct ServerInfo {
     file: Option<String>,
     /// The server's database, for db() to connect to.
     database: Database,
+    /// The options the server started with, which copy() reuses.
+    options: ServerOptions,
 }
 
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pymethods)]
@@ -240,6 +244,69 @@ impl ServerInfo {
             .map(ShotgunClient)
     }
 
+    /// Start a new server on a copy of this server's current database.
+    ///
+    /// Copy the database into a new SQLite file at path, which must not exist,
+    /// or into memory when path is None, and return the new server's
+    /// ServerInfo. The copy is a consistent snapshot of committed data; later
+    /// changes to either server do not affect the other. It uses this server's
+    /// authentication, user_subscriptions, and create_with_ids options and
+    /// listens on port (a free port when None or 0).
+    ///
+    /// File bytes stored in SQLite are copied with the database. If this
+    /// server keeps them in a file_storage directory, pass file_storage: a new
+    /// or empty directory to copy them into, since the copy cannot share them.
+    #[pyo3(signature = (path=None, port=None, *, file_storage=None))]
+    fn copy(
+        &self,
+        py: Python<'_>,
+        path: Option<PathBuf>,
+        port: Option<u16>,
+        file_storage: Option<PathBuf>,
+    ) -> PyResult<ServerInfo> {
+        py.detach(|| {
+            if let Some(path) = &path
+                && path.exists()
+            {
+                return Err(PyFileExistsError::new_err(format!(
+                    "copy destination already exists: {}",
+                    path.display()
+                )));
+            }
+            let mut options = self.options.clone();
+            options.file_storage = match (&self.options.file_storage, file_storage) {
+                (FileStorage::Sqlite, None) => FileStorage::Sqlite,
+                (FileStorage::Sqlite, Some(_)) => {
+                    return Err(PyValueError::new_err(
+                        "this server stores file bytes in SQLite, so they are copied \
+                         with the database; file_storage applies only when the server \
+                         uses a storage directory",
+                    ));
+                }
+                (FileStorage::Directory(_), None) => {
+                    return Err(PyValueError::new_err(
+                        "this server stores file bytes in a directory; pass \
+                         file_storage, a new or empty directory to copy them into",
+                    ));
+                }
+                (storage @ FileStorage::Directory(_), Some(destination)) => {
+                    storage.copy_to(&destination)?
+                }
+            };
+            let (database, file) = match &path {
+                Some(path) => {
+                    let database = self.database.copy_to_file(path).map_err(runtime_error)?;
+                    (database, Some(display_path(path)?))
+                }
+                None => (self.database.copy_in_memory().map_err(runtime_error)?, None),
+            };
+            let schema =
+                Schema::load_connection(&mut database.open_read_write().map_err(runtime_error)?)
+                    .map_err(runtime_error)?;
+            serve(schema, database, file, options, port)
+        })
+    }
+
     /// Show the server's url and file.
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let url = self.url.as_str().into_pyobject(py)?.repr()?;
@@ -274,8 +341,7 @@ const DEFAULT_PASSWORD: &str = "fake-sg";
 /// Start a background web server so Python tests and other containers can share it.
 ///
 /// Load the existing SQLite database's schema into memory and return a
-/// ServerInfo with the server's url, port, database file, and a DB-API 2.0
-/// connection (db) to its database.
+/// ServerInfo with the server's url, port, and database file.
 /// If database is None, print a notice and use the bundled empty site: a
 /// standard schema with no records except statuses and the "fake-sg" script
 /// (ApiUser) with key "secret". It is always an in-memory copy, so changes are
@@ -302,7 +368,8 @@ const DEFAULT_PASSWORD: &str = "fake-sg";
 /// in-memory copy so mutations never modify the source file.
 ///
 /// ServerInfo.db() opens a DB-API 2.0 connection to the database the server
-/// uses. ServerInfo.sg() returns a shotgun_api3.Shotgun for the server; without
+/// uses, and ServerInfo.copy() starts another server on a snapshot of it.
+/// ServerInfo.sg() returns a shotgun_api3.Shotgun for the server; without
 /// credentials it logs in as "fake-sg" with password "fake-sg", which fails when
 /// authentication=True.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
@@ -319,83 +386,95 @@ fn start_server(
     in_memory: bool,
     create_with_ids: bool,
 ) -> PyResult<ServerInfo> {
-    let (port, file, database) = py.detach(|| -> PyResult<(u16, Option<String>, Database)> {
+    py.detach(|| {
         let mut file = None;
         let (schema, database) = match database {
             Some(database) => {
-                let database_path = std::path::Path::new(&database);
-                let schema = Schema::load(database_path)
-                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                let database_path = Path::new(&database);
+                let schema = Schema::load(database_path).map_err(runtime_error)?;
                 let database = if in_memory {
-                    Database::in_memory(database_path)
-                        .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+                    Database::in_memory(database_path).map_err(runtime_error)?
                 } else {
-                    file = Some(
-                        std::path::absolute(database_path)?
-                            .to_string_lossy()
-                            .into_owned(),
-                    );
+                    file = Some(display_path(database_path)?);
                     Database::file(database_path.canonicalize()?)
                 };
                 (schema, database)
             }
             None => {
                 eprintln!("{}", default_site::MESSAGE);
-                default_site::load().map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+                default_site::load().map_err(runtime_error)?
             }
         };
-        let schema = Arc::new(RwLock::new(schema));
         let file_storage = match file_storage {
-            Some(path) => FileStorage::directory(std::path::Path::new(&path))
-                .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
+            Some(path) => FileStorage::directory(Path::new(&path)).map_err(runtime_error)?,
             None => FileStorage::default(),
         };
-        let mut servers = SERVERS
-            .lock()
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()?;
-        let listener = runtime.block_on(tokio::net::TcpListener::bind((
-            "0.0.0.0",
-            port.unwrap_or(0),
-        )))?;
-        let port = listener.local_addr()?.port();
-        let (shutdown, receiver) = oneshot::channel();
-        let served = database.clone();
-        let thread = thread::Builder::new()
-            .name(format!("fake-sg-{port}"))
-            .spawn(move || {
-                runtime.block_on(async {
-                    axum::serve(
-                        listener,
-                        app(
-                            schema,
-                            served,
-                            ServerOptions {
-                                authentication,
-                                file_storage,
-                                user_subscriptions,
-                                create_with_ids,
-                            },
-                        ),
-                    )
+        let options = ServerOptions {
+            authentication,
+            file_storage,
+            user_subscriptions,
+            create_with_ids,
+        };
+        serve(schema, database, file, options, port)
+    })
+}
+
+/// Convert a startup failure into a Python RuntimeError with its message.
+fn runtime_error(error: impl std::fmt::Display) -> PyErr {
+    PyRuntimeError::new_err(error.to_string())
+}
+
+/// Return `path` as an absolute path string for ServerInfo.file.
+fn display_path(path: &Path) -> io::Result<String> {
+    Ok(std::path::absolute(path)?.to_string_lossy().into_owned())
+}
+
+/// Start a server for `schema` and `database` on a background thread.
+///
+/// Bind before returning so callers can connect at once, and register the
+/// thread for shutdown at Python exit. Call without the GIL.
+fn serve(
+    schema: Schema,
+    database: Database,
+    file: Option<String>,
+    options: ServerOptions,
+    port: Option<u16>,
+) -> PyResult<ServerInfo> {
+    let schema = Arc::new(RwLock::new(schema));
+    let mut servers = SERVERS
+        .lock()
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let listener = runtime.block_on(tokio::net::TcpListener::bind((
+        "0.0.0.0",
+        port.unwrap_or(0),
+    )))?;
+    let port = listener.local_addr()?.port();
+    let (shutdown, receiver) = oneshot::channel();
+    let served = database.clone();
+    let served_options = options.clone();
+    let thread = thread::Builder::new()
+        .name(format!("fake-sg-{port}"))
+        .spawn(move || {
+            runtime.block_on(async {
+                axum::serve(listener, app(schema, served, served_options))
                     .with_graceful_shutdown(async {
                         // Dropping the sender also requests shutdown.
                         let _ = receiver.await;
                     })
                     .await
-                })
-            })?;
-        servers.push(Server { shutdown, thread });
-        Ok((port, file, database))
-    })?;
+            })
+        })?;
+    servers.push(Server { shutdown, thread });
     Ok(ServerInfo {
         url: format!("http://127.0.0.1:{port}"),
         port,
         file,
         database,
+        options,
     })
 }
 

@@ -141,6 +141,32 @@ impl Database {
         Ok(connection)
     }
 
+    /// Copy the current database into a new SQLite file at `path` and return a
+    /// handle that reads and writes the copy.
+    ///
+    /// The backup is a consistent snapshot of committed data. The caller
+    /// checks that `path` does not exist; a failed copy removes the partial file.
+    pub fn copy_to_file(&self, path: &Path) -> rusqlite::Result<Self> {
+        let copy = || -> rusqlite::Result<()> {
+            let source = self.open_read_only()?;
+            let mut destination = Connection::open(path)?;
+            Backup::new(&source, &mut destination)?.run_to_completion(
+                BACKUP_PAGES_PER_STEP,
+                Duration::ZERO,
+                None,
+            )?;
+            destination.close().map_err(|(_, error)| error)
+        };
+        if let Err(error) = copy() {
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
+        let path = path
+            .canonicalize()
+            .map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
+        Ok(Self::file(path))
+    }
+
     /// Clone the current database state into a fresh, independent in-memory copy.
     ///
     /// Used by speculative checks (such as validating arguments before reporting
