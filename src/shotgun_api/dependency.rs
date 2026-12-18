@@ -52,6 +52,10 @@ pub(super) enum Snap {
     Unpinned,
     /// Move the Task even when pinned, as Shotgun does for new undated Tasks.
     Always,
+    /// Lay an unpinned Task out again from its dependency position even when
+    /// its start does not change, as Shotgun does after a calendar change, so
+    /// its due date follows the new working days.
+    Reflow,
 }
 
 /// Return a client-facing fault.
@@ -577,17 +581,18 @@ pub(super) fn refresh(
     let mut placement = placement(schema, transaction, task_id, &dates)?;
     let movable = match snap {
         Snap::No => false,
-        Snap::Unpinned => !dates.pinned,
+        Snap::Unpinned | Snap::Reflow => !dates.pinned,
         Snap::Always => true,
     };
     if movable
         && let Some(day) = placement.start
-        && dates
-            .start
-            .as_deref()
-            .map(|start| date_day(transaction, start))
-            .transpose()?
-            != Some(day)
+        && (snap == Snap::Reflow
+            || dates
+                .start
+                .as_deref()
+                .map(|start| date_day(transaction, start))
+                .transpose()?
+                != Some(day))
     {
         let start = day_date(transaction, day)?;
         super::write::reschedule_task(schema, transaction, task_id, &start)?;

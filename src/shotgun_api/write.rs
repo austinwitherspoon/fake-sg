@@ -2313,6 +2313,15 @@ fn recalculate_rule_tasks_with_mode(
         super::schedule::recalculate_rule_with_mode(schema, transaction, rule_id, active, mode)?
     {
         touch_updated_at(task, transaction, "Task", task_id)?;
+        // Shotgun lays a rescheduled dependent Task out again from its
+        // dependencies, so a start on a new day off moves to the next working
+        // day and a duration-mode due date returns to a working day.
+        super::dependency::refresh(
+            schema,
+            transaction,
+            task_id,
+            super::dependency::Snap::Reflow,
+        )?;
         super::dependency::cascade(schema, transaction, task_id)?;
     }
     Ok(())

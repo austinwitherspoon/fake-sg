@@ -58,8 +58,9 @@ Layouts" List tree (or the generic `write/page_template.json`) into a global
 PageSetting, scoped to the Page's Project (`write/page.rs`). `text_search`
 links Pages to their Project or `Global` plus folder and searches only
 `reports`, `project`, and `global_report` Pages.
-TaskDependency loop checks and live dependency rescheduling, including pinning
-and `dependency_violation`, follow the real server (`src/shotgun_api/dependency.rs`).
+TaskDependency loop checks and live dependency rescheduling, including pinning,
+`dependency_violation`, and calendar changes that re-place dependent Tasks and
+move everything downstream, follow the real server (`src/shotgun_api/dependency.rs`).
 Task scheduling and `work_schedule_read`/`work_schedule_update` use the cloned
 site-wide calendar in `_fake_sg_global_workday_rules` plus whatever project and
 user `WorkDayRule` records the database holds, with no completeness check: a
