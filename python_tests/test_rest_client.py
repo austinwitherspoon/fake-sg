@@ -2396,6 +2396,7 @@ def test_dependency_capture_records_seed_tasks_before_observations() -> None:
     identities = iter(range(1, 1000))
     setup.create.side_effect = lambda entity_type, data: {"type": entity_type, "id": next(identities)}
     setup.delete.return_value = True
+    setup.find.return_value = []
 
     def create(entity_type: str, data: dict, fields: list | None = None) -> dict:
         """Return a synthetic identity for each Task or dependency."""
@@ -2415,7 +2416,9 @@ def test_dependency_capture_records_seed_tasks_before_observations() -> None:
     actions = cases[0]["setup"]
     assert [action["result"]["type"] for action in actions] == ["Project", "HumanUser", "Task", "Task", "Task"]
     assert [action["method"] for action in actions[-3:]] == ["rest_create"] * 3
-    assert [action["kwargs"]["entity_type"] for action in cases[-1]["teardown"]] == ["Project", "HumanUser"]
+    assert [action["kwargs"]["entity_type"] for action in cases[-1]["teardown"]] == [
+        "Project", "HumanUser", "HumanUser", "Project",
+    ]
 
 
 @pytest.mark.parametrize(

@@ -58,8 +58,14 @@ Layouts" List tree (or the generic `write/page_template.json`) into a global
 PageSetting, scoped to the Page's Project (`write/page.rs`). `text_search`
 links Pages to their Project or `Global` plus folder and searches only
 `reports`, `project`, and `global_report` Pages.
-TaskDependency loop checks and live dependency rescheduling, including pinning
-and `dependency_violation`, follow the real server (`src/shotgun_api/dependency.rs`).
+TaskDependency loop checks and live dependency rescheduling, including pinning,
+`dependency_violation`, and calendar changes that re-place dependent Tasks and
+move everything downstream, follow the real server (`src/shotgun_api/dependency.rs`).
+Task `inventory_date` holds the start a Task's dependencies give it (kept while
+pinned, unchanged by edits that keep the start unless they change assignees, and
+logged as a Task change), TaskDependency `task_id` and
+`dependent_task_id` mirror its links, and dependency moves reach downstream
+Tasks the caller cannot see or edit.
 Task scheduling and `work_schedule_read`/`work_schedule_update` use the cloned
 site-wide calendar in `_fake_sg_global_workday_rules` plus whatever project and
 user `WorkDayRule` records the database holds, with no completeness check: a
@@ -273,7 +279,11 @@ planned features as already implemented.
   section and checks REST-only value rules, `python_tests/test_url_template.py`
   checks `url_template` rendering,
   `python_tests/test_authentication.py` replays `authentication_queries`,
-  `python_tests/test_follow_subscriptions.py` replays `subscription_queries`, and
+  `python_tests/test_follow_subscriptions.py` replays `subscription_queries`,
+`python_tests/test_hours_per_day.py` replays `hours_per_day_mutations` (the
+capture changes the site's `hours_per_day` preference and always restores it;
+the reference leaves existing Tasks alone but schedules new and edited Tasks
+with the new day length), and
   `python_tests/test_permission_queries.py` replays `permission_queries`. Recapture these standalone
   sections with `uv run --script scripts/capture_shotgun_queries.py --section <name>`.
 - `UNOFFICIAL_APIS.md`: observed web-app-only endpoints (permissions, site

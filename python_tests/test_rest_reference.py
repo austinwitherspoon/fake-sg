@@ -845,7 +845,8 @@ def test_paired_task_dependencies_match_with_documented_exceptions(rest_snapshot
     rest = {case["label"]: case for case in rest_snapshot["task_dependency_mutations"]}
     assert rpc.keys() == rest.keys()
     link_fields = {"many_set_first", "many_set_both"}
-    ordered_fields = {"order_pinned_start", "order_dates", "order_milestone", "order_splits", "order_split_content"}
+    ordered_fields = {"order_pinned_start", "order_dates", "order_milestone", "order_splits", "order_split_content",
+                      "assign_placement_pin", "pinned_calendar_pin"}
     state_fields = {"pin_earlier_unpin_state", "pin_again_state", "pin_upstream_later_state", "pin_upstream_earlier_state"}
     for label, expected in rpc.items():
         actual = rest[label]
