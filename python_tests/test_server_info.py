@@ -344,9 +344,15 @@ def assert_stopped(server: fake_sg.ServerInfo) -> None:
     """Fail unless the server's port is free to bind again.
 
     Binding is checked instead of connecting because Windows takes seconds to
-    report a refused connection.
+    report a refused connection. Outside Windows the probe sets SO_REUSEADDR
+    like the server's own listener does, because the server closing a
+    keep-alive connection leaves it in TIME_WAIT on that port, which blocks
+    a plain bind on Linux but not a new server. Windows' SO_REUSEADDR would
+    allow binding over a live listener, so it is left off there.
     """
     with socket.socket() as probe:
+        if sys.platform != "win32":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("0.0.0.0", server.port))
 
 
