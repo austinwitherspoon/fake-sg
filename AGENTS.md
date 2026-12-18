@@ -61,6 +61,10 @@ links Pages to their Project or `Global` plus folder and searches only
 TaskDependency loop checks and live dependency rescheduling, including pinning,
 `dependency_violation`, and calendar changes that re-place dependent Tasks and
 move everything downstream, follow the real server (`src/shotgun_api/dependency.rs`).
+Task `inventory_date` holds the start a Task's dependencies give it (kept while
+pinned, unchanged by edits that keep the start), TaskDependency `task_id` and
+`dependent_task_id` mirror its links, and dependency moves reach downstream
+Tasks the caller cannot see or edit.
 Task scheduling and `work_schedule_read`/`work_schedule_update` use the cloned
 site-wide calendar in `_fake_sg_global_workday_rules` plus whatever project and
 user `WorkDayRule` records the database holds, with no completeness check: a

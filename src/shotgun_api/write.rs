@@ -3350,12 +3350,12 @@ fn update_with(
         id,
         return_fields,
         retired,
-        if creating && !check_permissions {
+        // Dependency moves read back Tasks the caller may not see; Shotgun
+        // still moves them, so their result is read without caller rules.
+        if (creating && !check_permissions) || scheduled {
             super::read::VisibilityMode::Internal
         } else if creating {
             super::read::VisibilityMode::CreateResult
-        } else if scheduled {
-            super::read::VisibilityMode::Read
         } else {
             super::read::VisibilityMode::UpdateResult
         },
@@ -3553,7 +3553,12 @@ fn apply_task_dependencies(
             .iter()
             .any(|name| has_field(name))
         {
-            dependency::refresh(schema, transaction, id, snap)?;
+            let start_kept = before.is_some_and(|before| before.start == after.start);
+            if snap == Snap::No && start_kept {
+                dependency::refresh_keeping_inventory(schema, transaction, id)?;
+            } else {
+                dependency::refresh(schema, transaction, id, snap)?;
+            }
         }
     }
     let after = dependency::task_dates(entity, transaction, id)?
@@ -3580,6 +3585,7 @@ fn apply_dependency_write(
     task_before: Option<i64>,
 ) -> Result<(), ReadError> {
     use super::dependency::{self, Snap};
+    dependency::sync_task_ids(schema, transaction, id)?;
     let task = dependency::dependency_task(schema, transaction, id)?;
     if creating {
         dependency::name_dependency(schema, transaction, id)?;

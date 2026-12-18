@@ -2417,7 +2417,7 @@ def test_dependency_capture_records_seed_tasks_before_observations() -> None:
     assert [action["result"]["type"] for action in actions] == ["Project", "HumanUser", "Task", "Task", "Task"]
     assert [action["method"] for action in actions[-3:]] == ["rest_create"] * 3
     assert [action["kwargs"]["entity_type"] for action in cases[-1]["teardown"]] == [
-        "Project", "HumanUser", "HumanUser",
+        "Project", "HumanUser", "HumanUser", "Project",
     ]
 
 

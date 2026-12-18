@@ -1489,6 +1489,8 @@ class CaptureRequestTrace:
                 elif self.rest and key in {"user_id", "project_id"} and type(item) is int:
                     target = "HumanUser" if key == "user_id" else "Project"
                     normalized[key] = self.dynamic_ids.get((target, item), item)
+                elif key in {"task_id", "dependent_task_id"} and type(item) is int and kind == "TaskDependency":
+                    normalized[key] = self.dynamic_ids.get(("Task", item), item)
                 elif self.rest and key in {"user_id", "project_id"} and isinstance(item, str) and item.isdecimal():
                     target = "HumanUser" if key == "user_id" else "Project"
                     token = self.dynamic_ids.get((target, int(item)))
@@ -5129,6 +5131,9 @@ class NoteMutationRecorder:
                 normalized["id"] = self.tokens[(value["type"], value["id"])]
             if ("Project", value.get("project_id")) in self.tokens:
                 normalized["project_id"] = self.tokens[("Project", value["project_id"])]
+            for key in ("task_id", "dependent_task_id"):
+                if ("Task", value.get(key)) in self.tokens:
+                    normalized[key] = self.tokens[("Task", value[key])]
             return normalized
         if isinstance(value, list):
             return [self.normalize(item) for item in value]
@@ -5572,6 +5577,7 @@ def _capture_entity_mutations(
 
 DEPENDENCY_TASK_FIELDS = [
     "start_date", "due_date", "duration", "milestone", "pinned", "dependency_violation", "splits",
+    "inventory_date",
 ]
 DEPENDENCY_TYPES = ("finish-to-start-next-day", "start-to-start", "finish-to-finish", "start-to-finish-next-day")
 # A far-future weekday for the dependency capture's site-wide calendar change.
@@ -5659,11 +5665,15 @@ def _capture_task_dependency_mutations(
     later = {"start_date": "2026-12-14", "due_date": "2026-12-15"}
     splits = [{"start": "2026-12-14", "end": "2026-12-15"}, {"start": "2026-12-17", "end": "2026-12-18"}]
     second_user: dict[str, Any] | None = None
+    second_project: dict[str, Any] | None = None
     site_days: list[str] = []
 
-    def task(name: str, **data: Any) -> dict[str, Any]:
-        """Create a Task through REST when capturing its scheduling behavior."""
-        values = {"project": project, "content": name, **data}
+    def task(name: str, owner: dict[str, Any] | None = None, **data: Any) -> dict[str, Any]:
+        """Create a Task through REST when capturing its scheduling behavior.
+
+        The Task belongs to the capture's project unless ``owner`` names another.
+        """
+        values = {"project": owner or project, "content": name, **data}
         sequence = trace.sequence if trace else 0
         entity = recorder.create("Task", values)
         if isinstance(client, RestShotgun) and trace:
@@ -6009,6 +6019,57 @@ def _capture_task_dependency_mutations(
         schedule("graph_user_day_on", "2035-03-15", True, user=user)
         schedule("graph_site_day_on", SITE_CALENDAR_DAY, True)
 
+        # TaskDependency's numeric task_id and dependent_task_id fields.
+        a, b = task("ids a", **first), task("ids b", **later)
+        ids = depend("ids_create", b, a)
+        if ids:
+            run("ids_read", lambda: client.find_one(
+                "TaskDependency", [["id", "is", ids["id"]]], ["task_id", "dependent_task_id", "task", "dependent_task"],
+            ))
+
+        # A dependency across projects: each project has its own day off
+        # inside the gap the offset leaves, and the upstream Task moves later.
+        second_project = recorder.create_setup(setup, setup_actions, "Project", {
+            "name": f"fake-sg dependency capture second {uuid4().hex}",
+        }, link_only=False)
+        run("cross_upstream_day_off", lambda: client.work_schedule_update(
+            "2035-04-04", False, description="synthetic upstream holiday", project=project,
+            recalculate_field="due_date",
+        ))
+        run("cross_downstream_day_off", lambda: client.work_schedule_update(
+            "2035-04-05", False, description="synthetic downstream holiday", project=second_project,
+            recalculate_field="due_date",
+        ))
+        upstream = task("cross upstream", start_date="2035-04-02", duration=480)
+        downstream = task("cross downstream", owner=second_project, start_date="2035-04-02", duration=960)
+        for kind, offset in (("finish-to-start-next-day", 2), ("start-to-start", 2)):
+            dependency = depend(f"cross_{kind}", downstream, upstream, dependency_type=kind, offset_days=offset)
+            state(f"cross_{kind}_state", upstream, downstream)
+            update(f"cross_{kind}_move", upstream, {"start_date": "2035-04-03"})
+            state(f"cross_{kind}_moved", upstream, downstream)
+            update(f"cross_{kind}_move_back", upstream, {"start_date": "2035-04-02"})
+            if dependency:
+                run(f"cross_{kind}_delete", lambda dependency=dependency: client.delete(
+                    "TaskDependency", dependency["id"],
+                ))
+
+        # Finish-to-finish with a split upstream Task, unpinned and pinned.
+        ff_splits = [{"start": "2026-12-07", "end": "2026-12-08"}, {"start": "2026-12-14", "end": "2026-12-17"}]
+        a, b = task("ff split a", **first), task("ff split b", **later)
+        depend("ff_split_create", b, a, dependency_type="finish-to-finish")
+        update("ff_split_upstream", a, {"splits": ff_splits})
+        state("ff_split_upstream_state", a, b)
+        a, b = task("ff pinned split a", **first), task("ff pinned split b", **later)
+        depend("ff_pinned_split_create", b, a, dependency_type="finish-to-finish")
+        update("ff_pinned_split_pin_downstream", b, {"pinned": True})
+        update("ff_pinned_split_pin_upstream", a, {"pinned": True})
+        update("ff_pinned_split_upstream", a, {"splits": ff_splits})
+        state("ff_pinned_split_state", a, b)
+        update("ff_pinned_split_unpin", b, {"pinned": False})
+        state("ff_pinned_split_unpin_state", a, b)
+        update("ff_pinned_split_clear", a, {"splits": None})
+        state("ff_pinned_split_clear_state", a, b)
+
         # Task update result key order.
         for label, data in (
             ("order_pinned_start", {"start_date": "2026-12-01", "pinned": False}),
@@ -6037,6 +6098,8 @@ def _capture_task_dependency_mutations(
                     }]))
 
             # ExitStack runs callbacks in reverse, so the site rule goes first.
+            if second_project is not None:
+                cleanup.callback(retire, "Project", second_project)
             if second_user is not None:
                 cleanup.callback(retire, "HumanUser", second_user)
             cleanup.callback(retire, "HumanUser", user)
@@ -8496,6 +8559,33 @@ def capture_permission_queries(client: Shotgun, private_values: list[str | None]
             run(f"{short}/update_condition/denied", lambda: sg.update("Asset", first["id"], {"description": "no"}))
             change({"rule_type": "update_field_condition", "entity_type": "Asset", "field_name": None, "conditions": always})
             run(f"{short}/update_condition/allowed", lambda: sg.update("Asset", first["id"], {"description": "first"}))
+
+            # Moving an upstream Task moves downstream Tasks the caller can't edit or see.
+            upstream = remember(client.create("Task", {
+                "project": assigned, "content": f"{prefix} upstream",
+                "start_date": "2026-12-07", "due_date": "2026-12-08",
+            }), "upstream")
+            downstream = remember(client.create("Task", {
+                "project": other, "content": f"{prefix} downstream",
+                "start_date": "2026-12-09", "duration": 960, "upstream_tasks": [upstream],
+            }), "downstream")
+            in_assigned = {"path": "project", "relation": "is", "values": [{"type": "Project", "id": assigned["id"]}]}
+
+            def downstream_state() -> Any:
+                """Read the downstream Task's schedule as the admin client."""
+                return client.find_one("Task", [["id", "is", downstream["id"]]], [
+                    "start_date", "due_date", "pinned", "dependency_violation",
+                ])
+
+            change({"rule_type": "update_field_condition", "entity_type": "Task", "field_name": None,
+                    "conditions": in_assigned})
+            run(f"{short}/cascade/edit_denied_move", lambda: sg.update("Task", upstream["id"], {"due_date": "2026-12-10"}))
+            run(f"{short}/cascade/edit_denied_state", downstream_state)
+            change({"rule_type": "update_field_condition", "entity_type": "Task", "field_name": None, "conditions": always})
+            change({"rule_type": "see_entity_condition", "entity_type": "Task", "conditions": in_assigned})
+            run(f"{short}/cascade/hidden_move", lambda: sg.update("Task", upstream["id"], {"due_date": "2026-12-14"}))
+            run(f"{short}/cascade/hidden_state", downstream_state)
+            change({"rule_type": "see_entity_condition", "entity_type": "Task", "conditions": always})
 
             change({"rule_type": "retire", "entity_type": "Asset", "allow": False})
             run(f"{short}/retire/denied", lambda: sg.delete("Asset", second["id"]))
