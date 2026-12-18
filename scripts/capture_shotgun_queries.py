@@ -26,6 +26,7 @@ import json
 import os
 import pickle
 import re
+import ssl
 import sys
 from collections import OrderedDict
 from contextlib import ExitStack
@@ -5590,8 +5591,9 @@ def guard_site_calendar(setup: Shotgun, project: dict[str, Any], day: str) -> No
     """Refuse a site-wide calendar change that could touch records outside the capture.
 
     Raises ``RuntimeError`` when a Task in another project is scheduled within
-    eight weeks of ``day`` or a site-wide rule for ``day`` already exists, so
-    the capture never moves a real schedule or removes someone else's rule.
+    eight weeks of ``day``, has a start date but no due date, or a site-wide
+    rule for ``day`` already exists, so the capture never moves a real
+    schedule or removes someone else's rule.
     """
     start = (date.fromisoformat(day) - timedelta(weeks=8)).isoformat()
     end = (date.fromisoformat(day) + timedelta(weeks=8)).isoformat()
@@ -5601,6 +5603,14 @@ def guard_site_calendar(setup: Shotgun, project: dict[str, Any], day: str) -> No
     ], ["id"], limit=1)
     if foreign:
         raise RuntimeError(f"Another Task is scheduled near {day}; refusing a site-wide calendar change")
+    # Calendar changes may recalculate a Task with a start but no due date
+    # whatever its dates, and give it a due date that undoing the change keeps.
+    open_ended = setup.find("Task", [
+        ["project", "is_not", {"type": "Project", "id": project["id"]}],
+        ["start_date", "is_not", None], ["due_date", "is", None],
+    ], ["id"], limit=1)
+    if open_ended:
+        raise RuntimeError("Another Task has a start date but no due date; refusing a site-wide calendar change")
     if setup.find("WorkDayRule", site_calendar_filters(day), ["id"], limit=1):
         raise RuntimeError(f"A site-wide calendar rule already exists for {day}")
 
@@ -5610,10 +5620,16 @@ def site_calendar_filters(day: str) -> list[list[Any]]:
     return [["project", "is", None], ["user", "is", None], ["start_date", "is", day]]
 
 
-def retire_site_calendar_day(setup: Shotgun, day: str) -> None:
-    """Retire the site-wide rules a capture created for one date."""
-    for rule in setup.find("WorkDayRule", site_calendar_filters(day), ["id"]):
-        setup.delete("WorkDayRule", rule["id"])
+def site_calendar_rule_ids(setup: Shotgun, day: str) -> set[int]:
+    """Return the IDs of the active site-wide rules for one date."""
+    return {rule["id"] for rule in setup.find("WorkDayRule", site_calendar_filters(day), ["id"])}
+
+
+def retire_site_calendar_rules(setup: Shotgun, rule_ids: set[int]) -> None:
+    """Retire the site-wide rules a capture created, and no others."""
+    active = {rule["id"] for rule in setup.find("WorkDayRule", [["id", "in", sorted(rule_ids)]], ["id"])}
+    for rule_id in sorted(active):
+        setup.delete("WorkDayRule", rule_id)
 
 
 def capture_task_dependency_mutations(
@@ -5666,7 +5682,7 @@ def _capture_task_dependency_mutations(
     splits = [{"start": "2026-12-14", "end": "2026-12-15"}, {"start": "2026-12-17", "end": "2026-12-18"}]
     second_user: dict[str, Any] | None = None
     second_project: dict[str, Any] | None = None
-    site_days: list[str] = []
+    site_rules: set[int] = set()
 
     def task(name: str, owner: dict[str, Any] | None = None, **data: Any) -> dict[str, Any]:
         """Create a Task through REST when capturing its scheduling behavior.
@@ -6009,8 +6025,8 @@ def _capture_task_dependency_mutations(
         schedule("graph_project_day_off", "2035-03-06", False, project=project)
         schedule("graph_user_day_off", "2035-03-15", False, user=user)
         schedule("graph_second_user_day_off", "2035-03-09", False, user=second_user)
-        site_days.append(SITE_CALENDAR_DAY)
         schedule("graph_site_day_off", SITE_CALENDAR_DAY, False)
+        site_rules.update(site_calendar_rule_ids(setup, SITE_CALENDAR_DAY))
         schedule("graph_project_override", SITE_CALENDAR_DAY, True, project=project)
         schedule("graph_project_duration_mode", "2035-03-16", False, "duration", project=project)
         update("graph_move_root", root, {"start_date": "2035-03-07"})
@@ -6018,6 +6034,7 @@ def _capture_task_dependency_mutations(
         schedule("graph_project_day_on", "2035-03-06", True, project=project)
         schedule("graph_user_day_on", "2035-03-15", True, user=user)
         schedule("graph_site_day_on", SITE_CALENDAR_DAY, True)
+        site_rules.update(site_calendar_rule_ids(setup, SITE_CALENDAR_DAY))
 
         # TaskDependency's numeric task_id and dependent_task_id fields.
         a, b = task("ids a", **first), task("ids b", **later)
@@ -6070,6 +6087,31 @@ def _capture_task_dependency_mutations(
         update("ff_pinned_split_clear", a, {"splits": None})
         state("ff_pinned_split_clear_state", a, b)
 
+        # A pinned Task's inventory_date follows a new assignee's calendar...
+        run("assign_placement_day_off", lambda: client.work_schedule_update(
+            "2035-07-11", False, description="synthetic placement day off", user=user,
+            recalculate_field="due_date",
+        ))
+        a = task("assign placement a", start_date="2035-07-09", due_date="2035-07-10")
+        b = task("assign placement b", duration=960)
+        depend("assign_placement_create", b, a)
+        update("assign_placement_pin", b, {"start_date": "2035-07-13", "pinned": True})
+        state("assign_placement_pinned", a, b)
+        update("assign_placement_assign", b, {"task_assignees": [user]})
+        state("assign_placement_assigned", a, b)
+
+        # ...but a calendar change that moves neither Task leaves it alone.
+        a = task("pinned calendar a", start_date="2035-07-02", due_date="2035-07-02")
+        b = task("pinned calendar b", duration=960)
+        depend("pinned_calendar_create", b, a, offset_days=1)
+        update("pinned_calendar_pin", b, {"start_date": "2035-07-05", "pinned": True})
+        state("pinned_calendar_pinned", a, b)
+        run("pinned_calendar_day_off", lambda: client.work_schedule_update(
+            "2035-07-03", False, description="synthetic placement holiday", project=project,
+            recalculate_field="due_date",
+        ))
+        state("pinned_calendar_day_off_state", a, b)
+
         # Task update result key order.
         for label, data in (
             ("order_pinned_start", {"start_date": "2026-12-01", "pinned": False}),
@@ -6104,8 +6146,8 @@ def _capture_task_dependency_mutations(
                 cleanup.callback(retire, "HumanUser", second_user)
             cleanup.callback(retire, "HumanUser", user)
             cleanup.callback(retire, "Project", project)
-            for day in site_days:
-                cleanup.callback(retire_site_calendar_day, setup, day)
+            if site_rules:
+                cleanup.callback(retire_site_calendar_rules, setup, site_rules)
 
 
 # Dotted path filters and returned fields, as (label, value) pairs per leaf kind.
@@ -6126,13 +6168,19 @@ HOURS_TASK_FIELDS = [
 ]
 
 
+def web_ssl_context(client: Shotgun) -> ssl.SSLContext | None:
+    """Return an SSL context using the client's configured CA bundle, if it has one."""
+    ca_certs = getattr(client, "_Shotgun__ca_certs", None) or getattr(client, "_ca_certs", None)
+    return ssl.create_default_context(cafile=ca_certs) if ca_certs else None
+
+
 def site_preference(client: Shotgun, name: str) -> Any:
     """Read one site preference's value through the web preferences page."""
     request = Request(
         client.base_url.rstrip("/") + "/preferences/get_prefs",
         headers={"Cookie": f"_session_id={client.get_session_token()}"},
     )
-    with urlopen(request) as response:
+    with urlopen(request, context=web_ssl_context(client)) as response:
         return json.load(response)["prefs"][name]["value"]
 
 
@@ -6155,7 +6203,7 @@ def set_site_preference(client: Shotgun, name: str, value: Any, timeout: float =
         data=urlencode({"pref_type": "site", name: str(value)}).encode("utf-8"),
         headers={"Cookie": f"_session_id={client.get_session_token()}"}, method="POST",
     )
-    with urlopen(request) as response:
+    with urlopen(request, context=web_ssl_context(client)) as response:
         response.read()
     deadline = perf_counter() + timeout
     while not same_preference_value(site_preference(client, name), value):
@@ -6201,8 +6249,10 @@ def capture_hours_per_day_mutations(
         while True:
             sleep(3)
             current = read()
-            if current == previous or perf_counter() > deadline:
+            if current == previous:
                 break
+            if perf_counter() > deadline:
+                raise RuntimeError(f"Task schedules were still changing at {label}")
             previous = current
         return recorder.run(label, lambda: current)
 
@@ -6221,7 +6271,11 @@ def capture_hours_per_day_mutations(
         set_site_preference(client, "hours_per_day", changed)
         state("after_change")
         task("created after change", start_date="2035-05-07", duration=960)
+        task("partial day after change", start_date="2035-05-07", duration=600)
+        task("long partial after change", start_date="2035-05-07", duration=1200)
+        task("start and due after change", start_date="2035-05-07", due_date="2035-05-08")
         recorder.run("update_after_change", lambda: client.update("Task", edited["id"], {"duration": 1440}))
+        recorder.run("shorten_after_change", lambda: client.update("Task", edited["id"], {"duration": 600}))
         recorder.run("move_after_change", lambda: client.update("Task", upstream["id"], {"start_date": "2035-05-08"}))
         state("edited_after_change")
         set_site_preference(client, "hours_per_day", original)

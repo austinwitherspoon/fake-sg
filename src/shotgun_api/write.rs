@@ -3553,7 +3553,9 @@ fn apply_task_dependencies(
             .iter()
             .any(|name| has_field(name))
         {
-            let start_kept = before.is_some_and(|before| before.start == after.start);
+            // An assignee change can change the calendar that places the Task.
+            let start_kept = before.is_some_and(|before| before.start == after.start)
+                && !has_field("task_assignees");
             if snap == Snap::No && start_kept {
                 dependency::refresh_keeping_inventory(schema, transaction, id)?;
             } else {

@@ -645,6 +645,11 @@ fn refresh_task(
         Snap::Unpinned | Snap::Reflow => !dates.pinned,
         Snap::Always => true,
     };
+    // Shotgun logs the new inventory_date before the dates a move changes.
+    if inventory {
+        let start = inventory_start(transaction, &placement, &dates)?;
+        store_inventory_date(schema, task, transaction, task_id, start)?;
+    }
     if movable
         && let Some(day) = placement.start
         && (snap == Snap::Reflow
@@ -662,16 +667,8 @@ fn refresh_task(
         placement = self::placement(schema, transaction, task_id, &dates)?;
     }
     if inventory {
-        let start = match placement.start {
-            Some(day) => Some(day),
-            None if placement.due_only => dates
-                .start
-                .as_deref()
-                .map(|start| date_day(transaction, start))
-                .transpose()?,
-            None => None,
-        };
-        store_inventory_date(task, transaction, task_id, start)?;
+        let start = inventory_start(transaction, &placement, &dates)?;
+        store_inventory_date(schema, task, transaction, task_id, start)?;
     }
     let Some(column) = task
         .fields
@@ -714,7 +711,10 @@ fn refresh_task(
 ///
 /// Shotgun keeps this even for pinned Tasks, so it shows where the Task
 /// would start without its pin. It is empty when no start can be computed.
+///
+/// A change is logged as a Task attribute change, as Shotgun does.
 fn store_inventory_date(
+    schema: &Schema,
     task: &Entity,
     transaction: &Transaction<'_>,
     task_id: i64,
@@ -728,14 +728,54 @@ fn store_inventory_date(
         return Ok(());
     };
     let value = start.map(|day| day_date(transaction, day)).transpose()?;
+    let previous: Option<String> = transaction.query_row(
+        &format!(
+            "SELECT {} FROM \"Task\" WHERE id = ?1",
+            schema::quote(column)
+        ),
+        [task_id],
+        |row| row.get(0),
+    )?;
+    if previous == value {
+        return Ok(());
+    }
     transaction.execute(
         &format!(
-            "UPDATE \"Task\" SET {column} = ?1 WHERE id = ?2 AND {column} IS NOT ?1",
-            column = schema::quote(column)
+            "UPDATE \"Task\" SET {} = ?1 WHERE id = ?2",
+            schema::quote(column)
         ),
         params![value, task_id],
     )?;
+    super::event_log::log_attribute_change(
+        schema,
+        transaction,
+        "Task",
+        task_id,
+        "inventory_date",
+        Some("date"),
+        serde_json::json!(previous),
+        serde_json::json!(value),
+        false,
+    )?;
     Ok(())
+}
+
+/// The `inventory_date` a placement gives a Task: its dependency start, or
+/// its own start when an upstream Task has only a due date.
+fn inventory_start(
+    transaction: &Transaction<'_>,
+    placement: &Placement,
+    dates: &TaskDates,
+) -> Result<Option<i64>, ReadError> {
+    match placement.start {
+        Some(day) => Ok(Some(day)),
+        None if placement.due_only => dates
+            .start
+            .as_deref()
+            .map(|start| date_day(transaction, start))
+            .transpose(),
+        None => Ok(None),
+    }
 }
 
 /// Move the unpinned Tasks that depend on a Task after its schedule changes.

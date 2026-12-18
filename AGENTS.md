@@ -62,7 +62,8 @@ TaskDependency loop checks and live dependency rescheduling, including pinning,
 `dependency_violation`, and calendar changes that re-place dependent Tasks and
 move everything downstream, follow the real server (`src/shotgun_api/dependency.rs`).
 Task `inventory_date` holds the start a Task's dependencies give it (kept while
-pinned, unchanged by edits that keep the start), TaskDependency `task_id` and
+pinned, unchanged by edits that keep the start unless they change assignees, and
+logged as a Task change), TaskDependency `task_id` and
 `dependent_task_id` mirror its links, and dependency moves reach downstream
 Tasks the caller cannot see or edit.
 Task scheduling and `work_schedule_read`/`work_schedule_update` use the cloned
@@ -281,7 +282,8 @@ planned features as already implemented.
   `python_tests/test_follow_subscriptions.py` replays `subscription_queries`,
 `python_tests/test_hours_per_day.py` replays `hours_per_day_mutations` (the
 capture changes the site's `hours_per_day` preference and always restores it;
-the reference showed the change does not affect Task dates or durations), and
+the reference leaves existing Tasks alone but schedules new and edited Tasks
+with the new day length), and
   `python_tests/test_permission_queries.py` replays `permission_queries`. Recapture these standalone
   sections with `uv run --script scripts/capture_shotgun_queries.py --section <name>`.
 - `UNOFFICIAL_APIS.md`: observed web-app-only endpoints (permissions, site

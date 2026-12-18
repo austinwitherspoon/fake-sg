@@ -862,6 +862,36 @@ def test_task_dependency_rescheduling_and_work_schedule_events(env):
     )
 
 
+def test_dependency_moves_log_inventory_date(env):
+    """Log inventory_date changes from dependency placement, as observed on a real site.
+
+    The reference logged ``inventory_date`` when a dependency placed a Task,
+    when an upstream move shifted it, and when an upstream move changed only
+    the placement of a pinned Task, each time before the dates it moved.
+    """
+    sg, _script_sg, _caller, _api_user = env
+    proj = sg.create("Project", {"name": "InventoryProj"})
+    upstream = sg.create("Task", {
+        "project": proj, "content": "Upstream", "start_date": "2035-06-04", "due_date": "2035-06-05",
+    })
+    downstream = sg.create("Task", {"project": proj, "content": "Downstream", "duration": 960,
+                                    "upstream_tasks": [upstream]})
+    sg.update("Task", upstream["id"], {"due_date": "2035-06-07"})
+    sg.update("Task", downstream["id"], {"pinned": True})
+    sg.update("Task", upstream["id"], {"due_date": "2035-06-11"})
+    changes = [
+        (event["attribute_name"], event["meta"]["old_value"], event["meta"]["new_value"])
+        for event in sg.find("EventLogEntry", [["entity", "is", downstream]], ["attribute_name", "meta"],
+                             order=[{"field_name": "id", "direction": "asc"}])
+        if event["attribute_name"] == "inventory_date"
+    ]
+    assert changes == [
+        ("inventory_date", None, "2035-06-06"),
+        ("inventory_date", "2035-06-06", "2035-06-08"),
+        ("inventory_date", "2035-06-08", "2035-06-12"),
+    ]
+
+
 def test_schema_field_and_upload_and_noop_rpc_events(env, tmp_path: Path):
     """Verify schema field changes, file/thumbnail uploads, and non-logging RPCs."""
     sg, _script_sg, caller, _api_user = env
