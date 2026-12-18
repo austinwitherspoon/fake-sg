@@ -18,8 +18,9 @@ use super::read::{
     fault, scalar_column,
 };
 
-/// Default workday length in hours when `_fake_sg_site_preferences` has no `hours_per_day`.
-const DEFAULT_HOURS_PER_DAY: f64 = 8.0;
+/// Default workday length in hours when the site has no `hours_per_day`,
+/// matching the value a new Shotgun site starts with.
+pub(super) const DEFAULT_HOURS_PER_DAY: f64 = 8.0;
 
 /// Number of workdays in a standard Shotgun work week for `TO_WEEKS`.
 const DAYS_PER_WORK_WEEK: f64 = 5.0;

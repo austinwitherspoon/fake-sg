@@ -10,9 +10,8 @@ worked.
 
 **Supported** means `fake-sg` behaves like a real Shotgun server, including its
 fault text. **Partial** means the method works, with the differences listed in
-the notes and in the linked section. Requirements of the cloned database (such as
-needing a full-data clone) are listed separately; they are not behavior
-differences.
+the notes and in the linked section. Requirements of the cloned database are
+listed separately; they are not behavior differences.
 
 ## Quick reference: `shotgun_api3` methods
 
@@ -60,7 +59,7 @@ differences.
 | `schema_read`, `schema_entity_read`, `schema_field_read` | Supported | Returns cloned and dynamically modified entity and field schemas, including per-project field visibility overrides, `use_<entity>s` / `display_name_<entity>` site preferences, and each field's `editable` value for the caller's permission role. |
 | `entity_types`, `schema` | Supported | Deprecated in `shotgun_api3`, which raises `ShotgunError` locally without calling the server. |
 | `schema_field_create`, `schema_field_update`, `schema_field_delete` | Supported | Updates both SQLite tables/columns and schema metadata atomically, including custom `entity` reverse fields, `multi_entity` Connection tables, retired-field name tombstones, and per-project `visible` overrides. With cloned permissions, the caller's role needs `create_entity`, the generic `update_field`, or `retire_entity` on `DisplayColumn`, as observed. |
-| `work_schedule_read`, `work_schedule_update` | Supported | Project and user queries, and all updates, need a full-data clone. With cloned permissions, updates need `create_entity` on `WorkDayRule`, even for days that already have a rule. See [Task scheduling and workday calendars](#task-scheduling-and-workday-calendars). |
+| `work_schedule_read`, `work_schedule_update` | Supported | With cloned permissions, updates need `create_entity` on `WorkDayRule`, even for days that already have a rule. See [Task scheduling and workday calendars](#task-scheduling-and-workday-calendars). |
 | `preferences_read` | Supported | Returns API-visible and hidden whitelisted site preferences matching Shotgun's whitelists and yes/no boolean coercion. |
 | `follow`, `unfollow`, `followers`, `following` | Supported | Matches Shotgun's response shapes, ordering, filters, faults, retirement/revival visibility, and auto-follow side effects for Task assignees, Notes, and Replies. With cloned permissions, `follow()` refuses records the follower (not the caller) can't see, as observed. Data clones do not copy follow relationships from the source; follow relationships are maintained locally by `fake-sg`. |
 | `user_subscriptions_read`, `user_subscriptions_create` | Reference fault by default | The reference server (self-hosted, without subscription management) answers both with `API <method>(): Not Found` (error code 100) for any valid credential and any parameters, so `shotgun_api3` raises `Fault`; `fake-sg` does the same. Other site configurations, such as Autodesk-hosted sites, have not been observed. The opt-in `user_subscriptions=True` / `--user-subscriptions` mode instead stores subscriptions in SQLite following `shotgun_api3`'s documented contract (`humanUserId` / `subscription` entries ordered by user, hiding retired users); its validation faults are `fake-sg`'s own, since no server has been seen storing subscriptions. |
@@ -495,10 +494,12 @@ calculation, splits, milestones, and `WorkDayRule` rescheduling match Shotgun.
   - Setting a dependent Task's `start_date` pins it.
   - `dependency_violation` is updated the same way Shotgun does it.
 
-**Requirement:** Writing Task dates, durations, splits, or dependencies, and
-creating or changing `WorkDayRule` records, needs a full-data clone (`--all-data` /
-`all_data=True`) so that the site calendar is complete. Without one, these
-writes return a fault. Studio-wide `work_schedule_read` works on any clone.
+**Calendar data:** Every clone copies the site-wide work week and exceptions.
+Project and user rules are ordinary `WorkDayRule` records, so schedules use only
+the ones the clone copied; a clone that skips `WorkDayRule` schedules as if the
+site had none. A database with no cloned calendar uses a new site's defaults:
+Monday through Friday working, weekends off, and 8-hour days unless
+`hours_per_day` is set.
 
 **Clone edge case:** A precedence-1 exception whose owner has been retired
 reads as having no owner. Cloning uses the site's `WorkDayRule` event log to

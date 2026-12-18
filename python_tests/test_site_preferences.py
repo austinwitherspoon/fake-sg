@@ -258,7 +258,7 @@ def _build_preferences_db(db_path: Path) -> None:
 
         # Seed global Mon-Fri working calendar (Sunday=0, Saturday=6 non-working) and hours_per_day=8.
         conn.execute(
-            "INSERT INTO _fake_sg_site_preferences (name, value) VALUES ('hours_per_day', 8.0), ('workday_rules_complete', 1)"
+            "INSERT INTO _fake_sg_site_preferences (name, value) VALUES ('hours_per_day', 8.0)"
         )
         for dow in range(7):
             working = 0 if dow in (0, 6) else 1

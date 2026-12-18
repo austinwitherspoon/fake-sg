@@ -458,15 +458,6 @@ pub fn clone_schema_with_progress(
                 "INSERT INTO _fake_sg_site_preferences (name, value) VALUES ('hours_per_day', ?1)",
                 [hours],
             )?;
-            let complete_rules = match selection {
-                DataSelection::AllIncludingExcluded => true,
-                DataSelection::All { skipped } => !skipped.contains("WorkDayRule"),
-                DataSelection::SchemaOnly | DataSelection::Entities(_) => false,
-            };
-            database.execute(
-                "INSERT INTO _fake_sg_site_preferences (name, value) VALUES ('workday_rules_complete', ?1)",
-                [i64::from(complete_rules)],
-            )?;
         }
         if let Some(rules) = &global_workday_rules {
             database.execute_batch(

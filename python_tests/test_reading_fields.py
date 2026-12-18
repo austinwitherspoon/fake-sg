@@ -70,7 +70,7 @@ def _create_database(path):
                 PRIMARY KEY (entity_type, entity_id)
             );
             CREATE TABLE _fake_sg_site_preferences (name TEXT PRIMARY KEY, value REAL NOT NULL);
-            INSERT INTO _fake_sg_site_preferences VALUES ('hours_per_day', 8), ('workday_rules_complete', 1);
+            INSERT INTO _fake_sg_site_preferences VALUES ('hours_per_day', 8);
 
             CREATE TABLE Project (
                 id INTEGER PRIMARY KEY,

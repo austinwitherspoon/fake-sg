@@ -1430,30 +1430,6 @@ fn apply_work_schedule_update(
         params,
         prefs.field_to_recalculate_on_task_schedule_changes(),
     )?;
-    let has_settings: bool = transaction.query_row(
-        "SELECT COUNT(*) = 2 FROM sqlite_master WHERE type = 'table' AND name IN \
-         ('_fake_sg_site_preferences', '_fake_sg_global_workday_rules')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_settings {
-        return Err(fault(
-            "work_schedule_update requires cloned workday settings",
-        ));
-    }
-    let complete: bool = transaction
-        .query_row(
-            "SELECT value = 1 FROM _fake_sg_site_preferences WHERE name = 'workday_rules_complete'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| fault("work_schedule_update requires complete workday settings"))?;
-    if !complete {
-        return Err(fault(
-            "work_schedule_update requires a full-data clone of workday rules",
-        ));
-    }
     if let Some(project_id) = request.project_id {
         let exists: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM \"Project\" WHERE id = ?1)",

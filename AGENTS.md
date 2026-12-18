@@ -60,6 +60,13 @@ links Pages to their Project or `Global` plus folder and searches only
 `reports`, `project`, and `global_report` Pages.
 TaskDependency loop checks and live dependency rescheduling, including pinning
 and `dependency_violation`, follow the real server (`src/shotgun_api/dependency.rs`).
+Task scheduling and `work_schedule_read`/`work_schedule_update` use the cloned
+site-wide calendar in `_fake_sg_global_workday_rules` plus whatever project and
+user `WorkDayRule` records the database holds, with no completeness check: a
+clone that skips `WorkDayRule` is the admin's to track. Without a cloned
+calendar they use a new site's defaults (Monday-Friday working, 8-hour days
+unless `hours_per_day` is set), and the first site-wide rule change creates the
+table from that week (`src/shotgun_api/schedule.rs`).
 Clones record the source's JavaScript entity order (`javascript_position`),
 which Shotgun uses when it lists valid entity types in `entity_type` write faults.
 Shotgun's field `editable` property depends on the caller's role, so clones

@@ -17,7 +17,7 @@ use crate::schema;
 pub(crate) const PREFS_DATA_TABLE: &str = "_fake_sg_site_preferences_data";
 /// SQLite table holding top-level `/preferences/get_prefs` metadata.
 pub(crate) const PREFS_META_TABLE: &str = "_fake_sg_site_preferences_meta";
-/// Legacy SQLite table holding `hours_per_day` and `workday_rules_complete`.
+/// Legacy SQLite table holding `hours_per_day`.
 pub(crate) const LEGACY_PREFS_TABLE: &str = "_fake_sg_site_preferences";
 
 /// Default `api_visible_whitelisted_prefs` list when no preferences table exists.

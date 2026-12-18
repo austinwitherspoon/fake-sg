@@ -1,6 +1,6 @@
 //! Calculate Task schedules and explicit splits using cloned site calendar settings.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params, types::Value as SqlValue};
+use rusqlite::{Connection, Transaction, params, types::Value as SqlValue};
 use serde_json::{Map, Value, json};
 
 use super::read::{ReadError, ruby_value, valid_date};
@@ -309,8 +309,66 @@ mod tests {
     }
 }
 
-/// Load site-wide rules from `_fake_sg_global_workday_rules` with optional descriptions.
+/// Weekday rules (Sunday is 0) that a new Shotgun site starts with: Monday
+/// through Friday working, weekends off. The source cannot retire these
+/// rules, so every site has a full work week; databases without a cloned
+/// calendar use this one.
+const DEFAULT_WORK_WEEK: [bool; 7] = [false, true, true, true, true, true, false];
+
+/// Check whether the database stores a cloned site-wide calendar.
+fn has_global_rules(connection: &Connection) -> Result<bool, ReadError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' \
+         AND name = '_fake_sg_global_workday_rules')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Create `_fake_sg_global_workday_rules` holding the default work week when
+/// no calendar was cloned, so site-wide rule changes have a table to update.
+fn ensure_global_rules(transaction: &Transaction<'_>) -> Result<(), ReadError> {
+    if has_global_rules(transaction)? {
+        return Ok(());
+    }
+    transaction.execute_batch(
+        "CREATE TABLE _fake_sg_global_workday_rules (
+            day_of_week INTEGER NOT NULL, working INTEGER NOT NULL,
+            start_date TEXT, end_date TEXT, precedence INTEGER NOT NULL,
+            description TEXT
+        )",
+    )?;
+    for (weekday, working) in DEFAULT_WORK_WEEK.iter().enumerate() {
+        transaction.execute(
+            "INSERT INTO _fake_sg_global_workday_rules (day_of_week, working, precedence) \
+             VALUES (?1, ?2, 0)",
+            params![weekday as i64, working],
+        )?;
+    }
+    Ok(())
+}
+
+/// Load site-wide rules from `_fake_sg_global_workday_rules` with optional
+/// descriptions, or the default work week when no calendar was cloned.
 fn load_global_rules(connection: &Connection, rules: &mut Vec<Rule>) -> Result<(), ReadError> {
+    if !has_global_rules(connection)? {
+        rules.extend(
+            DEFAULT_WORK_WEEK
+                .iter()
+                .enumerate()
+                .map(|(weekday, working)| Rule {
+                    weekday: weekday as i64,
+                    working: *working,
+                    start: None,
+                    end: None,
+                    precedence: 0,
+                    scope: 0,
+                    user_id: None,
+                    description: None,
+                }),
+        );
+        return Ok(());
+    }
     let has_description = global_rules_has_description(connection)?;
     let query = if has_description {
         "SELECT day_of_week, working, start_date, end_date, precedence, description FROM _fake_sg_global_workday_rules ORDER BY rowid"
@@ -349,34 +407,9 @@ impl Calendar {
         transaction: &Transaction<'_>,
         task_id: i64,
     ) -> Result<Self, ReadError> {
-        let has_settings: bool = transaction.query_row(
-            "SELECT COUNT(*) = 2 FROM sqlite_master WHERE type = 'table' AND name IN \
-             ('_fake_sg_site_preferences', '_fake_sg_global_workday_rules')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_settings {
-            return Err(fault("Task scheduling requires cloned workday settings"));
-        }
-        let settings: Option<(f64, f64)> = transaction
-            .query_row(
-                "SELECT h.value, c.value FROM _fake_sg_site_preferences h \
-                 JOIN _fake_sg_site_preferences c ON c.name = 'workday_rules_complete' \
-                 WHERE h.name = 'hours_per_day'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let (hours, complete) =
-            settings.ok_or_else(|| fault("Task scheduling requires complete workday settings"))?;
-        if complete != 1.0 {
-            return Err(fault(
-                "Task scheduling requires a full-data clone of workday rules",
-            ));
-        }
         let hours = crate::preferences::SitePreferences::load(transaction)?
             .hours_per_day()
-            .unwrap_or(hours);
+            .unwrap_or(super::computed::DEFAULT_HOURS_PER_DAY);
         let minutes = hours * 60.0;
         if !minutes.is_finite()
             || minutes <= 0.0
@@ -659,28 +692,7 @@ fn sync_global_rule(
     rule: &GlobalRuleRow<'_>,
     active: bool,
 ) -> Result<(), ReadError> {
-    let has_settings: bool = transaction.query_row(
-        "SELECT COUNT(*) = 2 FROM sqlite_master WHERE type = 'table' AND name IN \
-         ('_fake_sg_site_preferences', '_fake_sg_global_workday_rules')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_settings {
-        return Err(fault("Task scheduling requires cloned workday settings"));
-    }
-    let complete: bool = transaction
-        .query_row(
-            "SELECT value = 1 FROM _fake_sg_site_preferences WHERE name = 'workday_rules_complete'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| fault("Task scheduling requires complete workday settings"))?;
-    if !complete {
-        return Err(fault(
-            "Task scheduling requires a full-data clone of workday rules",
-        ));
-    }
+    ensure_global_rules(transaction)?;
     let has_description = global_rules_has_description(transaction)?;
     if active {
         if has_description {
@@ -2183,29 +2195,9 @@ pub(super) fn work_schedule_read(
             ruby_value(params)
         )));
     }
-    let has_global: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_fake_sg_global_workday_rules')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_global {
-        return Err(fault("work_schedule_read requires cloned workday settings"));
-    }
     let mut rules = Vec::new();
     load_global_rules(&connection, &mut rules)?;
     if project_id.is_some() || user_id.is_some() {
-        let complete: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_fake_sg_site_preferences') \
-                 AND COALESCE((SELECT value = 1 FROM _fake_sg_site_preferences WHERE name = 'workday_rules_complete'), 0)",
-                [],
-                |row| row.get(0),
-            )?;
-        if !complete {
-            return Err(fault(
-                "work_schedule_read for a project or user requires a full-data clone of workday rules",
-            ));
-        }
         let rule_entity = schema
             .entities
             .get("WorkDayRule")

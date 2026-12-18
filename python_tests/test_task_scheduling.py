@@ -310,25 +310,35 @@ def test_task_split_reference_mutations(client, snapshot):
             client.delete("Task", task["id"])
 
 
-def test_task_schedule_rejects_unavailable_workday_rules(client, snapshot):
-    """Fail atomically rather than inventing a schedule when calendar data is incomplete."""
+def test_task_schedule_without_cloned_calendar_uses_site_defaults(client, snapshot):
+    """Schedule with a new site's Monday-Friday week and 8-hour day when nothing was cloned."""
     project = snapshot["seed"]["project"]
     path = client._fake_sg_test_database
     with sqlite3.connect(path) as database:
-        database.execute(
-            "UPDATE _fake_sg_site_preferences SET value = 0 WHERE name = 'workday_rules_complete'"
+        database.executescript(
+            "ALTER TABLE _fake_sg_global_workday_rules RENAME TO saved_global_rules;"
+            "ALTER TABLE _fake_sg_site_preferences RENAME TO saved_site_preferences;"
         )
+    task = None
     try:
-        with pytest.raises(Fault, match="requires a full-data clone"):
-            client.create("Task", {
-                "project": project, "content": "incomplete calendar",
-                "start_date": "2026-12-07", "duration": 480,
-            })
-        assert client.find_one("Task", [["content", "is", "incomplete calendar"]]) is None
+        # Friday plus two 8-hour days skips the weekend.
+        task = client.create("Task", {
+            "project": project, "content": "default calendar",
+            "start_date": "2026-12-04", "duration": 960,
+        }, ["due_date"])
+        assert task["due_date"] == "2026-12-07"
+        assert client.work_schedule_read("2026-12-05", "2026-12-07", project=project) == {
+            "2026-12-05": {"working": False, "description": None, "reason": "STUDIO_WORK_WEEK"},
+            "2026-12-06": {"working": False, "description": None, "reason": "STUDIO_WORK_WEEK"},
+            "2026-12-07": {"working": True, "description": None, "reason": "STUDIO_WORK_WEEK"},
+        }
     finally:
+        if task is not None:
+            client.delete("Task", task["id"])
         with sqlite3.connect(path) as database:
-            database.execute(
-                "UPDATE _fake_sg_site_preferences SET value = 1 WHERE name = 'workday_rules_complete'"
+            database.executescript(
+                "ALTER TABLE saved_global_rules RENAME TO _fake_sg_global_workday_rules;"
+                "ALTER TABLE saved_site_preferences RENAME TO _fake_sg_site_preferences;"
             )
 
 
@@ -627,23 +637,41 @@ def test_site_workday_rule_missing_calendar_entry_rolls_back(client):
         client.delete("WorkDayRule", rule["id"])
 
 
-def test_site_workday_rule_requires_complete_calendar(client):
-    """Reject site-wide mutations if the clone did not copy all workday rules."""
+def test_site_workday_rule_without_cloned_calendar_starts_from_default_week(client):
+    """Store site-wide rule changes on top of the default week when no calendar was cloned."""
     path = client._fake_sg_test_database
     with sqlite3.connect(path) as database:
-        database.execute(
-            "UPDATE _fake_sg_site_preferences SET value = 0 WHERE name = 'workday_rules_complete'"
-        )
+        database.execute("ALTER TABLE _fake_sg_global_workday_rules RENAME TO saved_global_rules")
+    rule = None
     try:
-        with pytest.raises(Fault, match="requires a full-data clone"):
-            client.create("WorkDayRule", {
-                "day_of_week": 3, "working": False, "precedence": 1,
-                "start_date": "2031-02-05", "end_date": "2031-02-05",
-            })
-    finally:
+        rule = client.create("WorkDayRule", {
+            "day_of_week": 3, "working": False, "precedence": 1,
+            "start_date": "2031-02-05", "end_date": "2031-02-05", "description": "Closed",
+        })
+        assert client.work_schedule_read("2031-02-04", "2031-02-05") == {
+            "2031-02-04": {"working": True, "description": None, "reason": "STUDIO_WORK_WEEK"},
+            "2031-02-05": {"working": False, "description": "Closed", "reason": "STUDIO_EXCEPTION"},
+        }
         with sqlite3.connect(path) as database:
-            database.execute(
-                "UPDATE _fake_sg_site_preferences SET value = 1 WHERE name = 'workday_rules_complete'"
+            assert database.execute(
+                "SELECT day_of_week, working, start_date, precedence "
+                "FROM _fake_sg_global_workday_rules ORDER BY rowid"
+            ).fetchall() == [
+                (0, 0, None, 0), (1, 1, None, 0), (2, 1, None, 0), (3, 1, None, 0),
+                (4, 1, None, 0), (5, 1, None, 0), (6, 0, None, 0), (3, 0, "2031-02-05", 1),
+            ]
+        client.delete("WorkDayRule", rule["id"])
+        rule = None
+        assert client.work_schedule_read("2031-02-05", "2031-02-05") == {
+            "2031-02-05": {"working": True, "description": None, "reason": "STUDIO_WORK_WEEK"},
+        }
+    finally:
+        if rule is not None:
+            client.delete("WorkDayRule", rule["id"])
+        with sqlite3.connect(path) as database:
+            database.executescript(
+                "DROP TABLE IF EXISTS _fake_sg_global_workday_rules;"
+                "ALTER TABLE saved_global_rules RENAME TO _fake_sg_global_workday_rules;"
             )
 
 
@@ -1017,9 +1045,8 @@ def test_work_schedule_api_reference(client, snapshot):
         client.delete("Project", project["id"])
 
 
-def test_work_schedule_studio_update_and_incomplete_clone(client, snapshot):
-    """Support studio-wide work_schedule_update and enforce full-data clone for scoped reads/updates."""
-    project = snapshot["seed"]["project"]
+def test_work_schedule_studio_update(client):
+    """Support studio-wide work_schedule_update and restore the work week when its rule is removed."""
     try:
         res = client.work_schedule_update("2099-01-05", False, description="  Studio Break  ")
         assert res == {
@@ -1049,24 +1076,6 @@ def test_work_schedule_studio_update_and_incomplete_clone(client, snapshot):
     assert client.work_schedule_read("2099-01-05", "2099-01-05") == {
         "2099-01-05": {"working": True, "description": None, "reason": "STUDIO_WORK_WEEK"},
     }
-    # Incomplete clone still permits studio work_schedule_read, but rejects scoped read and update.
-    with sqlite3.connect(client._fake_sg_test_database) as database:
-        database.execute(
-            "UPDATE _fake_sg_site_preferences SET value = 0 WHERE name = 'workday_rules_complete'"
-        )
-    try:
-        assert client.work_schedule_read("2026-12-07", "2026-12-07") == {
-            "2026-12-07": {"working": True, "description": None, "reason": "STUDIO_WORK_WEEK"},
-        }
-        with pytest.raises(Fault, match="full-data clone"):
-            client.work_schedule_read("2026-12-07", "2026-12-07", project=project)
-        with pytest.raises(Fault, match="full-data clone"):
-            client.work_schedule_update("2026-12-07", False, project=project)
-    finally:
-        with sqlite3.connect(client._fake_sg_test_database) as database:
-            database.execute(
-                "UPDATE _fake_sg_site_preferences SET value = 1 WHERE name = 'workday_rules_complete'"
-            )
 
 
 def test_task_schedule_combined_project_user_rule(client, snapshot):
