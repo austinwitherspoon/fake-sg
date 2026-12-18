@@ -6,7 +6,10 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -81,6 +84,9 @@ Usage:
     secure.sg(login="artist", password="their-password")
     subscriptions = start_server("schema.sqlite", user_subscriptions=True)
     strict = start_server("schema.sqlite", create_with_ids=False)
+    strict.shutdown()  # Or let Python exit stop it.
+    with start_server("schema.sqlite") as scoped:  # Stopped when the block ends.
+        scoped.sg().find("Project", [])
 
     from fake_sg import clone_schema
     clone_schema(source_url, "schema.sqlite", login=login, password=password)
@@ -110,12 +116,37 @@ pyo3_stub_gen::module_variable!("fake_sg", "paramstyle", String);
 #[cfg(feature = "stub-gen")]
 pyo3_stub_gen::module_variable!("fake_sg", "LEGACY_TRANSACTION_CONTROL", i64);
 
+/// A running server thread and how to stop it.
 struct Server {
+    /// Matches the ServerInfo that started it, so shutdown() stops only this one.
+    id: u64,
+    /// Requests a graceful shutdown when sent or dropped.
     shutdown: oneshot::Sender<()>,
+    /// The thread serving requests; joining it reports how the server ended.
     thread: JoinHandle<io::Result<()>>,
 }
 
+/// Servers still running, stopped by ServerInfo.shutdown() or at Python exit.
 static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
+
+/// Source of unique server ids.
+static NEXT_SERVER_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Ask `server` to stop and return its thread for joining.
+///
+/// A closed receiver means the server already exited; joining still reports why.
+fn request_stop(server: Server) -> JoinHandle<io::Result<()>> {
+    let _ = server.shutdown.send(());
+    server.thread
+}
+
+/// Wait for a server thread to finish and report how the server ended.
+fn join(thread: JoinHandle<io::Result<()>>) -> PyResult<()> {
+    match thread.join() {
+        Ok(result) => result.map_err(PyErr::from),
+        Err(_) => Err(PyRuntimeError::new_err("fake-sg server thread panicked")),
+    }
+}
 
 /// A running fake-sg server: where to reach it and its database.
 ///
@@ -128,7 +159,9 @@ static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 /// The server sees only committed changes, and waits up to five seconds for
 /// this connection's locks before failing with "database is locked".
 /// sg() returns a shotgun_api3.Shotgun connected to the server, and copy()
-/// starts another server on a snapshot of this one's database.
+/// starts another server on a snapshot of this one's database. shutdown()
+/// stops the server before Python exits; using the ServerInfo as a context
+/// manager ("with start_server() as server:") calls it when the block ends.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyclass)]
 #[pyclass(module = "fake_sg", frozen)]
 struct ServerInfo {
@@ -147,6 +180,8 @@ struct ServerInfo {
     database: Database,
     /// The options the server started with, which copy() reuses.
     options: ServerOptions,
+    /// Identifies this server's entry in SERVERS for shutdown().
+    id: u64,
 }
 
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pymethods)]
@@ -307,6 +342,47 @@ impl ServerInfo {
         })
     }
 
+    /// Stop the server and wait until it has finished its open requests.
+    ///
+    /// The port is free once this returns. Calling it again, or after Python
+    /// began exiting, does nothing. Connections from db() keep working, since
+    /// the database outlives the server; an in-memory database lasts until
+    /// this ServerInfo and those connections are gone. Raise an exception if
+    /// the server ended with an error.
+    fn shutdown(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| {
+            let server = {
+                let mut servers = SERVERS
+                    .lock()
+                    .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+                let index = servers.iter().position(|server| server.id == self.id);
+                index.map(|index| servers.swap_remove(index))
+            };
+            server.map_or(Ok(()), |server| join(request_stop(server)))
+        })
+    }
+
+    /// Return this ServerInfo, so "with start_server(...) as server:" stops
+    /// the server when the block ends.
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    /// Shut the server down at the end of a with block; never suppress the
+    /// block's exception.
+    #[pyo3(signature = (exc_type, exc_value, traceback))]
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        exc_type: Option<&Bound<'_, PyAny>>,
+        exc_value: Option<&Bound<'_, PyAny>>,
+        traceback: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<bool> {
+        let _ = (exc_type, exc_value, traceback);
+        self.shutdown(py)?;
+        Ok(false)
+    }
+
     /// Show the server's url and file.
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         let url = self.url.as_str().into_pyobject(py)?.repr()?;
@@ -349,7 +425,8 @@ const DEFAULT_PASSWORD: &str = "fake-sg";
 /// If port is None or 0, choose a free port; otherwise
 /// use the requested port. Bind on all network interfaces before returning so
 /// callers can connect immediately. Raise a Python exception if loading or startup fails.
-/// Keep the server running until normal Python exit, when it is shut down.
+/// Keep the server running until ServerInfo.shutdown() or normal Python exit.
+/// "with start_server(...) as server:" shuts it down when the block ends.
 ///
 /// By default any password or script key is accepted for any login or script
 /// name. Set authentication=True to require a password or key matching the
@@ -468,13 +545,19 @@ fn serve(
                     .await
             })
         })?;
-    servers.push(Server { shutdown, thread });
+    let id = NEXT_SERVER_ID.fetch_add(1, Ordering::Relaxed);
+    servers.push(Server {
+        id,
+        shutdown,
+        thread,
+    });
     Ok(ServerInfo {
         url: format!("http://127.0.0.1:{port}"),
         port,
         file,
         database,
         options,
+        id,
     })
 }
 
@@ -588,19 +671,11 @@ fn _shutdown_servers(py: Python<'_>) -> PyResult<()> {
                 .lock()
                 .map_err(|error| PyRuntimeError::new_err(error.to_string()))?,
         );
-        let mut threads = Vec::with_capacity(servers.len());
-        for server in servers {
-            // A closed receiver means the server has already exited; join reports its result.
-            let _ = server.shutdown.send(());
-            threads.push(server.thread);
-        }
+        // Ask every server to stop before waiting, so they shut down together.
+        let threads: Vec<_> = servers.into_iter().map(request_stop).collect();
         let mut first_error = None;
         for thread in threads {
-            let result = match thread.join() {
-                Ok(result) => result.map_err(pyo3::PyErr::from),
-                Err(_) => Err(PyRuntimeError::new_err("fake-sg server thread panicked")),
-            };
-            if let Err(error) = result {
+            if let Err(error) = join(thread) {
                 first_error.get_or_insert(error);
             }
         }

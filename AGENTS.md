@@ -289,7 +289,8 @@ create_with_ids=True)` loads an existing schema database and returns a
 `ServerInfo` (`url`, `port`, `file` (None when in memory), `db()`, `sg()`,
 and `copy()`, which starts a new server on a backup of the live database in
 memory or a new file, keeping the server options and copying a file storage
-directory into a new one). `db(autocommit=LEGACY_TRANSACTION_CONTROL, isolation_level="")` opens a DB-API 2.0
+directory into a new one), and `shutdown()`, which stops that server on
+demand; `ServerInfo` is also a context manager that calls `shutdown()`. `db(autocommit=LEGACY_TRANSACTION_CONTROL, isolation_level="")` opens a DB-API 2.0
 connection (`src/python/dbapi.rs`) with `sqlite3.Connection`'s API and
 transaction semantics (including `LEGACY_TRANSACTION_CONTROL` and `with db:`).
 `sg()` imports `shotgun_api3` lazily (not a dependency) and defaults to login

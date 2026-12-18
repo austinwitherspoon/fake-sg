@@ -10,6 +10,7 @@ API are visible to each other.
 
 import os
 import shutil
+import socket
 import sys
 from pathlib import Path
 
@@ -337,6 +338,44 @@ def test_copy_needs_its_own_file_storage_directory(tmp_path) -> None:
 
     server.copy(file_storage=tmp_path / "copied")
     assert (tmp_path / "copied" / "attachments" / "1").read_bytes() == b"attached"
+
+
+def assert_stopped(server: fake_sg.ServerInfo) -> None:
+    """Fail unless the server's port is free to bind again.
+
+    Binding is checked instead of connecting because Windows takes seconds to
+    report a refused connection.
+    """
+    with socket.socket() as probe:
+        probe.bind(("0.0.0.0", server.port))
+
+
+def test_shutdown_stops_only_that_server() -> None:
+    """shutdown() frees the port, is safe to repeat, and leaves db() usable."""
+    server = start_server()
+    other = start_server()
+    sg = server.sg()
+    sg.create("Project", {"name": "Kept"})
+    db = server.db()
+    server.shutdown()
+    assert_stopped(server)
+    server.shutdown()
+    assert project_names(db) == ["Kept"]
+    assert other.sg().find("Project", []) == []
+    restarted = start_server(port=server.port)
+    assert restarted.port == server.port
+    restarted.shutdown()
+
+
+def test_start_server_works_as_a_context_manager() -> None:
+    """A with block stops the server at its end, even when the block raises."""
+    with start_server() as server:
+        assert server.sg().find("Project", []) == []
+    assert_stopped(server)
+
+    with pytest.raises(RuntimeError, match="boom"), start_server() as failing:
+        raise RuntimeError("boom")
+    assert_stopped(failing)
 
 
 def test_sg_logs_in_as_fake_sg_without_credentials() -> None:
