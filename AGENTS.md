@@ -278,7 +278,10 @@ planned features as already implemented.
   section and checks REST-only value rules, `python_tests/test_url_template.py`
   checks `url_template` rendering,
   `python_tests/test_authentication.py` replays `authentication_queries`,
-  `python_tests/test_follow_subscriptions.py` replays `subscription_queries`, and
+  `python_tests/test_follow_subscriptions.py` replays `subscription_queries`,
+`python_tests/test_hours_per_day.py` replays `hours_per_day_mutations` (the
+capture changes the site's `hours_per_day` preference and always restores it;
+the reference showed the change does not affect Task dates or durations), and
   `python_tests/test_permission_queries.py` replays `permission_queries`. Recapture these standalone
   sections with `uv run --script scripts/capture_shotgun_queries.py --section <name>`.
 - `UNOFFICIAL_APIS.md`: observed web-app-only endpoints (permissions, site

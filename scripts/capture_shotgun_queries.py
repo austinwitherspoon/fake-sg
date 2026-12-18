@@ -6120,6 +6120,125 @@ DOTTED_TEXT_RELATIONS = (
 )
 
 
+# Task fields recorded around an "Hours in a Work Day" preference change.
+HOURS_TASK_FIELDS = [
+    "start_date", "due_date", "duration", "milestone", "splits", "split_durations", "inventory_date",
+]
+
+
+def site_preference(client: Shotgun, name: str) -> Any:
+    """Read one site preference's value through the web preferences page."""
+    request = Request(
+        client.base_url.rstrip("/") + "/preferences/get_prefs",
+        headers={"Cookie": f"_session_id={client.get_session_token()}"},
+    )
+    with urlopen(request) as response:
+        return json.load(response)["prefs"][name]["value"]
+
+
+def same_preference_value(saved: Any, wanted: Any) -> bool:
+    """Compare preference values that the page may return as numbers or strings."""
+    try:
+        return float(saved) == float(wanted)
+    except (TypeError, ValueError):
+        return str(saved) == str(wanted)
+
+
+def set_site_preference(client: Shotgun, name: str, value: Any, timeout: float = 600.0) -> None:
+    """Save one site preference through the web preferences page and wait until it reads back.
+
+    The page may finish a large change in the background, so this polls until
+    the saved value appears and raises ``RuntimeError`` if it never does.
+    """
+    request = Request(
+        client.base_url.rstrip("/") + "/preferences/update_prefs",
+        data=urlencode({"pref_type": "site", name: str(value)}).encode("utf-8"),
+        headers={"Cookie": f"_session_id={client.get_session_token()}"}, method="POST",
+    )
+    with urlopen(request) as response:
+        response.read()
+    deadline = perf_counter() + timeout
+    while not same_preference_value(site_preference(client, name), value):
+        if perf_counter() > deadline:
+            raise RuntimeError(f"Site preference {name} did not change to {value}")
+        sleep(2)
+
+
+def capture_hours_per_day_mutations(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
+    """Capture how changing "Hours in a Work Day" affects existing and new Tasks.
+
+    This changes the site-wide ``hours_per_day`` preference, which Shotgun may
+    apply to every Task on the site, so it always restores the original value
+    afterwards, even when a step fails, and raises if the restore does not
+    read back. Tasks of each schedule shape, including a split Task, a
+    milestone, and a dependency, are recorded before the change, after it,
+    when created or edited under the new hours, and after the restore.
+    """
+    recorder = NoteMutationRecorder(client)
+    original = site_preference(client, "hours_per_day")
+    changed = 8 if float(original) != 8 else 10
+    recorder.steps.append({"label": "hours", "outcome": "result", "result": {
+        "original": original, "changed": changed,
+    }})
+    project = recorder.create("Project", {"name": f"fake-sg hours capture {uuid4().hex}"})
+    tasks: list[dict[str, Any]] = []
+
+    def task(name: str, **data: Any) -> dict[str, Any]:
+        """Create one disposable Task and include it in every recorded state."""
+        created = recorder.create("Task", {"project": project, "content": name, **data})
+        tasks.append(created)
+        return created
+
+    def state(label: str) -> list[dict[str, Any]]:
+        """Record every Task's schedule after waiting for background updates to settle."""
+        def read() -> list[dict[str, Any]]:
+            """Read the schedule fields of every capture Task."""
+            return [client.find_one("Task", [["id", "is", item["id"]]], HOURS_TASK_FIELDS) for item in tasks]
+        deadline = perf_counter() + 600
+        previous = read()
+        while True:
+            sleep(3)
+            current = read()
+            if current == previous or perf_counter() > deadline:
+                break
+            previous = current
+        return recorder.run(label, lambda: current)
+
+    restored = False
+    try:
+        edited = task("start and duration", start_date="2035-05-07", duration=960)
+        task("start and due", start_date="2035-05-07", due_date="2035-05-10")
+        task("due and duration", due_date="2035-05-11", duration=1440)
+        task("duration only", duration=960)
+        task("partial day", start_date="2035-05-07", duration=600)
+        task("milestone", milestone=True, start_date="2035-05-09")
+        task("split", splits=[{"start": "2035-05-07", "end": "2035-05-08"}, {"start": "2035-05-10", "end": "2035-05-11"}])
+        upstream = task("upstream", start_date="2035-05-07", duration=960)
+        task("downstream", duration=960, upstream_tasks=[upstream])
+        state("before_change")
+        set_site_preference(client, "hours_per_day", changed)
+        state("after_change")
+        task("created after change", start_date="2035-05-07", duration=960)
+        recorder.run("update_after_change", lambda: client.update("Task", edited["id"], {"duration": 1440}))
+        recorder.run("move_after_change", lambda: client.update("Task", upstream["id"], {"start_date": "2035-05-08"}))
+        state("edited_after_change")
+        set_site_preference(client, "hours_per_day", original)
+        restored = True
+        state("after_restore")
+    finally:
+        try:
+            if not restored or not same_preference_value(site_preference(client, "hours_per_day"), original):
+                set_site_preference(client, "hours_per_day", original)
+        finally:
+            client.delete("Project", project["id"])
+    if not same_preference_value(site_preference(client, "hours_per_day"), original):
+        raise RuntimeError("hours_per_day was not restored; set it back by hand")
+    check_public_data(recorder.steps, private_values)
+    return recorder.steps
+
+
 def capture_dotted_queries(
     client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
@@ -9946,6 +10065,7 @@ STANDALONE_SECTIONS = {
     "note_mutations": capture_note_mutations,
     "entity_mutations": capture_entity_mutations,
     "task_dependency_mutations": capture_task_dependency_mutations,
+    "hours_per_day_mutations": capture_hours_per_day_mutations,
     "dotted_queries": capture_dotted_queries,
     "field_type_mutations": capture_field_type_mutations,
     "summarize_queries": capture_summarize_queries,
@@ -10235,6 +10355,7 @@ def run_rpc_capture(
         query_results["task_dependency_mutations"] = capture_task_dependency_mutations(
             client, private_values,
         )
+        query_results["hours_per_day_mutations"] = capture_hours_per_day_mutations(client, private_values)
         query_results["dotted_queries"] = capture_dotted_queries(client, private_values)
         query_results["field_type_mutations"] = capture_field_type_mutations(client, private_values)
         query_results["summarize_queries"] = capture_summarize_queries(client, private_values)
