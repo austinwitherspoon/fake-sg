@@ -42,7 +42,7 @@ def database(tmp_path):
     path = tmp_path / "auth.sqlite"
     build_database(path)
     setup = Shotgun(
-        f"http://127.0.0.1:{fake_sg.start_server(str(path))}", login=CALLER_LOGIN, password="anything",
+        fake_sg.start_server(str(path)).url, login=CALLER_LOGIN, password="anything",
     )
     setup.update("HumanUser", 900001, {"password_proxy": CALLER_PASSWORD})
     setup.close()
@@ -63,7 +63,7 @@ def test_authentication_reference_cases(database, snapshot):
     """Match every captured info, credential, password, script key, and session result."""
     import fake_sg
 
-    url = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    url = fake_sg.start_server(str(database), authentication=True).url
     client = Shotgun(url, login=CALLER_LOGIN, password=CALLER_PASSWORD, convert_datetimes_to_utc=False)
     expected = snapshot["authentication_queries"]
     actual = capture_authentication_queries(client, [])
@@ -81,7 +81,7 @@ def test_info_reports_supported_features(database):
     """Describe only what fake-sg supports, without requiring credentials."""
     import fake_sg
 
-    url = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    url = fake_sg.start_server(str(database), authentication=True).url
     info = rpc(url, {"method_name": "info", "params": []})
     assert info["full_version"][:3] == info["version"] == [8, 87, 0]
     assert info["s3_uploads_enabled"] is info["s3_direct_uploads_enabled"] is False
@@ -96,7 +96,7 @@ def test_default_mode_accepts_any_password_and_issues_sessions(database):
     """Accept any password or key without authentication, but still check session tokens."""
     import fake_sg
 
-    url = f"http://127.0.0.1:{fake_sg.start_server(str(database))}"
+    url = fake_sg.start_server(str(database)).url
     caller = Shotgun(url, login=CALLER_LOGIN, password="wrong")
     assert caller.find_one("HumanUser", [["id", "is", 900001]])["id"] == 900001
     unknown = Shotgun(url, script_name="no-such-script", api_key="anything")
@@ -127,8 +127,8 @@ def test_sessions_are_hashed_shared_and_expire(database):
     """Store only token digests, share sessions, refresh use every 5 minutes, and expire idle ones."""
     import fake_sg
 
-    first = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
-    second = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    first = fake_sg.start_server(str(database), authentication=True).url
+    second = fake_sg.start_server(str(database), authentication=True).url
     token = Shotgun(first, login=CALLER_LOGIN, password=CALLER_PASSWORD).get_session_token()
     assert Shotgun(second, session_token=token).find_one("HumanUser", [["id", "is", 900001]])
     with sqlite3.connect(database) as connection:
@@ -156,7 +156,7 @@ def test_passwords_and_keys_are_stored_as_salted_hashes(database):
     """Set passwords and script keys through the API without storing them as written."""
     import fake_sg
 
-    url = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    url = fake_sg.start_server(str(database), authentication=True).url
     client = Shotgun(url, login=CALLER_LOGIN, password=CALLER_PASSWORD)
     first = client.create("HumanUser", {"login": "first", "password_proxy": "same-password"})
     second = client.create("HumanUser", {"login": "second", "password_proxy": "same-password"})
@@ -183,8 +183,8 @@ def test_rest_token_grants_use_shared_credentials_and_sessions(database):
     """Authenticate REST grants against real stored hashes, sudo targets, and sessions."""
     import fake_sg
 
-    first = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
-    second = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    first = fake_sg.start_server(str(database), authentication=True).url
+    second = fake_sg.start_server(str(database), authentication=True).url
     client = Shotgun(first, login=CALLER_LOGIN, password=CALLER_PASSWORD)
     target = client.create("HumanUser", {"login": "rest-target"})
     script = client.create("ApiUser", {"firstname": "rest-script", "salted_password": "rest-key"})
@@ -280,7 +280,7 @@ def test_rest_bearer_tokens_reject_tampering_and_expiration(database):
     """Return distinct REST faults for a tampered token and a correctly signed expired token."""
     import fake_sg
 
-    url = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    url = fake_sg.start_server(str(database), authentication=True).url
     request = Request(
         f"{url}/api/v1/auth/access_token",
         data=urlencode({
@@ -362,7 +362,7 @@ def test_sudo_follows_the_callers_role(database):
     """Refuse sudo for roles without the sudo rule, unless the request's arguments are invalid."""
     import fake_sg
 
-    url = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    url = fake_sg.start_server(str(database), authentication=True).url
     client = Shotgun(url, login=CALLER_LOGIN, password=CALLER_PASSWORD)
     target = client.create("HumanUser", {"login": "target", "name": "Sudo Target"})
     grant_role(database, sudo=False)
@@ -386,7 +386,7 @@ def test_script_sudo_needs_the_sudo_rule(database):
     """
     import fake_sg
 
-    url = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    url = fake_sg.start_server(str(database), authentication=True).url
     client = Shotgun(url, login=CALLER_LOGIN, password=CALLER_PASSWORD)
     client.create("HumanUser", {"login": "target", "name": "Sudo Target"})
     script = client.create("ApiUser", {"firstname": "sudo script", "salted_password": "script-key"})
@@ -412,7 +412,7 @@ def test_sudo_without_authentication(database):
     """Act as any named human without checks, but keep the structural sudo faults."""
     import fake_sg
 
-    url = f"http://127.0.0.1:{fake_sg.start_server(str(database))}"
+    url = fake_sg.start_server(str(database)).url
     grant_role(database, sudo=False)
     acting = Shotgun(url, login=CALLER_LOGIN, password="wrong", sudo_as_login=CALLER_LOGIN.upper())
     assert acting.create("Tag", {"name": "sudo tag"}, ["created_by"])["created_by"]["id"] == 900001
@@ -431,7 +431,7 @@ def test_upload_requires_valid_credentials(database, tmp_path):
     """Reject uploads with missing or rejected credentials before reading the form."""
     import fake_sg
 
-    url = f"http://127.0.0.1:{fake_sg.start_server(str(database), authentication=True)}"
+    url = fake_sg.start_server(str(database), authentication=True).url
     upload = tmp_path / "upload.txt"
     upload.write_text("synthetic")
     client = Shotgun(url, login=CALLER_LOGIN, password=CALLER_PASSWORD)

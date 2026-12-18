@@ -392,7 +392,7 @@ def test_role_management_pages(permission_clients):
             ]}],
         })
         write_permission_catalog(database, "HumanUser", payload)
-    sg = Shotgun(f"http://127.0.0.1:{start_server(str(path))}", login="permission-human",
+    sg = Shotgun(start_server(str(path)).url, login="permission-human",
                  password="unchecked")
     base = sg.base_url
 
@@ -952,7 +952,7 @@ def test_page_visibility_follows_current_user_can_see(permission_clients):
          "retrieve_value": '{"values":[true],"relation":"is","path":"current_user_can_see"}'},
     ])
     set_read_rules(path, "HumanUser", "admin_ui_access", [])
-    sg = Shotgun(f"http://127.0.0.1:{start_server(str(path))}", login="permission-human",
+    sg = Shotgun(start_server(str(path)).url, login="permission-human",
                  password="unchecked")
 
     def visible():

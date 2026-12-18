@@ -59,7 +59,7 @@ def client(tmp_path_factory):
         "Project": [url_template_field("sg_fake_sg_url_template", "{tracking_settings}", "Project")],
         "HumanUser": [url_template_field("sg_fake_sg_url_template", "x{password_proxy}", "HumanUser")],
     })
-    port = start_server(str(path))
+    port = start_server(str(path)).port
     shotgun = Shotgun(
         f"http://127.0.0.1:{port}", login=CALLER_LOGIN, password="not-checked",
         convert_datetimes_to_utc=False,

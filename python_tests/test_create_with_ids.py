@@ -1,6 +1,6 @@
 """Check that creates can choose record IDs by default, and fault like the reference server when disabled.
 
-``start_server(..., create_with_ids=True)``, the default, lets unit tests
+``start_server(..., create_with_ids=True).port``, the default, lets unit tests
 create records with stable IDs. A supplied ``id`` must be unused by any
 record of that type, active or retired. ``create_with_ids=False`` keeps the
 reference server's behavior: it rejects ``id`` on create as read only,
@@ -22,7 +22,7 @@ def connect(tmp_path, **options) -> tuple[Shotgun, RestShotgun, dict]:
 
     path = tmp_path / "schema.sqlite"
     build_database(path)
-    base = f"http://127.0.0.1:{start_server(str(path), **options)}"
+    base = start_server(str(path), **options).url
     rpc = Shotgun(base, login=CALLER_LOGIN, password="not-checked", convert_datetimes_to_utc=False)
     project = rpc.create("Project", {"name": "create with ids"})
     return rpc, RestShotgun(base, login=CALLER_LOGIN, password="not-checked"), project

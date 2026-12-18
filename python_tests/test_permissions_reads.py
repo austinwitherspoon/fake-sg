@@ -692,7 +692,7 @@ def test_unknown_caller_is_rejected_with_authentication(permission_clients):
     from fake_sg import start_server
 
     _, path = permission_clients
-    url = f"http://127.0.0.1:{start_server(str(path), authentication=True)}"
+    url = start_server(str(path), authentication=True).url
     for credentials in (
         {"login": "unknown-caller", "password": "unchecked"},
         {"script_name": "unknown-script", "api_key": "unchecked"},

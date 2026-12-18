@@ -137,7 +137,7 @@ def preset_client(tmp_path_factory):
                     "VALUES (?, ?, 'entity', ?, ?)",
                     (kind, name, name + "__type", name + "__id"),
                 )
-    port = start_server(str(path))
+    port = start_server(str(path)).port
     return Shotgun(f"http://127.0.0.1:{port}", script_name="test", api_key="test")
 
 

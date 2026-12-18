@@ -53,7 +53,7 @@ def start_env(tmp_path: Path, **options):
     """
     db_path = tmp_path / "follow_subs.sqlite"
     build_database(db_path)
-    port = fake_sg.start_server(str(db_path), **options)
+    port = fake_sg.start_server(str(db_path), **options).port
     base_url = f"http://127.0.0.1:{port}"
     admin_sg = Shotgun(base_url, script_name="setup", api_key="key")
 
@@ -505,11 +505,11 @@ def test_user_subscriptions_reference_cases(tmp_path: Path):
     db_path = tmp_path / "subscriptions.sqlite"
     build_database(db_path)
     password = "caller-password"
-    setup_url = f"http://127.0.0.1:{fake_sg.start_server(str(db_path))}"
+    setup_url = fake_sg.start_server(str(db_path)).url
     Shotgun(setup_url, script_name="setup", api_key="key").update(
         "HumanUser", 900001, {"password_proxy": password},
     )
-    url = f"http://127.0.0.1:{fake_sg.start_server(str(db_path), authentication=True)}"
+    url = fake_sg.start_server(str(db_path), authentication=True).url
     with (TEST_DATA / "shotgun_queries.pkl").open("rb") as stream:
         expected = pickle.load(stream)["subscription_queries"]
     client = Shotgun(url, login=CALLER_LOGIN, password=password)

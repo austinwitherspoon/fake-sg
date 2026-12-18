@@ -30,7 +30,7 @@ def site():
     """
     from fake_sg import start_server
 
-    url = f"http://127.0.0.1:{start_server()}"
+    url = start_server().url
     script = Shotgun(url, script_name="fake-sg", api_key="secret")
     roles = {
         role["code"]: role

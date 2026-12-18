@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     credentials,
-    database::{Database, DatabaseConnection},
+    database::Database,
     preferences::SitePreferences,
     schema::{self, Schema},
 };
@@ -159,7 +159,7 @@ fn now() -> i64 {
 }
 
 /// Open the database for credential checks, waiting briefly for concurrent writers.
-fn open(database: &Database) -> Result<DatabaseConnection<'_>, AuthError> {
+fn open(database: &Database) -> Result<Connection, AuthError> {
     let connection = database.open_read_write()?;
     connection.busy_timeout(Duration::from_secs(5))?;
     Ok(connection)

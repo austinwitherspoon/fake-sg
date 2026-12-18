@@ -24,7 +24,7 @@ def client(tmp_path_factory):
 
     path = tmp_path_factory.mktemp("links") / "links.sqlite"
     build_database(path)
-    port = start_server(str(path))
+    port = start_server(str(path)).port
     shotgun = Shotgun(f"http://127.0.0.1:{port}", login=CALLER_LOGIN, password="not-checked")
     yield shotgun
     shotgun.close()

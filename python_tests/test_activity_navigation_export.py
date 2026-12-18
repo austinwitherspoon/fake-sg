@@ -75,7 +75,7 @@ def start_client(path: Path) -> Shotgun:
     """Start a server on a built database and connect as the synthetic caller."""
     from fake_sg import start_server
 
-    port = start_server(str(path))
+    port = start_server(str(path)).port
     return Shotgun(
         f"http://127.0.0.1:{port}", login=CALLER_LOGIN, password="not-checked",
         convert_datetimes_to_utc=False,

@@ -208,7 +208,7 @@ def client(tmp_path_factory):
 
     path = tmp_path_factory.mktemp("notes") / "notes.sqlite"
     build_database(path)
-    port = start_server(str(path))
+    port = start_server(str(path)).port
     shotgun = Shotgun(
         f"http://127.0.0.1:{port}", login=CALLER_LOGIN, password="not-checked",
         convert_datetimes_to_utc=False,
@@ -224,7 +224,7 @@ def test_directory_storage_upload_and_download_round_trip(tmp_path) -> None:
     database = tmp_path / "files.sqlite"
     build_database(database)
     storage = tmp_path / "stored-files"
-    port = fake_sg.start_server(str(database), file_storage=str(storage))
+    port = fake_sg.start_server(str(database), file_storage=str(storage)).port
     shotgun = Shotgun(f"http://127.0.0.1:{port}", login=CALLER_LOGIN, password="unused")
     source = tmp_path / "source.txt"
     downloaded = tmp_path / "downloaded.txt"
@@ -256,7 +256,7 @@ def test_file_storage_size_limit(tmp_path, directory_storage) -> None:
     port = fake_sg.start_server(
         str(database),
         file_storage=str(storage) if directory_storage else None,
-    )
+    ).port
     shotgun = Shotgun(f"http://127.0.0.1:{port}", login=CALLER_LOGIN, password="unused")
     project = shotgun.create("Project", {"name": "Large upload"})
     oversized = tmp_path / "large.bin"
@@ -397,7 +397,7 @@ def test_page_search_categories_and_default_templates(tmp_path) -> None:
             "INSERT INTO PageSetting (id, page__type, page__id, settings_json) VALUES (1, 'Page', 1, ?)",
             (json.dumps(template),),
         )
-    shotgun = Shotgun(f"http://127.0.0.1:{start_server(str(path))}", login=CALLER_LOGIN, password="x")
+    shotgun = Shotgun(start_server(str(path)).url, login=CALLER_LOGIN, password="x")
     try:
         found = shotgun.text_search("searchable global", {"Page": []})["matches"]
         assert sorted(match["id"] for match in found) == [5, 6, 7]
@@ -720,7 +720,7 @@ def test_raw_create_missing_and_empty_fields(tmp_path) -> None:
             ],
         )
 
-    port = fake_sg.start_server(str(db_path))
+    port = fake_sg.start_server(str(db_path)).port
 
     def raw_rpc(method: str, params: object) -> dict:
         payload = {
@@ -860,7 +860,7 @@ def test_pivot_column_and_image_fault_text(tmp_path) -> None:
             ],
         )
 
-    port = fake_sg.start_server(str(db_path))
+    port = fake_sg.start_server(str(db_path)).port
     sg = Shotgun(f"http://127.0.0.1:{port}", script_name="test", api_key="key")
     try:
         # Direct and dotted pivot_column filters return Shotgun's exact fault.

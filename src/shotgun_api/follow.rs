@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::{Map, Value, json};
 
 use crate::{
-    database::{Database, DatabaseConnection},
+    database::Database,
     schema::{self, Schema},
 };
 
@@ -212,7 +212,7 @@ pub(super) fn on_retire_or_revive(
 /// Like ordinary mutations, the connection waits up to five seconds for a
 /// competing writer instead of failing at once, so callers can then start an
 /// immediate transaction that takes the write lock before reading records.
-fn open_write_connection(database: &Database) -> Result<DatabaseConnection<'_>, ReadError> {
+fn open_write_connection(database: &Database) -> Result<Connection, ReadError> {
     let connection = database.open_read_write()?;
     connection.busy_timeout(Duration::from_secs(5))?;
     Ok(connection)

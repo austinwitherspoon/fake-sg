@@ -357,7 +357,7 @@ def pref_env(tmp_path: Path):
 
     db_path = tmp_path / "prefs.sqlite"
     _build_preferences_db(db_path)
-    port = start_server(str(db_path))
+    port = start_server(str(db_path)).port
     url = f"http://127.0.0.1:{port}"
     sg = Shotgun(url, script_name="test", api_key="key")
     return url, sg
@@ -904,7 +904,7 @@ def test_clone_schema_keeps_only_allowlisted_preferences(tmp_path: Path) -> None
         server.server_close()
 
     # Start fake-sg on the cloned DB and inspect `/preferences/get_prefs`.
-    fake_port = start_server(str(out_db))
+    fake_port = start_server(str(out_db)).port
     cloned_prefs = _get_prefs(f"http://127.0.0.1:{fake_port}")["prefs"]
     assert cloned_prefs["api_max_entities_per_page"]["value"] == 1234
     assert cloned_prefs["support_local_storage"]["value"] == "yes"
@@ -929,7 +929,7 @@ def test_generate_events_on_join_model_deletion(tmp_path: Path) -> None:
     _build_preferences_db(db_path)
     add_event_log_entry_schema(db_path)
 
-    port = start_server(str(db_path))
+    port = start_server(str(db_path)).port
     url = f"http://127.0.0.1:{port}"
     sg = Shotgun(url, script_name="prefs_test", api_key="secret")
 
@@ -1072,7 +1072,7 @@ def test_has_feature_preferences_dynamic_toggle(tmp_path: Path) -> None:
     finally:
         conn.close()
 
-    port = start_server(str(db_path))
+    port = start_server(str(db_path)).port
     url = f"http://127.0.0.1:{port}"
     sg = Shotgun(url, script_name="prefs_test", api_key="secret")
 
@@ -1141,7 +1141,7 @@ def test_enable_ssl_urls_and_media_expiration(tmp_path: Path) -> None:
     finally:
         conn.close()
 
-    port = start_server(str(db_path))
+    port = start_server(str(db_path)).port
     url = f"http://127.0.0.1:{port}"
     sg = Shotgun(url, script_name="prefs_test", api_key="secret")
 
@@ -1306,7 +1306,7 @@ def test_absent_preference_tables_use_defaults(tmp_path: Path) -> None:
             "DROP TABLE _fake_sg_site_preferences_meta;"
             "DROP TABLE _fake_sg_site_preferences;"
         )
-    url = f"http://127.0.0.1:{start_server(str(db_path))}"
+    url = start_server(str(db_path)).url
     status, info = _rpc_status(url, "info")
     assert status == 200
     assert info["api_max_entities_per_page"] == 5000
@@ -1371,7 +1371,7 @@ def enablement_env(tmp_path: Path):
     _add_disabled_custom_types(
         db_path, "CustomEntity01", "CustomNonProjectEntity01", "CustomThreadedEntity01"
     )
-    port = start_server(str(db_path))
+    port = start_server(str(db_path)).port
     url = f"http://127.0.0.1:{port}"
     return url, Shotgun(url, script_name="test", api_key="key"), db_path
 
@@ -1402,7 +1402,7 @@ def test_enabling_custom_entity_creates_default_fields(enablement_env) -> None:
         (record["id"], "d", project["id"])
     ]
 
-    restarted = Shotgun(f"http://127.0.0.1:{start_server(str(db_path))}", script_name="test", api_key="key")
+    restarted = Shotgun(start_server(str(db_path)).url, script_name="test", api_key="key")
     assert restarted.find_one("CustomEntity01", [["id", "is", record["id"]]], ["code"])["code"] == "first"
 
 

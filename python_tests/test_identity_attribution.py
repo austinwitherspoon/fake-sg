@@ -53,7 +53,7 @@ def identity_clients(client, tmp_path):
                     (kind, name, f"{name}__type", f"{name}__id",
                      '{"properties":{"valid_types":{"value":["HumanUser","ApiUser"]}}}'),
                 )
-    base_url = f"http://127.0.0.1:{start_server(str(path))}"
+    base_url = start_server(str(path)).url
     human = Shotgun(base_url, login="synthetic-human", password="not-checked", convert_datetimes_to_utc=False)
     script = Shotgun(base_url, script_name="synthetic-script", api_key="not-checked", convert_datetimes_to_utc=False)
     yield human, script, {"type": "HumanUser", "id": human_id}, {"type": "ApiUser", "id": 1}, path
@@ -160,7 +160,7 @@ def test_claimed_user_and_script_attribution(identity_clients, snapshot):
             else:
                 assert_actor(entity["created_by"], expected)
         other_server = Shotgun(
-            f"http://127.0.0.1:{start_server(str(path))}",
+            start_server(str(path)).url,
             session_token=human.get_session_token(), convert_datetimes_to_utc=False,
         )
         sessions.append(other_server)

@@ -1,22 +1,37 @@
-//! SQLite database handle supporting on-disk files and ephemeral in-memory copies.
+//! SQLite database handle supporting on-disk files and in-memory databases.
 //!
 //! Servers normally open connections directly against the on-disk SQLite file so
 //! mutations persist. When started with `--in-memory` (or `in_memory=True` in
-//! Python), the server loads the on-disk database into an isolated in-memory
-//! SQLite connection once at startup and serves every request from that copy
-//! without writing to the source file.
+//! Python), or with no database at all, the server copies the site into a named
+//! in-memory database instead and never writes to the source file.
+//!
+//! Both kinds work the same way: every request opens its own connection, and
+//! SQLite's locking keeps them consistent. In-memory databases use SQLite's
+//! `memdb` VFS under a unique name, so several connections in this process
+//! share one database (and Python's DB-API connections can hold transactions
+//! open without blocking the server forever: other connections wait for
+//! [`BUSY_TIMEOUT`] and then fail with "database is locked", as with a file).
+//! A connection kept open by the handle holds the in-memory database alive.
 
 use std::{
-    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags, backup::Backup};
+use rusqlite::{Connection, FileControl, MAIN_DB, OpenFlags, backup::Backup};
 
-/// Pages copied per step when cloning a SQLite database into memory.
+/// Pages copied per step when copying a SQLite database into memory.
 const BACKUP_PAGES_PER_STEP: i32 = 100;
+
+/// How long a connection waits for another connection's lock before failing.
+pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Counter that makes every in-memory database name in this process unique.
+static NEXT_MEMORY_DATABASE: AtomicU64 = AtomicU64::new(0);
 
 /// Handle to the SQLite database backing a running `fake-sg` server.
 #[derive(Clone, Debug)]
@@ -27,53 +42,50 @@ pub struct Database {
 /// Backing storage for a [`Database`] handle.
 #[derive(Clone, Debug)]
 enum DatabaseInner {
-    /// On-disk SQLite file opened per request.
+    /// On-disk SQLite file opened per connection.
     File(PathBuf),
-    /// Ephemeral in-memory SQLite copy shared behind a mutex.
-    InMemory(Arc<Mutex<Connection>>),
+    /// Named in-memory database opened per connection.
+    Memory(Arc<MemoryDatabase>),
 }
 
-/// Active SQLite connection borrowed or opened from a [`Database`].
-///
-/// Dereferences to [`rusqlite::Connection`]. For in-memory databases, dropping
-/// this guard cleans up connection-local `TEMP` views and tables so the next
-/// request starts from a clean connection state.
-pub enum DatabaseConnection<'a> {
-    /// Dedicated connection opened against an on-disk SQLite file.
-    Owned(Connection),
-    /// Exclusive lock on the shared in-memory SQLite connection.
-    Shared(MutexGuard<'a, Connection>),
+/// A named `memdb` database and the connection that keeps it alive.
+#[derive(Debug)]
+struct MemoryDatabase {
+    /// URI that opens another connection to this database.
+    uri: String,
+    /// Held only so the database lives as long as any [`Database`] handle.
+    _keeper: Mutex<Connection>,
 }
 
-impl Deref for DatabaseConnection<'_> {
-    type Target = Connection;
-
-    /// Access the underlying SQLite connection.
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Owned(connection) => connection,
-            Self::Shared(guard) => guard,
-        }
+impl MemoryDatabase {
+    /// Create an empty in-memory database with a unique name and no size limit.
+    ///
+    /// The `memdb` VFS caps databases at 1 GiB by default; lift that so large
+    /// sites with stored files still fit.
+    fn create() -> rusqlite::Result<(Self, Connection)> {
+        let number = NEXT_MEMORY_DATABASE.fetch_add(1, Ordering::Relaxed);
+        let uri = format!("file:/fake-sg-{}-{number}?vfs=memdb", std::process::id());
+        let keeper = Connection::open_with_flags(&uri, OpenFlags::default())?;
+        let mut limit = i64::MAX;
+        keeper.file_control(Some(MAIN_DB), FileControl::SizeLimit(&mut limit))?;
+        let connection = Connection::open_with_flags(&uri, OpenFlags::default())?;
+        Ok((
+            Self {
+                uri,
+                _keeper: Mutex::new(keeper),
+            },
+            connection,
+        ))
     }
-}
 
-impl DerefMut for DatabaseConnection<'_> {
-    /// Mutably access the underlying SQLite connection.
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        match self {
-            Self::Owned(connection) => connection,
-            Self::Shared(guard) => guard,
+    /// Create an in-memory database holding a copy of `source`'s `main` database.
+    fn copy_of(source: &Connection) -> rusqlite::Result<Self> {
+        let (memory, mut destination) = Self::create()?;
+        {
+            let backup = Backup::new(source, &mut destination)?;
+            backup.run_to_completion(BACKUP_PAGES_PER_STEP, Duration::ZERO, None)?;
         }
-    }
-}
-
-impl Drop for DatabaseConnection<'_> {
-    /// Drop connection-local temporary views and tables before releasing an
-    /// in-memory connection so per-request state never leaks across requests.
-    fn drop(&mut self) {
-        if let Self::Shared(guard) = self {
-            cleanup_temp_objects(guard);
-        }
+        Ok(memory)
     }
 }
 
@@ -90,40 +102,43 @@ impl Database {
     /// Opens the source file read-only so the on-disk file is never modified.
     pub fn in_memory(path: &Path) -> rusqlite::Result<Self> {
         let source = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let memory = copy_connection_to_memory(&source)?;
+        Self::memory_copy_of(&source)
+    }
+
+    /// Serve an in-memory copy of an open connection's database, such as the
+    /// bundled default site, so it never touches a file.
+    pub fn from_memory(connection: &Connection) -> rusqlite::Result<Self> {
+        Self::memory_copy_of(connection)
+    }
+
+    /// Wrap a new in-memory copy of `source`'s `main` database.
+    fn memory_copy_of(source: &Connection) -> rusqlite::Result<Self> {
         Ok(Self {
-            inner: DatabaseInner::InMemory(Arc::new(Mutex::new(memory))),
+            inner: DatabaseInner::Memory(Arc::new(MemoryDatabase::copy_of(source)?)),
         })
     }
 
-    /// Serve an already open in-memory SQLite connection, such as the bundled
-    /// default site, so it never touches a file.
-    pub fn from_memory(connection: Connection) -> Self {
-        Self {
-            inner: DatabaseInner::InMemory(Arc::new(Mutex::new(connection))),
-        }
+    /// Open a new read-only connection that waits [`BUSY_TIMEOUT`] for locks.
+    pub fn open_read_only(&self) -> rusqlite::Result<Connection> {
+        self.open(OpenFlags::SQLITE_OPEN_READ_ONLY)
     }
 
-    /// Open a read-only connection to the database.
-    pub fn open_read_only(&self) -> rusqlite::Result<DatabaseConnection<'_>> {
-        match &self.inner {
-            DatabaseInner::File(path) => {
-                Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-                    .map(DatabaseConnection::Owned)
-            }
-            DatabaseInner::InMemory(connection) => Ok(lock_shared(connection)),
-        }
+    /// Open a new read-write connection that waits [`BUSY_TIMEOUT`] for locks.
+    pub fn open_read_write(&self) -> rusqlite::Result<Connection> {
+        self.open(OpenFlags::SQLITE_OPEN_READ_WRITE)
     }
 
-    /// Open a read-write connection to the database.
-    pub fn open_read_write(&self) -> rusqlite::Result<DatabaseConnection<'_>> {
-        match &self.inner {
-            DatabaseInner::File(path) => {
-                Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-                    .map(DatabaseConnection::Owned)
-            }
-            DatabaseInner::InMemory(connection) => Ok(lock_shared(connection)),
-        }
+    /// Open a connection with `access` flags to the file or in-memory database.
+    fn open(&self, access: OpenFlags) -> rusqlite::Result<Connection> {
+        let connection = match &self.inner {
+            DatabaseInner::File(path) => Connection::open_with_flags(path, access)?,
+            DatabaseInner::Memory(memory) => Connection::open_with_flags(
+                &memory.uri,
+                access | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?,
+        };
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        Ok(connection)
     }
 
     /// Clone the current database state into a fresh, independent in-memory copy.
@@ -131,11 +146,7 @@ impl Database {
     /// Used by speculative checks (such as validating arguments before reporting
     /// an authentication fault) so mutations never affect the live database.
     pub fn copy_in_memory(&self) -> rusqlite::Result<Self> {
-        let source = self.open_read_only()?;
-        let memory = copy_connection_to_memory(&source)?;
-        Ok(Self {
-            inner: DatabaseInner::InMemory(Arc::new(Mutex::new(memory))),
-        })
+        Self::memory_copy_of(&self.open_read_only()?)
     }
 }
 
@@ -146,55 +157,10 @@ impl From<PathBuf> for Database {
     }
 }
 
-/// Lock the shared in-memory connection and ensure no leftover temporary objects exist.
-fn lock_shared(connection: &Mutex<Connection>) -> DatabaseConnection<'_> {
-    let guard = connection.lock().unwrap_or_else(|error| error.into_inner());
-    cleanup_temp_objects(&guard);
-    DatabaseConnection::Shared(guard)
-}
-
-/// Copy the `main` database from `source` into a brand-new in-memory SQLite connection.
-fn copy_connection_to_memory(source: &Connection) -> rusqlite::Result<Connection> {
-    let mut destination = Connection::open_in_memory()?;
-    {
-        let backup = Backup::new(source, &mut destination)?;
-        backup.run_to_completion(BACKUP_PAGES_PER_STEP, Duration::ZERO, None)?;
-    }
-    Ok(destination)
-}
-
-/// Drop all user-created temporary views and tables on `connection`.
-///
-/// Views are dropped before tables so views referencing temporary tables are
-/// always removed cleanly.
-fn cleanup_temp_objects(connection: &Connection) {
-    let Ok(mut statement) = connection.prepare(
-        "SELECT type, name FROM sqlite_temp_master \
-         WHERE type IN ('view', 'table') AND name NOT LIKE 'sqlite_%' \
-         ORDER BY CASE type WHEN 'view' THEN 0 ELSE 1 END",
-    ) else {
-        return;
-    };
-    let objects: Vec<(String, String)> = statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .ok()
-        .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default();
-    drop(statement);
-    for (kind, name) in objects {
-        let quoted = format!("\"{}\"", name.replace('"', "\"\""));
-        let sql = match kind.as_str() {
-            "view" => format!("DROP VIEW IF EXISTS temp.{quoted}"),
-            "table" => format!("DROP TABLE IF EXISTS temp.{quoted}"),
-            _ => continue,
-        };
-        let _ = connection.execute_batch(&sql);
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    //! Verify in-memory copies stay isolated from their on-disk source and clean up temp state.
+    //! Verify in-memory copies stay isolated from their on-disk source and
+    //! that their connections share one database with SQLite locking.
 
     use super::*;
 
@@ -241,9 +207,10 @@ mod tests {
         assert_eq!(rows, vec![(1, "original".to_owned())]);
     }
 
-    /// Dropping a borrowed in-memory connection clears temporary tables and views.
+    /// Connections to one in-memory database see each other's commits, and a
+    /// connection waits for, then fails on, another connection's write lock.
     #[test]
-    fn in_memory_connection_cleans_up_temp_objects() {
+    fn in_memory_connections_share_one_database() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("source.sqlite");
         Connection::open(&path)
@@ -252,23 +219,23 @@ mod tests {
             .unwrap();
 
         let memory = Database::in_memory(&path).unwrap();
-        {
-            let conn = memory.open_read_write().unwrap();
-            conn.execute_batch(
-                "CREATE TEMP TABLE _fake_sg_actor (entity_type TEXT, entity_id INTEGER);
-                 CREATE TEMP VIEW _fake_sg_user_flag_state AS SELECT * FROM _fake_sg_actor;",
-            )
+        let writer = memory.open_read_write().unwrap();
+        writer
+            .execute_batch("BEGIN; INSERT INTO items (id) VALUES (1);")
             .unwrap();
-        }
-        {
-            // Creating the same TEMP table and view again must succeed without conflict.
-            let conn = memory.open_read_write().unwrap();
-            conn.execute_batch(
-                "CREATE TEMP TABLE _fake_sg_actor (entity_type TEXT, entity_id INTEGER);
-                 CREATE TEMP VIEW _fake_sg_user_flag_state AS SELECT * FROM _fake_sg_actor;",
-            )
+        let reader = memory.open_read_only().unwrap();
+        reader.busy_timeout(Duration::from_millis(10)).unwrap();
+        let locked = reader.query_row("SELECT COUNT(*) FROM items", [], |row| row.get::<_, i64>(0));
+        assert!(matches!(
+            locked,
+            Err(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ErrorCode::DatabaseBusy
+        ));
+        writer.execute_batch("COMMIT").unwrap();
+        let count: i64 = reader
+            .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
             .unwrap();
-        }
+        assert_eq!(count, 1);
     }
 
     /// Copying an in-memory database produces an independent scratch copy.

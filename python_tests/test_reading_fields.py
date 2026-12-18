@@ -575,7 +575,7 @@ def sg_client(tmp_path):
 
     db_path = tmp_path / "reading.sqlite"
     _create_database(db_path)
-    port = start_server(str(db_path))
+    port = start_server(str(db_path)).port
     return Shotgun(f"http://127.0.0.1:{port}", login="alice", password="pw")
 
 

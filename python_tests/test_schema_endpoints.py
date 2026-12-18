@@ -40,7 +40,7 @@ def schema_server(tmp_path: Path):
         conn.execute(
             'INSERT INTO "Status" (id, code, name) VALUES (3, \'fin\', \'Final\')'
         )
-    port = start_server(str(db_path))
+    port = start_server(str(db_path)).port
     url = f"http://127.0.0.1:{port}"
     client = Shotgun(url, login="tester", password="secret", connect=False)
     try:
@@ -188,7 +188,7 @@ def test_schema_field_create_scalar_types_and_live_crud(schema_server) -> None:
     assert fetched[st_fn] == "ip"
 
     # Restarting a server against the same SQLite database must pass Schema::load validation.
-    port2 = start_server(str(db_path))
+    port2 = start_server(str(db_path)).port
     sg2 = Shotgun(f"http://127.0.0.1:{port2}", login="tester", password="secret", connect=False)
     try:
         assert sg2.schema_field_read("Asset", text_fn)[text_fn] == text_meta
@@ -253,7 +253,7 @@ def test_schema_field_create_entity_and_multi_entity_relationships(schema_server
         sg.schema_field_create("Asset", "entity", "Primary Shot", {"valid_types": ["Shot"]})
 
     # Database remains valid for Schema::load after drops.
-    port2 = start_server(str(db_path))
+    port2 = start_server(str(db_path)).port
     sg2 = Shotgun(f"http://127.0.0.1:{port2}", login="tester", password="secret", connect=False)
     try:
         assert e_fn not in sg2.schema_field_read("Asset")
@@ -352,7 +352,7 @@ def test_schema_respects_site_preferences(tmp_path: Path) -> None:
                 ('ld_online', 'false'),
                 ('ld_prefs', '[]');
         """)
-    port = start_server(str(db_path))
+    port = start_server(str(db_path)).port
     url = f"http://127.0.0.1:{port}"
     sg = Shotgun(url, login="tester", password="secret", connect=False)
     try:

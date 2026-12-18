@@ -70,7 +70,7 @@ def rest_client(tmp_path_factory) -> RestShotgun:
         database.commit()
     finally:
         database.close()
-    port = start_server(str(path))
+    port = start_server(str(path)).port
     return RestShotgun(f"http://127.0.0.1:{port}", login="protocol", password="unused")
 
 

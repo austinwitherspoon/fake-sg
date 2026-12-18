@@ -229,7 +229,7 @@ def env(tmp_path: Path):
     db_path = tmp_path / "events.sqlite"
     build_database(db_path, skip=frozenset({"EventLogEntry"}))
     add_event_log_entry_schema(db_path)
-    port = fake_sg.start_server(str(db_path))
+    port = fake_sg.start_server(str(db_path)).port
     base_url = f"http://127.0.0.1:{port}"
     setup_sg = Shotgun(base_url, script_name="setup", api_key="key")
     caller = setup_sg.create(

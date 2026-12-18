@@ -86,8 +86,24 @@ API-key auth, and copying data.
 from fake_sg import start_server
 from shotgun_api3 import Shotgun
 
-port = start_server("schema.sqlite")  # Picks a free port (or pass port=3000)
-sg = Shotgun(f"http://127.0.0.1:{port}", script_name="test", api_key="test")
+server = start_server("schema.sqlite")  # Picks a free port (or pass port=3000)
+sg = Shotgun(server.url, script_name="test", api_key="test")
+```
+
+`start_server` returns a `ServerInfo`:
+
+- `url`: the base URL to give clients, such as `http://127.0.0.1:8080`.
+- `port`: the port as an `int`.
+- `file`: the absolute path of the SQLite file the server uses, or `None` when
+  the site is in memory (`in_memory=True` or no database).
+- `sg(...)`: a `shotgun_api3.Shotgun` for this server. It takes `Shotgun`'s
+  arguments except `base_url`. With no credentials it logs in as `fake-sg` with
+  password `fake-sg`, which works only while authentication is off.
+  fake-sg does not depend on `shotgun_api3`; `sg()` raises `ImportError` if it is
+  not installed.
+
+```python
+sg = start_server("schema.sqlite").sg()
 ```
 
 If permission data was cloned, a copied user or script with a matching name
@@ -101,8 +117,8 @@ script name, so tests can connect without stored credentials. Pass
 password or key that matches the salted hash stored for an active account:
 
 ```python
-port = start_server("schema.sqlite", authentication=True)
-sg = Shotgun(f"http://127.0.0.1:{port}", login="alice", password="alice-pw")
+server = start_server("schema.sqlite", authentication=True)
+sg = server.sg(login="alice", password="alice-pw")
 ```
 
 Set passwords and keys through the API (`HumanUser.password_proxy` and
@@ -124,7 +140,7 @@ the CLI) to keep file bytes in that directory instead; SQLite retains metadata
 only, and directory storage has no per-file size limit.
 
 ```python
-port = start_server("schema.sqlite", file_storage="uploads")
+server = start_server("schema.sqlite", file_storage="uploads")
 ```
 
 Like the reference server, a site without subscription management,
@@ -140,7 +156,7 @@ pass `create_with_ids=False` (or `--no-create-with-ids`) to do the same:
 
 ```python
 shot = sg.create("Shot", {"id": 1000, "code": "sh010", "project": project})
-strict_port = start_server("schema.sqlite", create_with_ids=False)
+strict = start_server("schema.sqlite", create_with_ids=False)
 ```
 
 By default, mutations write directly to the on-disk SQLite file. Pass
@@ -150,7 +166,7 @@ This leaves the source file untouched, which is useful when unit tests reuse
 one shared schema database and each test wants a fresh copy:
 
 ```python
-port = start_server("schema.sqlite", in_memory=True)
+server = start_server("schema.sqlite", in_memory=True)
 ```
 
 #### The empty default site
@@ -162,8 +178,8 @@ server prints `No database provided, using an empty default server.` and keeps
 the site in memory, so every start is empty and nothing is saved.
 
 ```python
-port = start_server(authentication=True)
-sg = Shotgun(f"http://127.0.0.1:{port}", script_name="fake-sg", api_key="secret")
+server = start_server(authentication=True)
+sg = server.sg(script_name="fake-sg", api_key="secret")
 ```
 
 #### From the command line
@@ -381,10 +397,8 @@ import json
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from shotgun_api3 import Shotgun
-
-url = f"http://127.0.0.1:{port}"
-admin = Shotgun(url, login="admin.user", password="any")  # A copied user with the admin role
+url = server.url  # server = start_server("schema.sqlite")
+admin = server.sg(login="admin.user", password="any")  # A copied user with the admin role
 changes = [{"permission_rule_set_code": "artist", "rule_type": "see", "entity_type": "Asset", "allow": False}]
 request = Request(f"{url}/page/set_permissions", data=urlencode({"permission_changes": json.dumps(changes)}).encode())
 request.add_header("Cookie", f"_session_id={admin.get_session_token()}")

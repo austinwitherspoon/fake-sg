@@ -10,10 +10,15 @@ use std::{
 };
 
 use pyo3::{
-    exceptions::{PyRuntimeError, PyValueError},
+    exceptions::{PyImportError, PyRuntimeError, PyValueError},
     prelude::*,
+    types::PyDict,
 };
 use tokio::sync::oneshot;
+
+mod dbapi;
+
+use dbapi::{Autocommit, PyCursor, PyDatabase};
 
 use crate::{
     ServerOptions, app, credentials::AccountPasswords, database::Database, default_site,
@@ -47,25 +52,42 @@ The REST API is served on the same port under /api/v1.1; use an HTTP client
 with a bearer token from /auth/access_token to call supported REST routes.
 Available cloned OpenAPI documents are served at /spec.json and /spec.yaml.
 
+start_server returns a ServerInfo with the server's url, port, and database
+file (None when the site is in memory). ServerInfo.db() opens a DB-API 2.0
+connection to the database the server is using, with sqlite3.Connection's API
+and transaction settings, including sqlite3.connect()'s default transaction
+control; call commit() (or use "with db:") before the server can see changes.
+ServerInfo.sg() builds a shotgun_api3.Shotgun for the server when shotgun_api3
+is installed; with no credentials it logs in as "fake-sg" with password
+"fake-sg", which only works while authentication is off.
+
 Usage:
     from fake_sg import start_server
 
-    empty_port = start_server()  # bundled empty site, script "fake-sg" / "secret"
-    port = start_server("schema.sqlite")
-    ephemeral_port = start_server("schema.sqlite", in_memory=True)
-    directory_port = start_server("schema.sqlite", file_storage="uploads")
-    url = f"http://127.0.0.1:{port}/"
-    secure_port = start_server("schema.sqlite", authentication=True)
-    subscription_port = start_server("schema.sqlite", user_subscriptions=True)
-    strict_port = start_server("schema.sqlite", create_with_ids=False)
+    server = start_server()  # bundled empty site, script "fake-sg" / "secret"
+    sg = server.sg()  # needs shotgun_api3
+    project = sg.create("Project", {"name": "Demo"})
+    db = server.db()
+    db.execute("SELECT name FROM Project").fetchall()  # [("Demo",)]
+    with db:  # commits on success, rolls back on error
+        db.execute("UPDATE Project SET name = ?", ("Renamed",))
+
+    server = start_server("schema.sqlite")
+    server.url, server.port, server.file  # "http://127.0.0.1:PORT", PORT, path
+    ephemeral = start_server("schema.sqlite", in_memory=True)  # file is None
+    directory = start_server("schema.sqlite", file_storage="uploads")
+    secure = start_server("schema.sqlite", authentication=True)
+    secure.sg(login="artist", password="their-password")
+    subscriptions = start_server("schema.sqlite", user_subscriptions=True)
+    strict = start_server("schema.sqlite", create_with_ids=False)
 
     from fake_sg import clone_schema
-    clone_schema(server, "schema.sqlite", login=login, password=password)
-    clone_schema(server, "all.sqlite", login=login, password=password,
+    clone_schema(source_url, "schema.sqlite", login=login, password=password)
+    clone_schema(source_url, "all.sqlite", login=login, password=password,
                  all_data=True, account_passwords={"*": "test-password"})
-    clone_schema(server, "files.sqlite", login=login, password=password,
+    clone_schema(source_url, "files.sqlite", login=login, password=password,
                  all_data=True, download_files=True)
-    clone_schema(server, "files.sqlite", login=login, password=password,
+    clone_schema(source_url, "files.sqlite", login=login, password=password,
                  all_data=True, file_storage="uploads")
 
 Pass port=3000 to use a specific port. Omitted ports and port 0 choose a free
@@ -78,6 +100,14 @@ Startup errors raise Python exceptions.
 
 #[cfg(feature = "stub-gen")]
 pyo3_stub_gen::module_doc!("fake_sg", "{}", PYTHON_MODULE_DOC);
+#[cfg(feature = "stub-gen")]
+pyo3_stub_gen::module_variable!("fake_sg", "apilevel", String);
+#[cfg(feature = "stub-gen")]
+pyo3_stub_gen::module_variable!("fake_sg", "threadsafety", i32);
+#[cfg(feature = "stub-gen")]
+pyo3_stub_gen::module_variable!("fake_sg", "paramstyle", String);
+#[cfg(feature = "stub-gen")]
+pyo3_stub_gen::module_variable!("fake_sg", "LEGACY_TRANSACTION_CONTROL", i64);
 
 struct Server {
     shutdown: oneshot::Sender<()>,
@@ -86,9 +116,166 @@ struct Server {
 
 static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 
+/// A running fake-sg server: where to reach it and its database.
+///
+/// start_server() returns one. The server keeps running until Python exits.
+///
+/// db() opens a DB-API 2.0 connection to the database the server is using,
+/// with the same API, exceptions, and transaction settings as
+/// sqlite3.connect(). It is the only way to reach an in-memory site's
+/// database, because Python's sqlite3 module links a different SQLite library.
+/// The server sees only committed changes, and waits up to five seconds for
+/// this connection's locks before failing with "database is locked".
+/// sg() returns a shotgun_api3.Shotgun connected to the server.
+#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyclass)]
+#[pyclass(module = "fake_sg", frozen)]
+struct ServerInfo {
+    /// Base URL for clients, such as "http://127.0.0.1:8080"; pass it to
+    /// shotgun_api3.Shotgun as base_url.
+    #[pyo3(get)]
+    url: String,
+    /// The port the server listens on, on all network interfaces.
+    #[pyo3(get)]
+    port: u16,
+    /// Absolute path of the SQLite file the server reads and writes, or None
+    /// when the site lives in memory (in_memory=True or no database).
+    #[pyo3(get)]
+    file: Option<String>,
+    /// The server's database, for db() to connect to.
+    database: Database,
+}
+
+#[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pymethods)]
+#[pymethods]
+impl ServerInfo {
+    /// Open a new DB-API 2.0 connection to the server's database.
+    ///
+    /// It works like sqlite3.connect(): autocommit and isolation_level mean what
+    /// they mean there (Python 3.12+), with the same defaults. By default
+    /// (LEGACY_TRANSACTION_CONTROL) a transaction begins before INSERT, UPDATE,
+    /// DELETE, or REPLACE and lasts until commit() or rollback(); pass False to
+    /// always keep a transaction open, or True to commit every statement. The
+    /// server does not see uncommitted changes and waits up to five seconds for
+    /// this connection's locks; see fake_sg.Database.
+    #[pyo3(signature = (autocommit=Autocommit::Legacy, isolation_level=Some(String::new())))]
+    fn db(
+        &self,
+        py: Python<'_>,
+        autocommit: Autocommit,
+        isolation_level: Option<String>,
+    ) -> PyResult<PyDatabase> {
+        py.detach(|| PyDatabase::open(&self.database, autocommit, isolation_level))
+    }
+
+    /// Return a shotgun_api3.Shotgun connected to this server.
+    ///
+    /// Takes the same arguments as shotgun_api3.Shotgun except base_url, which
+    /// is this server's url. With no script_name, api_key, login, password, or
+    /// session_token, log in as "fake-sg" with password "fake-sg" (shotgun_api3
+    /// rejects an empty password before sending a request). That only
+    /// works while authentication is off, when a login with no HumanUser record
+    /// gets full permissions. Raise ImportError if shotgun_api3 is not installed;
+    /// fake-sg does not depend on it.
+    #[pyo3(signature = (script_name=None, api_key=None, convert_datetimes_to_utc=true, http_proxy=None, connect=true, ca_certs=None, login=None, password=None, sudo_as_login=None, session_token=None, auth_token=None))]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Mirrors shotgun_api3.Shotgun's keyword arguments"
+    )]
+    fn sg<'py>(
+        &self,
+        py: Python<'py>,
+        script_name: Option<String>,
+        api_key: Option<String>,
+        convert_datetimes_to_utc: bool,
+        http_proxy: Option<String>,
+        connect: bool,
+        ca_certs: Option<String>,
+        mut login: Option<String>,
+        mut password: Option<String>,
+        sudo_as_login: Option<String>,
+        session_token: Option<String>,
+        auth_token: Option<String>,
+    ) -> PyResult<ShotgunClient<'py>> {
+        let shotgun = py
+            .import("shotgun_api3")
+            .map_err(|error| {
+                if !error.is_instance_of::<PyImportError>(py) {
+                    return error;
+                }
+                let missing = PyImportError::new_err(
+                    "ServerInfo.sg() needs shotgun_api3, which fake-sg does not depend on; \
+                     install it with `pip install shotgun-api3`",
+                );
+                missing.set_cause(py, Some(error));
+                missing
+            })?
+            .getattr("Shotgun")?;
+        let has_credentials = [&script_name, &api_key, &login, &password, &session_token]
+            .iter()
+            .any(|value| value.is_some());
+        if !has_credentials {
+            login = Some(DEFAULT_LOGIN.to_owned());
+            password = Some(DEFAULT_PASSWORD.to_owned());
+        }
+        let arguments = PyDict::new(py);
+        arguments.set_item("convert_datetimes_to_utc", convert_datetimes_to_utc)?;
+        arguments.set_item("connect", connect)?;
+        for (name, value) in [
+            ("script_name", script_name),
+            ("api_key", api_key),
+            ("http_proxy", http_proxy),
+            ("ca_certs", ca_certs),
+            ("login", login),
+            ("password", password),
+            ("sudo_as_login", sudo_as_login),
+            ("session_token", session_token),
+            ("auth_token", auth_token),
+        ] {
+            if let Some(value) = value {
+                arguments.set_item(name, value)?;
+            }
+        }
+        shotgun
+            .call((&self.url,), Some(&arguments))
+            .map(ShotgunClient)
+    }
+
+    /// Show the server's url and file.
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let url = self.url.as_str().into_pyobject(py)?.repr()?;
+        let file = self.file.as_deref().into_pyobject(py)?.repr()?;
+        Ok(format!(
+            "ServerInfo(url={url}, port={}, file={file})",
+            self.port
+        ))
+    }
+}
+
+/// A shotgun_api3.Shotgun returned by ServerInfo.sg(), typed as such in the stub.
+#[derive(IntoPyObject)]
+struct ShotgunClient<'py>(Bound<'py, PyAny>);
+
+#[cfg(feature = "stub-gen")]
+impl pyo3_stub_gen::PyStubType for ShotgunClient<'_> {
+    /// Name shotgun_api3.Shotgun as the type, importing shotgun_api3 in the stub.
+    fn type_output() -> pyo3_stub_gen::TypeInfo {
+        pyo3_stub_gen::TypeInfo::with_module("shotgun_api3.Shotgun", "shotgun_api3".into())
+    }
+}
+
+/// Login ServerInfo.sg() uses when it is given no credentials.
+const DEFAULT_LOGIN: &str = "fake-sg";
+
+/// Placeholder password ServerInfo.sg() uses when it is given no credentials.
+/// Any password works while authentication is off, but shotgun_api3 refuses
+/// to send an empty one.
+const DEFAULT_PASSWORD: &str = "fake-sg";
+
 /// Start a background web server so Python tests and other containers can share it.
 ///
-/// Load the existing SQLite database's schema into memory and return the bound port.
+/// Load the existing SQLite database's schema into memory and return a
+/// ServerInfo with the server's url, port, database file, and a DB-API 2.0
+/// connection (db) to its database.
 /// If database is None, print a notice and use the bundled empty site: a
 /// standard schema with no records except statuses and the "fake-sg" script
 /// (ApiUser) with key "secret". It is always an in-memory copy, so changes are
@@ -113,6 +300,11 @@ static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 /// read only, like the reference server.
 /// Set in_memory=True to load the on-disk database into an isolated, ephemeral
 /// in-memory copy so mutations never modify the source file.
+///
+/// ServerInfo.db() opens a DB-API 2.0 connection to the database the server
+/// uses. ServerInfo.sg() returns a shotgun_api3.Shotgun for the server; without
+/// credentials it logs in as "fake-sg" with password "fake-sg", which fails when
+/// authentication=True.
 #[cfg_attr(feature = "stub-gen", pyo3_stub_gen::derive::gen_stub_pyfunction)]
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -126,8 +318,9 @@ fn start_server(
     user_subscriptions: bool,
     in_memory: bool,
     create_with_ids: bool,
-) -> PyResult<u16> {
-    py.detach(|| -> PyResult<u16> {
+) -> PyResult<ServerInfo> {
+    let (port, file, database) = py.detach(|| -> PyResult<(u16, Option<String>, Database)> {
+        let mut file = None;
         let (schema, database) = match database {
             Some(database) => {
                 let database_path = std::path::Path::new(&database);
@@ -137,6 +330,11 @@ fn start_server(
                     Database::in_memory(database_path)
                         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
                 } else {
+                    file = Some(
+                        std::path::absolute(database_path)?
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
                     Database::file(database_path.canonicalize()?)
                 };
                 (schema, database)
@@ -165,6 +363,7 @@ fn start_server(
         )))?;
         let port = listener.local_addr()?.port();
         let (shutdown, receiver) = oneshot::channel();
+        let served = database.clone();
         let thread = thread::Builder::new()
             .name(format!("fake-sg-{port}"))
             .spawn(move || {
@@ -173,7 +372,7 @@ fn start_server(
                         listener,
                         app(
                             schema,
-                            database,
+                            served,
                             ServerOptions {
                                 authentication,
                                 file_storage,
@@ -190,7 +389,13 @@ fn start_server(
                 })
             })?;
         servers.push(Server { shutdown, thread });
-        Ok(port)
+        Ok((port, file, database))
+    })?;
+    Ok(ServerInfo {
+        url: format!("http://127.0.0.1:{port}"),
+        port,
+        file,
+        database,
     })
 }
 
@@ -333,6 +538,17 @@ fn fake_sg(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("__doc__", PYTHON_MODULE_DOC)?;
     module.add_function(wrap_pyfunction!(start_server, module)?)?;
     module.add_function(wrap_pyfunction!(clone_schema, module)?)?;
+    module.add_class::<ServerInfo>()?;
+    module.add_class::<PyDatabase>()?;
+    module.add_class::<PyCursor>()?;
+    dbapi::add_exceptions(module)?;
+    module.add("apilevel", "2.0")?;
+    module.add("threadsafety", 2)?;
+    module.add("paramstyle", "qmark")?;
+    module.add(
+        "LEGACY_TRANSACTION_CONTROL",
+        dbapi::LEGACY_TRANSACTION_CONTROL,
+    )?;
     let shutdown = wrap_pyfunction!(_shutdown_servers, module)?;
     module
         .py()

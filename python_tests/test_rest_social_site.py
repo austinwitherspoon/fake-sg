@@ -37,7 +37,7 @@ def rest_site(tmp_path: Path):
                  'servers:\\n  - url: https://source.example/api/v1.1\\n',
                  'https://source.example');
         """)
-    port = start_server(str(path), user_subscriptions=True)
+    port = start_server(str(path), user_subscriptions=True).port
     base = f"http://127.0.0.1:{port}"
     setup = Shotgun(
         base, login=CALLER_LOGIN, password="not-checked", convert_datetimes_to_utc=False,
@@ -247,7 +247,7 @@ def test_rest_subscription_default_and_partial_local_updates(rest_site):
     from fake_sg import start_server
 
     rest, setup, path = rest_site
-    default_port = start_server(str(path))
+    default_port = start_server(str(path)).port
     default = RestShotgun(
         f"http://127.0.0.1:{default_port}",
         login=CALLER_LOGIN,

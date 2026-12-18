@@ -741,7 +741,7 @@ def client(snapshot, tmp_path_factory):
         database.execute(
             "UPDATE _fake_sg_entities SET javascript_position = rowid WHERE official_schema IS NOT NULL"
         )
-    port = start_server(str(path))
+    port = start_server(str(path)).port
     shotgun = Shotgun(
         f"http://127.0.0.1:{port}", login="test", password="test",
         convert_datetimes_to_utc=False,
@@ -909,7 +909,7 @@ def permission_clients(client, tmp_path):
                 "reset_to_default": [],
             }
             write_permission_catalog(database, kind, payload)
-    base_url = f"http://127.0.0.1:{start_server(str(path))}"
+    base_url = start_server(str(path)).url
     human = Shotgun(base_url, login="permission-human", password="unchecked")
     script = Shotgun(base_url, script_name="permission-script", api_key="unchecked")
     yield {"HumanUser": human, "ApiUser": script}, path

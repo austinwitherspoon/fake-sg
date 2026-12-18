@@ -25,7 +25,7 @@ pub fn load() -> crate::schema::Result<(Schema, Database)> {
     let mut connection = Connection::open_in_memory()?;
     connection.deserialize_read_exact(MAIN_DB, VANILLA_DATABASE, VANILLA_DATABASE.len(), false)?;
     let schema = Schema::load_connection(&mut connection)?;
-    Ok((schema, Database::from_memory(connection)))
+    Ok((schema, Database::from_memory(&connection)?))
 }
 
 #[cfg(test)]

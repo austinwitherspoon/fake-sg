@@ -7,14 +7,12 @@ and editors receive, rather than only inspecting the Rust source.
 import ast
 import inspect
 import json
-import runpy
 import shutil
 import socket
 import sqlite3
 import subprocess
 import sys
 from importlib.resources import files
-from typing import get_type_hints
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from xmlrpc.client import ProtocolError
@@ -65,7 +63,7 @@ def server_url(schema_database) -> str:
     """Start a server for the HTTP route tests so they exercise the Python entry point."""
     from fake_sg import start_server
 
-    return f"http://127.0.0.1:{start_server(str(schema_database))}"
+    return start_server(str(schema_database)).url
 
 
 @pytest.mark.parametrize(
@@ -232,7 +230,7 @@ from urllib.request import urlopen
 from fake_sg import start_server
 import sys
 
-port = start_server(sys.argv[1])
+port = start_server(sys.argv[1]).port
 with urlopen(f"http://127.0.0.1:{port}/", timeout=5) as response:
     assert response.status == 200
 print(port)
@@ -294,7 +292,7 @@ def test_server_without_database_uses_empty_default_site(capfd):
     """Serve the bundled empty site, in memory, when no database is given."""
     from fake_sg import start_server
 
-    port = start_server(authentication=True)
+    port = start_server(authentication=True).port
     assert "No database provided, using an empty default server." in capfd.readouterr().err
     url = f"http://127.0.0.1:{port}"
     client = Shotgun(url, script_name="fake-sg", api_key="secret")
@@ -311,7 +309,7 @@ def test_server_without_database_uses_empty_default_site(capfd):
     with pytest.raises(AuthenticationFault):
         Shotgun(url, script_name="fake-sg", api_key="wrong").find("Project", [])
 
-    fresh_port = start_server()
+    fresh_port = start_server().port
     fresh = Shotgun(f"http://127.0.0.1:{fresh_port}", script_name="fake-sg", api_key="secret")
     try:
         assert fresh.find("Project", []) == []
@@ -340,7 +338,7 @@ def test_server_keeps_schema_after_database_is_removed(tmp_path, schema_database
 
     database = tmp_path / "temporary.sqlite"
     shutil.copyfile(schema_database, database)
-    port = start_server(str(database))
+    port = start_server(str(database)).port
     database.unlink()
     with urlopen(f"http://127.0.0.1:{port}/", timeout=5) as response:
         assert response.read() == b"Server running"
@@ -376,17 +374,24 @@ def test_python_api_has_editor_metadata() -> None:
     assert [arg.arg for arg in function.args.args + function.args.kwonlyargs] == list(
         inspect.signature(start_server).parameters
     )
-    stub_namespace = runpy.run_path(str(package.joinpath("__init__.pyi")))
-    assert get_type_hints(stub_namespace["start_server"]) == {
-        "database": str | None,
-        "port": int | None,
-        "authentication": bool,
-        "file_storage": str | None,
-        "user_subscriptions": bool,
-        "in_memory": bool,
-        "create_with_ids": bool,
-        "return": int,
+    # Stubs may define classes in any order, so compare annotations as text
+    # instead of executing the stub.
+    annotations = {
+        arg.arg: ast.unparse(arg.annotation)
+        for arg in function.args.args + function.args.kwonlyargs
     }
+    annotations["return"] = ast.unparse(function.returns)
+    assert annotations == {
+        "database": "typing.Optional[builtins.str]",
+        "port": "typing.Optional[builtins.int]",
+        "authentication": "builtins.bool",
+        "file_storage": "typing.Optional[builtins.str]",
+        "user_subscriptions": "builtins.bool",
+        "in_memory": "builtins.bool",
+        "create_with_ids": "builtins.bool",
+        "return": "ServerInfo",
+    }
+    assert any(isinstance(node, ast.ClassDef) and node.name == "ServerInfo" for node in stub.body)
     assert ast.unparse(function.args.defaults[0]) == "None"
     docstring = ast.get_docstring(function)
     assert docstring
@@ -401,8 +406,8 @@ def test_in_memory_server_does_not_modify_database_file(tmp_path, schema_databas
     shutil.copyfile(schema_database, database)
     original_bytes = database.read_bytes()
 
-    port_one = start_server(str(database), in_memory=True)
-    port_two = start_server(str(database), in_memory=True)
+    port_one = start_server(str(database), in_memory=True).port
+    port_two = start_server(str(database), in_memory=True).port
 
     client_one = Shotgun(f"http://127.0.0.1:{port_one}", script_name="test", api_key="test")
     client_two = Shotgun(f"http://127.0.0.1:{port_two}", script_name="test", api_key="test")
@@ -446,7 +451,7 @@ def test_default_server_writes_mutations_to_database_file(tmp_path, schema_datab
     database = tmp_path / "persistent.sqlite"
     shutil.copyfile(schema_database, database)
 
-    port = start_server(str(database))
+    port = start_server(str(database)).port
     client = Shotgun(f"http://127.0.0.1:{port}", script_name="test", api_key="test")
     try:
         created = client.create("Project", {"name": "Persisted Project"})

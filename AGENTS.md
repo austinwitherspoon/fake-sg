@@ -206,11 +206,17 @@ planned features as already implemented.
 - `src/schema_clone.rs` and `src/schema_clone/`: isolated site schema and record cloning to SQLite.
 - `src/schema_clone/files.rs`: optional clone-time download and URL rewriting
   for Attachment files, static images, and filmstrips.
+- `src/database.rs`: per-connection access to the site database. In-memory
+  sites are named SQLite `memdb` databases, so every request and Python `db()`
+  connection opens its own connection and SQLite locking (with a five-second
+  busy timeout) applies exactly as for files.
 - `src/main.rs`: standalone `fake-sg` server and `clone-schema` command.
 - `src/default_site.rs` and `src/vanilla.db`: the bundled empty site used when
   no database is given.
-- `src/python.rs`: PyO3 module, background server threads, exit cleanup, and
-  shared Python usage documentation in `PYTHON_MODULE_DOC`.
+- `src/python.rs`: PyO3 module, background server threads, exit cleanup,
+  `ServerInfo`, and shared Python usage documentation in `PYTHON_MODULE_DOC`.
+  `src/python/dbapi.rs` implements the `db` DB-API connection, cursor, and
+  exception classes; `python_tests/test_server_info.py` tests them.
 - `src/bin/generate_stubs.rs`: generates Python types and documentation from Rust.
 - `fake_sg.pyi`: generated editor-facing types and docstrings for the public Python API.
   Ignored by version control. Maturin packages it as `fake_sg/__init__.pyi`
@@ -272,8 +278,13 @@ planned features as already implemented.
 
 `fake_sg.start_server(database=None, port=None, *, authentication=False,
 file_storage=None, user_subscriptions=False, in_memory=False,
-create_with_ids=True)` loads an existing schema database and returns the bound
-port. With no database (Python `None`, or no CLI argument), it prints
+create_with_ids=True)` loads an existing schema database and returns a
+`ServerInfo` (`url`, `port`, `file` (None when in memory), `db()`, and
+`sg()`). `db(autocommit=LEGACY_TRANSACTION_CONTROL, isolation_level="")` opens a DB-API 2.0
+connection (`src/python/dbapi.rs`) with `sqlite3.Connection`'s API and
+transaction semantics (including `LEGACY_TRANSACTION_CONTROL` and `with db:`).
+`sg()` imports `shotgun_api3` lazily (not a dependency) and defaults to login
+`fake-sg` / password `fake-sg`. With no database (Python `None`, or no CLI argument), it prints
 `No database provided, using an empty default server.` and serves an in-memory
 copy of `src/vanilla.db`, compiled into the CLI and extension by
 `src/default_site.rs`: the standard schema with no records except statuses,

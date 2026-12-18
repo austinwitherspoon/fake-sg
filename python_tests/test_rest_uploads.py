@@ -33,7 +33,7 @@ def rest_upload_site(
     path = tmp_path_factory.mktemp("rest-uploads") / "schema.sqlite"
     build_database(path)
     add_project_code(path)
-    port = start_server(str(path))
+    port = start_server(str(path)).port
     base = f"http://127.0.0.1:{port}"
     setup = Shotgun(
         base, login=CALLER_LOGIN, password="not-checked", convert_datetimes_to_utc=False
@@ -205,7 +205,7 @@ def test_rest_upload_directory_storage_and_pending_cleanup(tmp_path) -> None:
     storage_dir = tmp_path / "files"
     build_database(db_path)
     add_project_code(db_path)
-    port = start_server(str(db_path), file_storage=str(storage_dir))
+    port = start_server(str(db_path), file_storage=str(storage_dir)).port
     base = f"http://127.0.0.1:{port}"
     setup = Shotgun(
         base, login=CALLER_LOGIN, password="not-checked", convert_datetimes_to_utc=False
@@ -234,7 +234,7 @@ def test_rest_sqlite_upload_size_limit(tmp_path) -> None:
 
     database = tmp_path / "rest-large-upload.sqlite"
     build_database(database)
-    port = start_server(str(database))
+    port = start_server(str(database)).port
     base = f"http://127.0.0.1:{port}"
     setup = Shotgun(base, login=CALLER_LOGIN, password="not-checked")
     rest = RestShotgun(base, login=CALLER_LOGIN, password="not-checked")

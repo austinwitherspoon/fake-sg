@@ -594,7 +594,7 @@ def test_clone_schema_from_fake_server(shotgun_site, tmp_path):
     first = tmp_path / "first.sqlite"
     second = tmp_path / "second.sqlite"
     fake_sg.clone_schema(source, str(first), login="tester", password="secret")
-    port = fake_sg.start_server(str(first))
+    port = fake_sg.start_server(str(first)).port
     fake_sg.clone_schema(
         f"http://127.0.0.1:{port}/site", str(second), login="tester", password="secret",
     )
@@ -664,7 +664,7 @@ def test_clone_permissions_and_expose_them_for_a_second_clone(shotgun_site, tmp_
     first = tmp_path / "roles.sqlite"
     second = tmp_path / "roles-again.sqlite"
     fake_sg.clone_schema(source, str(first), login="tester", password="secret")
-    port = fake_sg.start_server(str(first))
+    port = fake_sg.start_server(str(first)).port
     fake_sg.clone_schema(
         f"http://127.0.0.1:{port}/site", str(second), login="tester", password="secret",
     )
@@ -684,7 +684,7 @@ def test_clone_permissions_and_expose_them_for_a_second_clone(shotgun_site, tmp_
                 for rule in group["rules"]:
                     for key in ("parameter_1", "parameter_2", "parameter_3", "parameter_4", "retrieve_value"):
                         rule.setdefault(key, None)
-    second_port = fake_sg.start_server(str(second))
+    second_port = fake_sg.start_server(str(second)).port
     for path, served in ((first, port), (second, second_port)):
         catalogs = {}
         for kind in payloads:
@@ -827,7 +827,7 @@ def test_clone_callers_and_roles_from_fake_server(shotgun_site, tmp_path, entity
         "include_retired": True,
     }
     fake_sg.clone_schema(source, str(first), **options)
-    port = fake_sg.start_server(str(first))
+    port = fake_sg.start_server(str(first)).port
     fake_sg.clone_schema(f"http://127.0.0.1:{port}", str(second), **options)
     for path in (first, second):
         with sqlite3.connect(path) as database:
@@ -892,7 +892,7 @@ def test_clone_account_passwords_allow_authenticated_logins(shotgun_site, tmp_pa
         key = database.execute("SELECT salted_password FROM ApiUser").fetchone()[0]
     assert all(value.startswith("pbkdf2-sha256$") for value in [*stored.values(), key])
     assert "alice-pw" not in stored["alice"]
-    url = f"http://127.0.0.1:{fake_sg.start_server(str(output), authentication=True)}"
+    url = fake_sg.start_server(str(output), authentication=True).url
     for settings, user in (
         ({"login": "alice", "password": "alice-pw"}, ("HumanUser", 51)),
         ({"login": "bob", "password": "shared-pw"}, ("HumanUser", 52)),
@@ -904,7 +904,7 @@ def test_clone_account_passwords_allow_authenticated_logins(shotgun_site, tmp_pa
         Shotgun(url, login="alice", password="shared-pw").find_one("HumanUser", [])
     plain = tmp_path / "no-passwords.sqlite"
     fake_sg.clone_schema(source, str(plain), login="tester", password="secret", entity_types=["HumanUser"])
-    plain_url = f"http://127.0.0.1:{fake_sg.start_server(str(plain), authentication=True)}"
+    plain_url = fake_sg.start_server(str(plain), authentication=True).url
     with pytest.raises(AuthenticationFault, match="Can't authenticate user 'alice'."):
         Shotgun(plain_url, login="alice", password="*******").find_one("HumanUser", [])
     with pytest.raises(ValueError, match="account passwords must not be empty"):
@@ -971,9 +971,9 @@ def test_clone_assigned_projects_from_fake_server(shotgun_site, tmp_path):
         "entity_types": ["HumanUser", "PermissionRuleSet", "Project"],
     }
     fake_sg.clone_schema(source, str(first), **options)
-    source_port = fake_sg.start_server(str(first))
+    source_port = fake_sg.start_server(str(first)).port
     fake_sg.clone_schema(f"http://127.0.0.1:{source_port}", str(second), **options)
-    client = Shotgun(f"http://127.0.0.1:{fake_sg.start_server(str(second))}", login="tester", password="secret")
+    client = Shotgun(fake_sg.start_server(str(second)).url, login="tester", password="secret")
     try:
         assert [row["id"] for row in client.find("Project", [], ["name"])] == [61]
         assert [row["id"] for row in client.find_one("HumanUser", [["id", "is", 51]], ["projects"])["projects"]] == [61]
@@ -993,7 +993,7 @@ def test_clone_selected_records_from_fake_server(shotgun_site, tmp_path):
     first = tmp_path / "first-data.sqlite"
     second = tmp_path / "second-data.sqlite"
     fake_sg.clone_schema(source, str(first), login="tester", password="secret", entity_types=["Project"])
-    port = fake_sg.start_server(str(first))
+    port = fake_sg.start_server(str(first)).port
     fake_sg.clone_schema(
         f"http://127.0.0.1:{port}", str(second), login="tester", password="secret",
         entity_types=["Project"],
@@ -1085,7 +1085,7 @@ def test_clone_fetches_and_serves_rest_metadata(shotgun_site, tmp_path):
     assert [row[0] for row in rows] == ["api/v1.1/", "spec.json", "spec.yaml"]
     assert rows[0][2] == '{"api_version": "1.1"}'
 
-    port = fake_sg.start_server(str(output))
+    port = fake_sg.start_server(str(output)).port
     origin = f"http://127.0.0.1:{port}"
     with urlopen(f"{origin}/api/v1.1/spec.json") as response:
         document = json.loads(response.read())
@@ -2722,7 +2722,7 @@ def test_reviving_cloned_project_restores_records_retired_with_it(shotgun_site, 
     fake_sg.clone_schema(
         server, str(output), login="tester", password="secret", all_data=True, include_retired=True,
     )
-    port = fake_sg.start_server(str(output))
+    port = fake_sg.start_server(str(output)).port
     clone = Shotgun(f"http://127.0.0.1:{port}", script_name="tester", api_key="secret")
     try:
         assert clone.revive("Project", 12) is True

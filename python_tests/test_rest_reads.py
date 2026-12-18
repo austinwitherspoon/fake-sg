@@ -102,7 +102,7 @@ def rest_site(rest_snapshot: dict[str, Any], tmp_path_factory) -> tuple[RestShot
     path = tmp_path_factory.mktemp("rest-reads") / "schema.sqlite"
     build_database(path)
     add_project_code(path)
-    port = start_server(str(path))
+    port = start_server(str(path)).port
     base = f"http://127.0.0.1:{port}"
     setup = Shotgun(base, login=CALLER_LOGIN, password="not-checked", convert_datetimes_to_utc=False)
     existing = {

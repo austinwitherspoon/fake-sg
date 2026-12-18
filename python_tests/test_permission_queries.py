@@ -75,7 +75,7 @@ def test_permission_reference_cases(tmp_path, snapshot):
 
     path = tmp_path / "permissions.sqlite"
     build_permission_database(path)
-    url = f"http://127.0.0.1:{fake_sg.start_server(str(path))}"
+    url = fake_sg.start_server(str(path)).url
     client = Shotgun(url, login=CALLER_LOGIN, password="anything", convert_datetimes_to_utc=False)
     expected = snapshot["permission_queries"]
     actual = capture_permission_queries(client, [])

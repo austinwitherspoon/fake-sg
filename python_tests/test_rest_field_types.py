@@ -30,7 +30,7 @@ def clients(tmp_path_factory):
 
     path = tmp_path_factory.mktemp("rest-field-types") / "schema.sqlite"
     build_database(path)
-    base = f"http://127.0.0.1:{start_server(str(path))}"
+    base = start_server(str(path)).url
     rpc = Shotgun(base, login=CALLER_LOGIN, password="not-checked", convert_datetimes_to_utc=False)
     yield rpc, RestShotgun(base, login=CALLER_LOGIN, password="not-checked")
     rpc.close()
@@ -148,7 +148,7 @@ def test_rest_field_type_reference_cases(tmp_path):
         expected = pickle.load(stream)["field_type_mutations"]
     path = tmp_path / "schema.sqlite"
     build_database(path)
-    base = f"http://127.0.0.1:{start_server(str(path))}"
+    base = start_server(str(path)).url
     setup = Shotgun(base, login=CALLER_LOGIN, password="not-checked", convert_datetimes_to_utc=False)
     rest = RestShotgun(base, login=CALLER_LOGIN, password="not-checked")
     try:
