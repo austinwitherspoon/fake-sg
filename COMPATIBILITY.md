@@ -57,7 +57,7 @@ differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `schema_read`, `schema_entity_read`, `schema_field_read` | Supported | Returns cloned and dynamically modified entity and field schemas, including per-project field visibility overrides and `use_<entity>s` / `display_name_<entity>` site preferences. |
+| `schema_read`, `schema_entity_read`, `schema_field_read` | Supported | Returns cloned and dynamically modified entity and field schemas, including per-project field visibility overrides, `use_<entity>s` / `display_name_<entity>` site preferences, and each field's `editable` value for the caller's permission role. |
 | `entity_types`, `schema` | Supported | Deprecated in `shotgun_api3`, which raises `ShotgunError` locally without calling the server. |
 | `schema_field_create`, `schema_field_update`, `schema_field_delete` | Supported | Updates both SQLite tables/columns and schema metadata atomically, including custom `entity` reverse fields, `multi_entity` Connection tables, retired-field name tombstones, and per-project `visible` overrides. With cloned permissions, the caller's role needs `create_entity`, the generic `update_field`, or `retire_entity` on `DisplayColumn`, as observed. |
 | `work_schedule_read`, `work_schedule_update` | Supported | Project and user queries, and all updates, need a full-data clone. With cloned permissions, updates need `create_entity` on `WorkDayRule`, even for days that already have a rule. See [Task scheduling and workday calendars](#task-scheduling-and-workday-calendars). |

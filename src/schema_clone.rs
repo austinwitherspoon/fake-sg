@@ -1438,6 +1438,15 @@ fn parse_schema(
                 .ok_or_else(|| {
                     io::Error::other(format!("field {entity}.{name} has no data type"))
                 })?;
+            // Store whether anyone could edit the field, not whether the
+            // cloning user's role lets them; schema reads apply each caller's role.
+            let mut api = api.cloned();
+            if let Some(official) = &mut api {
+                let source = official.pointer("/editable/value").and_then(Value::as_bool);
+                let editable = schema::inherently_editable(entity, name, data_type, js, source);
+                schema::set_editable(official, editable);
+            }
+            let api = api.as_ref();
             let field_type =
                 FieldType::new(data_type, Metadata::new(api.cloned(), js.cloned(), None))?;
             let computed = is_computed(&field_type, js);
@@ -1590,6 +1599,53 @@ mod tests {
                 .keys()
                 .any(|name| name.starts_with("FakeSg_Project_members_"))
         );
+    }
+
+    /// Clones store whether anyone could edit a field, not the cloning user's permission.
+    ///
+    /// A read-only cloning user sees `editable: false` everywhere; only
+    /// read-only, create-only, computed, and listed fields stay read only.
+    #[test]
+    fn clones_store_caller_independent_editability() {
+        let locked = json!({"editable": false, "value": false});
+        let official = json!({
+            "Shot": {
+                "code": {"data_type": {"value": "text"}, "editable": locked},
+                "id": {"data_type": {"value": "number"}, "editable": locked},
+                "created_at": {"data_type": {"value": "date_time"}, "editable": locked},
+                "open_notes_count": {"data_type": {"value": "summary"}, "editable": locked},
+                "smart_cut_in": {"data_type": {"value": "number"}, "editable": locked},
+                "smart_working_duration": {"data_type": {"value": "number"}, "editable": locked}
+            }
+        });
+        let entities = json!({"Shot": {"name": {"value": "Shot"}}});
+        let javascript = json!({
+            "entity_types": {"Shot": {"name": "Shot"}},
+            "entity_fields": {"Shot": {
+                "code": {"data_type": "text"},
+                "id": {"data_type": "number", "read_only": true},
+                "created_at": {"data_type": "date_time", "create_only": true},
+                "open_notes_count": {"data_type": "summary"}
+            }}
+        });
+        let (schema, _) = parse_schema(&official, &entities, &javascript).unwrap();
+        let editable = |name: &str| {
+            schema.entities["Shot"].fields[name]
+                .official_schema()
+                .unwrap()
+                .pointer("/editable/value")
+                .cloned()
+        };
+        assert_eq!(editable("code"), Some(json!(true)));
+        assert_eq!(editable("smart_cut_in"), Some(json!(true)));
+        for name in [
+            "id",
+            "created_at",
+            "open_notes_count",
+            "smart_working_duration",
+        ] {
+            assert_eq!(editable(name), Some(json!(false)), "{name}");
+        }
     }
 
     /// Keep every source's JSON unchanged while exposing type-specific metadata.

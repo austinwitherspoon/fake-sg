@@ -640,8 +640,18 @@ def test_status_code_validation_and_text_length_limits(client):
         client.delete("Project", project["id"])
 
 
-def test_writable_despite_schema_read_only(client, tmp_path):
-    """Accept writes to fields Shotgun allows even though schema marks them read-only."""
+def test_fields_denied_by_admin_rules_are_stored_writable(client):
+    """Write fields that the cloning admin's own role reported as not editable.
+
+    The source reports `editable: false` for fields such as
+    `HumanUser.oxygen_user_id` and `EventLogEntry.description` to an admin
+    because the admin role denies them, but they aren't read only: clones
+    store them as editable, and only a caller's permission rules refuse them.
+    """
+    schema = client.schema_field_read("HumanUser", "oxygen_user_id")
+    assert schema["oxygen_user_id"]["editable"]["value"] is True
+    event = client.schema_field_read("EventLogEntry", "description")
+    assert event["description"]["editable"]["value"] is True
     user = client.create(
         "HumanUser",
         {"login": "oxygen-writer", "firstname": "Oxy", "lastname": "Gen", "oxygen_user_id": "oxy-123"},
@@ -655,68 +665,6 @@ def test_writable_despite_schema_read_only(client, tmp_path):
         assert found["oxygen_user_id"] == "oxy-456"
     finally:
         client.delete("HumanUser", user["id"])
-
-    # Verify TaskTemplate.entity_type and EventLogEntry fields are writable even when schema marks editable=false.
-    import fake_sg
-
-    db_path = tmp_path / "readonly_overrides.sqlite"
-    with sqlite3.connect(db_path) as db:
-        db.executescript("""
-            CREATE TABLE _fake_sg_entities (
-                name TEXT PRIMARY KEY, official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT,
-                javascript_position INTEGER UNIQUE
-            );
-            CREATE TABLE _fake_sg_display_columns (
-                entity_type TEXT NOT NULL, name TEXT NOT NULL, display_column_id INTEGER,
-                data_type TEXT NOT NULL, display_name TEXT, description TEXT,
-                value_column TEXT, entity_type_column TEXT, entity_id_column TEXT,
-                official_schema TEXT, javascript_schema TEXT, inferred_schema TEXT,
-                PRIMARY KEY (entity_type, name)
-            );
-            CREATE TABLE _fake_sg_retired_entities (
-                entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
-                PRIMARY KEY (entity_type, entity_id)
-            );
-            CREATE TABLE TaskTemplate (id INTEGER PRIMARY KEY, code TEXT, entity_type TEXT, cached_display_name TEXT);
-            CREATE TABLE EventLogEntry (id INTEGER PRIMARY KEY, event_type TEXT, description TEXT, cached_display_name TEXT);
-            CREATE TABLE Shot (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT);
-            CREATE TABLE Asset (id INTEGER PRIMARY KEY, code TEXT, cached_display_name TEXT);
-        """)
-        for et in ("TaskTemplate", "EventLogEntry", "Shot", "Asset"):
-            db.execute(
-                "INSERT INTO _fake_sg_entities VALUES "
-                "(?, '{}', '{}', NULL, (SELECT count(*) FROM _fake_sg_entities))",
-                (et,),
-            )
-        ro_text = json.dumps({"data_type": {"value": "text"}, "editable": {"value": False}, "properties": {}})
-        ro_et = json.dumps({"data_type": {"value": "entity_type"}, "editable": {"value": False}, "properties": {}})
-        ed_text = json.dumps({"data_type": {"value": "text"}, "editable": {"value": True}, "properties": {}})
-        db.executemany(
-            "INSERT INTO _fake_sg_display_columns (entity_type, name, data_type, value_column, official_schema) VALUES (?, ?, ?, ?, ?)",
-            [
-                ("TaskTemplate", "code", "text", "code", ed_text),
-                ("TaskTemplate", "entity_type", "entity_type", "entity_type", ro_et),
-                ("TaskTemplate", "cached_display_name", "text", "cached_display_name", ro_text),
-                ("EventLogEntry", "event_type", "text", "event_type", ro_text),
-                ("EventLogEntry", "description", "text", "description", ro_text),
-                ("EventLogEntry", "cached_display_name", "text", "cached_display_name", ro_text),
-                ("Shot", "code", "text", "code", ed_text),
-                ("Shot", "cached_display_name", "text", "cached_display_name", ro_text),
-                ("Asset", "code", "text", "code", ed_text),
-                ("Asset", "cached_display_name", "text", "cached_display_name", ro_text),
-            ],
-        )
-    port = fake_sg.start_server(str(db_path))
-    sg = Shotgun(f"http://127.0.0.1:{port}", script_name="test", api_key="key")
-    try:
-        tt = sg.create("TaskTemplate", {"code": "tt-entity-type", "entity_type": "Shot"}, ["entity_type"])
-        assert tt["entity_type"] == "Shot"
-        assert sg.update("TaskTemplate", tt["id"], {"entity_type": "Asset"})["entity_type"] == "Asset"
-        ev = sg.create("EventLogEntry", {"event_type": "Custom_Event", "description": "hello"}, ["event_type", "description"])
-        assert ev["event_type"] == "Custom_Event"
-        assert ev["description"] == "hello"
-    finally:
-        sg.close()
 
 
 def test_raw_create_missing_and_empty_fields(tmp_path) -> None:

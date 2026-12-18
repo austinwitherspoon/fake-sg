@@ -277,6 +277,23 @@ impl ReadPermissions {
         Ok(wildcard.unwrap_or(false))
     }
 
+    /// Tell whether the role lets its users update a field at all.
+    ///
+    /// Schema reads report this, combined with whether the field can be edited
+    /// by anyone, as the field's `editable` property; see
+    /// [`permissions::field_updatable`] for the rules. `field` supplies the
+    /// JavaScript metadata that marks fields every user may update.
+    pub(super) fn field_editable(
+        &self,
+        entity: &str,
+        name: &str,
+        field: Option<&schema::Field>,
+    ) -> bool {
+        let fundamental =
+            schema::fundamentally_writable(field.and_then(schema::Field::javascript_schema));
+        permissions::field_updatable(&self.role, entity, name, fundamental)
+    }
+
     /// Check the entity visibility rule and return its denial, if any.
     pub(super) fn entity_rule(&self, entity: &str) -> ReadResult<Option<&Value>> {
         let rule = self.rule("see_entity", entity, None)?.ok_or_else(|| {

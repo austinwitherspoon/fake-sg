@@ -9,7 +9,9 @@ use std::{collections::BTreeMap, error::Error, io, path::Path};
 use rusqlite::{Connection, OpenFlags, Transaction, params};
 use serde_json::Value;
 
+mod editable;
 mod field_type;
+pub use editable::*;
 pub use field_type::*;
 
 /// A schema operation can fail on malformed metadata, filesystem errors, or SQLite errors.

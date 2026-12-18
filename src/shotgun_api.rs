@@ -690,14 +690,14 @@ pub(crate) fn op_following(
     operation_result(follow::following(&schema, &context.database, params), 103)
 }
 
-/// Read the full schema through the shared schema engine.
+/// Read the full schema through the shared schema engine, with the caller's `editable` values.
 pub(crate) fn op_schema_read(
     context: &OpContext,
     params: Option<&Value>,
 ) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     operation_result(
-        schema_ops::schema_read(&schema, &context.database, params),
+        schema_ops::schema_read(&schema, &context.database, params, context.claim.as_ref()),
         104,
     )
 }
@@ -714,14 +714,14 @@ pub(crate) fn op_schema_entity_read(
     )
 }
 
-/// Read field metadata through the shared schema engine.
+/// Read field metadata through the shared schema engine, with the caller's `editable` values.
 pub(crate) fn op_schema_field_read(
     context: &OpContext,
     params: Option<&Value>,
 ) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     operation_result(
-        schema_ops::schema_field_read(&schema, &context.database, params),
+        schema_ops::schema_field_read(&schema, &context.database, params, context.claim.as_ref()),
         104,
     )
 }

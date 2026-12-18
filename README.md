@@ -391,6 +391,11 @@ request.add_header("Cookie", f"_session_id={admin.get_session_token()}")
 urlopen(request)  # Artists can no longer read Assets.
 ```
 
+Schema reads follow the caller's role too: a field's `editable` value is
+`True` only when the field can be edited at all and the caller's role lets
+them update it, as on the real server. Clones store the role-independent
+value, so cloning as a read-only user still gives writable fields.
+
 `/permissions/new_group` copies a role, and `/page/rename_permission_group`,
 `/permissions/reset_group`, `/page/retire_permission_group`, and
 `/page/delete_permission_rule` manage roles and rules.

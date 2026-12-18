@@ -917,7 +917,9 @@ fn derive_official(
         }
         _ => {}
     }
-    let read_only = flag("read_only") || flag("create_only") || computed;
+    let name = text("name").unwrap_or_default();
+    let read_only =
+        !schema::inherently_editable(entity_type, name, data_type, Some(javascript), None);
     json!({
         "name": {"editable": true, "value": text("display_name").or(text("name")).unwrap_or("")},
         "description": {"editable": true, "value": text("description").unwrap_or("")},

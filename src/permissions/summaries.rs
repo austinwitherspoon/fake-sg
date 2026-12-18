@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     preferences::SitePreferences,
-    schema::{Entity, FieldType, Schema},
+    schema::{Entity, Field, FieldType, Schema},
 };
 
 /// Summary sections keyed by role code, rebuilt for every active role.
@@ -317,12 +317,48 @@ fn add_schema_fields(fields: &mut Vec<Map<String, Value>>, entity: &Entity) {
     }
 }
 
+/// Tell whether a role lets its users update a field, ignoring the field's value.
+///
+/// This is the source's `update` flag on the field permission page and,
+/// for fields that can be edited at all, the `editable` property schema reads
+/// report to the role's users. Fields whose JavaScript metadata says
+/// `fundamental: "read-write"` (`fundamental`) are updatable for every role.
+/// Otherwise the role's most specific `update_field` rule for clearing the
+/// field (`$BLANK$`) decides when there is one, and the most specific rule
+/// without a value when there isn't. Rules for other values don't count: on
+/// the source, denying a field's value `fin` kept it editable, and allowing
+/// only `x` under a field denial didn't make it editable.
+pub(crate) fn field_updatable(role: &Value, entity: &str, field: &str, fundamental: bool) -> bool {
+    if fundamental {
+        return true;
+    }
+    let updates = group(role, "update_field");
+    let blank = best(
+        updates
+            .iter()
+            .filter(|rule| parameter(rule, 2) == Some(field) && parameter(rule, 3) == Some(BLANK)),
+        entity,
+        Some(field),
+    );
+    let generic = || {
+        best(
+            updates.iter().filter(|rule| parameter(rule, 3).is_none()),
+            entity,
+            Some(field),
+        )
+    };
+    blank.or_else(generic).is_some_and(allows)
+}
+
+/// The rule value that stands for clearing a field.
+const BLANK: &str = "$BLANK$";
+
 /// Summarize a role's rules for one field, as the source's field permission page does.
 ///
 /// `template` supplies the field's ID, name, display name, `read_only` state,
-/// and (for status fields without schema values) its status lists. `see` and
-/// `update` come from the most specific field rule; a value-specific denial
-/// also clears `update`. A hidden entity type marks both as
+/// and (for status fields without schema values) its status lists. `see` comes
+/// from the most specific field rule and `update` from [`field_updatable`],
+/// using the schema's JavaScript metadata when there is any. A hidden entity type marks both as
 /// `entity_type_not_visible`. Conditions mark other fields `special_rules`
 /// and status fields `custom_status_rules`, and status transition conditions
 /// narrow the `update_to` / `update_from` lists.
@@ -379,9 +415,12 @@ fn field_summary(
         .filter(|rule| !system_update_denial(rule))
         .partition(|rule| parameter(rule, 3).is_some() && parameter(rule, 2) == Some(name));
     let read_only = template.get("update_restricted").and_then(Value::as_str) == Some("read_only");
-    let always = name == "current_user_favorite" || (entity == "Task" && name == "task_reviewers");
-    let update = !read_only
-        && (always || (generic.is_some_and(allows) && values.iter().all(|rule| allows(rule))));
+    let fundamental = crate::schema::fundamentally_writable(
+        entity_schema
+            .and_then(|item| item.fields.get(name))
+            .and_then(Field::javascript_schema),
+    );
+    let update = !read_only && field_updatable(role, entity, name, fundamental);
 
     let status = entity_schema
         .and_then(|item| item.fields.get(name))
@@ -603,21 +642,98 @@ mod tests {
         field_summary(role, entity, template.as_object().expect("template"), None)
     }
 
-    /// Favorites and Task reviewers are listed as updatable even without an update rule.
+    /// Fields marked `fundamental: "read-write"` are updatable even without an update rule.
     #[test]
     fn per_user_fields_are_always_updatable() {
         let role = role(json!([
             {"rule_type": "see_entity", "rules": [{"id": 1, "allow": true, "parameter_1": null}]},
         ]));
-        for (entity, name) in [
-            ("Project", "current_user_favorite"),
-            ("Task", "task_reviewers"),
-        ] {
-            let summary = summarize(&role, entity, json!({"field_id": 1, "name": name}));
-            assert_eq!(summary["update"], json!(true), "{entity}.{name}");
-        }
-        let summary = summarize(&role, "Task", json!({"field_id": 1, "name": "content"}));
-        assert_eq!(summary["update"], json!(false));
+        let field = |javascript: Value| Field {
+            display_column_id: None,
+            data_type: FieldType::new(
+                "checkbox",
+                crate::schema::Metadata::new(None, Some(javascript), None),
+            )
+            .unwrap(),
+            display_name: None,
+            description: None,
+            storage: crate::schema::FieldStorage::None,
+        };
+        let mut entity = Entity::default();
+        entity.fields.insert(
+            "current_user_favorite".to_owned(),
+            field(json!({"fundamental": "read-write"})),
+        );
+        entity
+            .fields
+            .insert("archived".to_owned(), field(json!({"fundamental": "read"})));
+        let summary = |name: &str| {
+            let template = json!({"field_id": 1, "name": name});
+            field_summary(
+                &role,
+                "Project",
+                template.as_object().unwrap(),
+                Some(&entity),
+            )
+        };
+        assert_eq!(summary("current_user_favorite")["update"], json!(true));
+        assert_eq!(summary("archived")["update"], json!(false));
+    }
+
+    /// Only a field's `$BLANK$` rule or its value-free rules decide whether it is updatable.
+    ///
+    /// Matches the source's field permission page and `editable` schema
+    /// property for each rule combination recorded on a reference site.
+    #[test]
+    fn blank_rules_override_generic_rules() {
+        let rule = |id: i64, allow: bool, field: Option<&str>, value: Option<&str>| {
+            json!({"id": id, "allow": allow, "parameter_1": "Asset",
+                   "parameter_2": field, "parameter_3": value})
+        };
+        let updatable = |rules: Vec<Value>, field: &str| {
+            let role = role(json!([{"rule_type": "update_field", "rules": rules}]));
+            field_updatable(&role, "Asset", field, false)
+        };
+        let wildcard = json!({"id": 0, "allow": true, "parameter_1": null});
+        // A denial for another value keeps the field updatable.
+        assert!(updatable(
+            vec![rule(1, false, Some("code"), Some("x")), wildcard.clone()],
+            "code"
+        ));
+        // A denial for clearing it does not.
+        assert!(!updatable(
+            vec![
+                rule(1, false, Some("code"), Some("$BLANK$")),
+                wildcard.clone()
+            ],
+            "code"
+        ));
+        // Allowing one value under a field denial isn't enough.
+        assert!(!updatable(
+            vec![
+                rule(1, true, Some("code"), Some("x")),
+                rule(2, false, Some("code"), None)
+            ],
+            "code"
+        ));
+        // Allowing a blank value overrides field and entity denials.
+        assert!(updatable(
+            vec![
+                rule(1, true, Some("code"), Some("$BLANK$")),
+                rule(2, false, Some("code"), None)
+            ],
+            "code"
+        ));
+        assert!(updatable(
+            vec![
+                rule(1, true, Some("shots"), Some("$BLANK$")),
+                rule(2, false, None, None)
+            ],
+            "shots"
+        ));
+        assert!(!updatable(vec![rule(2, false, None, None)], "shots"));
+        // No rule at all denies.
+        assert!(!updatable(vec![], "code"));
     }
 
     /// Specific rules win, a value denial clears `update`, and ties keep the first rule.

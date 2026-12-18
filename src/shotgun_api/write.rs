@@ -51,7 +51,6 @@ use values::{
     normalized_text, password_value, rest_create_class, scalar_class, scalar_value,
     script_key_value, serializable_value, validate_integer_storage_range, validate_scalar_input,
     validate_status_code, validate_text_length_limit, varchar_length_fault, web_url_value,
-    writable_despite_schema_read_only,
 };
 pub(super) use values::{json_integer, ruby_class};
 
@@ -113,8 +112,10 @@ fn is_create_only(entity: &str, field_name: &str, field: &schema::Field) -> bool
 
 /// Report whether Shotgun refuses an API write to a field as read only.
 ///
-/// Fields whose official schema says `editable: false` are read only, except
-/// create-only fields while creating and the fields Shotgun writes anyway.
+/// Fields whose stored official schema says `editable: false` are read only,
+/// except create-only fields while creating. Clones store whether anyone could
+/// edit a field (see `schema::inherently_editable`), so a field only the
+/// caller's role keeps them from editing faults through permission checks.
 pub(crate) fn rejects_as_read_only(
     entity: &str,
     field_name: &str,
@@ -122,7 +123,6 @@ pub(crate) fn rejects_as_read_only(
     creating: bool,
 ) -> bool {
     !(creating && is_create_only(entity, field_name, field))
-        && !writable_despite_schema_read_only(entity, field_name)
         && field
             .official_schema()
             .and_then(|schema| schema.get("editable"))

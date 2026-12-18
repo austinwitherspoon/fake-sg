@@ -11,7 +11,7 @@ pub(crate) mod roles;
 mod summaries;
 
 pub(crate) use editing::{apply_preference_permissions, set_permissions};
-pub(crate) use summaries::field_summaries;
+pub(crate) use summaries::{field_summaries, field_updatable};
 
 /// Validate the role collections needed to retain a permission-page response.
 pub(crate) fn validate(data: &Value) -> schema::Result<()> {

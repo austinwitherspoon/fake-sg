@@ -50,6 +50,38 @@ mod tests {
         assert_eq!(users, 0);
     }
 
+    /// The bundled site stores whether anyone could edit each field, as clones do.
+    #[test]
+    fn stores_caller_independent_editability() {
+        let (schema, _) = load().unwrap();
+        let mut checked = 0;
+        for (entity_name, entity) in &schema.entities {
+            for (name, field) in &entity.fields {
+                let Some(stored) = field
+                    .official_schema()
+                    .and_then(|official| official.pointer("/editable/value"))
+                    .and_then(serde_json::Value::as_bool)
+                else {
+                    continue;
+                };
+                let expected = crate::schema::inherently_editable(
+                    entity_name,
+                    name,
+                    field.data_type.as_str(),
+                    field.javascript_schema(),
+                    Some(stored),
+                );
+                assert_eq!(stored, expected, "{entity_name}.{name}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 1000);
+        let event_description = schema.entities["EventLogEntry"].fields["description"]
+            .official_schema()
+            .unwrap();
+        assert_eq!(event_description["editable"]["value"], true);
+    }
+
     /// The bundled site stores only preferences a clone would keep.
     #[test]
     fn stores_only_cloned_preferences() {

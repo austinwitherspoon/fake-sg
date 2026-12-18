@@ -15,6 +15,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     identity::Claim,
+    permissions::ReadPermissions,
     read::{ReadError, ReadResult, fault, ruby_value},
 };
 use crate::{
@@ -417,14 +418,38 @@ fn apply_has_prefs_valid_types(
     }
 }
 
-/// Build the full official field map for one entity, applying visibility overrides and
-/// `has_tasks` / `has_notes` / `has_versions` / `has_publishes` preferences.
+/// Narrow a field's stored `editable` value to what the caller's role allows.
+///
+/// Clones store whether anyone could edit a field; Shotgun reports a field as
+/// editable only when the caller's role also lets them update it. Without
+/// `permissions` (no cloned permission data, or an unchecked caller) the
+/// stored value is reported unchanged. `field` is `None` for synthetic fields.
+fn apply_caller_editable(
+    value: &mut Value,
+    permissions: Option<&ReadPermissions>,
+    entity_name: &str,
+    field_name: &str,
+    field: Option<&Field>,
+) {
+    let Some(permissions) = permissions else {
+        return;
+    };
+    let stored = value.pointer("/editable/value").and_then(Value::as_bool) == Some(true);
+    if stored && !permissions.field_editable(entity_name, field_name, field) {
+        schema::set_editable(value, false);
+    }
+}
+
+/// Build the full official field map for one entity, applying visibility overrides,
+/// `has_tasks` / `has_notes` / `has_versions` / `has_publishes` preferences, and
+/// the caller's `editable` permissions.
 fn build_entity_fields_schema(
     schema: &Schema,
     prefs: &SitePreferences,
     entity_name: &str,
     entity: &Entity,
     visibility: Option<&BTreeMap<(String, String), bool>>,
+    permissions: Option<&ReadPermissions>,
 ) -> Map<String, Value> {
     let mut fields_map = Map::new();
     for (field_name, field) in &entity.fields {
@@ -435,18 +460,39 @@ fn build_entity_fields_schema(
             let mut field_val =
                 field_schema_with_visibility(official, entity_name, field_name, visibility);
             apply_has_prefs_valid_types(schema, prefs, entity_name, field_name, &mut field_val);
+            apply_caller_editable(
+                &mut field_val,
+                permissions,
+                entity_name,
+                field_name,
+                Some(field),
+            );
             fields_map.insert(field_name.clone(), field_val);
         }
     }
     for field_name in enabled_has_feature_fields(prefs, entity_name) {
         if !fields_map.contains_key(field_name) {
             let template = template_has_feature_field(schema, field_name);
-            let field_val =
+            let mut field_val =
                 field_schema_with_visibility(&template, entity_name, field_name, visibility);
+            apply_caller_editable(&mut field_val, permissions, entity_name, field_name, None);
             fields_map.insert(field_name.to_owned(), field_val);
         }
     }
     fields_map
+}
+
+/// Open a read transaction for a schema read and resolve the caller's role.
+///
+/// Returns `None` permissions when the site has no cloned permission data or
+/// the caller was claimed without a user record, as entity reads do.
+fn caller_permissions(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    claim: Option<&Claim>,
+) -> ReadResult<Option<ReadPermissions>> {
+    super::write::initialize_actor(schema, transaction, claim)?;
+    ReadPermissions::load(schema, transaction)
 }
 
 /// Handle `schema_entity_read`: return all enabled API-visible entity types and display names.
@@ -477,12 +523,17 @@ pub(super) fn schema_entity_read(
 }
 
 /// Handle `schema_read`: return official field schemas for all enabled API-visible entity types.
+///
+/// Each field's `editable` value reflects `claim`'s permission role.
 pub(super) fn schema_read(
     schema: &Schema,
     database: &Database,
     params: Option<&Value>,
+    claim: Option<&Claim>,
 ) -> ReadResult<Value> {
-    let conn = database.open_read_only()?;
+    let mut conn = database.open_read_only()?;
+    let conn = conn.transaction()?;
+    let permissions = caller_permissions(schema, &conn, claim)?;
     let prefs = SitePreferences::load(&conn)?;
     let visibility = resolve_project_id(&conn, params)
         .map(|pid| load_project_field_visibility(&conn, pid, None))
@@ -492,20 +543,31 @@ pub(super) fn schema_read(
         if entity.official_schema.is_none() || !prefs.is_entity_enabled(entity_name) {
             continue;
         }
-        let fields_map =
-            build_entity_fields_schema(schema, &prefs, entity_name, entity, visibility.as_ref());
+        let fields_map = build_entity_fields_schema(
+            schema,
+            &prefs,
+            entity_name,
+            entity,
+            visibility.as_ref(),
+            permissions.as_ref(),
+        );
         result.insert(entity_name.clone(), Value::Object(fields_map));
     }
     Ok(Value::Object(result))
 }
 
 /// Handle `schema_field_read`: return official field schema(s) for one entity type.
+///
+/// Each field's `editable` value reflects `claim`'s permission role.
 pub(super) fn schema_field_read(
     schema: &Schema,
     database: &Database,
     params: Option<&Value>,
+    claim: Option<&Claim>,
 ) -> ReadResult<Value> {
-    let conn = database.open_read_only()?;
+    let mut conn = database.open_read_only()?;
+    let conn = conn.transaction()?;
+    let permissions = caller_permissions(schema, &conn, claim)?;
     let prefs = SitePreferences::load(&conn)?;
     let empty = json!({});
     let params = params.unwrap_or(&empty);
@@ -515,8 +577,14 @@ pub(super) fn schema_field_read(
         .map(|pid| load_project_field_visibility(&conn, pid, Some(entity_name)))
         .transpose()?;
 
-    let mut all_fields =
-        build_entity_fields_schema(schema, &prefs, entity_name, entity, visibility.as_ref());
+    let mut all_fields = build_entity_fields_schema(
+        schema,
+        &prefs,
+        entity_name,
+        entity,
+        visibility.as_ref(),
+        permissions.as_ref(),
+    );
 
     if let Some(field_name) = params
         .get("field_name")

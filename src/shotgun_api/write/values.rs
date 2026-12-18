@@ -156,32 +156,6 @@ pub(super) fn scalar_class(
     Ok(())
 }
 
-/// Return whether Shotgun accepts writes to a field whose schema marks it
-/// non-editable.
-///
-/// Shotgun's `schema_field_read` reports `editable: false` for these fields
-/// (for example because UI editing or a site permission rule restricts them),
-/// even though the API layer accepts writes to them instead of returning an
-/// `is read only` fault.
-pub(super) fn writable_despite_schema_read_only(entity: &str, field: &str) -> bool {
-    matches!(
-        (entity, field),
-        ("HumanUser", "oxygen_user_id" | "permission_rule_set")
-            | ("ApiUser", "permission_rule_set")
-            | ("TaskTemplate", "entity_type")
-            | (
-                "EventLogEntry",
-                "attribute_name"
-                    | "description"
-                    | "entity"
-                    | "event_type"
-                    | "meta"
-                    | "project"
-                    | "user"
-            )
-    )
-}
-
 /// Validate `Status.code` on create against null, empty, and active/retired
 /// case-insensitive uniqueness rules.
 pub(super) fn validate_status_code(

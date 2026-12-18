@@ -62,6 +62,15 @@ TaskDependency loop checks and live dependency rescheduling, including pinning
 and `dependency_violation`, follow the real server (`src/shotgun_api/dependency.rs`).
 Clones record the source's JavaScript entity order (`javascript_position`),
 which Shotgun uses when it lists valid entity types in `entity_type` write faults.
+Shotgun's field `editable` property depends on the caller's role, so clones
+store whether anyone could edit each field (`src/schema/editable.rs`: not
+JavaScript `read_only`/`create_only`, not computed, and not one of a few listed
+fields without JavaScript metadata), and writes fault `is read only` only on
+that stored value. `schema_read`, `schema_field_read`, and REST schema reads
+narrow it to the caller's role with `permissions::field_updatable`, which the
+field permission summaries share: `fundamental: "read-write"` fields are always
+updatable, otherwise a `$BLANK$` `update_field` rule decides when there is one,
+and else the most specific value-free rule.
 `info()` returns the source's keys with values describing fake-sg. Requests
 need a script key, login/password, or session credential in Shotgun's order.
 Authentication is off by default (any password works, and a claimed caller with
@@ -193,6 +202,7 @@ planned features as already implemented.
   `src/permissions/roles.rs` stores role edits. `python_tests/permission_catalog.py`
   mirrors its tables for tests.
 - `src/schema.rs` and `src/schema/field_type.rs`: typed in-memory schema and lossless SQLite serialization and loading.
+  `src/schema/editable.rs` decides caller-independent field editability.
 - `src/schema_clone.rs` and `src/schema_clone/`: isolated site schema and record cloning to SQLite.
 - `src/schema_clone/files.rs`: optional clone-time download and URL rewriting
   for Attachment files, static images, and filmstrips.
@@ -229,6 +239,8 @@ planned features as already implemented.
   filters), `test_mutations.py`, `test_relationship_mutations.py`,
   `test_retirement.py`, `test_task_scheduling.py`, `test_files_and_images.py`,
   `test_identity_attribution.py`, and `test_permissions_{reads,writes,web}.py`.
+  `test_schema_editable.py` checks per-caller `editable` values on the
+  bundled vanilla site.
   Keep fault, ordering, side-effect, and rollback checks with the behavior they
   cover, and shared helpers in plain modules (`permission_catalog.py`,
   `web_session.py`, `synthetic_site.py`).
