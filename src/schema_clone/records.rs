@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::schema::{self, Entity, FieldStorage, FieldType, Schema};
 
-use super::{ApiFault, CloneProgress, Source, connections, is_computed};
+use super::{ApiFault, CloneProgress, Source, connections, is_computed, is_stored_query_field};
 
 /// An entity identity as returned by the source API.
 type Link = (String, i64);
@@ -494,9 +494,10 @@ pub(super) fn copy(
         let mut fields: Vec<&str> = entity
             .fields
             .iter()
-            .filter(|(_, field)| {
+            .filter(|(field_name, field)| {
                 field.official_schema().is_some()
-                    && !is_computed(&field.data_type, field.javascript_schema())
+                    && (!is_computed(&field.data_type, field.javascript_schema())
+                        || is_stored_query_field(name, field_name))
             })
             .map(|(name, _)| name.as_str())
             .collect();

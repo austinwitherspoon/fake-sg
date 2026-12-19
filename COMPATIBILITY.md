@@ -126,8 +126,7 @@ The note-thread, activity, navigation, and export methods are replay-tested
 against sanitized responses captured from Shotgun. Activity updates are created
 from eligible EventLogEntry writes and linked to their primary, project, and
 related entity streams. Page exports use the configured layout's fields,
-filters, and ordering; computed `Task.time_logs_sum` values are summed from
-linked TimeLogs. The session-protected `/page/set_page_exportable` endpoint and
+filters, and ordering, including the stored `Task.time_logs_sum` total. The session-protected `/page/set_page_exportable` endpoint and
 the `enable_export_csv_api` preference are documented in
 [UNOFFICIAL_APIS.md](UNOFFICIAL_APIS.md#page-export-layouts).
 
@@ -311,7 +310,71 @@ has a Project, and gives it a global PageSetting copied from the type's
 project Page's copy, every query over a project-scoped type is limited to that
 Project.
 
+Setting an entity's `task_template` (on create, update, or in a batch, through
+JSON-RPC or REST) copies the template's active Tasks onto it before the write
+returns, as Shotgun does. Each copy gets the entity, its Project, and a
+`template_task` link back to the template Task, plus every editable field the
+template Task has set, custom fields included; it shares the template Task's
+thumbnail, joins the `tasks` of the template Task's Notes, and drops links to
+records retired since. The template's TaskDependencies are recreated between
+the copies, which schedules them. The template's `entity_type` and `projects`
+are not checked. Setting the template the entity already has, or `None`, does
+nothing. Setting one again later refreshes the copies it finds by
+`template_task` and recreates missing or retired ones and their missing
+dependencies: only set values are copied, status lists never are, dates and
+duration only when the copy has neither date, assignees only when the copy has
+none, and other multi-entity fields are replaced. Switching templates or
+applying over Tasks with the same names only adds Tasks. A Task created with
+both `task_template` and `project` faults, `Project.task_template` doesn't
+exist, and retired or missing templates fault as `Value is not legal`. The
+event log records the copies right after the `task_template` change and
+before the request's later fields. A Step created without `code` or
+`short_name` is named `New Step <id>` and `stp`, and neither can be set empty.
+
+Shotgun creates the copies of Tasks that have dependencies in no fixed order;
+fake-sg always creates copies in template Task ID order.
+
+The attribute-change events logged when a record is created follow Shotgun's
+order:
+1. Defaults set as the record is built: a Task's `color`, a Note's or Reply's
+   `user`, and a TimeLog's `date`.
+2. The identifier (`code`, a Task's `content`, a TimeLog's `description`, or a
+   Project's or Tag's `name`), including generated names such as `New Shot 12`.
+3. Every status list, `sg_status_list` first. Empty ones are logged as `None`.
+4. Other defaults: a Shot's `sg_shot_type`, a Version's or TimeLog's `user`,
+   and a HumanUser's inbox settings.
+5. The request's other fields, in request order. A Task's estimate is
+   preceded by the figures derived from it.
+6. A Task's schedule fields, ordered by which of the start date, due date,
+   duration, `milestone`, and `splits` the request set, then a Playlist's lock
+   details and a HumanUser's `name`.
+
+A checkbox the request sets is logged as changing from `False`, and a
+TimeLog's `duration` from 0. Date-time values are logged as
+`YYYY-MM-DD HH:MM:SS UTC` text. Locking a Playlist sets `locked_by` to the
+caller and `locked_at` to the current time, and unlocking it clears both.
+
+A Task stores three read-only time totals, as Shotgun does:
+- `time_logs_sum` adds up the durations of the Task's active TimeLogs.
+- `time_vs_est` is the estimate (`est_in_mins`) minus that total, and is
+  empty when the Task has neither.
+- `time_percent_of_est` is the total as a rounded percentage of the
+  estimate, and is empty when the estimate is empty or 0.
+
+Creating, editing, moving, retiring, or reviving a TimeLog, or changing a
+Task's estimate, recalculates them and logs each change. An update
+recalculates as each TimeLog field is written, so a request that moves a
+TimeLog and changes its duration first logs totals that use the old
+duration. The totals filter, sort, and summarize like other number fields.
+Clones made before fake-sg stored `time_logs_sum` fault when it is read;
+clone the site again.
+
 ### Differences
+
+- **Logged values fake-sg can't reproduce:** A new Project's
+  `layout_project` stays empty: Shotgun links it to the site's "Start From
+  Scratch" template Project. A new HumanUser's events start from empty
+  values, not Shotgun's random placeholder names.
 
 - **Pages and PageSettings:** Oj parse faults were captured for the common
   malformed inputs (truncated, unterminated, missing separators or keys,

@@ -42,6 +42,7 @@ mod smart_cut;
 mod subscriptions;
 mod summarize;
 mod text_search;
+mod time_log;
 pub(crate) mod upload;
 mod url;
 mod url_template;

@@ -1319,6 +1319,14 @@ fn column_name(preferred: &str, used: &mut BTreeSet<String>) -> String {
     name
 }
 
+/// Identify query fields that clones still store and copy.
+///
+/// A Task's `time_logs_sum` has a TimeLog query, but Shotgun stores it and
+/// keeps it current as TimeLogs change, and fake-sg does the same.
+fn is_stored_query_field(entity_type: &str, field_name: &str) -> bool {
+    entity_type == "Task" && field_name == "time_logs_sum"
+}
+
 /// Identify fields whose values are computed rather than stored.
 ///
 /// URL template fields are filled from their record's other fields on every
@@ -1446,7 +1454,7 @@ fn parse_schema(
             let api = api.as_ref();
             let field_type =
                 FieldType::new(data_type, Metadata::new(api.cloned(), js.cloned(), None))?;
-            let computed = is_computed(&field_type, js);
+            let computed = is_computed(&field_type, js) && !is_stored_query_field(entity, name);
             let storage = if name.eq_ignore_ascii_case("id") {
                 FieldStorage::Scalar("id".to_owned())
             } else if computed {

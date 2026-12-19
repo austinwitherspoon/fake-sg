@@ -699,7 +699,40 @@ pub(super) fn log_attribute_change(
     new_value: Value,
     in_create: bool,
 ) -> Result<Option<i64>, ReadError> {
-    if entity_type == "EventLogEntry" || old_value == new_value || !is_enabled(schema, transaction)?
+    log_attribute_change_with(
+        schema,
+        transaction,
+        entity_type,
+        id,
+        field_name,
+        field_data_type,
+        old_value,
+        new_value,
+        in_create,
+        false,
+    )
+}
+
+/// Log one attribute change, or with `unchanged` also a value that did not change.
+///
+/// Shotgun logs every status list when a record is created, even one that
+/// stays empty, so create events can need a `None` to `None` entry.
+#[allow(clippy::too_many_arguments)]
+fn log_attribute_change_with(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+    field_name: &str,
+    field_data_type: Option<&str>,
+    old_value: Value,
+    new_value: Value,
+    in_create: bool,
+    unchanged: bool,
+) -> Result<Option<i64>, ReadError> {
+    if entity_type == "EventLogEntry"
+        || old_value == new_value && !unchanged
+        || !is_enabled(schema, transaction)?
     {
         return Ok(None);
     }
@@ -1798,9 +1831,20 @@ pub(super) fn log_image_change(
     Ok(())
 }
 
+/// How a tracked scalar field's change is logged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tracked {
+    /// The request wrote the field.
+    Explicit,
+    /// A default or side effect may fill the field; an empty value is not logged on create.
+    Default,
+    /// The source logs the field on every create, even when it stays empty (status lists).
+    Always,
+}
+
 /// Snapshot of an entity's tracked field values taken before a mutation applies.
 pub(super) struct EventSnapshot {
-    scalar_before: Vec<(String, Value, bool)>,
+    scalar_before: Vec<(String, Value, Tracked)>,
     user_state_before: Vec<(String, super::user_state::Kind, Value)>,
     multi_before: Vec<(String, Vec<(String, i64)>)>,
     tag_names_before: Option<Vec<String>>,
@@ -1896,6 +1940,28 @@ fn read_field_value(
                 .flatten();
             Ok(val.map_or(Value::Null, |v| json!(v)))
         }
+        // Shotgun logs date-time values as `YYYY-MM-DD HH:MM:SS UTC` text.
+        FieldType::DateTime(_) => {
+            let raw: Option<String> = transaction
+                .query_row(
+                    &format!("SELECT {col} FROM {table} WHERE id = ?1"),
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(match raw {
+                Some(text) => match chrono::DateTime::parse_from_rfc3339(&text) {
+                    Ok(time) => json!(
+                        time.with_timezone(&chrono::Utc)
+                            .format("%Y-%m-%d %H:%M:%S UTC")
+                            .to_string()
+                    ),
+                    Err(_) => Value::String(text),
+                },
+                None => Value::Null,
+            })
+        }
         FieldType::Serializable(_) | FieldType::Url(_) | FieldType::Jsonb(_) => {
             let raw: Option<String> = transaction
                 .query_row(
@@ -1980,6 +2046,210 @@ fn is_ignored_event_field(field_name: &str, creating: bool) -> bool {
     ) || (creating && field_name == "project")
 }
 
+/// Report whether a field is a status list.
+fn is_status_list(entity: &Entity, field_name: &str) -> bool {
+    entity
+        .fields
+        .get(field_name)
+        .is_some_and(|field| matches!(field.data_type, FieldType::StatusList(_)))
+}
+
+/// Name the field Shotgun logs as a record's identifier, right after its initial defaults.
+fn create_identifier(entity_type: &str) -> Option<&'static str> {
+    match entity_type {
+        "Task" => Some("content"),
+        "TimeLog" => Some("description"),
+        "Project" | "Tag" => Some("name"),
+        _ => super::write::generated_identifier(entity_type),
+    }
+}
+
+/// Name the defaults Shotgun sets as a record is first built, which it logs first.
+fn create_initial_fields(entity_type: &str) -> &'static [&'static str] {
+    match entity_type {
+        "Task" => &["color"],
+        "Note" | "Reply" => &["user"],
+        "TimeLog" => &["date"],
+        _ => &[],
+    }
+}
+
+/// Name the defaults Shotgun logs after a record's status lists.
+fn create_later_defaults(entity_type: &str) -> &'static [&'static str] {
+    match entity_type {
+        "Shot" => &["sg_shot_type"],
+        "Version" | "TimeLog" => &["user"],
+        "HumanUser" => &["email_inbox_notes", "email_inbox_general"],
+        _ => &[],
+    }
+}
+
+/// List the fields a create may log beyond the request: initial defaults, the
+/// identifier, every status list (`sg_status_list` first), and later defaults.
+fn create_logged_fields(entity: &Entity, entity_type: &str) -> Vec<String> {
+    let mut names: Vec<String> = create_initial_fields(entity_type)
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    names.extend(create_identifier(entity_type).map(str::to_owned));
+    let mut status_lists: Vec<&String> = entity
+        .fields
+        .keys()
+        .filter(|name| is_status_list(entity, name))
+        .collect();
+    status_lists.sort_by_key(|name| (name.as_str() != "sg_status_list", name.as_str()));
+    names.extend(status_lists.into_iter().cloned());
+    names.extend(
+        create_later_defaults(entity_type)
+            .iter()
+            .map(|name| (*name).to_owned()),
+    );
+    if entity_type == "Task" {
+        names.extend(["time_vs_est", "time_percent_of_est", "split_durations"].map(str::to_owned));
+    }
+    names
+}
+
+/// Return the value a created record's field is logged as changing from.
+///
+/// Shotgun logs a checkbox the request sets as changing from `false`, and a
+/// TimeLog's `duration` from 0; other fields start empty.
+fn create_old_value(
+    entity: &Entity,
+    entity_type: &str,
+    field_name: &str,
+    tracked: Tracked,
+) -> Value {
+    if entity_type == "WorkDayRule" && matches!(field_name, "precedence" | "day_of_week")
+        || entity_type == "TimeLog" && field_name == "duration"
+    {
+        return json!(0);
+    }
+    if tracked == Tracked::Explicit
+        && entity
+            .fields
+            .get(field_name)
+            .is_some_and(|field| matches!(field.data_type, FieldType::Checkbox(_)))
+    {
+        return json!(false);
+    }
+    Value::Null
+}
+
+/// Order a Task's schedule fields the way Shotgun logs them on create.
+///
+/// The order depends on which of the start date, due date, and duration the
+/// request set (and, when it set the start date and duration, which came
+/// first), and on whether it set `milestone` or `splits`.
+fn task_schedule_order(requested: &[&str]) -> Vec<&'static str> {
+    let given = |name: &str| requested.contains(&name);
+    if given("splits") {
+        return vec![
+            "start_date",
+            "due_date",
+            "splits",
+            "duration",
+            "split_durations",
+            "milestone",
+        ];
+    }
+    if given("milestone") {
+        return if given("start_date") && !given("due_date") {
+            vec!["duration", "milestone", "due_date", "start_date"]
+        } else {
+            vec!["duration", "milestone", "start_date", "due_date"]
+        };
+    }
+    match (given("start_date"), given("due_date"), given("duration")) {
+        (true, false, true) => {
+            let start_first = requested
+                .iter()
+                .find(|name| matches!(**name, "start_date" | "duration"))
+                == Some(&"start_date");
+            if start_first {
+                vec!["start_date", "due_date", "duration"]
+            } else {
+                vec!["duration", "due_date", "start_date"]
+            }
+        }
+        (false, true, true) => vec!["duration", "start_date", "due_date"],
+        _ => vec!["start_date", "duration", "due_date"],
+    }
+}
+
+/// Sort a create's tracked fields into the order Shotgun logs them.
+///
+/// Shotgun logs a new record's initial defaults (such as a Task's `color`),
+/// then its identifier, its status lists, and its other defaults, then the
+/// request's remaining fields in request order (a Task's estimate after the
+/// figures derived from it), then a Task's schedule fields, a Playlist's lock
+/// details, and a HumanUser's name, then any other side effects.
+fn order_create_events(entity: &Entity, entity_type: &str, names: &mut Vec<(String, Tracked)>) {
+    let requested_names: Vec<String> = names
+        .iter()
+        .filter(|(_, tracked)| *tracked == Tracked::Explicit)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let requested: Vec<&str> = requested_names.iter().map(String::as_str).collect();
+    let logged = create_logged_fields(entity, entity_type);
+    let schedule = if entity_type == "Task" {
+        task_schedule_order(&requested)
+    } else {
+        Vec::new()
+    };
+    let initial = create_initial_fields(entity_type);
+    let identifier = create_identifier(entity_type);
+    let later = create_later_defaults(entity_type);
+    let estimate = requested.iter().position(|name| *name == "est_in_mins");
+    let key = |position: usize, name: &str| -> (u8, usize, usize) {
+        if let Some(index) = initial.iter().position(|field| *field == name) {
+            return (0, index, 0);
+        }
+        if identifier == Some(name) {
+            return (1, 0, 0);
+        }
+        if is_status_list(entity, name) {
+            let index = logged
+                .iter()
+                .position(|field| field == name)
+                .unwrap_or(position);
+            return (2, index, 0);
+        }
+        if let Some(index) = later.iter().position(|field| *field == name) {
+            return (3, index, 0);
+        }
+        if let Some(index) = schedule.iter().position(|field| *field == name) {
+            return (5, index, 0);
+        }
+        if let (Some(at), Some(sub)) = (
+            estimate,
+            ["time_vs_est", "time_percent_of_est"]
+                .iter()
+                .position(|field| *field == name),
+        ) {
+            return (4, at, sub);
+        }
+        if let Some(at) = requested.iter().position(|field| *field == name) {
+            return (4, at, 2);
+        }
+        match (entity_type, name) {
+            ("Playlist", "locked_by") => (6, 0, 0),
+            ("Playlist", "locked_at") => (6, 1, 0),
+            ("HumanUser", "name") => (6, 0, 0),
+            _ => (7, position, 0),
+        }
+    };
+    let keys: Vec<(u8, usize, usize)> = names
+        .iter()
+        .enumerate()
+        .map(|(position, (name, _))| key(position, name))
+        .collect();
+    let mut order: Vec<usize> = (0..names.len()).collect();
+    order.sort_by_key(|index| keys[*index]);
+    let mut entries: Vec<Option<(String, Tracked)>> = names.drain(..).map(Some).collect();
+    names.extend(order.into_iter().filter_map(|index| entries[index].take()));
+}
+
 /// Capture an entity's pre-mutation values so `emit_after` can log exact diffs.
 pub(super) fn capture_before(
     schema: &Schema,
@@ -1993,8 +2263,8 @@ pub(super) fn capture_before(
     if entity_type == "EventLogEntry" || !is_enabled(schema, transaction)? {
         return Ok(None);
     }
-    let mut scalar_names: Vec<(String, bool)> = Vec::new();
-    let mut push_scalar = |name: &str, explicit: bool| {
+    let mut scalar_names: Vec<(String, Tracked)> = Vec::new();
+    let mut push_scalar = |name: &str, tracked: Tracked| {
         if is_ignored_event_field(name, creating) {
             return;
         }
@@ -2009,7 +2279,7 @@ pub(super) fn capture_before(
             && super::user_state::kind(entity_type, name).is_none()
             && !scalar_names.iter().any(|(existing, _)| existing == name)
         {
-            scalar_names.push((name.to_owned(), explicit));
+            scalar_names.push((name.to_owned(), tracked));
         }
     };
     let mut user_state_before = Vec::new();
@@ -2055,11 +2325,19 @@ pub(super) fn capture_before(
             }
             continue;
         }
-        push_scalar(field_name, true);
+        push_scalar(field_name, Tracked::Explicit);
     }
 
     // Track default-populated and side-effect scalar fields.
     if creating {
+        for default_field in create_logged_fields(entity, entity_type) {
+            let tracked = if is_status_list(entity, &default_field) {
+                Tracked::Always
+            } else {
+                Tracked::Default
+            };
+            push_scalar(&default_field, tracked);
+        }
         for default_field in [
             "sg_status_list",
             "color",
@@ -2071,7 +2349,7 @@ pub(super) fn capture_before(
             "due_date",
             "inventory_date",
         ] {
-            push_scalar(default_field, false);
+            push_scalar(default_field, Tracked::Default);
         }
     }
     if entity_type == "Task" {
@@ -2083,7 +2361,7 @@ pub(super) fn capture_before(
             "pinned",
             "dependency_violation",
         ] {
-            push_scalar(task_field, false);
+            push_scalar(task_field, Tracked::Default);
         }
     } else if entity_type == "Shot" {
         for cut_field in [
@@ -2096,28 +2374,44 @@ pub(super) fn capture_before(
             "sg_tail_duration",
             "sg_working_duration",
         ] {
-            push_scalar(cut_field, false);
+            push_scalar(cut_field, Tracked::Default);
         }
     } else if entity_type == "HumanUser" {
         for name_field in ["name", "firstname", "lastname"] {
-            push_scalar(name_field, false);
+            push_scalar(name_field, Tracked::Default);
+        }
+    }
+
+    if entity_type == "Playlist" {
+        for lock_field in ["locked_by", "locked_at"] {
+            push_scalar(lock_field, Tracked::Default);
+        }
+    }
+    if creating {
+        order_create_events(entity, entity_type, &mut scalar_names);
+    } else if entity_type == "Task"
+        && let Some(at) = scalar_names
+            .iter()
+            .position(|(name, _)| name == "est_in_mins")
+    {
+        // Shotgun logs the figures derived from an estimate just before the estimate.
+        for (offset, derived) in ["time_vs_est", "time_percent_of_est"].iter().enumerate() {
+            if entity.fields.contains_key(*derived)
+                && !scalar_names.iter().any(|(name, _)| name == derived)
+            {
+                scalar_names.insert(at + offset, ((*derived).to_owned(), Tracked::Default));
+            }
         }
     }
 
     let mut scalar_before = Vec::with_capacity(scalar_names.len());
-    for (field_name, explicit) in scalar_names {
+    for (field_name, tracked) in scalar_names {
         let before = if creating {
-            if entity_type == "WorkDayRule"
-                && matches!(field_name.as_str(), "precedence" | "day_of_week")
-            {
-                json!(0)
-            } else {
-                Value::Null
-            }
+            create_old_value(entity, entity_type, &field_name, tracked)
         } else {
             read_field_value(schema, transaction, entity, entity_type, id, &field_name)?
         };
-        scalar_before.push((field_name, before, explicit));
+        scalar_before.push((field_name, before, tracked));
     }
 
     Ok(Some(EventSnapshot {
@@ -2138,6 +2432,38 @@ pub(super) fn emit_after(
     id: i64,
     snapshot: EventSnapshot,
     creating: bool,
+) -> Result<(), ReadError> {
+    emit_after_with(
+        schema,
+        transaction,
+        entity,
+        entity_type,
+        id,
+        snapshot,
+        creating,
+        None,
+    )
+}
+
+/// A side effect to run right after a field's change event is logged; it gets the field's name.
+pub(super) type FieldHook<'a> = dyn FnMut(&str) -> Result<(), ReadError> + 'a;
+
+/// Emit a write's events, running `after_field` right after each field's change event.
+///
+/// Shotgun applies some field side effects, such as a new TaskTemplate's
+/// Tasks or a TimeLog's Task totals, as soon as the field is written, so
+/// their events come before the events of the request's later fields. The
+/// hook runs only for fields that logged a change.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_after_with(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity: &Entity,
+    entity_type: &str,
+    id: i64,
+    snapshot: EventSnapshot,
+    creating: bool,
+    mut after_field: Option<&mut FieldHook<'_>>,
 ) -> Result<(), ReadError> {
     for (field_name, kind, old_val) in snapshot.user_state_before {
         let new_val = read_user_state_value(transaction, entity_type, id, &field_name, kind)?;
@@ -2202,19 +2528,21 @@ pub(super) fn emit_after(
         log_password_change(schema, transaction, id, &login)?;
     }
 
-    for (field_name, old_val, explicit) in snapshot.scalar_before {
+    for (field_name, old_val, tracked) in snapshot.scalar_before {
         let new_val = read_field_value(schema, transaction, entity, entity_type, id, &field_name)?;
-        if old_val == new_val {
+        let always = creating && tracked == Tracked::Always;
+        if old_val == new_val && !always {
             continue;
         }
-        if creating && !explicit && (new_val.is_null() || new_val == json!(false)) {
+        if creating && tracked == Tracked::Default && (new_val.is_null() || new_val == json!(false))
+        {
             continue;
         }
         let data_type = entity
             .fields
             .get(&field_name)
             .and_then(|field| field_data_type_name(&field.data_type));
-        log_attribute_change(
+        log_attribute_change_with(
             schema,
             transaction,
             entity_type,
@@ -2224,7 +2552,11 @@ pub(super) fn emit_after(
             old_val,
             new_val,
             creating,
+            always,
         )?;
+        if let Some(hook) = after_field.as_mut() {
+            hook(&field_name)?;
+        }
     }
 
     for (field_name, old_links) in snapshot.multi_before {
