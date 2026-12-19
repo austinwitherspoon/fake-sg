@@ -59,6 +59,13 @@ durations in days; setting a formula re-infers its renderer from the result
 type. Grouping on any field the JavaScript schema marks
 `no_grouping` faults, and REST `_batch` rejects read-only fields up front.
 Unsupported reads return faults.
+Task `time_logs_sum`, `time_vs_est`, and `time_percent_of_est` are stored and
+recalculated as TimeLogs and estimates change, with Shotgun's events
+(`src/shotgun_api/time_log.rs`); clones store `time_logs_sum` although its
+JavaScript schema gives it a query.
+Setting an entity's `task_template` copies the template's Tasks and
+dependencies onto it, and setting it again refreshes them, as on the reference
+server (`write/task_template.rs`).
 Basic scalar (including footage, password, serializable, color, and the
 create-only `Note.meta` JSONB field), single-entity, routed multi-entity,
 symmetric, and unambiguous single-entity reverse create/update are implemented, as are delete/revive
@@ -201,7 +208,10 @@ planned features as already implemented.
   `write/values.rs` validates and converts scalar values, `write/links.rs`
   maintains routed multi-entity links, `write/retire.rs` handles retirement,
   revival, and their cascades, `write/booking.rs` validates Booking and
-  Contract writes, and `write/upload.rs` stores uploads and thumbnails.
+  Contract writes, `write/task_template.rs` copies a TaskTemplate's Tasks
+  and dependencies onto an entity when its `task_template` is set (and
+  refreshes them when it is set again), and `write/upload.rs` stores uploads
+  and thumbnails.
 - `src/shotgun_api/enablement.rs`: turns entity types on and off when
   `update_prefs` changes a `use_<plural>` preference. Enabling a never-used
   type adds the default fields bundled in `src/shotgun_api/entity_defaults.json`
@@ -300,7 +310,16 @@ capture changes the site's `hours_per_day` preference and always restores it;
 the reference leaves existing Tasks alone but schedules new and edited Tasks
 with the new day length), `python_tests/test_thumbnail_queries.py` replays
 `thumbnail_queries` (coloured uploads to Shots, Assets, Tasks, Versions, and
-Notes, recorded by colour), and
+Notes, recorded by colour), `python_tests/test_task_templates.py` replays
+`task_template_mutations` through JSON-RPC and REST (both are captured; the
+section adds `sg_fake_sg_tt_*` custom Task fields to the source site if they
+are missing), `python_tests/test_create_events.py` replays the JSON-RPC-only
+`create_event_mutations` (the order and values of the events logged when
+records are created, ordered by `order_create_events` in
+`src/shotgun_api/event_log.rs`; it needs a HumanUser caller),
+`python_tests/test_time_log_totals.py` replays the JSON-RPC-only
+`time_log_totals` (Task time totals and their events as TimeLogs and
+estimates change; it also needs a HumanUser caller),
   `python_tests/test_permission_queries.py` replays `permission_queries`, and
   `python_tests/test_calculated_fields.py` replays `calculated_field_queries`
   (formulas set one by one on synthetic `sg_fake_sg_calculated` fields on Asset

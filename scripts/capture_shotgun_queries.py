@@ -5132,7 +5132,7 @@ class NoteMutationRecorder:
                 normalized["id"] = self.tokens[(value["type"], value["id"])]
             if ("Project", value.get("project_id")) in self.tokens:
                 normalized["project_id"] = self.tokens[("Project", value["project_id"])]
-            for key in ("task_id", "dependent_task_id"):
+            for key in ("task_id", "dependent_task_id", "template_task_id"):
                 if ("Task", value.get(key)) in self.tokens:
                     normalized[key] = self.tokens[("Task", value[key])]
             return normalized
@@ -6291,6 +6291,706 @@ def capture_hours_per_day_mutations(
         raise RuntimeError("hours_per_day was not restored; set it back by hand")
     check_public_data(recorder.steps, private_values)
     return recorder.steps
+
+
+TASK_TEMPLATE_CUSTOM_FIELDS: dict[str, dict[str, Any] | None] = {
+    "number": None, "float": None, "date": None, "date_time": None,
+    "checkbox": {"default_value": False}, "text": None,
+    "list": {"valid_values": ["one", "two"]},
+    "status_list": {"valid_values": ["wtg", "ip", "fin"]},
+    "entity": {"valid_types": ["Asset"]}, "multi_entity": {"valid_types": ["Asset"]},
+    "percent": None, "duration": None, "timecode": None,
+}
+
+TASK_TEMPLATE_TASK_FIELDS = [
+    "content", "sg_status_list", "step", "duration", "est_in_mins", "start_date", "due_date",
+    "milestone", "splits", "pinned", "implicit", "color", "sg_description", "sg_sort_order",
+    "proposed_start_date", "task_assignees", "task_reviewers", "addressings_cc", "tags", "notes",
+    "project", "entity", "template_task", "task_template", "inventory_date",
+    *(f"sg_fake_sg_tt_{kind}" for kind in TASK_TEMPLATE_CUSTOM_FIELDS),
+]
+
+
+def ensure_task_template_fields(client: Shotgun) -> None:
+    """Create the synthetic custom Task fields the TaskTemplate capture copies, once per site."""
+    schema = client.schema_field_read("Task")
+    for kind, properties in TASK_TEMPLATE_CUSTOM_FIELDS.items():
+        name = f"sg_fake_sg_tt_{kind}"
+        if name not in schema:
+            created = client.schema_field_create("Task", kind, f"Fake SG tt {kind}", properties)
+            if created != name:
+                raise ValueError(f"Unexpected synthetic field name: {created}")
+        elif schema[name]["data_type"]["value"] != kind:
+            raise ValueError(f"Existing synthetic field {name} has the wrong data type")
+
+
+def capture_task_template_mutations(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
+    """Capture how applying a TaskTemplate to an entity creates and updates its Tasks.
+
+    Setting an entity's ``task_template`` to a new template, on create or
+    update, copies the template's active Tasks onto the entity and links their
+    copies with the template's dependencies; setting it again after a change
+    re-applies the template to the Tasks it created. The capture records the
+    copied fields (standard, custom, schedule, link, note, and thumbnail), the
+    reapply rules for every kind of value, switching templates, applying over
+    manual Tasks, batch writes, faults, and the event log of one application.
+
+    Shotgun reads template Tasks in an unspecified order, so copies whose
+    templates have dependencies can be created in any order; Tasks are listed
+    by their template Task and then by ID so the steps replay deterministically.
+    Disposable Groups stand in for people, so no user accounts are created.
+    """
+    recorder = NoteMutationRecorder(client)
+    setup = rpc_setup_client(client, setup_client)
+    trace = _ACTIVE_REQUEST_TRACE.get()
+    setup_actions: list[dict[str, Any]] = []
+    ensure_task_template_fields(setup)
+    owned: list[dict[str, Any]] = []
+
+    def create_setup(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create a setup record (through JSON-RPC for a REST capture) and record its replay action."""
+        return recorder.create_setup(setup, setup_actions, entity_type, data, link_only=False)
+
+    def run(label: str, action: Callable[[], Any], **kwargs: Any) -> Any:
+        """Record a step with the setup records created since the previous step."""
+        result = recorder.run(label, action, **kwargs)
+        if setup_actions and trace:
+            recorder.steps[-1]["setup"] = trace.normalize(setup_actions)
+            setup_actions.clear()
+        return result
+
+    def make(entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create a disposable setup record and retire it after the capture."""
+        created = create_setup(entity_type, data)
+        owned.append(created)
+        return created
+
+    def template(name: str, entity_type: str | None = "Shot", **data: Any) -> dict[str, Any]:
+        """Create a disposable TaskTemplate."""
+        fields = {"code": f"fake-sg tt {name} {uuid4().hex}", **data}
+        if entity_type:
+            fields["entity_type"] = entity_type
+        return make("TaskTemplate", fields)
+
+    def template_task(owner: dict[str, Any], content: str, **data: Any) -> dict[str, Any]:
+        """Create one Task in a template."""
+        return create_setup("Task", {"task_template": owner, "content": content, **data})
+
+    def token_order(value: Any) -> int:
+        """Sort remembered records by their placeholder number."""
+        if not isinstance(value, dict):
+            return -1
+        token = recorder.tokens.get((value["type"], value["id"]))
+        return int(token.split("#")[1][:-1]) if token else value["id"]
+
+    def tasks_of(entity: dict[str, Any], fields: list[str] | None = None) -> list[dict[str, Any]]:
+        """Read an entity's Tasks ordered by template Task, remembering new ones."""
+        rows = client.find("Task", [["entity", "is", entity]], fields or TASK_TEMPLATE_TASK_FIELDS)
+        rows.sort(key=lambda row: (
+            row.get("template_task") is None,
+            token_order(row.get("template_task")),
+            row["id"],
+        ))
+        recorder.remember(rows)
+        return rows
+
+    def upload(task: dict[str, Any], image: Path) -> bool:
+        """Upload a thumbnail to a Task and report whether an Attachment was made."""
+        return type(client.upload_thumbnail("Task", task["id"], str(image))) is int
+
+    def image_of(task: dict[str, Any]) -> str | None:
+        """Identify the stored thumbnail a Task shows without its signed URL query."""
+        row = client.find_one("Task", [["id", "is", task["id"]]], ["image"])
+        return row["image"].split("?")[0] if row and row["image"] else None
+
+    def dependencies_of(entity: dict[str, Any]) -> list[dict[str, Any]]:
+        """Read the dependencies between an entity's Tasks in placeholder order."""
+        tasks_of(entity, ["content"])
+        rows = client.find(
+            "TaskDependency", [["task.Task.entity", "is", entity]],
+            ["task", "dependent_task", "dependency_type", "offset_days"],
+        )
+        rows.sort(key=lambda row: (token_order(row["task"]), token_order(row["dependent_task"])))
+        recorder.remember(rows)
+        return rows
+
+    def last_event_id(label: str) -> int:
+        """Record and return the newest EventLogEntry ID so later events can be read on their own."""
+        def newest() -> dict[str, Any] | None:
+            """Read and remember the newest EventLogEntry."""
+            found = client.find_one("EventLogEntry", [], ["id"], order=[{"field_name": "id", "direction": "desc"}])
+            recorder.remember(found)
+            return found
+
+        row = run(label, newest)
+        return row["id"] if row else 0
+
+    def link_summary(value: Any) -> Any:
+        """Keep only the type, ID, and name of logged link values."""
+        if isinstance(value, dict) and "type" in value and "id" in value:
+            return {key: value[key] for key in ("type", "id", "name") if key in value}
+        if isinstance(value, list):
+            return [link_summary(item) for item in value]
+        return value
+
+    def events_since(marker: int) -> list[dict[str, Any]]:
+        """Read the Shot, Task, and TaskDependency events logged after a marker, by record.
+
+        Events are grouped into runs of consecutive events for one record, with
+        reverse-link events kept in the run of the write that caused them. Only
+        the order of runs is kept: the order of fields within one record's
+        create is not part of template behavior.
+        """
+        rows = client.find(
+            "EventLogEntry", [["id", "greater_than", marker]],
+            ["event_type", "attribute_name", "entity", "meta"],
+            order=[{"field_name": "id", "direction": "asc"}],
+        )
+        events = []
+        for row in rows:
+            meta = row["meta"] or {}
+            if meta.get("entity_type") not in ("Shot", "Task", "TaskDependency", "Note"):
+                continue
+            summary = {"event_type": row["event_type"], "attribute_name": row["attribute_name"], "entity": row["entity"]}
+            for key in ("in_create", "old_value", "new_value", "added", "removed", "actual_attribute_changed"):
+                if key in meta:
+                    summary[key] = link_summary(meta[key])
+            # Shotgun logs every empty status-list field when any Task is created;
+            # that is ordinary create logging, not part of applying a template.
+            if summary.get("in_create") and "new_value" in summary and summary["new_value"] is None \
+                    and summary.get("old_value") is None:
+                continue
+            if "actual_attribute_changed" in meta and events:
+                events[-1]["events"].append(summary)
+            elif events and events[-1]["entity"] == row["entity"]:
+                events[-1]["events"].append(summary)
+            else:
+                events.append({"entity": row["entity"], "events": [summary]})
+        for group in events:
+            group["events"].sort(key=lambda event: (event["event_type"], event["attribute_name"] or ""))
+        return events
+
+    project = create_setup("Project", {"name": f"fake-sg task template capture {uuid4().hex}"})
+    try:
+        groups = [make("Group", {"code": f"fake-sg tt group {letter} {uuid4().hex}"}) for letter in "abc"]
+        tags = [make("Tag", {"name": f"fake-sg-tt-tag-{letter}-{uuid4().hex}"}) for letter in "ab"]
+        steps = [make("Step", {"code": f"fake-sg tt step {letter} {uuid4().hex}", "entity_type": "Shot"}) for letter in "ab"]
+        asset = create_setup("Asset", {"project": project, "code": "linked asset"})
+        other_project = make("Project", {"name": f"fake-sg task template other {uuid4().hex}"})
+
+        # A template with every kind of copied value and dependencies.
+        full = template("full")
+        plain = template_task(full, "plain")
+        valued = template_task(
+            full, "valued", step=steps[0], duration=600, est_in_mins=120, sg_description="template text",
+            sg_status_list="ip", pinned=True, implicit=True, color="255,0,0", sg_sort_order=5,
+            proposed_start_date="2035-05-01",
+        )
+        linked = template_task(
+            full, "linked", task_assignees=[groups[0]], task_reviewers=[groups[0]], addressings_cc=[groups[1]],
+            tags=[tags[0]],
+        )
+        dated = template_task(full, "dated", start_date="2035-05-07", due_date="2035-05-09")
+        milestone = template_task(full, "milestone", milestone=True, start_date="2035-06-01")
+        template_task(full, "split", splits=[
+            {"start": "2035-05-07", "end": "2035-05-08"}, {"start": "2035-05-10", "end": "2035-05-11"},
+        ])
+        custom = template_task(full, "custom", sg_status_list="fin", **{
+            "sg_fake_sg_tt_number": 3, "sg_fake_sg_tt_float": 1.5, "sg_fake_sg_tt_date": "2035-01-02",
+            "sg_fake_sg_tt_date_time": "2035-01-02T03:04:05Z", "sg_fake_sg_tt_checkbox": True,
+            "sg_fake_sg_tt_text": "custom text", "sg_fake_sg_tt_list": "two", "sg_fake_sg_tt_status_list": "fin",
+            "sg_fake_sg_tt_entity": asset, "sg_fake_sg_tt_multi_entity": [asset], "sg_fake_sg_tt_percent": 40,
+            "sg_fake_sg_tt_duration": 120, "sg_fake_sg_tt_timecode": 1000,
+        })
+        shown = template_task(full, "thumbnail")
+        retired = template_task(full, "retired template task")
+        run("retire_template_task", lambda: client.delete("Task", retired["id"]))
+        note = create_setup("Note", {"project": project, "subject": "template note", "content": "x", "tasks": [plain]})
+        run("dependency_default", lambda: client.create(
+            "TaskDependency", {"task": valued, "dependent_task": plain}, ["dependency_type", "offset_days"],
+        ), creates=True)
+        run("dependency_offset", lambda: client.create(
+            "TaskDependency", {"task": milestone, "dependent_task": dated, "dependency_type": "start-to-start",
+                               "offset_days": 2}, ["dependency_type", "offset_days"],
+        ), creates=True)
+        with TemporaryDirectory() as folder:
+            image = Path(folder) / "red.png"
+            image.write_bytes(solid_png((255, 0, 0)))
+            run("upload_template_thumbnail", lambda: upload(shown, image))
+            run("template_tasks", lambda: client.find(
+                "Task", [["task_template", "is", full]], TASK_TEMPLATE_TASK_FIELDS,
+                order=[{"field_name": "id", "direction": "asc"}],
+            ))
+
+            # Creating an entity with a template copies the template's active Tasks.
+            shot = run("create_shot", lambda: client.create(
+                "Shot", {"project": project, "code": "created", "task_template": full},
+            ), creates=True)
+            run("created_tasks", lambda: tasks_of(shot))
+            run("created_dependencies", lambda: dependencies_of(shot))
+            run("note_tasks", lambda: client.find_one("Note", [["id", "is", note["id"]]], ["tasks"]))
+            copied = {row["content"]: row for row in tasks_of(shot, ["content"])}
+            run("thumbnail_shared", lambda: image_of(copied["thumbnail"]) == image_of(shown))
+            run("reupload_template_thumbnail", lambda: upload(shown, image))
+            run("thumbnail_after_template_upload", lambda: (
+                image_of(copied["thumbnail"]) == image_of(shown),
+                image_of(copied["thumbnail"]) is not None,
+            ))
+
+            # Reapplying after clearing the link updates copies and adds missing Tasks.
+            local = copied
+            run("edit_local_tasks", lambda: client.batch([
+                {"request_type": "update", "entity_type": "Task", "entity_id": local["plain"]["id"],
+                 "data": {"content": "plain local", "sg_description": "local text", "duration": 2400}},
+                {"request_type": "update", "entity_type": "Task", "entity_id": local["valued"]["id"],
+                 "data": {"sg_status_list": "fin", "est_in_mins": 30, "sg_sort_order": 9, "start_date": "2035-07-02"}},
+                {"request_type": "update", "entity_type": "Task", "entity_id": local["linked"]["id"],
+                 "data": {"task_assignees": [groups[1]], "task_reviewers": [groups[2]], "addressings_cc": [],
+                          "tags": [tags[1]]}},
+                {"request_type": "update", "entity_type": "Task", "entity_id": local["custom"]["id"],
+                 "data": {"sg_fake_sg_tt_status_list": "ip", "sg_fake_sg_tt_text": "local custom",
+                          "sg_fake_sg_tt_number": 7}},
+            ]))
+            run("local_note", lambda: client.create(
+                "Note", {"project": project, "subject": "local note", "content": "x", "tasks": [local["linked"]]},
+                ["tasks"],
+            ), creates=True)
+            run("retire_local_copy", lambda: client.delete("Task", local["dated"]["id"]))
+            run("edit_template_tasks", lambda: client.batch([
+                {"request_type": "update", "entity_type": "Task", "entity_id": plain["id"],
+                 "data": {"content": "plain renamed", "sg_description": "changed", "duration": 960,
+                          "sg_status_list": "fin"}},
+                {"request_type": "update", "entity_type": "Task", "entity_id": valued["id"],
+                 "data": {"est_in_mins": 0, "sg_sort_order": 0, "sg_description": None, "pinned": False,
+                          "implicit": False, "step": steps[1], "color": "0,255,0", "duration": 1440}},
+                {"request_type": "update", "entity_type": "Task", "entity_id": linked["id"],
+                 "data": {"task_assignees": [groups[0], groups[2]], "task_reviewers": [groups[0], groups[1]],
+                          "addressings_cc": [groups[0]], "tags": []}},
+                {"request_type": "update", "entity_type": "Task", "entity_id": milestone["id"],
+                 "data": {"sg_status_list": "ip"}},
+            ]))
+            run("template_custom_edit", lambda: client.update("Task", custom["id"], {
+                "sg_fake_sg_tt_status_list": "wtg", "sg_fake_sg_tt_text": "changed custom",
+                "sg_fake_sg_tt_number": None, "sg_fake_sg_tt_checkbox": False,
+            }))
+            added = template_task(full, "added later", duration=480)
+            run("dependency_added_later", lambda: client.create(
+                "TaskDependency", {"task": added, "dependent_task": linked}, ["dependency_type"],
+            ), creates=True)
+            run("template_note", lambda: client.create(
+                "Note", {"project": project, "subject": "later template note", "content": "x", "tasks": [linked]},
+                ["tasks"],
+            ), creates=True)
+            run("update_same_template", lambda: client.update("Shot", shot["id"], {"task_template": full}))
+            run("tasks_after_same_template", lambda: tasks_of(shot))
+            run("clear_template", lambda: client.update("Shot", shot["id"], {"task_template": None}))
+            run("tasks_after_clear", lambda: tasks_of(shot, ["content", "template_task"]))
+            run("reapply_template", lambda: client.update("Shot", shot["id"], {"task_template": full}))
+            run("reapplied_tasks", lambda: tasks_of(shot))
+            run("reapplied_dependencies", lambda: dependencies_of(shot))
+            run("reapplied_thumbnail", lambda: image_of(
+                [row for row in tasks_of(shot, ["content"]) if row["content"] == "thumbnail"][0],
+            ) == image_of(shown))
+            run("reapplied_note_tasks", lambda: client.find(
+                "Note", [["project", "is", project]], ["subject", "tasks"],
+                order=[{"field_name": "id", "direction": "asc"}],
+            ))
+
+        # Dates and durations on reapply follow whether the copy has dates.
+        schedule = template("schedule")
+        undated = template_task(schedule, "undated", duration=480)
+        both = template_task(schedule, "both", start_date="2035-05-07", due_date="2035-05-08")
+        due_only = template_task(schedule, "due only", duration=480)
+        scheduled = run("create_scheduled_shot", lambda: client.create(
+            "Shot", {"project": project, "code": "scheduled", "task_template": schedule},
+        ), creates=True)
+        copies = {row["content"]: row for row in run("scheduled_copies", lambda: tasks_of(scheduled, ["content"]))}
+        run("edit_scheduled_copies", lambda: client.batch([
+            {"request_type": "update", "entity_type": "Task", "entity_id": copies["both"]["id"],
+             "data": {"start_date": None, "due_date": None}},
+            {"request_type": "update", "entity_type": "Task", "entity_id": copies["due only"]["id"],
+             "data": {"due_date": "2035-08-01"}},
+        ]))
+        run("edit_scheduled_templates", lambda: client.batch([
+            {"request_type": "update", "entity_type": "Task", "entity_id": undated["id"],
+             "data": {"start_date": "2035-06-01", "due_date": "2035-06-05"}},
+            {"request_type": "update", "entity_type": "Task", "entity_id": both["id"],
+             "data": {"start_date": "2035-06-11", "due_date": "2035-06-12"}},
+            {"request_type": "update", "entity_type": "Task", "entity_id": due_only["id"],
+             "data": {"duration": 1440}},
+        ]))
+        run("scheduled_before_reapply", lambda: tasks_of(scheduled))
+        run("clear_scheduled_template", lambda: client.update("Shot", scheduled["id"], {"task_template": None}))
+        run("reapply_scheduled", lambda: client.update("Shot", scheduled["id"], {"task_template": schedule}))
+        run("scheduled_after_reapply", lambda: tasks_of(scheduled))
+
+        # Updating, switching, and applying over existing Tasks only adds Tasks.
+        simple = template("simple")
+        template_task(simple, "a", duration=480, task_assignees=[groups[0]])
+        template_task(simple, "b", sg_description="b text")
+        other = template("other")
+        template_task(other, "a", duration=60)
+        template_task(other, "z", duration=60)
+        updated = create_setup("Shot", {"project": project, "code": "updated"})
+        marker = last_event_id("update_apply_marker")
+        run("update_apply", lambda: client.update(
+            "Shot", updated["id"], {"task_template": simple, "description": "with template"},
+        ))
+        run("update_applied_tasks", lambda: tasks_of(updated))
+        run("update_apply_events", lambda: events_since(marker))
+        run("switch_template", lambda: client.update("Shot", updated["id"], {"task_template": other}))
+        run("switched_tasks", lambda: tasks_of(updated, ["content", "duration", "template_task"]))
+        manual = create_setup("Shot", {"project": project, "code": "manual"})
+        create_setup("Task", {"project": project, "entity": manual, "content": "a"})
+        run("apply_over_manual", lambda: client.update("Shot", manual["id"], {"task_template": other}))
+        run("manual_tasks", lambda: tasks_of(manual, ["content", "duration", "template_task"]))
+        run("update_other_field", lambda: client.update("Shot", manual["id"], {"description": "x"}))
+        run("manual_tasks_after_other_field", lambda: tasks_of(manual, ["content", "template_task"]))
+        marker = last_event_id("create_apply_marker")
+        created = run("create_apply_events_shot", lambda: client.create(
+            "Shot", {"project": project, "code": "events", "task_template": simple},
+        ), creates=True)
+        tasks_of(created, ["content"])
+        run("create_apply_events", lambda: events_since(marker))
+        run("batch_apply", lambda: client.batch([
+            {"request_type": "create", "entity_type": "Shot",
+             "data": {"project": project, "code": "batched", "task_template": simple}},
+            {"request_type": "update", "entity_type": "Shot", "entity_id": manual["id"],
+             "data": {"task_template": simple}},
+        ]), creates=True)
+        run("batch_created_tasks", lambda: tasks_of(
+            client.find_one("Shot", [["project", "is", project], ["code", "is", "batched"]]), ["content", "template_task"],
+        ))
+        run("batch_updated_tasks", lambda: tasks_of(manual, ["content", "template_task"]))
+
+        # Templates apply whatever their entity type, projects, or Task count.
+        run("asset_with_shot_template", lambda: client.create(
+            "Asset", {"project": project, "code": "mismatch", "task_template": simple},
+        ), creates=True)
+        run("asset_tasks", lambda: tasks_of(
+            client.find_one("Asset", [["project", "is", project], ["code", "is", "mismatch"]]),
+            ["content", "project", "entity", "template_task"],
+        ))
+        untyped = template("untyped", None)
+        template_task(untyped, "untyped task")
+        restricted = template("restricted", projects=[other_project])
+        template_task(restricted, "restricted task")
+        empty = template("empty")
+        for label, owner in (("untyped", untyped), ("other_project", restricted), ("empty", empty)):
+            made = run(f"create_{label}", lambda owner=owner, label=label: client.create(
+                "Shot", {"project": project, "code": label, "task_template": owner},
+            ), creates=True)
+            run(f"{label}_tasks", lambda made=made: tasks_of(made, ["content", "project", "template_task"]))
+
+        # Links from a template Task to records retired since are not copied.
+        retired_asset = create_setup("Asset", {"project": project, "code": "retired link"})
+        links = template("links", None)
+        template_task(links, "links", sg_fake_sg_tt_entity=retired_asset, sg_fake_sg_tt_multi_entity=[retired_asset])
+        run("retire_linked_asset", lambda: client.delete("Asset", retired_asset["id"]))
+        linked_shot = run("create_retired_links", lambda: client.create(
+            "Shot", {"project": project, "code": "retired links", "task_template": links},
+        ), creates=True)
+        run("retired_links_tasks", lambda: tasks_of(
+            linked_shot, ["content", "sg_fake_sg_tt_entity", "sg_fake_sg_tt_multi_entity"],
+        ))
+
+        # Faults for templates that cannot be applied and for template Task links.
+        gone = template("gone")
+        template_task(gone, "gone task")
+        run("retire_template", lambda: client.delete("TaskTemplate", gone["id"]))
+        run("retired_template", lambda: client.create(
+            "Shot", {"project": project, "code": "retired", "task_template": gone},
+        ))
+        run("missing_template", lambda: client.create(
+            "Shot", {"project": project, "code": "missing", "task_template": {"type": "TaskTemplate", "id": 987654321}},
+        ))
+        run("faulted_shots", lambda: client.find(
+            "Shot", [["project", "is", project], ["code", "in", ["retired", "missing"]]], ["code"],
+        ))
+        run("template_task_with_project", lambda: client.create(
+            "Task", {"task_template": simple, "content": "projected", "project": project},
+        ), creates=True)
+        run("template_task_with_entity", lambda: client.create(
+            "Task", {"task_template": simple, "content": "linked to shot", "entity": updated},
+            ["project", "entity", "task_template"],
+        ), creates=True)
+        # The fault echoes the link, and shotgun_api3's entity optimization
+        # rebuilds links in set order, which changes with Python's hash seed.
+        previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
+        shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
+        try:
+            run("project_task_template", lambda: client.update(
+                "Project", project["id"], {"task_template": {"type": "TaskTemplate", "id": 987654321}},
+            ))
+        finally:
+            shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
+        check_public_data(recorder.steps, private_values)
+        return recorder.steps
+    finally:
+        for record in [project, *reversed(owned)]:
+            try:
+                setup.delete(record["type"], record["id"])
+            except Fault:
+                pass
+
+
+def logged_value_summary(value: Any) -> Any:
+    """Reduce one logged event value to what is the same on every site.
+
+    Links become their type, times and today's date become placeholders, and
+    generated names such as ``New Shot 12`` lose their ID.
+    """
+    now = datetime.now(timezone.utc)
+    if isinstance(value, dict):
+        return value.get("type")
+    if isinstance(value, list):
+        return [logged_value_summary(item) for item in value]
+    if isinstance(value, str):
+        if re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC", value):
+            return "<time>"
+        if value in {now.date().isoformat(), date.today().isoformat()}:
+            return "<today>"
+        return re.sub(r"^New (.+) \d+$", r"New \1 <id>", value)
+    return value
+
+
+def newest_event_id(client: Shotgun) -> int:
+    """Return the newest EventLogEntry ID, so later events can be read on their own."""
+    row = client.find_one("EventLogEntry", [], ["id"], order=[{"field_name": "id", "direction": "desc"}])
+    return row["id"] if row else 0
+
+
+def logged_events(
+    client: Shotgun, marker: int, entity_types: list[str], *, changes_only: bool = False,
+) -> list[list[Any]]:
+    """Read the events logged for some record types after a marker, in order.
+
+    Each attribute change is its record type, attribute name, summarized old
+    and new values, ``in_create`` flag, and field type. New, Retirement, and
+    Revival events are their record type and kind with ``None`` padding, and
+    ``changes_only`` leaves them out.
+    """
+    rows = client.find(
+        "EventLogEntry", [["id", "greater_than", marker]], ["event_type", "attribute_name", "meta"],
+        order=[{"field_name": "id", "direction": "asc"}],
+    )
+    events = []
+    for row in rows:
+        meta = row["meta"] or {}
+        kind = row["event_type"].removeprefix("Shotgun_").rsplit("_", 1)
+        if len(kind) != 2 or kind[0] not in entity_types or meta.get("entity_type", kind[0]) != kind[0]:
+            continue
+        if kind[1] == "Change":
+            events.append([
+                kind[0], row["attribute_name"], logged_value_summary(meta.get("old_value")),
+                logged_value_summary(meta.get("new_value")), meta.get("in_create", False), meta.get("field_data_type"),
+            ])
+        elif not changes_only:
+            events.append([kind[0], kind[1], None, None, None, None])
+    return events
+
+
+def capture_create_event_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture the attribute-change events Shotgun logs when records are created.
+
+    Each step creates one record and records its ``Shotgun_<Type>_Change``
+    events in order, with their old and new values, ``in_create`` flag, and
+    field type. The cases cover identifiers (given and generated), status
+    lists (including empty ones), defaults such as a Task's ``color`` or a
+    Note's ``user``, request order, every combination of Task start date, due
+    date, and duration, milestones, pins, splits, and Playlist locks, plus
+    the events of locking and unlocking a Playlist. Links are reduced to their
+    type and generated names, dates, and times to placeholders. The caller
+    must be a HumanUser, as the default ``user`` fields need one.
+    """
+    recorder = NoteMutationRecorder(client)
+    ensure_task_template_fields(client)
+
+    def events_since(marker: int, entity_type: str) -> list[list[Any]]:
+        """Read one record type's attribute-change events logged after a marker."""
+        return [event[1:] for event in logged_events(client, marker, [entity_type], changes_only=True)]
+
+    def last_event_id() -> int:
+        """Return the newest EventLogEntry ID."""
+        return newest_event_id(client)
+
+    def write(label: str, action: Callable[[], dict[str, Any]], entity_type: str) -> dict[str, Any] | None:
+        """Run one write and record the events it logged for its record type."""
+        created: dict[str, Any] = {}
+
+        def observe() -> list[list[Any]]:
+            """Write, then read back the events."""
+            marker = last_event_id()
+            created.update(action())
+            return events_since(marker, entity_type)
+
+        recorder.run(label, observe)
+        return created or None
+
+    def create(label: str, entity_type: str, data: dict[str, Any]) -> dict[str, Any] | None:
+        """Create one record and record its creation events."""
+        return write(label, lambda: client.create(entity_type, data), entity_type)
+
+    project = recorder.create("Project", {"name": f"fake-sg create event capture {uuid4().hex}"})
+    owned: list[dict[str, Any]] = []
+    try:
+        shot = create("shot", "Shot", {"description": "d", "sg_cut_in": 5, "project": project, "code": "x"})
+        create("shot_status", "Shot", {"project": project, "sg_status_list": "ip", "description": "d", "code": "y"})
+        create("shot_bare", "Shot", {"project": project})
+        create("asset", "Asset", {"project": project, "description": "d", "code": "a"})
+        create("asset_bare", "Asset", {"project": project})
+        create("sequence", "Sequence", {"project": project, "description": "d", "code": "s"})
+        create("episode", "Episode", {"project": project, "code": "e", "description": "d"})
+        create("version", "Version", {"project": project, "description": "d", "code": "v", "entity": shot})
+        note = create("note", "Note", {"project": project, "content": "d", "subject": "s"})
+        create("reply", "Reply", {"entity": note, "content": "r"})
+        create("published_file", "PublishedFile", {"project": project, "code": "pf", "description": "d"})
+        playlist = create("playlist_locked", "Playlist", {"description": "d", "project": project, "code": "c", "locked": True})
+        unlocked = create("playlist_unlocked", "Playlist", {"project": project, "code": "u", "locked": False})
+        write("playlist_unlock", lambda: client.update("Playlist", playlist["id"], {"locked": False}), "Playlist")
+        write("playlist_lock", lambda: client.update("Playlist", unlocked["id"], {"locked": True}), "Playlist")
+        write("playlist_lock_again", lambda: client.update("Playlist", unlocked["id"], {"locked": True}), "Playlist")
+        for label, entity_type, data in (
+            ("tag", "Tag", {"name": f"fake-sg-create-event-{uuid4().hex}"}),
+            ("group", "Group", {"code": f"fake-sg create event {uuid4().hex}"}),
+        ):
+            made = create(label, entity_type, data)
+            if made:
+                owned.append(made)
+        task = create("task_full", "Task", {
+            "duration": 60, "project": project, "sg_description": "x", "entity": shot, "content": "c",
+            "sg_status_list": "ip", "start_date": "2035-01-01", "color": "1,2,3",
+        })
+        create("task_bare", "Task", {"project": project, "sg_description": "x"})
+        create("task_custom", "Task", {
+            "project": project, "sg_fake_sg_tt_status_list": "ip", "content": "q", "sg_fake_sg_tt_text": "t",
+        })
+        create("timelog", "TimeLog", {"project": project, "entity": task, "duration": 60, "description": "x"})
+        values = {
+            "start_date": "2035-01-08", "due_date": "2035-01-10", "duration": 960, "milestone": True,
+            "pinned": True, "sg_description": "x", "sg_sort_order": 2,
+        }
+        orders = [
+            ("start_date",), ("due_date",), ("duration",), ("start_date", "due_date"), ("start_date", "duration"),
+            ("due_date", "start_date"), ("due_date", "duration"), ("duration", "start_date"), ("duration", "due_date"),
+            ("start_date", "due_date", "duration"), ("duration", "due_date", "start_date"),
+            ("milestone",), ("milestone", "start_date"), ("start_date", "milestone"), ("due_date", "milestone"),
+            ("duration", "milestone"), ("pinned", "start_date"), ("start_date", "pinned"),
+            ("start_date", "due_date", "pinned"), ("start_date", "sg_description", "sg_sort_order"),
+            ("duration", "sg_description", "start_date", "sg_sort_order"), ("due_date", "sg_description", "duration"),
+        ]
+        for names in orders:
+            create("task " + " ".join(names), "Task", {
+                "project": project, "content": "t", **{name: values[name] for name in names},
+            })
+        create("task start due milestone", "Task", {
+            "project": project, "content": "t", "start_date": "2035-01-08", "due_date": "2035-01-08", "milestone": True,
+        })
+        splits = [{"start": "2035-01-08", "end": "2035-01-08"}, {"start": "2035-01-10", "end": "2035-01-11"}]
+        create("task splits", "Task", {"project": project, "content": "t", "splits": splits})
+        create("task start splits", "Task", {
+            "project": project, "content": "t", "start_date": "2035-01-08", "splits": splits, "sg_description": "x",
+        })
+        check_public_data(recorder.steps, private_values)
+        return recorder.steps
+    finally:
+        for record in [*reversed(owned), project]:
+            try:
+                client.delete(record["type"], record["id"])
+            except Fault:
+                pass
+
+
+def capture_time_log_totals(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture how Task time totals follow TimeLogs and estimates.
+
+    ``time_logs_sum`` adds up a Task's active TimeLog durations,
+    ``time_vs_est`` is the estimate minus that total, and
+    ``time_percent_of_est`` is the total as a percentage of the estimate.
+    Each step writes, retires, or revives a TimeLog or changes an estimate,
+    then records both Tasks' totals and the Task and TimeLog events the write
+    logged. Later steps filter, sort, summarize, and try to write the totals.
+    It needs a HumanUser caller, because TimeLogs default ``user`` to the
+    caller, and adds the ``sg_fake_sg_tt_*`` Task fields, whose status list is
+    logged when Tasks are created.
+    """
+    recorder = NoteMutationRecorder(client)
+    ensure_task_template_fields(client)
+    fields = ["time_logs_sum", "time_vs_est", "time_percent_of_est"]
+    project = recorder.create("Project", {"name": f"fake-sg time log capture {uuid4().hex}"})
+    tasks: dict[str, dict[str, Any]] = {}
+
+    def totals() -> dict[str, Any]:
+        """Read every Task's totals by Task name."""
+        rows = client.find("Task", [["project", "is", project]], ["content", *fields])
+        return {row["content"]: [row[field] for field in fields] for row in rows}
+
+    def step(label: str, action: Callable[[], Any]) -> Any:
+        """Run one write and record the totals and the events it logged."""
+        made: list[Any] = []
+
+        def observe() -> dict[str, Any]:
+            """Write, then read the totals and events back."""
+            marker = newest_event_id(client)
+            made.append(action())
+            return {"totals": totals(), "events": logged_events(client, marker, ["Task", "TimeLog"])}
+
+        recorder.run(label, observe)
+        return made[0] if made else None
+
+    def log(task: str, duration: int) -> dict[str, Any]:
+        """Create a TimeLog against a Task."""
+        return client.create("TimeLog", {"project": project, "entity": tasks[task], "duration": duration})
+
+    try:
+        tasks["a"] = step("create_estimated", lambda: client.create(
+            "Task", {"project": project, "content": "a", "est_in_mins": 120},
+        ))
+        tasks["b"] = step("create_unestimated", lambda: client.create("Task", {"project": project, "content": "b"}))
+        first = step("log_30", lambda: log("a", 30))
+        step("edit_duration", lambda: client.update("TimeLog", first["id"], {"duration": 90}))
+        second = step("log_100", lambda: log("a", 100))
+        step("move_log", lambda: client.update("TimeLog", second["id"], {"entity": tasks["b"]}))
+        step("retire_log", lambda: client.delete("TimeLog", first["id"]))
+        step("revive_log", lambda: client.revive("TimeLog", first["id"]))
+        for label, estimate in (("estimate_0", 0), ("estimate_7", 7), ("estimate_negative", -30), ("estimate_none", None)):
+            step(label, lambda estimate=estimate: client.update("Task", tasks["a"]["id"], {"est_in_mins": estimate}))
+        step("estimate_other", lambda: client.update("Task", tasks["b"]["id"], {"est_in_mins": 300}))
+        step("estimate_with_field", lambda: client.update(
+            "Task", tasks["b"]["id"], {"sg_description": "x", "est_in_mins": 200},
+        ))
+        step("unlink_log", lambda: client.update("TimeLog", second["id"], {"entity": None}))
+        step("relink_log", lambda: client.update("TimeLog", second["id"], {"entity": tasks["a"], "duration": 50}))
+        step("log_zero", lambda: log("b", 0))
+        step("retire_task", lambda: client.delete("Task", tasks["a"]["id"]))
+        step("log_retired_task", lambda: log("a", 10))
+        step("revive_task", lambda: client.revive("Task", tasks["a"]["id"]))
+        for label, filters in (
+            ("filter_sum", [["time_logs_sum", "greater_than", 50]]),
+            ("filter_versus", [["time_vs_est", "less_than", 0]]),
+            ("filter_percent_empty", [["time_percent_of_est", "is", None]]),
+        ):
+            recorder.run(label, lambda filters=filters: sorted(
+                row["content"] for row in client.find("Task", [["project", "is", project], *filters], ["content"])
+            ))
+        for field in fields:
+            recorder.run(f"sort_{field}", lambda field=field: [row["content"] for row in client.find(
+                "Task", [["project", "is", project]], ["content"],
+                order=[{"field_name": field, "direction": "desc"}, {"field_name": "content", "direction": "asc"}],
+            )])
+        recorder.run("summarize", lambda: client.summarize(
+            "Task", [["project", "is", project]],
+            [{"field": "time_logs_sum", "type": "sum"}, {"field": "time_vs_est", "type": "sum"},
+             {"field": "time_percent_of_est", "type": "average"}],
+        ))
+        for field in fields:
+            recorder.run(f"write_{field}", lambda field=field: client.update("Task", tasks["b"]["id"], {field: 5}))
+        check_public_data(recorder.steps, private_values)
+        return recorder.steps
+    finally:
+        client.delete("Project", project["id"])
 
 
 THUMBNAIL_COLOURS = {
@@ -10620,6 +11320,9 @@ STANDALONE_SECTIONS = {
     "entity_mutations": capture_entity_mutations,
     "task_dependency_mutations": capture_task_dependency_mutations,
     "hours_per_day_mutations": capture_hours_per_day_mutations,
+    "task_template_mutations": capture_task_template_mutations,
+    "create_event_mutations": capture_create_event_mutations,
+    "time_log_totals": capture_time_log_totals,
     "thumbnail_queries": capture_thumbnail_queries,
     "dotted_queries": capture_dotted_queries,
     "field_type_mutations": capture_field_type_mutations,
@@ -10642,7 +11345,7 @@ REST_SECTIONS = (
     "queries", "dotted_queries", "mutations", "mutation_defaults",
     "entity_mutations", "note_mutations", "field_type_mutations",
     "relationship_mutations", "booking_mutations", "parent_retirement_mutations",
-    "task_dependency_mutations", "task_schedule_mutations", "task_create_mutations",
+    "task_dependency_mutations", "task_template_mutations", "task_schedule_mutations", "task_create_mutations",
     "task_split_mutations", "project_calendar_mutations", "user_calendar_mutations",
     "recurring_calendar_mutations", "calendar_precedence_mutations", "workday_rule_mutations",
     "summarize_queries", "text_search_queries", "page_settings_queries",
@@ -10912,6 +11615,9 @@ def run_rpc_capture(
             client, private_values,
         )
         query_results["hours_per_day_mutations"] = capture_hours_per_day_mutations(client, private_values)
+        query_results["task_template_mutations"] = capture_task_template_mutations(client, private_values)
+        query_results["create_event_mutations"] = capture_create_event_mutations(client, private_values)
+        query_results["time_log_totals"] = capture_time_log_totals(client, private_values)
         query_results["thumbnail_queries"] = capture_thumbnail_queries(client, private_values)
         query_results["dotted_queries"] = capture_dotted_queries(client, private_values)
         query_results["field_type_mutations"] = capture_field_type_mutations(client, private_values)

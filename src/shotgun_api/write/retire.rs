@@ -107,6 +107,11 @@ pub(super) fn retire(
         )?
     };
     if changed != 0 {
+        let time_log_task = if name == "TimeLog" {
+            crate::shotgun_api::time_log::time_log_task(schema, transaction, id)?
+        } else {
+            None
+        };
         if method == "delete" && name == "Reply" {
             validate_reply_deletion(schema, entity, transaction, id)?;
         }
@@ -223,6 +228,18 @@ pub(super) fn retire(
             )?;
             if name == "Project" {
                 crate::shotgun_api::event_log::log_revival_event(schema, transaction, name, id)?;
+            } else if let Some(task) = time_log_task {
+                // A TimeLog's Task is recalculated between its date change and Revival events.
+                crate::shotgun_api::event_log::log_retirement_date_change(
+                    schema,
+                    transaction,
+                    name,
+                    id,
+                    previous_utc.as_deref(),
+                    None,
+                )?;
+                crate::shotgun_api::time_log::refresh_task(schema, transaction, task, false, None)?;
+                crate::shotgun_api::event_log::log_revival_event(schema, transaction, name, id)?;
             } else {
                 crate::shotgun_api::event_log::log_entity_revival(
                     schema,
@@ -236,6 +253,24 @@ pub(super) fn retire(
             let ret_utc =
                 retirement_utc.unwrap_or_else(crate::shotgun_api::event_log::now_retirement_utc);
             if name == "Project" {
+                crate::shotgun_api::event_log::log_retirement_event(
+                    schema,
+                    transaction,
+                    name,
+                    id,
+                    &ret_utc,
+                )?;
+            } else if let Some(task) = time_log_task {
+                // A TimeLog's Task is recalculated between its date change and Retirement events.
+                crate::shotgun_api::event_log::log_retirement_date_change(
+                    schema,
+                    transaction,
+                    name,
+                    id,
+                    None,
+                    Some(&ret_utc),
+                )?;
+                crate::shotgun_api::time_log::refresh_task(schema, transaction, task, false, None)?;
                 crate::shotgun_api::event_log::log_retirement_event(
                     schema,
                     transaction,

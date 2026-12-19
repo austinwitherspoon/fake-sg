@@ -20,6 +20,7 @@ mod booking;
 mod links;
 mod page;
 mod retire;
+mod task_template;
 mod upload;
 mod values;
 
@@ -60,14 +61,21 @@ fn fault(message: impl Into<String>) -> ReadError {
 }
 
 /// Render the reference CRUD error for an empty identifier on create or update.
+///
+/// A Step's `short_name` is checked the same way but named in the message.
 fn empty_identifier_fault(creating: bool, name: &str, field: &str) -> ReadError {
     let (method, code, target) = if creating {
         ("create", 6, name.to_owned())
     } else {
         ("update", 5, format!("{name}.{field}"))
     };
+    let described = if field == "short_name" {
+        field
+    } else {
+        "identifier"
+    };
     let title = format!(
-        "{} failed for [{target}]: Cannot set identifier field to empty. ({name})",
+        "{} failed for [{target}]: Cannot set {described} field to empty. ({name})",
         if creating { "Create" } else { "Update" }
     );
     if creating && name == "Department" {
@@ -931,7 +939,7 @@ fn reorder_update_links(value: &mut Value) {
 ///
 /// Updates also refuse to set this field empty, and most of these types copy
 /// it into `cached_display_name` (see [`caches_identifier`]).
-fn generated_identifier(entity_type: &str) -> Option<&'static str> {
+pub(super) fn generated_identifier(entity_type: &str) -> Option<&'static str> {
     match entity_type {
         "Asset"
         | "Shot"
@@ -945,6 +953,7 @@ fn generated_identifier(entity_type: &str) -> Option<&'static str> {
         | "Composition"
         | "Group"
         | "TaskTemplate"
+        | "Step"
         | "Department"
         | "FilesystemLocation"
         | "Contract"
@@ -1849,6 +1858,7 @@ fn create_with_schedule_mode(
         };
         return Err(missing_project_fault(&rendered, fields));
     }
+    task_template::check_template_task_create(name, fields)?;
     if check_permissions
         && let Some(permissions) = super::permissions::ReadPermissions::load(schema, transaction)?
     {
@@ -1902,6 +1912,7 @@ fn create_with_schedule_mode(
             && !(name == "Note" && field_name == "subject")
             && !(name == "Reply" && field_name == "content")
             && !(name == "Page" && field_name == "name")
+            && !(name == "Step" && field_name == "short_name")
         {
             return Err(fault(format!(
                 "Required field {name}.{field_name} is missing"
@@ -1967,6 +1978,17 @@ fn create_with_schedule_mode(
         && !defaults.iter().any(|(existing, _)| *existing == column)
     {
         defaults.push((column, SqlValue::Text("pipeline_step".to_owned())));
+    }
+    // The source names a Step created without a short name `stp`.
+    if name == "Step"
+        && !supplied.contains("short_name")
+        && let Some(column) = entity
+            .fields
+            .get("short_name")
+            .and_then(|field| field.storage.scalar_column())
+        && !defaults.iter().any(|(existing, _)| *existing == column)
+    {
+        defaults.push((column, SqlValue::Text("stp".to_owned())));
     }
     if name == "TaskDependency"
         && !supplied.contains("dependency_type")
@@ -2656,8 +2678,25 @@ fn update_with(
             entry.get("field_name").and_then(Value::as_str) == Some("splits")
                 && entry.get("value").is_some_and(|value| !value.is_null())
         });
+    let mut time_log_before =
+        if name == "TimeLog" && !creating && (has_field("entity") || has_field("duration")) {
+            Some(super::time_log::Tracker::before(schema, transaction, id)?)
+        } else {
+            None
+        };
     let event_snapshot =
         super::event_log::capture_before(schema, transaction, entity, name, id, fields, creating)?;
+    // Writing an entity's template link may apply the template once the write is done.
+    let template_before = if has_field("task_template") {
+        Some(task_template::current_template(
+            entity,
+            transaction,
+            name,
+            id,
+        )?)
+    } else {
+        None
+    };
     let mut assignments = Vec::new();
     let mut changed_columns = Vec::new();
     let mut values = Vec::new();
@@ -2705,7 +2744,8 @@ fn update_with(
             return Err(missing_update_project_fault(name));
         }
         if (name != "Task" && generated_identifier(name) == Some(field_name)
-            || name == "Department" && field_name == "name")
+            || name == "Department" && field_name == "name"
+            || name == "Step" && field_name == "short_name")
             && (value.is_null()
                 || value
                     .as_str()
@@ -3236,6 +3276,12 @@ fn update_with(
     if let Some(state) = smart_cut {
         super::smart_cut::apply(entity, transaction, id, fields, state)?;
     }
+    if name == "Playlist" && has_field("locked") {
+        changed |= record_playlist_lock(entity, transaction, id)?;
+    }
+    if name == "Task" && (creating || has_field("est_in_mins")) {
+        super::time_log::refresh_estimate(schema, transaction, id)?;
+    }
     if name == "Note" {
         update_note_display_name(entity, transaction, id)?;
     }
@@ -3284,8 +3330,69 @@ fn update_with(
             )?;
         }
     }
+    // An update applies a new template as soon as its link is written, so the
+    // template's Tasks are logged before the request's later fields.
+    let mut template_applied = false;
     if let Some(snapshot) = event_snapshot {
-        super::event_log::emit_after(schema, transaction, entity, name, id, snapshot, creating)?;
+        if !creating && let Some(before) = template_before {
+            let mut apply = |field: &str| {
+                if field != "task_template" {
+                    return Ok(());
+                }
+                template_applied = true;
+                let after = task_template::current_template(entity, transaction, name, id)?;
+                task_template::apply_if_changed(schema, transaction, name, id, before, after)
+            };
+            super::event_log::emit_after_with(
+                schema,
+                transaction,
+                entity,
+                name,
+                id,
+                snapshot,
+                creating,
+                Some(&mut apply),
+            )?;
+        } else if let Some(tracker) = time_log_before.as_mut() {
+            // An update recalculates the TimeLog's Tasks as each of its fields is written.
+            let mut follow = |field: &str| tracker.after_field(schema, transaction, field);
+            super::event_log::emit_after_with(
+                schema,
+                transaction,
+                entity,
+                name,
+                id,
+                snapshot,
+                creating,
+                Some(&mut follow),
+            )?;
+        } else {
+            super::event_log::emit_after(
+                schema,
+                transaction,
+                entity,
+                name,
+                id,
+                snapshot,
+                creating,
+            )?;
+        }
+    }
+    // A new TimeLog's Task is recalculated after the TimeLog's own events. This
+    // also settles an update's Tasks when its events were not logged.
+    if name == "TimeLog" && (creating || has_field("entity") || has_field("duration")) {
+        let mut tasks: Vec<i64> = time_log_before
+            .and_then(|tracker| tracker.original_task())
+            .into_iter()
+            .collect();
+        if let Some(task) = super::time_log::time_log_task(schema, transaction, id)?
+            && !tasks.contains(&task)
+        {
+            tasks.push(task);
+        }
+        for task in tasks {
+            super::time_log::refresh_task(schema, transaction, task, creating, None)?;
+        }
     }
     let mut task_pinned = false;
     if name == "Task" {
@@ -3324,6 +3431,10 @@ fn update_with(
             creating,
             dependency_task_before,
         )?;
+    }
+    if !template_applied && let Some(before) = template_before {
+        let after = task_template::current_template(entity, transaction, name, id)?;
+        task_template::apply_if_changed(schema, transaction, name, id, before, after)?;
     }
     if changed && !creating {
         touch_updated_at(entity, transaction, name, id)?;
@@ -3705,6 +3816,71 @@ pub(super) fn apply_milestone_schedule(
         ),
         rusqlite::params![date, id],
     )? != 0)
+}
+
+/// Record who locked a Playlist and when, or clear both once it is unlocked.
+///
+/// The source sets `locked_by` to the caller and `locked_at` to the current
+/// time when `locked` becomes true (locking an already locked Playlist keeps
+/// them), and clears both when it becomes false. Returns whether anything changed.
+fn record_playlist_lock(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<bool, ReadError> {
+    let scalar = |field: &str| {
+        entity
+            .fields
+            .get(field)
+            .and_then(|field| field.storage.scalar_column())
+    };
+    let (Some(locked), Some(locked_at)) = (scalar("locked"), scalar("locked_at")) else {
+        return Ok(false);
+    };
+    let Some(locked_by) = entity.fields.get("locked_by") else {
+        return Ok(false);
+    };
+    let FieldType::Entity(metadata) = &locked_by.data_type else {
+        return Ok(false);
+    };
+    let Some((type_column, id_column)) = locked_by.storage.entity_columns() else {
+        return Ok(false);
+    };
+    let (is_locked, recorded): (bool, bool) = transaction.query_row(
+        &format!(
+            "SELECT COALESCE({}, 0), {} IS NOT NULL OR {} IS NOT NULL FROM \"Playlist\" WHERE id = ?1",
+            schema::quote(locked),
+            schema::quote(id_column),
+            schema::quote(locked_at)
+        ),
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if is_locked == recorded {
+        return Ok(false);
+    }
+    let actor = if is_locked {
+        current_actor(transaction)?.filter(|(kind, _)| {
+            metadata
+                .allowed_types()
+                .ok()
+                .flatten()
+                .is_none_or(|types| types.contains(&kind.as_str()))
+        })
+    } else {
+        None
+    };
+    let (kind, actor_id) = actor.unzip();
+    transaction.execute(
+        &format!(
+            "UPDATE \"Playlist\" SET {} = ?1, {} = ?2, {} = CASE WHEN ?3 THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now') END WHERE id = ?4",
+            schema::quote(type_column),
+            schema::quote(id_column),
+            schema::quote(locked_at)
+        ),
+        rusqlite::params![kind, actor_id, is_locked, id],
+    )?;
+    Ok(true)
 }
 
 /// Update an entity's modification time and attributed author when available.

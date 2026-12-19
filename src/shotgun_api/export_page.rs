@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     database::Database,
     preferences::SitePreferences,
-    schema::{self, Field, FieldType, Schema},
+    schema::{Field, FieldType, Schema},
 };
 
 use super::{
@@ -232,9 +232,7 @@ fn build_csv(schema: &Schema, connection: &Connection, spec: &Value) -> Result<V
 
     let mut read_fields: Vec<String> = resolved
         .iter()
-        .filter(|column| {
-            column.path != "id" && column.path != "time_logs_sum" && column.data_type != "image"
-        })
+        .filter(|column| column.path != "id" && column.data_type != "image")
         .map(|column| column.path.clone())
         .collect();
     read_fields.sort();
@@ -250,15 +248,8 @@ fn build_csv(schema: &Schema, connection: &Connection, spec: &Value) -> Result<V
     csv.push('\n');
     for row in rows {
         for column in &resolved {
-            let value = if column.path == "time_logs_sum" {
-                let Some(id) = row.get("id").and_then(Value::as_i64) else {
-                    return Err(read::fault("Exported record is missing its id").into());
-                };
-                json!(time_logs_sum(schema, connection, entity_type, id)?)
-            } else {
-                column_value(&row, &column.path).clone()
-            };
-            if let Some(value) = format_cell(&value, &column.data_type, &column.path) {
+            let value = column_value(&row, &column.path);
+            if let Some(value) = format_cell(value, &column.data_type, &column.path) {
                 csv.push_str(&quote_cell(&value));
             }
             csv.push(',');
@@ -266,41 +257,6 @@ fn build_csv(schema: &Schema, connection: &Connection, spec: &Value) -> Result<V
         csv.push('\n');
     }
     Ok(Value::String(csv))
-}
-
-/// Sum the TimeLog durations linked to one entity for its virtual CSV column.
-fn time_logs_sum(
-    schema: &Schema,
-    connection: &Connection,
-    entity_type: &str,
-    entity_id: i64,
-) -> ReadResult<f64> {
-    let time_log = schema
-        .entities
-        .get("TimeLog")
-        .ok_or_else(|| read::fault("TimeLog schema is missing for time_logs_sum"))?;
-    let (type_column, id_column) = time_log
-        .fields
-        .get("entity")
-        .and_then(|field| field.storage.entity_columns())
-        .ok_or_else(|| read::fault("TimeLog.entity storage is missing for time_logs_sum"))?;
-    let duration_column = time_log
-        .fields
-        .get("duration")
-        .and_then(|field| field.storage.scalar_column())
-        .ok_or_else(|| read::fault("TimeLog.duration storage is missing for time_logs_sum"))?;
-    let sql = format!(
-        "SELECT COALESCE(SUM({}), 0.0) FROM {} WHERE {} = ?1 AND {} = ?2",
-        schema::quote(duration_column),
-        schema::quote("TimeLog"),
-        schema::quote(type_column),
-        schema::quote(id_column),
-    );
-    Ok(
-        connection.query_row(&sql, [entity_type, &entity_id.to_string()], |row| {
-            row.get(0)
-        })?,
-    )
 }
 
 /// Check whether a dotted export path traverses a multi-entity field.
