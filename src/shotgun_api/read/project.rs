@@ -69,6 +69,10 @@ pub(super) enum Projection<'a> {
     TagList {
         field: &'a Field,
     },
+    /// An `image` shown from another record, or `image_source_entity`.
+    Image {
+        name: &'a str,
+    },
 }
 
 /// Look up an entity's cached display name for links.

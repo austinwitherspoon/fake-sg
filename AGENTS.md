@@ -21,8 +21,15 @@ ID values, ordering, pagination, retired records, and archived-project exclusion
 and sorts use Unicode lowercase comparisons. `read/validate.rs` checks requests and filters
 in Shotgun's order with its fault text, including strict link `in`/`not_in`
 reference checks. Sorts ignore unknown fields, put nulls last, and follow
-single-entity dotted paths; multi-entity sorts are not implemented. Image presence
-filters are supported, but returning image values is not. Serializable, UUID, and
+single-entity dotted paths; multi-entity sorts are not implemented. Image fields
+always store the record's own upload; reads follow the field's `render_method`
+(`src/shotgun_api/image_source.rs`): `use_image_query` shows the first record the
+saved JavaScript `query` finds (newest Version by `entity` when none is saved),
+falling back to the own upload only when it finds none, and Tasks'
+`use_latest_version_or_note` shows the newest Version or Note with an image, then
+the own upload, then the entity's own upload. `image_source_entity` names the
+source and ignores filters; `image` filters, write results, and REST downloads use
+the own upload. Serializable, UUID, and
 password values can be returned (passwords always read as `*******`). Footage is
 stored as a frame count and formatted with the default `10-05` preference and 16
 frames per foot. Date and UTC datetime fields also support relative and calendar
@@ -181,7 +188,8 @@ planned features as already implemented.
   `read/filter.rs` compiles filters to SQL, `read/project.rs` decodes returned
   values, `read/sort.rs` orders results with Shotgun's text collation,
   `read/dotted.rs` resolves dotted paths, and `read/validate.rs` checks requests.
-  `url_template.rs` fills `url_template` fields from their template.
+  `url_template.rs` fills `url_template` fields from their template, and
+  `image_source.rs` works out query-driven thumbnails and `image_source_entity`.
 - `src/shotgun_api/write.rs`: mutation transactions, CRUD, and batch ordering.
   `write/values.rs` validates and converts scalar values, `write/links.rs`
   maintains routed multi-entity links, `write/retire.rs` handles retirement,
@@ -283,7 +291,9 @@ planned features as already implemented.
 `python_tests/test_hours_per_day.py` replays `hours_per_day_mutations` (the
 capture changes the site's `hours_per_day` preference and always restores it;
 the reference leaves existing Tasks alone but schedules new and edited Tasks
-with the new day length), and
+with the new day length), `python_tests/test_thumbnail_queries.py` replays
+`thumbnail_queries` (coloured uploads to Shots, Assets, Tasks, Versions, and
+Notes, recorded by colour), and
   `python_tests/test_permission_queries.py` replays `permission_queries`. Recapture these standalone
   sections with `uv run --script scripts/capture_shotgun_queries.py --section <name>`.
 - `UNOFFICIAL_APIS.md`: observed web-app-only endpoints (permissions, site

@@ -540,7 +540,13 @@ fn summarize_in_transaction(
         let dt_name = FieldKind::data_type_name(resolved.leaf_type);
 
         let raw_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-        let valid_types = kind.valid_summary_types();
+        // The source offers no summaries of `image_source_entity`, which it
+        // works out on read.
+        let valid_types = if resolved.leaf == "image_source_entity" && kind == FieldKind::Entity {
+            &[]
+        } else {
+            kind.valid_summary_types()
+        };
         let Some(summary_type) =
             SummaryType::parse(raw_type).filter(|st| valid_types.contains(&st.as_str()))
         else {

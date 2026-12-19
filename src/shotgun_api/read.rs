@@ -1329,6 +1329,7 @@ fn read_in_transaction_with(
         field_name.contains('.') || *field_name == "id" || entity.fields.contains_key(*field_name)
     });
     let clock: String = transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+    let image_view = super::image_source::View::from_params(params);
 
     let mut select_columns = vec![SqlExpr::raw("t.id")];
     let mut fields = Vec::with_capacity(request.return_fields.len());
@@ -1357,6 +1358,22 @@ fn read_in_transaction_with(
             }
             let (target, leaf) = (dotted.entity, dotted.leaf);
             match dotted.leaf_type()? {
+                _ if super::image_source::computed(target, leaf)? => {
+                    let target_id_index = select_columns.len();
+                    select_columns.push(dotted::scalar_through(
+                        &dotted.hops,
+                        "t",
+                        "id",
+                        has_retired_table,
+                    )?);
+                    fields.push(Projection::DottedComputed {
+                        name: field_name,
+                        target_name: dotted.owner,
+                        target,
+                        leaf,
+                        target_id_index,
+                    });
+                }
                 Some(FieldType::Entity(_)) => {
                     let (kind, id) = entity_columns(field(target, leaf)?)?;
                     let type_index = select_columns.len();
@@ -1464,6 +1481,9 @@ fn read_in_transaction_with(
         } else {
             let target_field = field(entity, field_name)?;
             match &target_field.data_type {
+                _ if super::image_source::computed(entity, field_name)? => {
+                    fields.push(Projection::Image { name: field_name });
+                }
                 FieldType::Entity(_) => {
                     let (kind, id) = entity_columns(target_field)?;
                     let type_index = select_columns.len();
@@ -1889,6 +1909,21 @@ fn read_in_transaction_with(
                     Projection::Password { name: field_name } => {
                         record.insert((*field_name).into(), Value::String("*******".to_owned()));
                     }
+                    Projection::Image { name: field_name } => {
+                        record.insert(
+                            (*field_name).into(),
+                            super::image_source::evaluate(
+                                schema,
+                                transaction,
+                                name,
+                                record_id,
+                                field_name,
+                                image_view,
+                                &clock,
+                                has_retired_table,
+                            )?,
+                        );
+                    }
                     Projection::PivotColumn { name: field_name } => {
                         record.insert((*field_name).into(), Value::Null);
                     }
@@ -1959,6 +1994,18 @@ fn read_in_transaction_with(
                         let target_id: Option<i64> = row.get(*target_id_index)?;
                         let value = match target_id {
                             None => Value::Null,
+                            Some(target_id) if super::image_source::computed(target, leaf)? => {
+                                super::image_source::evaluate(
+                                    schema,
+                                    transaction,
+                                    target_name,
+                                    target_id,
+                                    leaf,
+                                    image_view,
+                                    &clock,
+                                    has_retired_table,
+                                )?
+                            }
                             Some(target_id) => match &field(target, leaf)?.data_type {
                                 FieldType::Summary(metadata) => super::computed::evaluate_summary(
                                     schema,

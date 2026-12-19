@@ -29,6 +29,7 @@ pub(crate) mod fault;
 pub(crate) mod follow;
 pub(crate) mod footage;
 pub(crate) mod identity;
+mod image_source;
 pub(crate) mod json_text;
 mod nav;
 mod note_thread;

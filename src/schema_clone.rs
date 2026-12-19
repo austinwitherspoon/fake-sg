@@ -1322,8 +1322,14 @@ fn column_name(preferred: &str, used: &mut BTreeSet<String>) -> String {
 /// Identify fields whose values are computed rather than stored.
 ///
 /// URL template fields are filled from their record's other fields on every
-/// read, so clones keep only their metadata.
+/// read, so clones keep only their metadata. Image fields are never computed:
+/// a thumbnail query only chooses what reads show over the stored upload.
 fn is_computed(data_type: &FieldType, javascript: Option<&Value>) -> bool {
+    // An image field always stores the record's own upload, even when a
+    // thumbnail query (`render_method` `use_image_query`) picks what it shows.
+    if matches!(data_type, FieldType::Image(_)) {
+        return false;
+    }
     matches!(
         data_type,
         FieldType::Summary(_)
@@ -1637,6 +1643,43 @@ mod tests {
         ] {
             assert_eq!(editable(name), Some(json!(false)), "{name}");
         }
+    }
+
+    /// Store image fields whose thumbnail comes from a query.
+    ///
+    /// Shot thumbnails default to a saved Version query, but uploads still
+    /// land in the Shot's own column, so the field needs storage.
+    #[test]
+    fn query_thumbnails_keep_stored_uploads() {
+        let official = json!({
+            "Shot": {
+                "id": {"data_type": {"value": "number"}},
+                "image": {"data_type": {"value": "image"}, "properties": {
+                    "render_method": {"value": "use_image_query"},
+                }}
+            }
+        });
+        let entities = json!({"Shot": {"name": {"value": "Shot"}}});
+        let javascript = json!({
+            "entity_types": {"Shot": {"name": "Shot"}},
+            "entity_fields": {"Shot": {
+                "id": {"data_type": "number"},
+                "image": {
+                    "data_type": "image",
+                    "render_method": "use_image_query",
+                    "query": {"entity_type": "Version", "filters": {
+                        "logical_operator": "and", "conditions": [],
+                    }},
+                }
+            }}
+        });
+        let (schema, _) = parse_schema(&official, &entities, &javascript).unwrap();
+        assert_eq!(
+            schema.entities["Shot"].fields["image"]
+                .storage
+                .scalar_column(),
+            Some("image")
+        );
     }
 
     /// Keep every source's JSON unchanged while exposing type-specific metadata.

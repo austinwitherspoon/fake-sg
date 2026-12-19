@@ -442,8 +442,10 @@ fn relationship_body(
 /// The reference also serves an attachment's own bytes as its thumbnail;
 /// for images it serves the uploaded original for `alt=original`, but
 /// fake-sg keeps only the rendered JPEG, so both return that. A file without
-/// stored bytes is `File not found`. `options` are ignored, so retired
-/// records are not found.
+/// stored bytes is `File not found`. Image downloads serve the record's own
+/// upload even while a thumbnail query shows another record's image (a Task
+/// without one serves its entity's upload), as the reference does. `options`
+/// are ignored, so retired records are not found.
 fn file_body(
     context: &OpContext,
     request: &RecordRequest,
@@ -490,7 +492,12 @@ fn file_body(
             Ok(json!({"data": data, "links": {"self": path}}).into())
         }
         Some(_) => {
-            // The unexpanded value names the stored file.
+            // The unexpanded value names the stored file. Downloads serve the
+            // record's own upload, not an image its thumbnail query shows.
+            let mut read = read;
+            if let Some(read) = read.as_object_mut() {
+                read.insert("_fake_sg_image_view".into(), json!("download"));
+            }
             let mut result = crate::shotgun_api::op_read(context, Some(&read))?;
             let Some(mut row) = result
                 .get_mut("entities")

@@ -3764,6 +3764,8 @@ fn project(
         "return_only": if retired { "retired" } else { "active" },
         "include_archived_projects": true,
         "_fake_sg_include_drafts": true,
+        // Write results echo the own upload, not the image a query shows.
+        "_fake_sg_image_view": "stored",
         "paging":{"entities_per_page":1,"current_page":1}
     });
     let result = super::read::read_in_transaction(schema, transaction, Some(&read), visibility)?;

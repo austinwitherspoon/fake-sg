@@ -596,12 +596,31 @@ impl ImageMetadata {
         )
     }
 
-    /// Read the official image renderer, if supplied.
+    /// Read the image renderer from the official schema, or else the JavaScript schema.
+    ///
+    /// `use_uploaded_image` shows the record's own upload, `use_image_query`
+    /// shows the first record its query finds, and `use_latest_version_or_note`
+    /// (Tasks) shows the newest linked Version or Note with an image.
     pub fn render_method(&self) -> Result<Option<&str>> {
-        string(
+        match string(
             self.metadata.official_property("render_method")?,
             "render_method",
-        )
+        )? {
+            Some(method) => Ok(Some(method)),
+            None => string(
+                self.metadata.javascript_property("render_method")?,
+                "render_method",
+            ),
+        }
+    }
+
+    /// Read the JavaScript query that picks the shown image, when one is saved.
+    ///
+    /// Only the JavaScript schema carries it. A field in query mode without a
+    /// saved query uses the default one (the newest Version linked through
+    /// `entity`).
+    pub fn query(&self) -> Result<Option<&Map<String, Value>>> {
+        object(self.metadata.javascript_property("query")?, "query")
     }
 
     /// Read the renderer choices reported by the official schema.
@@ -613,10 +632,22 @@ impl ImageMetadata {
     }
 
     /// Read image sort definitions without assuming their nested structure.
-    pub fn image_sorts(&self) -> Result<Option<&[Value]>> {
+    ///
+    /// The official schema holds a list; the JavaScript schema holds the same
+    /// list as JSON text, which is parsed when the official value is missing.
+    pub fn image_sorts(&self) -> Result<Option<Vec<Value>>> {
         match self.metadata.official_property("image_sorts")? {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(values)) => return Ok(Some(values.clone())),
+            Some(_) => return Err(io::Error::other("image_sorts must be an array or null").into()),
+        }
+        match self.metadata.javascript_property("image_sorts")? {
             None | Some(Value::Null) => Ok(None),
-            Some(Value::Array(values)) => Ok(Some(values)),
+            Some(Value::String(text)) => match serde_json::from_str(text) {
+                Ok(Value::Array(values)) => Ok(Some(values)),
+                _ => Err(io::Error::other("image_sorts must be a JSON list").into()),
+            },
+            Some(Value::Array(values)) => Ok(Some(values.clone())),
             Some(_) => Err(io::Error::other("image_sorts must be an array or null").into()),
         }
     }

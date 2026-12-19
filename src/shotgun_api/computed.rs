@@ -54,7 +54,11 @@ fn site_hours_per_day(transaction: &Connection) -> ReadResult<f64> {
 }
 
 /// Replace Shotgun's `parent_entity_token` placeholder with the concrete owner entity reference.
-fn substitute_parent_entity_token(value: &Value, owner_type: &str, owner_id: i64) -> Value {
+pub(super) fn substitute_parent_entity_token(
+    value: &Value,
+    owner_type: &str,
+    owner_id: i64,
+) -> Value {
     match value {
         Value::Object(map) => {
             if map.get("valid").and_then(Value::as_str) == Some("parent_entity_token") {

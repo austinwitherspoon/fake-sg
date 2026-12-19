@@ -6293,6 +6293,311 @@ def capture_hours_per_day_mutations(
     return recorder.steps
 
 
+THUMBNAIL_COLOURS = {
+    "red": (255, 0, 0), "blue": (0, 0, 255), "green": (0, 255, 0),
+    "yellow": (255, 255, 0), "magenta": (255, 0, 255),
+}
+
+
+def solid_png(rgb: tuple[int, int, int], width: int = 64, height: int = 48) -> bytes:
+    """Encode a solid-colour RGB PNG, so each upload can be told apart by colour."""
+    import struct
+    import zlib
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        """Frame one PNG chunk with its length and CRC."""
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    row = b"\x00" + bytes(rgb) * width
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(row * height))
+        + chunk(b"IEND", b"")
+    )
+
+
+def capture_thumbnail_queries(
+    client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
+) -> list[dict[str, Any]]:
+    """Capture which image thumbnail fields show when a query or a Task's renderer picks it.
+
+    Shot thumbnails show the newest linked Version's image (``use_image_query``),
+    Asset thumbnails use the same default query, and Task thumbnails show the
+    newest Version or Note with an image (``use_latest_version_or_note``),
+    each falling back to the record's own upload. Uploads are solid colours,
+    and every returned image is recorded as ``<image:colour>`` so the steps
+    replay on another server. Each step records ``image``,
+    ``image_source_entity``, and what ``image`` filters match; later steps
+    cover dotted reads, ``image_source_entity`` filters and writes,
+    summaries, and the REST attributes and file downloads (the rendered
+    thumbnail's colour, and only the status of the uploaded original). Versions and
+    Notes linked to one Task are created a second apart so their order does
+    not depend on sub-second timestamps.
+    """
+    recorder = NoteMutationRecorder(client)
+
+    def unrecorded(call: Callable[[], Any]) -> Any:
+        """Make a REST request without adding its raw exchange to the step.
+
+        Raw bodies hold site-specific IDs and JPEG bytes; the steps record
+        the colour each response shows instead.
+        """
+        token = REST_EXCHANGE_RECORDER.set(None)
+        try:
+            return call()
+        finally:
+            REST_EXCHANGE_RECORDER.reset(token)
+
+    rest = unrecorded(lambda: RestShotgun(client.base_url, session_token=client.get_session_token()))
+    labels_by_id: dict[int, str] = {}
+    labels_by_hash: dict[str, str] = {}
+    pending = re.compile(r"thumbnail_pending|/transient/")
+    plural = {"Shot": "shots", "Asset": "assets", "Task": "tasks", "Version": "versions", "Note": "notes"}
+
+    def image_id(url: str) -> int | None:
+        """Read the thumbnail ID from an image URL."""
+        match = re.search(r"/thumbnail/api_image/(\d+)", url)
+        return int(match.group(1)) if match else None
+
+    def labelled(value: Any) -> Any:
+        """Replace image URLs in a result with the colour of the upload they show."""
+        if isinstance(value, dict):
+            return {key: labelled(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [labelled(item) for item in value]
+        if isinstance(value, str) and "/thumbnail/" in value:
+            return f"<image:{labels_by_id.get(image_id(value), 'unknown')}>"
+        return value
+
+    def settled(read: Callable[[], Any]) -> Any:
+        """Repeat a read until no image in it is still being processed."""
+        deadline = perf_counter() + 300
+        while True:
+            value = read()
+            if not pending.search(json.dumps(value, default=str)):
+                return value
+            if perf_counter() > deadline:
+                raise RuntimeError("Thumbnails were still processing")
+            sleep(1)
+
+    def download(entity: dict[str, Any], alt: str = "thumbnail") -> tuple[int, bytes]:
+        """Fetch an image download through REST and return its status and body."""
+        response = unrecorded(lambda: rest.raw(
+            "GET", f"entity/{plural[entity['type']]}/{entity['id']}/image", query=[("alt", alt)],
+        ))
+        return response.status, response.body
+
+    def register(colour: str, entity: dict[str, Any], thumbnail_id: int | None = None) -> None:
+        """Remember an upload's thumbnail ID and downloaded bytes under its colour.
+
+        Without an ID the record's shown image must be its own upload.
+        """
+        if thumbnail_id is None:
+            shown = settled(lambda: client.find_one(entity["type"], [["id", "is", entity["id"]]], ["image"]))
+            thumbnail_id = image_id(shown["image"])
+        labels_by_id[thumbnail_id] = colour
+        # Downloads serve the own upload, which redirects while it is processing.
+        deadline = perf_counter() + 300
+        status, body = download(entity)
+        while status != 200:
+            if perf_counter() > deadline:
+                raise RuntimeError(f"The {colour} upload never became downloadable: HTTP {status}")
+            sleep(1)
+            status, body = download(entity)
+        labels_by_hash[hashlib.sha256(body).hexdigest()] = colour
+
+    with TemporaryDirectory() as directory:
+        paths = {}
+        for colour, rgb in THUMBNAIL_COLOURS.items():
+            path = Path(directory) / f"{colour}.png"
+            path.write_bytes(solid_png(rgb))
+            paths[colour] = str(path)
+
+        def upload(colour: str, entity: dict[str, Any]) -> None:
+            """Upload a coloured thumbnail to a record and remember it."""
+            register(colour, entity, client.upload_thumbnail(entity["type"], entity["id"], paths[colour]))
+
+        def create(entity_type: str, colour: str | None = None, **data: Any) -> dict[str, Any]:
+            """Create a disposable record, optionally with a coloured thumbnail."""
+            if colour is not None:
+                data["image"] = paths[colour]
+            created = entity_link(recorder.create(entity_type, {"project": project, **data}))
+            if colour is not None and entity_type in ("Version", "Note"):
+                register(colour, created)
+            return created
+
+        def state(label: str, entity: dict[str, Any]) -> None:
+            """Record a record's shown image, its source, and what image filters match."""
+            def read() -> dict[str, Any]:
+                """Read the image fields and image filter matches of one record."""
+                record = settled(lambda: client.find_one(
+                    entity["type"], [["id", "is", entity["id"]]], ["image", "image_source_entity"],
+                ))
+                matches = {
+                    relation: bool(client.find(
+                        entity["type"], [["id", "is", entity["id"]], ["image", relation, None]],
+                    ))
+                    for relation in ("is", "is_not")
+                }
+                return labelled({
+                    "image": record["image"], "image_source_entity": record["image_source_entity"],
+                    "image_filter_is_null": matches["is"], "image_filter_is_not_null": matches["is_not"],
+                })
+            recorder.run(label, read)
+
+        def codes(entity_type: str, filters: list[Any]) -> list[str]:
+            """Return the sorted names of capture records that match filters."""
+            name = "content" if entity_type == "Task" else "code"
+            rows = client.find(entity_type, [["project", "is", project], *filters], [name])
+            return sorted(row[name] for row in rows)
+
+        def rest_state(label: str, entity: dict[str, Any]) -> None:
+            """Record a record's REST image attribute, source relationship, and downloads."""
+            def read() -> dict[str, Any]:
+                """Read the REST record and both image downloads."""
+                response = unrecorded(lambda: rest.raw(
+                    "GET", f"entity/{plural[entity['type']]}/{entity['id']}",
+                    query=[("fields", "image,image_source_entity")],
+                ))
+                data = response.json()["data"]
+                result: dict[str, Any] = {
+                    "image": data["attributes"].get("image"),
+                    "image_source_entity": data["relationships"]["image_source_entity"]["data"],
+                }
+                status, body = download(entity)
+                result["thumbnail"] = (
+                    labels_by_hash.get(hashlib.sha256(body).hexdigest(), "unknown") if status == 200 else status
+                )
+                # The reference serves the uploaded PNG as the original, which
+                # fake-sg does not keep, so only the status is compared.
+                result["original_status"] = download(entity, "original")[0]
+                return labelled(result)
+            recorder.run(label, read)
+            # The traced request is a raw REST path holding the site's record ID,
+            # so record the calls with the record's placeholder instead.
+            path = f"entity/{plural[entity['type']]}/{recorder.normalize(entity)['id']}"
+            recorder.steps[-1]["request"] = [
+                {"method": "raw", "kwargs": {
+                    "method": "GET", "path": path, "query": [("fields", "image,image_source_entity")],
+                }},
+                *({"method": "raw", "kwargs": {"method": "GET", "path": f"{path}/image", "query": [("alt", alt)]}}
+                  for alt in ("thumbnail", "original")),
+            ]
+
+        project = recorder.create("Project", {"name": f"fake-sg thumbnail capture {uuid4().hex}"})
+        try:
+            shot = create("Shot", code="S1")
+            state("shot/created", shot)
+            upload("red", shot)
+            state("shot/own_upload_without_versions", shot)
+            first = create("Version", code="V1", entity=shot)
+            state("shot/newest_version_without_image", shot)
+            upload("blue", first)
+            state("shot/version_image", shot)
+            upload("green", shot)
+            state("shot/own_upload_hidden_by_version", shot)
+            second = create("Version", "yellow", code="V2", entity=shot)
+            state("shot/newer_version", shot)
+            recorder.run("shot/update_image_none", lambda: labelled(client.update("Shot", shot["id"], {"image": None})))
+            state("shot/own_upload_cleared", shot)
+            client.update("Version", second["id"], {"image": None})
+            state("shot/newest_version_image_cleared", shot)
+            client.delete("Version", second["id"])
+            state("shot/newest_version_retired", shot)
+            client.delete("Version", first["id"])
+            state("shot/versions_retired", shot)
+
+            shot2 = create("Shot", code="S2")
+            linked = create("Version", "magenta", code="V3", entity=shot2)
+            state("shot2/version_without_upload", shot2)
+            upload("red", shot2)
+            state("shot2/own_upload_hidden_by_version", shot2)
+            client.update("Version", linked["id"], {"entity": None})
+            state("shot2/version_unlinked", shot2)
+
+            shot3 = create("Shot", code="S3")
+            upload("green", shot3)
+            state("shot3/own_upload", shot3)
+
+            asset = create("Asset", code="A1")
+            upload("red", asset)
+            state("asset/own_upload", asset)
+            create("Version", "blue", code="VA", entity=asset)
+            state("asset/version_image", asset)
+
+            host = create("Shot", code="S-task")
+            upload("green", host)
+            task = create("Task", content="T1", entity=host)
+            state("task/entity_upload", task)
+            upload("red", task)
+            state("task/own_upload", task)
+            sleep(1.1)
+            task_version = create("Version", "blue", code="VT", entity=host, sg_task=task)
+            state("task/version_image", task)
+            state("task_host/version_image", host)
+            sleep(1.1)
+            note = create("Note", subject="N", content="N", tasks=[task])
+            upload("yellow", note)
+            state("task/newer_note_image", task)
+            sleep(1.1)
+            create("Version", code="VT2", entity=host, sg_task=task)
+            state("task/newer_version_without_image", task)
+            state("task_host/newest_version_without_image", host)
+            task2 = create("Task", content="T2", entity=host)
+            state("task2/entity_upload_not_query", task2)
+            bare = create("Shot", code="S-bare")
+            create("Version", "magenta", code="VB", entity=bare)
+            task3 = create("Task", content="T3", entity=bare)
+            state("task3/entity_shows_only_version", task3)
+            task4 = create("Task", content="T4")
+            state("task4/no_entity", task4)
+
+            recorder.run("dotted/version_entity_image", lambda: labelled(client.find_one(
+                "Version", [["id", "is", task_version["id"]]], ["entity.Shot.image", "entity.Shot.image_source_entity"],
+            )))
+            recorder.run("dotted/task_entity_image", lambda: labelled(client.find_one(
+                "Task", [["id", "is", task["id"]]], ["entity.Shot.image", "entity.Shot.image_source_entity"],
+            )))
+            recorder.run("dotted/version_entity_image_filter", lambda: codes(
+                "Version", [["entity.Shot.image", "is_not", None]],
+            ))
+            for relation, value in (("is", None), ("is_not", None), ("is", task_version)):
+                recorder.run(f"filter/image_source_entity_{relation}_{'null' if value is None else 'version'}",
+                             lambda relation=relation, value=value: codes(
+                                 "Shot", [["image_source_entity", relation, value]],
+                             ))
+            recorder.run("filter/shot_image_is_null", lambda: codes("Shot", [["image", "is", None]]))
+            recorder.run("filter/shot_image_is_not_null", lambda: codes("Shot", [["image", "is_not", None]]))
+            def write_source() -> Any:
+                """Try to set ``image_source_entity``, with the echoed link replaced in the fault.
+
+                The echoed link holds the bare Version ID, which can equal
+                another type's ID on a server that numbers each type
+                separately, and its key order follows the request's.
+                """
+                try:
+                    return client.update("Shot", shot["id"], {"image_source_entity": task_version})
+                except Fault as error:
+                    raise Fault(re.sub(
+                        r'"value" => \{[^}]*\}', '"value" => <source version>', str(error),
+                    )) from error
+            recorder.run("update/image_source_entity", write_source)
+            for field in ("image", "image_source_entity"):
+                recorder.run(f"summarize/{field}_count", lambda field=field: client.summarize(
+                    "Shot", [["project", "is", project]], [{"field": field, "type": "count"}],
+                ))
+            for label, entity in (
+                ("shot2", shot2), ("shot3", shot3), ("asset", asset), ("task", task),
+                ("task_host", host), ("task2", task2), ("task3", task3), ("version", task_version),
+            ):
+                rest_state(f"rest/{label}", entity)
+        finally:
+            client.delete("Project", project["id"])
+    check_public_data(recorder.steps, private_values)
+    return recorder.steps
+
+
 def capture_dotted_queries(
     client: Shotgun, private_values: list[str | None], setup_client: Shotgun | None = None,
 ) -> list[dict[str, Any]]:
@@ -10120,6 +10425,7 @@ STANDALONE_SECTIONS = {
     "entity_mutations": capture_entity_mutations,
     "task_dependency_mutations": capture_task_dependency_mutations,
     "hours_per_day_mutations": capture_hours_per_day_mutations,
+    "thumbnail_queries": capture_thumbnail_queries,
     "dotted_queries": capture_dotted_queries,
     "field_type_mutations": capture_field_type_mutations,
     "summarize_queries": capture_summarize_queries,
@@ -10410,6 +10716,7 @@ def run_rpc_capture(
             client, private_values,
         )
         query_results["hours_per_day_mutations"] = capture_hours_per_day_mutations(client, private_values)
+        query_results["thumbnail_queries"] = capture_thumbnail_queries(client, private_values)
         query_results["dotted_queries"] = capture_dotted_queries(client, private_values)
         query_results["field_type_mutations"] = capture_field_type_mutations(client, private_values)
         query_results["summarize_queries"] = capture_summarize_queries(client, private_values)

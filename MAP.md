@@ -169,6 +169,7 @@ Enforcement of these rules on API calls is in `shotgun_api/permissions.rs`.
 | `read/project.rs` | Turns stored values into returned Shotgun values |
 | `computed.rs` | On-read `summary`, `calculated`, and `pivot_column` fields |
 | `url_template.rs` | On-read `url_template` fields filled from their JavaScript-schema template |
+| `image_source.rs` | Thumbnails shown from a query or a Task's Versions and Notes, and `image_source_entity` |
 | `user_state.rs` | Per-caller `read_by_current_user`, favorites, last accessed |
 | `decimal.rs` | Decimal rounding for float and currency values |
 | `footage.rs` | Footage parse, format, and filter conversion |
@@ -265,7 +266,7 @@ Tests by area:
 
 - Reads: `test_find.py`, `test_reading_fields.py`, `test_link_filters_and_sorting.py`, `test_presets.py`
 - Writes: `test_mutations.py`, `test_relationship_mutations.py`, `test_retirement.py`, `test_standard_mutations.py`, `test_task_scheduling.py`, `test_event_log_entry.py`
-- Files: `test_files_and_images.py`
+- Files: `test_files_and_images.py`, `test_thumbnail_queries.py`
 - Identity and permissions: `test_authentication.py`, `test_identity_attribution.py`, `test_permissions_reads.py`, `test_permissions_writes.py`, `test_permissions_web.py`, `test_permission_queries.py`
 - Other RPCs: `test_schema_endpoints.py`, `test_follow_subscriptions.py`, `test_activity_navigation_export.py`, `test_site_preferences.py`
 - REST: `test_rest_protocol.py`, `test_rest_reads.py`, `test_rest_uploads.py`, `test_rest_social_site.py`, `test_rest_reference.py`, `test_rest_client.py`

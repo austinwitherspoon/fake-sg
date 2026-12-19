@@ -64,6 +64,7 @@ def test_rest_sections_select_shared_standalone_captures() -> None:
     """Include standalone phase-exit captures without the RPC-only sections."""
     excluded = {
         "authentication_queries", "permission_queries", "subscription_queries", "hours_per_day_mutations",
+        "thumbnail_queries",
     }
     sections = set(capture_shotgun_queries.REST_SECTIONS)
     assert not sections & excluded
@@ -862,6 +863,7 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
     monkeypatch.setattr(capture_shotgun_queries, "capture_task_split_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_task_dependency_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_hours_per_day_mutations", lambda *_args: [])
+    monkeypatch.setattr(capture_shotgun_queries, "capture_thumbnail_queries", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_project_calendar_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_user_calendar_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_recurring_calendar_mutations", lambda *_args: [])

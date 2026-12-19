@@ -669,16 +669,18 @@ fn new_field(
         })
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let computed = matches!(
-        data_type.as_str(),
-        "summary" | "calculated" | "pivot_column"
-    ) || javascript.as_ref().is_some_and(|javascript| {
-        javascript
-            .get("query")
-            .is_some_and(|query| !query.is_null())
-            || javascript.get("is_derived").and_then(Value::as_bool) == Some(true)
-            || javascript.get("is_aggregate").and_then(Value::as_bool) == Some(true)
-    });
+    // Image fields always store the own upload, even with a thumbnail query.
+    let computed = data_type != "image"
+        && (matches!(
+            data_type.as_str(),
+            "summary" | "calculated" | "pivot_column"
+        ) || javascript.as_ref().is_some_and(|javascript| {
+            javascript
+                .get("query")
+                .is_some_and(|query| !query.is_null())
+                || javascript.get("is_derived").and_then(Value::as_bool) == Some(true)
+                || javascript.get("is_aggregate").and_then(Value::as_bool) == Some(true)
+        }));
     let field_type = FieldType::new(&data_type, Metadata::new(official, javascript, None))?;
     let storage = if name == "id" {
         FieldStorage::Scalar("id".to_owned())

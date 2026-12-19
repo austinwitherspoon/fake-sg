@@ -192,6 +192,12 @@ pub(super) fn filter(
             if let Some(error) = unfilterable(schema, entity_name, name, relation, values) {
                 return Err(error);
             }
+            // The source ignores conditions on `image_source_entity`: every
+            // record matches, whatever the relation or value.
+            if name == "image_source_entity" && super::super::image_source::computed(entity, name)?
+            {
+                return Ok(SqlExpr::raw("1"));
+            }
             if name.contains('.') {
                 return dotted::filter(
                     schema,
