@@ -6876,10 +6876,15 @@ PASSWORD_CREATES: tuple[Any, ...] = ("", "ab", "   ", "\t", "a" * 41, " " * 41, 
 
 
 def ensure_asset_field(client: Shotgun, name: str, kind: str) -> None:
-    """Create a synthetic Asset field of one type when the site doesn't have it yet."""
+    """Create a synthetic Asset field of one type when the site doesn't have it yet.
+
+    Checkboxes get a ``False`` default, since the reference refuses to create
+    one without a default value.
+    """
     schema = client.schema_field_read("Asset")
     if name not in schema:
-        created = client.schema_field_create("Asset", kind, f"Fake SG {kind}")
+        properties = {"default_value": False} if kind == "checkbox" else None
+        created = client.schema_field_create("Asset", kind, f"Fake SG {kind}", properties)
         if created != name:
             raise ValueError(f"Unexpected synthetic field name: {created}")
         schema = client.schema_field_read("Asset", name)
@@ -7255,6 +7260,196 @@ def _capture_field_type_mutations(
                         "method": "delete", "kwargs": {"entity_type": record["type"], "entity_id": record["id"]},
                         "result": deleted,
                     }]))
+
+
+CALCULATED_FIELD = "sg_fake_sg_calculated"
+# Value fields the calculated formulas read, created on Asset when missing.
+CALCULATED_VALUE_FIELDS: tuple[tuple[str, str], ...] = (
+    ("sg_fake_sg_number", "number"), ("sg_fake_sg_percent", "percent"),
+    ("sg_fake_sg_duration", "duration"), *URL_TEMPLATE_VALUE_FIELDS,
+)
+# The site's archive label formula, rewritten for the synthetic Asset number field.
+ARCHIVE_LABEL_FORMULA = (
+    'Concat(UPPER({project.Project.code}), "-", IF({sg_fake_sg_number}<10,"000",'
+    'IF({sg_fake_sg_number}<100,"00",IF({sg_fake_sg_number}<1000,"0",""))),{sg_fake_sg_number})'
+)
+# Asset formulas: how CONCAT prints each value type, and dotted fields through `project`.
+ASSET_CALCULATED_FORMULAS: tuple[tuple[str, str], ...] = (
+    ("archive_label", ARCHIVE_LABEL_FORMULA),
+    ("number", "{sg_fake_sg_number}"),
+    ("number_plus_one", "{sg_fake_sg_number} + 1"),
+    ("concat_number", 'CONCAT("n", {sg_fake_sg_number})'),
+    ("concat_float", 'CONCAT("n", {sg_fake_sg_float})'),
+    ("concat_currency", 'CONCAT("n", {sg_fake_sg_currency})'),
+    ("concat_percent", 'CONCAT("n", {sg_fake_sg_percent})'),
+    ("concat_duration", 'CONCAT("n", {sg_fake_sg_duration})'),
+    ("concat_checkbox", 'CONCAT("n", {sg_fake_sg_checkbox})'),
+    ("concat_date", 'CONCAT("n", {sg_fake_sg_date})'),
+    ("concat_date_time", 'CONCAT("n", {sg_fake_sg_date_time})'),
+    ("concat_text", 'CONCAT("n", {description})'),
+    ("concat_status", 'CONCAT("n", {sg_status_list})'),
+    ("concat_list", 'CONCAT("n", {sg_asset_type})'),
+    ("concat_link", 'CONCAT("n", {project})'),
+    ("concat_literal_integer", 'CONCAT("n", 7)'),
+    ("concat_literal_float", 'CONCAT("n", 2.5)'),
+    ("concat_number_sum", 'CONCAT("n", {sg_fake_sg_number} + 1)'),
+    ("concat_number_product", 'CONCAT("n", {sg_fake_sg_number} * 2)'),
+    ("concat_number_quotient", 'CONCAT("n", {sg_fake_sg_number} / 2)'),
+    ("concat_negated_number", 'CONCAT("n", -{sg_fake_sg_number})'),
+    ("concat_if_number", 'CONCAT("n", IF({sg_fake_sg_checkbox}, {sg_fake_sg_number}, 0))'),
+    ("concat_len", 'CONCAT("n", LEN({description}))'),
+    ("concat_to_days", 'CONCAT("n", TO_DAYS({sg_fake_sg_duration}))'),
+    ("concat_comparison", 'CONCAT("n", {sg_fake_sg_number} < 10)'),
+    ("concat_unknown_field", 'CONCAT("n", {sg_fake_sg_missing})'),
+    ("concat_integer_sum", 'CONCAT("n", {sg_fake_sg_number} + {sg_fake_sg_number})'),
+    ("concat_integer_difference", 'CONCAT("n", {sg_fake_sg_number} - {sg_fake_sg_number})'),
+    ("concat_integer_product", 'CONCAT("n", {sg_fake_sg_number} * {sg_fake_sg_number})'),
+    ("concat_integer_quotient", 'CONCAT("n", {sg_fake_sg_number} / {sg_fake_sg_number})'),
+    ("concat_currency_sum", 'CONCAT("n", {sg_fake_sg_currency} + 1)'),
+    ("concat_percent_sum", 'CONCAT("n", {sg_fake_sg_percent} + 1)'),
+    ("concat_duration_sum", 'CONCAT("n", {sg_fake_sg_duration} + {sg_fake_sg_duration})'),
+    ("concat_if_literal_first", 'CONCAT("n", IF({sg_fake_sg_checkbox}, 0, {sg_fake_sg_number}))'),
+    ("concat_if_float", 'CONCAT("n", IF({sg_fake_sg_checkbox}, {sg_fake_sg_float}, {sg_fake_sg_number}))'),
+    ("if_mixed_types", 'IF({sg_fake_sg_checkbox}, "yes", 1)'),
+    ("if_number_branches", "IF({sg_fake_sg_checkbox}, {sg_fake_sg_number}, 2.5)"),
+    ("negated_number", "-{sg_fake_sg_number}"),
+    ("negated_literal", "-1"),
+    ("subtract_from_literal", "1 - {sg_fake_sg_number}"),
+    ("bare_float", "{sg_fake_sg_float}"),
+    ("bare_currency", "{sg_fake_sg_currency}"),
+    ("bare_percent", "{sg_fake_sg_percent}"),
+    ("bare_duration", "{sg_fake_sg_duration}"),
+    ("bare_checkbox", "{sg_fake_sg_checkbox}"),
+    ("bare_date", "{sg_fake_sg_date}"),
+    ("bare_date_time", "{sg_fake_sg_date_time}"),
+    ("bare_text", "{description}"),
+    ("bare_status", "{sg_status_list}"),
+    ("bare_list", "{sg_asset_type}"),
+    ("bare_link", "{project}"),
+    ("bare_unknown_field", "{sg_fake_sg_missing}"),
+    ("text_plus_number", '{description} + 1'),
+    ("comparison", "{sg_fake_sg_number} < 10"),
+    ("dotted_code", "{project.Project.code}"),
+    ("dotted_upper", "UPPER({project.Project.code})"),
+    ("dotted_name", 'CONCAT({project.Project.name}, "!")'),
+    ("dotted_len", "LEN({project.Project.code})"),
+    ("dotted_missing_field", "{project.Project.sg_fake_sg_missing}"),
+    ("dotted_wrong_type", "{project.Shot.code}"),
+    ("dotted_is_empty", "IS_EMPTY({project.Shot.code})"),
+    # Leave the archive label in place for the Task formulas that read it.
+    ("archive_label_again", ARCHIVE_LABEL_FORMULA),
+)
+# Task formulas: dotted fields through the polymorphic `entity` link and more hops.
+TASK_CALCULATED_FORMULAS: tuple[tuple[str, str], ...] = (
+    ("dotted_text", "{entity.Asset.code}"),
+    ("dotted_number", "{entity.Asset.sg_fake_sg_number}"),
+    ("dotted_number_sum", "{entity.Asset.sg_fake_sg_number} + 1"),
+    ("dotted_concat_number", 'CONCAT("n", {entity.Asset.sg_fake_sg_number})'),
+    ("dotted_float_product", "{entity.Asset.sg_fake_sg_float} * 2"),
+    ("dotted_duration_days", "TO_DAYS({entity.Asset.sg_fake_sg_duration})"),
+    ("dotted_date", "{entity.Asset.sg_fake_sg_date}"),
+    ("dotted_date_add", "{entity.Asset.sg_fake_sg_date} + 1"),
+    ("dotted_checkbox", 'IF({entity.Asset.sg_fake_sg_checkbox}, "yes", "no")'),
+    ("dotted_two_hops", "UPPER({entity.Asset.project.Project.code})"),
+    ("dotted_calculated", "{entity.Asset.sg_fake_sg_calculated}"),
+    ("dotted_wrong_type", "{entity.Shot.code}"),
+    ("dotted_is_empty", "IS_EMPTY({entity.Asset.code})"),
+    ("dotted_unset_link", "{step.Step.code}"),
+    ("dotted_project", "{project.Project.code}"),
+)
+
+
+def ensure_calculated_field(client: Shotgun, entity_type: str) -> None:
+    """Create the synthetic ``sg_fake_sg_calculated`` field on one entity type when it is missing."""
+    schema = client.schema_field_read(entity_type)
+    if CALCULATED_FIELD not in schema:
+        created = client.schema_field_create(
+            entity_type, "calculated", "Fake SG calculated", {"calculated_function": "1"},
+        )
+        if created != CALCULATED_FIELD:
+            raise ValueError(f"Unexpected synthetic field name: {created}")
+        schema = client.schema_field_read(entity_type, CALCULATED_FIELD)
+    if schema[CALCULATED_FIELD]["data_type"]["value"] != "calculated":
+        raise ValueError(f"Existing synthetic field {entity_type}.{CALCULATED_FIELD} has the wrong data type")
+
+
+def capture_calculated_field_queries(
+    client: Shotgun, private_values: list[str | None],
+) -> list[dict[str, Any]]:
+    """Capture the values calculated fields return for formulas over each field type.
+
+    It makes sure Asset has the synthetic value fields and Asset and Task have
+    a synthetic ``sg_fake_sg_calculated`` field, then sets that field to each
+    formula in turn with ``schema_field_update`` and records the renderer the
+    server picks and the value it returns for every capture record. The Asset
+    formulas cover how ``CONCAT`` prints each type and dotted fields through
+    the Project link; the Task formulas follow its ``entity`` link, including
+    a missing link, a link of another type, and a dotted calculated field.
+    The fields stay on the site; the capture Project and records are retired.
+    """
+    for name, kind in CALCULATED_VALUE_FIELDS:
+        ensure_asset_field(client, name, kind)
+    for entity_type in ("Asset", "Task"):
+        ensure_calculated_field(client, entity_type)
+    recorder = NoteMutationRecorder(client)
+    project = recorder.create("Project", {
+        "name": f"fake-sg calculated capture {uuid4().hex}", "code": "fake-sg calc",
+    })
+    records: list[dict[str, Any]] = []
+    try:
+        full = recorder.create("Asset", {
+            "project": project, "code": "full", "description": "Mixed Case", "sg_status_list": "ip",
+            "sg_asset_type": "Character", "sg_fake_sg_number": 7, "sg_fake_sg_float": 2.5,
+            "sg_fake_sg_currency": 1234.5, "sg_fake_sg_percent": 15, "sg_fake_sg_duration": 600,
+            "sg_fake_sg_checkbox": True, "sg_fake_sg_date": "2035-05-07",
+            "sg_fake_sg_date_time": datetime(2035, 5, 7, 12, 30, tzinfo=timezone.utc),
+        })
+        large = recorder.create("Asset", {
+            "project": project, "code": "large", "sg_fake_sg_number": 1234567,
+            "sg_fake_sg_float": 1234567.125, "sg_fake_sg_currency": -3.0, "sg_fake_sg_percent": 0,
+            "sg_fake_sg_duration": 0, "sg_fake_sg_checkbox": False,
+        })
+        negative = recorder.create("Asset", {
+            "project": project, "code": "negative", "sg_fake_sg_number": -1234, "sg_fake_sg_float": -0.5,
+        })
+        boundary = recorder.create("Asset", {
+            "project": project, "code": "boundary", "sg_fake_sg_number": 1000, "sg_fake_sg_float": 0.1234567,
+            "sg_fake_sg_currency": 0.005, "sg_fake_sg_percent": 100, "sg_fake_sg_duration": 480,
+            "sg_fake_sg_checkbox": True,
+        })
+        empty = recorder.create("Asset", {"project": project, "code": "empty"})
+        assets = [full, large, negative, boundary, empty]
+        tasks = [
+            recorder.create("Task", {"project": project, "content": "full", "entity": full}),
+            recorder.create("Task", {"project": project, "content": "large", "entity": large}),
+            recorder.create("Task", {"project": project, "content": "empty", "entity": empty}),
+            recorder.create("Task", {"project": project, "content": "unlinked"}),
+        ]
+        records = assets + tasks
+
+        def evaluate(entity_type: str, formula: str, targets: list[dict[str, Any]]) -> dict[str, Any]:
+            """Set the calculated formula, then read its renderer and each record's value."""
+            updated = client.schema_field_update(entity_type, CALCULATED_FIELD, {"calculated_function": formula})
+            properties = client.schema_field_read(entity_type, CALCULATED_FIELD)[CALCULATED_FIELD]["properties"]
+            values = [
+                client.find_one(entity_type, [["id", "is", target["id"]]], [CALCULATED_FIELD])[CALCULATED_FIELD]
+                for target in targets
+            ]
+            return {
+                "formula": formula, "updated": updated,
+                "renderer": properties["renderer"]["value"], "values": values,
+            }
+
+        for label, formula in ASSET_CALCULATED_FORMULAS:
+            recorder.run(f"asset/{label}", lambda formula=formula: evaluate("Asset", formula, assets))
+        for label, formula in TASK_CALCULATED_FORMULAS:
+            recorder.run(f"task/{label}", lambda formula=formula: evaluate("Task", formula, tasks))
+    finally:
+        for record in reversed(records):
+            client.delete(record["type"], record["id"])
+        client.delete("Project", project["id"])
+    check_public_data(recorder.steps, private_values)
+    return recorder.steps
 
 
 def capture_mutation_defaults(
@@ -10428,6 +10623,7 @@ STANDALONE_SECTIONS = {
     "thumbnail_queries": capture_thumbnail_queries,
     "dotted_queries": capture_dotted_queries,
     "field_type_mutations": capture_field_type_mutations,
+    "calculated_field_queries": capture_calculated_field_queries,
     "summarize_queries": capture_summarize_queries,
     "text_search_queries": capture_text_search_queries,
     "page_settings_queries": capture_page_settings_queries,

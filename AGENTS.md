@@ -49,7 +49,14 @@ filtered; symmetric links are not yet verified against a real site that has one.
 `url_template_template` (`src/shotgun_api/url_template.rs`): tokens print
 values as PostgreSQL text, HTML-escaped, and any token that isn't a plain
 value field nulls the result. They are read-only, unfilterable, unsortable,
-and not summarizable; grouping on any field the JavaScript schema marks
+and not summarizable. Calculated fields are evaluated on read
+(`src/shotgun_api/computed.rs`): formulas are type-checked first, and a parse
+failure or refused type (a checkbox, status, or link in `CONCAT`, a dotted
+path other than one single-entity hop to a stored field) nulls the field for
+every record; `CONCAT` prints number fields as grouped integers, literals and
+arithmetic with six decimals, currency with two, percents with `%`, and
+durations in days; setting a formula re-infers its renderer from the result
+type. Grouping on any field the JavaScript schema marks
 `no_grouping` faults, and REST `_batch` rejects read-only fields up front.
 Unsupported reads return faults.
 Basic scalar (including footage, password, serializable, color, and the
@@ -294,7 +301,10 @@ the reference leaves existing Tasks alone but schedules new and edited Tasks
 with the new day length), `python_tests/test_thumbnail_queries.py` replays
 `thumbnail_queries` (coloured uploads to Shots, Assets, Tasks, Versions, and
 Notes, recorded by colour), and
-  `python_tests/test_permission_queries.py` replays `permission_queries`. Recapture these standalone
+  `python_tests/test_permission_queries.py` replays `permission_queries`, and
+  `python_tests/test_calculated_fields.py` replays `calculated_field_queries`
+  (formulas set one by one on synthetic `sg_fake_sg_calculated` fields on Asset
+  and Task, which stay on the reference site). Recapture these standalone
   sections with `uv run --script scripts/capture_shotgun_queries.py --section <name>`.
 - `UNOFFICIAL_APIS.md`: observed web-app-only endpoints (permissions, site
   preferences, and the legacy thumbnail URL route) and their implementation status.

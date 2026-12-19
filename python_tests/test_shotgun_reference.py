@@ -64,7 +64,7 @@ def test_rest_sections_select_shared_standalone_captures() -> None:
     """Include standalone phase-exit captures without the RPC-only sections."""
     excluded = {
         "authentication_queries", "permission_queries", "subscription_queries", "hours_per_day_mutations",
-        "thumbnail_queries",
+        "thumbnail_queries", "calculated_field_queries",
     }
     sections = set(capture_shotgun_queries.REST_SECTIONS)
     assert not sections & excluded

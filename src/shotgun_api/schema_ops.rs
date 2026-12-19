@@ -1463,8 +1463,14 @@ pub(super) fn schema_field_create(
                 ));
             };
             let rend = match renderer.as_deref() {
-                Some("number") | None => "float".to_owned(),
+                Some("number") => "float".to_owned(),
                 Some(other) => other.to_owned(),
+                None => super::computed::infer_calculated_renderer(
+                    schema,
+                    &schema.entities[&entity_type],
+                    &func,
+                )?
+                .to_owned(),
             };
             official_props.insert(
                 "default_value".to_owned(),
@@ -1949,6 +1955,8 @@ pub(super) fn schema_field_update(
     let mut pending_default_value: Option<(Value, &Value)> = None;
     let mut updated_valid_values: Option<Vec<String>> = None;
     let mut updated_valid_types: Option<Vec<String>> = None;
+    let mut updated_formula: Option<String> = None;
+    let mut renderer_given = false;
 
     for (prop_name, value, raw_item) in &props {
         if *prop_name == "unique" {
@@ -2131,8 +2139,10 @@ pub(super) fn schema_field_update(
                 {
                     prop.insert("value".to_owned(), Value::String(text.to_owned()));
                 }
+                updated_formula = Some(text.to_owned());
             }
             "renderer" => {
+                renderer_given = true;
                 let Some(text) = value.as_str() else {
                     return Err(fault(format!(
                         "API schema_field_update() invalid 'renderer' value:\n{}",
@@ -2147,6 +2157,21 @@ pub(super) fn schema_field_update(
                 }
             }
             _ => {}
+        }
+    }
+
+    // A new formula gets the renderer of its result type unless the request names one.
+    if let Some(formula) = updated_formula.filter(|_| !renderer_given) {
+        let renderer = super::computed::infer_calculated_renderer(
+            schema,
+            &schema.entities[&entity_type],
+            &formula,
+        )?;
+        if let Some(prop) = official
+            .pointer_mut("/properties/renderer")
+            .and_then(Value::as_object_mut)
+        {
+            prop.insert("value".to_owned(), Value::String(renderer.to_owned()));
         }
     }
 

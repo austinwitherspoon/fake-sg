@@ -4,6 +4,14 @@
 //! materialized as stored columns. Instead, `read` evaluates them dynamically
 //! against the current database state so mutations to underlying records are
 //! immediately reflected.
+//!
+//! Calculated formulas are type-checked before they are evaluated, as Shotgun
+//! does: a formula that doesn't parse or mixes types it refuses (such as a
+//! checkbox in `CONCAT`, or a dotted path other than one single-entity hop to
+//! a stored field) is null for every record. `CONCAT` prints each value by its
+//! type, and the same types give the renderer reported when a formula is set
+//! (`infer_calculated_renderer`). `python_tests/test_calculated_fields.py`
+//! replays the reference behavior captured in `calculated_field_queries`.
 
 use std::collections::BTreeSet;
 
@@ -236,8 +244,9 @@ pub(super) fn evaluate_summary(
 
 /// Evaluate a `calculated` field (for example, `Task.workload`) for one record.
 ///
-/// Formulas are parsed and evaluated dynamically against the record's current
-/// field values. Invalid formulas, type mismatches, or division by zero return
+/// Formulas are parsed, type-checked, and evaluated dynamically against the
+/// record's current field values, following single-entity dotted fields.
+/// Invalid formulas, type mismatches, or division by zero return
 /// `Value::Null`, matching Shotgun's API behavior.
 #[allow(
     clippy::too_many_arguments,
@@ -273,11 +282,386 @@ pub(super) fn evaluate_calculated(
     let Some(formula) = calculated.function()? else {
         return Ok(Value::Null);
     };
-    let value = match parse_formula(formula) {
-        Some(expr) => context.eval(&expr)?,
-        None => CalcValue::Null(NullKind::Any),
+    Ok(match context.eval_formula(formula)? {
+        Some(value) => value.into_json(),
+        None => Value::Null,
+    })
+}
+
+/// Work out the renderer Shotgun gives a calculated field for one formula.
+///
+/// The reference picks it from the formula's result type whenever the
+/// formula is set, even when the formula is invalid: a formula that doesn't
+/// parse, or a bare field it can't read, is `text`, and an invalid call keeps
+/// the type its function returns.
+pub(super) fn infer_calculated_renderer(
+    schema: &Schema,
+    entity: &Entity,
+    formula: &str,
+) -> ReadResult<&'static str> {
+    let Some(expr) = parse_formula(formula) else {
+        return Ok("text");
     };
-    Ok(value.into_json())
+    let mut checker = TypeChecker {
+        schema,
+        entity,
+        visiting: BTreeSet::new(),
+    };
+    Ok(checker.check(&expr)?.ty.renderer())
+}
+
+/// Static type of a formula expression, worked out before any record is read.
+///
+/// Shotgun type-checks a formula as a whole: when any part is invalid, such as
+/// a checkbox inside `CONCAT`, a link field, or a dotted path it can't follow,
+/// the field is null for every record. The numeric types are kept apart
+/// because `CONCAT` prints each one differently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CalcType {
+    /// A `number` field (or `id`), printed as a comma-grouped integer.
+    Integer,
+    /// Literals and arithmetic results, printed with six decimals.
+    Float,
+    /// A `currency` field, printed with two decimals.
+    Currency,
+    /// A `percent` field, printed with `%` and used as a fraction in arithmetic.
+    Percent,
+    Duration,
+    /// Text, including `list` fields.
+    Text,
+    Bool,
+    Date,
+    DateTime,
+    /// A `status_list` field, which `CONCAT` refuses.
+    Status,
+    /// A summary or pivot value whose type isn't checked.
+    Any,
+}
+
+impl CalcType {
+    /// Return the formula type of a stored field, or `None` when formulas can't read it.
+    fn of_field(data_type: &FieldType) -> Option<Self> {
+        Some(match data_type {
+            FieldType::Number(_) => Self::Integer,
+            FieldType::Float(_) => Self::Float,
+            FieldType::Currency(_) => Self::Currency,
+            FieldType::Percent(_) => Self::Percent,
+            FieldType::Duration(_) => Self::Duration,
+            FieldType::Checkbox(_) => Self::Bool,
+            FieldType::Text(_) | FieldType::List(_) => Self::Text,
+            FieldType::StatusList(_) => Self::Status,
+            FieldType::Date(_) => Self::Date,
+            FieldType::DateTime(_) => Self::DateTime,
+            _ => return None,
+        })
+    }
+
+    /// Return whether arithmetic accepts this type as a number.
+    fn is_numeric(self) -> bool {
+        matches!(
+            self,
+            Self::Integer | Self::Float | Self::Currency | Self::Percent | Self::Any
+        )
+    }
+
+    /// Return whether `IF` branches or comparison operands of these types can be mixed.
+    fn compatible(self, other: Self) -> bool {
+        self == other
+            || self == Self::Any
+            || other == Self::Any
+            || (self.is_numeric() && other.is_numeric())
+            || matches!(
+                (self, other),
+                (Self::Text, Self::Status) | (Self::Status, Self::Text)
+            )
+    }
+
+    /// Return whether this type can be used as a true-or-false condition.
+    fn is_bool(self) -> bool {
+        matches!(self, Self::Bool | Self::Any)
+    }
+
+    /// Return whether text functions accept this type.
+    fn is_text(self) -> bool {
+        matches!(self, Self::Text | Self::Any)
+    }
+
+    /// Return whether `CONCAT` can print this type.
+    fn is_printable(self) -> bool {
+        !matches!(self, Self::Bool | Self::Status)
+    }
+
+    /// Return the renderer Shotgun reports for a formula of this type.
+    fn renderer(self) -> &'static str {
+        match self {
+            Self::Integer | Self::Float | Self::Any => "float",
+            Self::Currency => "currency",
+            Self::Percent => "percent",
+            Self::Duration => "duration",
+            Self::Text => "text",
+            Self::Bool => "checkbox",
+            Self::Date => "date",
+            Self::DateTime => "date_time",
+            Self::Status => "status_list",
+        }
+    }
+}
+
+/// A formula expression's static type and whether the expression is valid.
+///
+/// An invalid expression still has a type, which decides the renderer.
+#[derive(Clone, Copy, Debug)]
+struct Checked {
+    ty: CalcType,
+    valid: bool,
+}
+
+/// A dotted formula field such as `{project.Project.code}`, resolved against the schema.
+///
+/// Shotgun follows exactly one single-entity link, to a stored field of a type
+/// the link allows; anything else makes the formula invalid.
+struct DottedField<'a> {
+    link: &'a schema::Field,
+    target_type: &'a str,
+    /// The target field, or `None` for the target's `id`.
+    target: Option<&'a schema::Field>,
+    ty: CalcType,
+}
+
+/// Resolve a dotted formula field, returning `None` when Shotgun can't follow it.
+fn resolve_dotted<'a>(
+    schema: &'a Schema,
+    entity: &'a Entity,
+    name: &'a str,
+) -> ReadResult<Option<DottedField<'a>>> {
+    let mut parts = name.split('.');
+    let (Some(link_name), Some(target_type), Some(target_name), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Ok(None);
+    };
+    let Some(link) = entity.fields.get(link_name) else {
+        return Ok(None);
+    };
+    let FieldType::Entity(metadata) = &link.data_type else {
+        return Ok(None);
+    };
+    if link.storage.entity_columns().is_none()
+        || !metadata
+            .allowed_types()?
+            .is_some_and(|types| types.contains(&target_type))
+    {
+        return Ok(None);
+    }
+    let Some(target_entity) = schema.entities.get(target_type) else {
+        return Ok(None);
+    };
+    if target_name == "id" {
+        return Ok(Some(DottedField {
+            link,
+            target_type,
+            target: None,
+            ty: CalcType::Integer,
+        }));
+    }
+    let Some(target) = target_entity.fields.get(target_name) else {
+        return Ok(None);
+    };
+    let Some(ty) = CalcType::of_field(&target.data_type) else {
+        return Ok(None);
+    };
+    if target.storage.scalar_column().is_none() {
+        return Ok(None);
+    }
+    Ok(Some(DottedField {
+        link,
+        target_type,
+        target: Some(target),
+        ty,
+    }))
+}
+
+/// Static type checker for the formulas of one entity type.
+struct TypeChecker<'a> {
+    schema: &'a Schema,
+    entity: &'a Entity,
+    /// Calculated fields being checked, so a formula that refers to itself is invalid.
+    visiting: BTreeSet<String>,
+}
+
+impl TypeChecker<'_> {
+    /// Return the type of one `{field}` reference, or `None` when formulas can't read it.
+    fn field(&mut self, name: &str) -> ReadResult<Option<CalcType>> {
+        if name.contains('.') {
+            return Ok(resolve_dotted(self.schema, self.entity, name)?.map(|dotted| dotted.ty));
+        }
+        if name == "id" {
+            return Ok(Some(CalcType::Integer));
+        }
+        let Some(field) = self.entity.fields.get(name) else {
+            return Ok(None);
+        };
+        match &field.data_type {
+            FieldType::Calculated(metadata) => {
+                if !self.visiting.insert(name.to_owned()) {
+                    return Ok(None);
+                }
+                let ty = match metadata.function()?.and_then(parse_formula) {
+                    Some(expr) => {
+                        let checked = self.check(&expr)?;
+                        checked.valid.then_some(checked.ty)
+                    }
+                    None => None,
+                };
+                self.visiting.remove(name);
+                Ok(ty)
+            }
+            FieldType::Summary(_) | FieldType::PivotColumn(_) => Ok(Some(CalcType::Any)),
+            other => Ok(CalcType::of_field(other)),
+        }
+    }
+
+    /// Work out an expression's type and whether Shotgun accepts it.
+    fn check(&mut self, expr: &Expr) -> ReadResult<Checked> {
+        Ok(match expr {
+            Expr::Number(_) => Checked {
+                ty: CalcType::Float,
+                valid: true,
+            },
+            Expr::String(_) => Checked {
+                ty: CalcType::Text,
+                valid: true,
+            },
+            Expr::Bool(_) => Checked {
+                ty: CalcType::Bool,
+                valid: true,
+            },
+            Expr::Field(name) => match self.field(name)? {
+                Some(ty) => Checked { ty, valid: true },
+                None => Checked {
+                    ty: CalcType::Text,
+                    valid: false,
+                },
+            },
+            Expr::Binary { op, left, right } => {
+                let left = self.check(left)?;
+                let right = self.check(right)?;
+                let ty = binary_type(*op, left.ty, right.ty);
+                let fallback = match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => CalcType::Float,
+                    _ => CalcType::Bool,
+                };
+                Checked {
+                    ty: ty.unwrap_or(fallback),
+                    valid: left.valid && right.valid && ty.is_some(),
+                }
+            }
+            Expr::Call { name, args } => self.check_call(name, args)?,
+        })
+    }
+
+    /// Work out a function call's type and check its arguments.
+    fn check_call(&mut self, name: &str, args: &[Expr]) -> ReadResult<Checked> {
+        let checked = args
+            .iter()
+            .map(|arg| self.check(arg))
+            .collect::<ReadResult<Vec<_>>>()?;
+        let types: Vec<CalcType> = checked.iter().map(|arg| arg.ty).collect();
+        let (ty, accepted) = match (name, types.as_slice()) {
+            ("IF", [condition, then_type, else_type]) => (
+                *then_type,
+                condition.is_bool() && then_type.compatible(*else_type),
+            ),
+            ("IF", _) => (CalcType::Any, false),
+            ("AND" | "OR", types) => (
+                CalcType::Bool,
+                !types.is_empty() && types.iter().all(|ty| ty.is_bool()),
+            ),
+            ("NOT", [ty]) => (CalcType::Bool, ty.is_bool()),
+            ("IS_EMPTY", [_]) => (CalcType::Bool, true),
+            ("NOT" | "IS_EMPTY", _) => (CalcType::Bool, false),
+            ("TO_WEEKS" | "TO_DAYS" | "TO_HOURS" | "TO_MINUTES" | "TO_SECONDS", [ty]) => (
+                CalcType::Float,
+                matches!(ty, CalcType::Duration | CalcType::Any),
+            ),
+            ("TO_DURATION", [ty]) => (CalcType::Duration, ty.is_numeric()),
+            ("TO_DURATION", _) => (CalcType::Duration, false),
+            ("CEILING" | "FLOOR", [ty]) => (CalcType::Float, ty.is_numeric()),
+            ("MOD", [left, right]) => (CalcType::Float, left.is_numeric() && right.is_numeric()),
+            ("FIXED", [value, decimals]) => {
+                (CalcType::Text, value.is_numeric() && decimals.is_numeric())
+            }
+            ("CONCAT", types) => (
+                CalcType::Text,
+                !types.is_empty() && types.iter().all(|ty| ty.is_printable()),
+            ),
+            ("UPPER" | "LOWER", [ty]) => (CalcType::Text, ty.is_text()),
+            ("LEN", [ty]) => (CalcType::Float, ty.is_text()),
+            ("LEFT" | "RIGHT", [text, count]) => {
+                (CalcType::Text, text.is_text() && count.is_numeric())
+            }
+            ("MID", [text, start, length]) => (
+                CalcType::Text,
+                text.is_text() && start.is_numeric() && length.is_numeric(),
+            ),
+            ("TODAY", []) => (CalcType::Date, true),
+            ("NOW", []) => (CalcType::DateTime, true),
+            ("NETWORKDAYS", [start, end]) => (
+                CalcType::Duration,
+                matches!(start, CalcType::Date | CalcType::Any)
+                    && matches!(end, CalcType::Date | CalcType::Any),
+            ),
+            (
+                "TO_WEEKS" | "TO_DAYS" | "TO_HOURS" | "TO_MINUTES" | "TO_SECONDS" | "CEILING"
+                | "FLOOR" | "MOD" | "LEN",
+                _,
+            ) => (CalcType::Float, false),
+            ("FIXED" | "UPPER" | "LOWER" | "LEFT" | "RIGHT" | "MID", _) => (CalcType::Text, false),
+            ("TODAY", _) => (CalcType::Date, false),
+            ("NOW", _) => (CalcType::DateTime, false),
+            ("NETWORKDAYS", _) => (CalcType::Duration, false),
+            _ => (CalcType::Text, false),
+        };
+        Ok(Checked {
+            ty,
+            valid: accepted && checked.iter().all(|arg| arg.valid),
+        })
+    }
+}
+
+/// Return the result type of a binary operator, or `None` when the operands don't fit it.
+fn binary_type(op: BinOp, left: CalcType, right: CalcType) -> Option<CalcType> {
+    use CalcType::{Any, Date, Duration as Dur, Float};
+    match op {
+        BinOp::Add => match (left, right) {
+            (Dur, Dur) => Some(Dur),
+            (Date, other) if other.is_numeric() => Some(Date),
+            (Any, _) | (_, Any) => Some(Any),
+            _ if left.is_numeric() && right.is_numeric() => Some(Float),
+            _ => None,
+        },
+        BinOp::Sub => match (left, right) {
+            (Dur, Dur) => Some(Dur),
+            (Date, Date) => Some(Float),
+            (Date, other) if other.is_numeric() => Some(Date),
+            (Any, _) | (_, Any) => Some(Any),
+            _ if left.is_numeric() && right.is_numeric() => Some(Float),
+            _ => None,
+        },
+        BinOp::Mul => match (left, right) {
+            (Dur, other) | (other, Dur) if other.is_numeric() => Some(Dur),
+            _ if left.is_numeric() && right.is_numeric() => Some(Float),
+            _ => None,
+        },
+        BinOp::Div => match (left, right) {
+            (Dur, other) if other.is_numeric() => Some(Dur),
+            _ if left.is_numeric() && right.is_numeric() => Some(Float),
+            _ => None,
+        },
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            left.compatible(right).then_some(CalcType::Bool)
+        }
+    }
 }
 
 /// Type hint attached to a `Null` value so typed operations behave like Shotgun.
@@ -299,9 +683,17 @@ enum CalcValue {
     Null(NullKind),
     /// An undefined/error value (such as division by zero) that propagates as `None`.
     Undefined,
+    /// A literal or arithmetic result.
     Number(f64),
+    /// A `number` field value, or a value cast to that field's type by `IF`.
+    Integer(f64),
+    Currency(f64),
+    /// A `percent` field value in percent, such as `15` for 15%.
+    Percent(f64),
     Duration(i64),
     Text(String),
+    /// A `status_list` field's status code.
+    Status(String),
     Bool(bool),
     Date(NaiveDate),
     DateTime(NaiveDateTime),
@@ -309,13 +701,29 @@ enum CalcValue {
 
 impl CalcValue {
     /// Convert a calculated result into the JSON value returned by Shotgun's API.
+    ///
+    /// Number fields come back as floats and whole percents as integers, and a
+    /// null true-or-false result reads as `false`, as the reference returns them.
     fn into_json(self) -> Value {
         match self {
+            Self::Null(NullKind::Bool) => Value::Bool(false),
             Self::Null(_) | Self::Undefined => Value::Null,
             Self::Duration(minutes) => json!(minutes),
-            Self::Number(value) if value.is_finite() => json!(round_six_decimals(value)),
-            Self::Number(_) => Value::Null,
-            Self::Text(value) => Value::String(value),
+            Self::Percent(value) if value.fract() == 0.0 && value.is_finite() => {
+                json!(value as i64)
+            }
+            Self::Number(value)
+            | Self::Integer(value)
+            | Self::Currency(value)
+            | Self::Percent(value)
+                if value.is_finite() =>
+            {
+                json!(round_six_decimals(value))
+            }
+            Self::Number(_) | Self::Integer(_) | Self::Currency(_) | Self::Percent(_) => {
+                Value::Null
+            }
+            Self::Text(value) | Self::Status(value) => Value::String(value),
             Self::Bool(value) => Value::Bool(value),
             Self::Date(date) => Value::String(date.format("%Y-%m-%d").to_string()),
             Self::DateTime(dt) => Value::String(dt.format("%Y-%m-%d %H:%M:%S UTC").to_string()),
@@ -326,18 +734,61 @@ impl CalcValue {
     fn is_empty(&self) -> bool {
         match self {
             Self::Null(_) | Self::Undefined => true,
-            Self::Text(text) => text.is_empty(),
+            Self::Text(text) | Self::Status(text) => text.is_empty(),
             _ => false,
         }
     }
 
     /// Coerce a numeric value or numeric/untyped null to `f64` for arithmetic.
+    ///
+    /// Percents count as fractions, so 15% adds 0.15.
     fn as_number_or_zero(&self) -> Option<f64> {
         match self {
-            Self::Number(value) => Some(*value),
+            Self::Number(value) | Self::Integer(value) | Self::Currency(value) => Some(*value),
+            Self::Percent(value) => Some(value / 100.0),
             Self::Null(NullKind::Number | NullKind::Any) => Some(0.0),
             _ => None,
         }
+    }
+
+    /// Give a numeric value the static type of an `IF` result, keeping its amount.
+    fn cast(self, ty: CalcType) -> Self {
+        let raw = match &self {
+            Self::Number(value) | Self::Integer(value) | Self::Currency(value) => *value,
+            Self::Percent(value) => *value,
+            _ => return self,
+        };
+        match ty {
+            CalcType::Integer => Self::Integer(raw),
+            CalcType::Currency => Self::Currency(raw),
+            CalcType::Percent => Self::Percent(raw),
+            CalcType::Float => Self::Number(self.as_number_or_zero().unwrap_or(raw)),
+            _ => self,
+        }
+    }
+
+    /// Print one `CONCAT` argument the way the reference does for its type.
+    ///
+    /// Nulls print as nothing. `None` means the whole `CONCAT` is null, as for
+    /// an undefined result such as a division by zero.
+    fn concat_text(self, mins_per_day: f64) -> Option<String> {
+        Some(match self {
+            Self::Null(_) => String::new(),
+            Self::Text(text) => text,
+            Self::Integer(value) => format_fixed(value, 0),
+            Self::Number(value) => format_fixed(value, 6),
+            Self::Currency(value) => format_fixed(value, 2),
+            Self::Percent(value) => format!("{}%", format_fixed(value, 0)),
+            Self::Duration(minutes) => {
+                let days = minutes as f64 / mins_per_day;
+                let text = format_fixed(days, 2);
+                let text = text.trim_end_matches('0').trim_end_matches('.');
+                format!("{text} {}", if days == 1.0 { "day" } else { "days" })
+            }
+            Self::Date(date) => date.format("%Y-%m-%d").to_string(),
+            Self::DateTime(dt) => dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+            Self::Undefined | Self::Bool(_) | Self::Status(_) => return None,
+        })
     }
 
     /// Coerce a duration value or duration/untyped null to minutes for duration arithmetic.
@@ -358,7 +809,11 @@ impl CalcValue {
     fn is_number_typed(&self) -> bool {
         matches!(
             self,
-            Self::Number(_) | Self::Null(NullKind::Number | NullKind::Any)
+            Self::Number(_)
+                | Self::Integer(_)
+                | Self::Currency(_)
+                | Self::Percent(_)
+                | Self::Null(NullKind::Number | NullKind::Any)
         )
     }
 }
@@ -554,7 +1009,6 @@ enum Expr {
     String(String),
     Bool(bool),
     Field(String),
-    Neg(Box<Expr>),
     Binary {
         op: BinOp,
         left: Box<Expr>,
@@ -648,12 +1102,18 @@ impl Parser {
         Some(left)
     }
 
-    /// Parse a unary prefix expression (`-expr`, `+expr`).
+    /// Parse a unary prefix expression (`-number`, `+expr`).
+    ///
+    /// The reference only accepts a minus sign in front of a number literal:
+    /// a formula such as `-{field}` doesn't parse.
     fn parse_unary(&mut self) -> Option<Expr> {
         match self.peek() {
             Some(Token::Minus) => {
                 self.next();
-                Some(Expr::Neg(Box::new(self.parse_unary()?)))
+                match self.next()? {
+                    Token::Number(value) => Some(Expr::Number(-value)),
+                    _ => None,
+                }
             }
             Some(Token::Plus) => {
                 self.next();
@@ -739,13 +1199,89 @@ struct CalcContext<'a> {
 }
 
 impl<'a> CalcContext<'a> {
+    /// Start a type checker for this record's entity that knows which fields are being evaluated.
+    fn checker(&self) -> TypeChecker<'a> {
+        TypeChecker {
+            schema: self.schema,
+            entity: self.entity,
+            visiting: self.visiting.clone(),
+        }
+    }
+
+    /// Parse, type-check, and evaluate one formula for the current record.
+    ///
+    /// Returns `None` when the formula doesn't parse or Shotgun would reject
+    /// its types, which makes the field null for every record.
+    fn eval_formula(&mut self, formula: &str) -> ReadResult<Option<CalcValue>> {
+        let Some(expr) = parse_formula(formula) else {
+            return Ok(None);
+        };
+        if !self.checker().check(&expr)?.valid {
+            return Ok(None);
+        }
+        self.eval(&expr).map(Some)
+    }
+
+    /// Load a dotted field such as `{project.Project.code}` through the record's link.
+    ///
+    /// A missing link, or one to another entity type, gives a null of the
+    /// target field's type.
+    fn load_dotted(&mut self, name: &str) -> ReadResult<CalcValue> {
+        let Some(dotted) = resolve_dotted(self.schema, self.entity, name)? else {
+            return Ok(CalcValue::Null(NullKind::Any));
+        };
+        let null = dotted
+            .target
+            .map_or(CalcValue::Null(NullKind::Number), |target| {
+                sql_to_calc_value(SqlValue::Null, &target.data_type)
+            });
+        let Some((type_column, id_column)) = dotted.link.storage.entity_columns() else {
+            return Ok(null);
+        };
+        let sql = format!(
+            "SELECT {}, {} FROM {} WHERE id = ?1",
+            schema::quote(type_column),
+            schema::quote(id_column),
+            schema::quote(self.entity_name)
+        );
+        let link: Option<(Option<String>, Option<i64>)> = self
+            .transaction
+            .query_row(&sql, [self.record_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((Some(link_type), Some(link_id))) = link else {
+            return Ok(null);
+        };
+        if link_type != dotted.target_type {
+            return Ok(null);
+        }
+        let Some(target) = dotted.target else {
+            return Ok(CalcValue::Integer(link_id as f64));
+        };
+        let Some(column) = target.storage.scalar_column() else {
+            return Ok(null);
+        };
+        let sql = format!(
+            "SELECT {} FROM {} WHERE id = ?1",
+            schema::quote(column),
+            schema::quote(dotted.target_type)
+        );
+        let raw: Option<SqlValue> = self
+            .transaction
+            .query_row(&sql, [link_id], |row| row.get(0))
+            .optional()?;
+        Ok(sql_to_calc_value(
+            raw.unwrap_or(SqlValue::Null),
+            &target.data_type,
+        ))
+    }
+
     /// Load one referenced field from the current record as a typed `CalcValue`.
     fn load_field(&mut self, name: &str) -> ReadResult<CalcValue> {
         if name.contains('.') {
-            return Ok(CalcValue::Null(NullKind::Any));
+            return self.load_dotted(name);
         }
         if name == "id" {
-            return Ok(CalcValue::Number(self.record_id as f64));
+            return Ok(CalcValue::Integer(self.record_id as f64));
         }
         let Some(target_field) = self.entity.fields.get(name) else {
             return Ok(CalcValue::Null(NullKind::Any));
@@ -756,10 +1292,9 @@ impl<'a> CalcContext<'a> {
                     return Ok(CalcValue::Null(NullKind::Any));
                 }
                 let result = match metadata.function()? {
-                    Some(formula) => match parse_formula(formula) {
-                        Some(expr) => self.eval(&expr)?,
-                        None => CalcValue::Null(NullKind::Any),
-                    },
+                    Some(formula) => self
+                        .eval_formula(formula)?
+                        .unwrap_or(CalcValue::Null(NullKind::Any)),
                     None => CalcValue::Null(NullKind::Any),
                 };
                 self.visiting.remove(name);
@@ -805,11 +1340,6 @@ impl<'a> CalcContext<'a> {
             Expr::String(value) => Ok(CalcValue::Text(value.clone())),
             Expr::Bool(value) => Ok(CalcValue::Bool(*value)),
             Expr::Field(name) => self.load_field(name),
-            Expr::Neg(inner) => match self.eval(inner)? {
-                CalcValue::Number(value) => Ok(CalcValue::Number(-value)),
-                CalcValue::Null(NullKind::Number | NullKind::Any) => Ok(CalcValue::Number(0.0)),
-                _ => Ok(CalcValue::Null(NullKind::Any)),
-            },
             Expr::Binary { op, left, right } => {
                 let left = self.eval(left)?;
                 let right = self.eval(right)?;
@@ -827,11 +1357,15 @@ impl<'a> CalcContext<'a> {
                 let [cond, then_expr, else_expr] = args else {
                     return Ok(CalcValue::Null(NullKind::Any));
                 };
-                match self.eval(cond)? {
-                    CalcValue::Bool(true) => self.eval(then_expr),
-                    CalcValue::Bool(false) | CalcValue::Null(_) => self.eval(else_expr),
-                    _ => Ok(CalcValue::Null(NullKind::Any)),
-                }
+                // The result takes the first branch's type, which decides how
+                // `CONCAT` prints it.
+                let ty = self.checker().check(then_expr)?.ty;
+                let value = match self.eval(cond)? {
+                    CalcValue::Bool(true) => self.eval(then_expr)?,
+                    CalcValue::Bool(false) | CalcValue::Null(_) => self.eval(else_expr)?,
+                    _ => CalcValue::Null(NullKind::Any),
+                };
+                Ok(value.cast(ty))
             }
             "AND" => {
                 if args.is_empty() {
@@ -1001,10 +1535,9 @@ impl<'a> CalcContext<'a> {
                 }
                 let mut out = String::new();
                 for arg in args {
-                    match self.eval(arg)? {
-                        CalcValue::Text(text) => out.push_str(&text),
-                        CalcValue::Null(NullKind::Text | NullKind::Any) => {}
-                        _ => return Ok(CalcValue::Null(NullKind::Text)),
+                    match self.eval(arg)?.concat_text(mins_per_day) {
+                        Some(text) => out.push_str(&text),
+                        None => return Ok(CalcValue::Null(NullKind::Text)),
                     }
                 }
                 Ok(CalcValue::Text(out))
@@ -1224,11 +1757,18 @@ fn eval_binary(op: BinOp, left: CalcValue, right: CalcValue) -> CalcValue {
 }
 
 /// Evaluate a comparison operator between two values of compatible types.
+///
+/// Numbers compare by amount, with a null number counting as zero.
 fn eval_comparison(op: BinOp, left: CalcValue, right: CalcValue) -> CalcValue {
+    let numbers = (left.is_number_typed() && right.is_number_typed())
+        .then(|| left.as_number_or_zero().zip(right.as_number_or_zero()))
+        .flatten();
     let ordering = match (&left, &right) {
-        (CalcValue::Number(a), CalcValue::Number(b)) => a.partial_cmp(b),
+        _ if numbers.is_some() => numbers.and_then(|(a, b)| a.partial_cmp(&b)),
         (CalcValue::Duration(a), CalcValue::Duration(b)) => Some(a.cmp(b)),
-        (CalcValue::Text(a), CalcValue::Text(b)) => Some(a.cmp(b)),
+        (CalcValue::Text(a) | CalcValue::Status(a), CalcValue::Text(b) | CalcValue::Status(b)) => {
+            Some(a.cmp(b))
+        }
         (CalcValue::Bool(a), CalcValue::Bool(b)) => Some(a.cmp(b)),
         (CalcValue::Date(a), CalcValue::Date(b)) => Some(a.cmp(b)),
         (CalcValue::DateTime(a), CalcValue::DateTime(b)) => Some(a.cmp(b)),
@@ -1272,24 +1812,21 @@ fn sql_to_calc_value(value: SqlValue, data_type: &FieldType) -> CalcValue {
             | FieldType::Percent(_),
             SqlValue::Null,
         ) => CalcValue::Null(NullKind::Number),
-        (
-            FieldType::Number(_)
-            | FieldType::Float(_)
-            | FieldType::Currency(_)
-            | FieldType::Percent(_),
-            SqlValue::Integer(n),
-        ) => CalcValue::Number(n as f64),
-        (
-            FieldType::Number(_)
-            | FieldType::Float(_)
-            | FieldType::Currency(_)
-            | FieldType::Percent(_),
-            SqlValue::Real(r),
-        ) => CalcValue::Number(r),
+        (FieldType::Number(_), SqlValue::Integer(n)) => CalcValue::Integer(n as f64),
+        (FieldType::Number(_), SqlValue::Real(r)) => CalcValue::Integer(r),
+        (FieldType::Float(_), SqlValue::Integer(n)) => CalcValue::Number(n as f64),
+        (FieldType::Float(_), SqlValue::Real(r)) => CalcValue::Number(r),
+        (FieldType::Currency(_), SqlValue::Integer(n)) => CalcValue::Currency(n as f64),
+        (FieldType::Currency(_), SqlValue::Real(r)) => CalcValue::Currency(r),
+        (FieldType::Percent(_), SqlValue::Integer(n)) => CalcValue::Percent(n as f64),
+        (FieldType::Percent(_), SqlValue::Real(r)) => CalcValue::Percent(r),
         (FieldType::Checkbox(_), SqlValue::Null) => CalcValue::Null(NullKind::Bool),
         (FieldType::Checkbox(_), SqlValue::Integer(n)) => CalcValue::Bool(n != 0),
-        (FieldType::Text(_), SqlValue::Null) => CalcValue::Null(NullKind::Text),
-        (FieldType::Text(_), SqlValue::Text(text)) => CalcValue::Text(text),
+        (FieldType::Text(_) | FieldType::List(_) | FieldType::StatusList(_), SqlValue::Null) => {
+            CalcValue::Null(NullKind::Text)
+        }
+        (FieldType::Text(_) | FieldType::List(_), SqlValue::Text(text)) => CalcValue::Text(text),
+        (FieldType::StatusList(_), SqlValue::Text(text)) => CalcValue::Status(text),
         (FieldType::Date(_), SqlValue::Null) => CalcValue::Null(NullKind::Date),
         (FieldType::Date(_), SqlValue::Text(text)) => NaiveDate::parse_from_str(&text, "%Y-%m-%d")
             .map_or(CalcValue::Null(NullKind::Date), CalcValue::Date),
@@ -1410,5 +1947,13 @@ mod tests {
         assert!(parse_formula("IF(1 = 1, \"yes\", \"no\")").is_some());
         assert!(parse_formula("IF(1 <> 2, 1, 0)").is_some());
         assert!(parse_formula("IF(1 == 1, 1, 0)").is_none());
+    }
+
+    /// Verify a minus sign only negates number literals, as on the reference.
+    #[test]
+    fn unary_minus_only_negates_literals() {
+        assert_eq!(parse_formula("-1"), Some(Expr::Number(-1.0)));
+        assert!(parse_formula("1 - {number}").is_some());
+        assert!(parse_formula("-{number}").is_none());
     }
 }
