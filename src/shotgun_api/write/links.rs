@@ -10,7 +10,7 @@ use super::{
 use crate::shotgun_api::read::ReadError;
 use crate::{
     preferences::SitePreferences,
-    schema::{self, FieldType, Schema},
+    schema::{self, Field, FieldType, Schema},
 };
 
 /// Read the active `(entity_type, entity_id)` targets of a routed multi-entity field.
@@ -202,11 +202,8 @@ pub(super) fn update_multi(
                 desired.contains(link)
             };
             if remove && *visible {
-                if route.join == "Phase" {
-                    // A Project's Phases can't outlive it, so the source destroys them.
-                    initialize_id_sequence(transaction, route.join)?;
-                    transaction.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?;
-                } else if let Some((kind, target)) = route.reverse_columns {
+                if let Some((kind, target)) = route.reverse_columns {
+                    // Phases unlinked here are destroyed once their events are logged.
                     transaction.execute(
                         &format!(
                             "UPDATE {table} SET {} = NULL, {} = NULL WHERE id = ?1",
@@ -243,6 +240,22 @@ pub(super) fn update_multi(
                 }
                 changed = true;
             }
+        }
+    }
+    if mode == "remove"
+        && route.join == "Phase"
+        && let Some((kind_column, id_column)) = route.reverse_columns
+    {
+        // The source destroys the named Phases even when another Project has them.
+        for (_, id) in desired.iter().filter(|link| !existing.contains_key(link)) {
+            transaction.execute(
+                &format!(
+                    "UPDATE {table} SET {} = NULL, {} = NULL WHERE id = ?1",
+                    schema::quote(kind_column),
+                    schema::quote(id_column)
+                ),
+                [id],
+            )?;
         }
     }
     if mode != "remove" {
@@ -337,4 +350,20 @@ pub(super) fn update_multi(
         }
     }
     Ok(changed)
+}
+
+/// Tell whether a multi-entity field lists records that point back at its owner.
+///
+/// Such a field stores nothing itself: changing it changes the listed records.
+pub(in crate::shotgun_api) fn is_reverse_link(
+    schema: &Schema,
+    owner: &str,
+    field_name: &str,
+    field: &Field,
+) -> Result<bool, ReadError> {
+    Ok(
+        crate::shotgun_api::read::multi_route(schema, owner, field_name, field)?
+            .reverse_columns
+            .is_some(),
+    )
 }

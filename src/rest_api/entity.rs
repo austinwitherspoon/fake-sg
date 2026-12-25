@@ -16,7 +16,7 @@ use super::{
     error::{self, RestError},
     inflect,
     params::{
-        DEFAULT_PAGE_SIZE, ParamError, ReadKind, ReadParams, RecordParams, RecordRoute,
+        DEFAULT_PAGE_SIZE, FileAlt, ParamError, ReadKind, ReadParams, RecordParams, RecordRoute,
         parse_query, simple_filters, validate_read, validate_record,
     },
     search::{self, FilterMedia},
@@ -233,6 +233,8 @@ pub(super) enum Reply {
     Json(Value),
     /// Stored bytes sent with their own content type.
     File(String, StoredFile),
+    /// The answer for an image whose thumbnail is still pending.
+    Pending(Response),
 }
 
 impl From<Value> for Reply {
@@ -262,6 +264,7 @@ where
         Ok(Ok(Reply::File(file_type, file))) => {
             crate::shotgun_api::stored_file_response(&file_type, file).await
         }
+        Ok(Ok(Reply::Pending(response))) => response,
         Ok(Err(ReadFailure::Rest(error))) => return error.render(content_type, head),
         Ok(Err(ReadFailure::Rendered(response))) => response,
         Ok(Err(ReadFailure::Server)) => error::server_error(content_type),
@@ -443,7 +446,8 @@ fn relationship_body(
 /// The reference also serves an attachment's own bytes as its thumbnail;
 /// for images it serves the uploaded original for `alt=original`, but
 /// fake-sg keeps only the rendered JPEG, so both return that. A file without
-/// stored bytes is `File not found`. Image downloads serve the record's own
+/// stored bytes is `File not found`. An image whose thumbnail is pending has
+/// only the placeholder picture, served as its thumbnail. Image downloads serve the record's own
 /// upload even while a thumbnail query shows another record's image (a Task
 /// without one serves its entity's upload), as the reference does. `options`
 /// are ignored, so retired records are not found.
@@ -492,7 +496,7 @@ fn file_body(
             let path = format!("{}/{field}", request.path());
             Ok(json!({"data": data, "links": {"self": path}}).into())
         }
-        Some(_) => {
+        Some(alt) => {
             // The unexpanded value names the stored file. Downloads serve the
             // record's own upload, not an image its thumbnail query shows.
             let mut read = read;
@@ -513,6 +517,11 @@ fn file_body(
                 Value::Object(link) => link.get("url").and_then(Value::as_str),
                 _ => None,
             };
+            if let Some(response) = reference.and_then(|reference| {
+                crate::shotgun_api::pending_download(reference, alt == FileAlt::Original)
+            }) {
+                return Ok(Reply::Pending(response));
+            }
             match reference {
                 Some(reference) => match crate::shotgun_api::op_stored_file(context, reference)? {
                     Some((content_type, file)) => Ok(Reply::File(content_type, file)),

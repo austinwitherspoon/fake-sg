@@ -1,6 +1,6 @@
 //! Apply Shotgun mutations atomically to the cloned SQLite database.
 
-use std::{borrow::Cow, time::Duration};
+use std::{borrow::Cow, collections::BTreeSet, time::Duration};
 
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params_from_iter,
@@ -22,7 +22,7 @@ use crate::{
 mod booking;
 mod links;
 mod page;
-mod phase;
+pub(super) mod phase;
 mod retire;
 mod stamps;
 mod task_template;
@@ -33,8 +33,8 @@ use booking::{
     apply_booking_date_updates, booking_date_values, booking_user_project, contract_values,
     sync_booking_user_project, validate_booking_create, validate_contract_write,
 };
-pub(super) use links::read_multi_links;
 use links::update_multi;
+pub(super) use links::{is_reverse_link, read_multi_links};
 pub(super) use retire::mark_retired;
 use retire::retire;
 use upload::reject_uploaded_urls;
@@ -1266,13 +1266,30 @@ fn claimed_user(
 }
 
 /// Log the read states that new text on an existing Note causes for the caller.
+///
+/// A script has no read state, so its text only makes the Note unread for the
+/// people who had read it.
 fn log_note_reread(
     schema: &Schema,
     transaction: &Transaction<'_>,
     note: i64,
 ) -> Result<(), ReadError> {
-    let was_read = super::user_state::is_set(transaction, "Note", note, "read_by_current_user")?;
     let project = super::event_log::entity_project_id(schema, transaction, "Note", note)?;
+    if super::user_state::is_script(transaction)? {
+        if super::user_state::forget_readers(transaction, note)? {
+            super::event_log::log_reading(
+                schema,
+                transaction,
+                "Note",
+                note,
+                "read_by_current_user",
+                "unread",
+                project,
+            )?;
+        }
+        return Ok(());
+    }
+    let was_read = super::user_state::is_set(transaction, "Note", note, "read_by_current_user")?;
     super::event_log::log_note_reread(schema, transaction, note, project, was_read)
 }
 
@@ -1695,6 +1712,8 @@ fn batch(
     })?;
     let mut results = Vec::with_capacity(calls.len());
     let latest_event = super::event_log::latest_event(schema, transaction)?;
+    let mut created_events = BTreeSet::new();
+    let mut chosen_events = BTreeSet::new();
     for (index, call) in calls.iter().enumerate() {
         let method = call
             .get("request_type")
@@ -1716,14 +1735,54 @@ fn batch(
             ValueRules::Rpc,
             create_ids,
         ) {
-            Ok(result) => results.push(result),
+            Ok(result) => {
+                if method == "create"
+                    && let Some(event) = event_id(&result)
+                {
+                    if has_field(&request, "id") {
+                        chosen_events.insert(event);
+                    } else {
+                        created_events.insert(event);
+                    }
+                }
+                results.push(result);
+            }
             Err(error) => return Err(batch_fault(index, error)),
         }
     }
     if let Some(latest_event) = latest_event {
-        super::event_log::order_batch_events(transaction, latest_event)?;
+        let moved = super::event_log::order_batch_events(
+            transaction,
+            latest_event,
+            &created_events,
+            &chosen_events,
+        )?;
+        for result in &mut results {
+            if let Some(id) = event_id(result).and_then(|id| moved.get(&id)) {
+                result["id"] = json!(id);
+            }
+        }
     }
     Ok(Value::Array(results))
+}
+
+/// Return the ID of the EventLogEntry a mutation returned, if it returned one.
+fn event_id(result: &Value) -> Option<i64> {
+    (result.get("type")?.as_str()? == "EventLogEntry")
+        .then(|| result.get("id")?.as_i64())
+        .flatten()
+}
+
+/// Tell whether a mutation request sets the named field.
+fn has_field(request: &Value, name: &str) -> bool {
+    request
+        .get("fields")
+        .and_then(Value::as_array)
+        .is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some(name))
+        })
 }
 
 /// Wrap a subrequest's RPC message without changing its REST details or internal errors.
@@ -1856,7 +1915,7 @@ fn create_with_schedule_mode(
                 .to_owned(),
         );
     }
-    let mut supplied = std::collections::BTreeSet::new();
+    let mut supplied = BTreeSet::new();
     for entry in fields {
         let field = entry
             .get("field_name")
@@ -2291,6 +2350,7 @@ fn create_with_schedule_mode(
         )?;
     }
     if name == "Note"
+        && read_field.is_some()
         && fields.iter().any(|entry| {
             entry.get("field_name").and_then(Value::as_str) == Some("content")
                 && entry.get("value").is_some_and(|value| !value.is_null())
@@ -2941,7 +3001,7 @@ fn update_with(
     }
     // Attachments made for this write's URL fields, linked once its events are logged.
     let mut url_attachments = Vec::new();
-    let event_snapshot =
+    let mut event_snapshot =
         super::event_log::capture_before(schema, transaction, entity, name, id, fields, creating)?;
     // Writing an entity's template link may apply the template once the write is done.
     let template_before = if has_field("task_template") {
@@ -3119,7 +3179,7 @@ fn update_with(
         if matches!(field.data_type, FieldType::MultiEntity(_)) {
             let old_task_assignees = if name == "Task" && field_name == "task_assignees" {
                 if creating {
-                    Some(std::collections::BTreeSet::new())
+                    Some(BTreeSet::new())
                 } else {
                     Some(super::follow::linked_human_users(
                         schema,
@@ -3607,11 +3667,17 @@ fn update_with(
         stamps::update_numbered_display_name(entity, transaction, name, id)?;
     }
     if name == "Phase" {
-        match phase_before {
+        let changes = match phase_before {
             Some(before) => {
-                changed |= phase::finish_update(entity, transaction, id, fields, before)?;
+                let (changes, moved) =
+                    phase::finish_update(entity, transaction, id, fields, before)?;
+                changed |= moved;
+                changes
             }
-            None => phase::finish_create(entity, transaction, id)?,
+            None => phase::finish_create(entity, transaction, id, fields)?,
+        };
+        if let Some(snapshot) = &mut event_snapshot {
+            snapshot.use_phase_changes(&changes);
         }
     }
     if name == "Task" && (creating || has_field("est_in_mins")) {
@@ -3712,6 +3778,9 @@ fn update_with(
                 creating,
             )?;
         }
+    }
+    if name == "Project" && has_field("phases") {
+        phase::destroy_unlinked(schema, transaction)?;
     }
     // Shotgun links a changed field's file after the change, and says nothing
     // about the files a record is created with.
@@ -3894,6 +3963,13 @@ fn update_with(
             } else if let Some(value) = result.get_mut(field_name) {
                 reorder_update_links(value);
             }
+            // Phase dates echo what was sent, not where a later field dragged them.
+            if name == "Phase"
+                && matches!(field_name, "start_date" | "end_date")
+                && let (Some(value), Some(input)) = (result.get_mut(field_name), entry.get("value"))
+            {
+                value.clone_from(input);
+            }
             // Cut fields echo the value each write set, before later writes moved it.
             if name == "Shot"
                 && super::smart_cut::is_cut_field(field_name)
@@ -4046,8 +4122,7 @@ fn apply_task_dependencies(
         .ok_or_else(|| fault("Task schedule storage is unavailable"))?;
     let moved = creating || before.is_some_and(|before| !before.same_schedule(&after));
     if moved || has_field("downstream_tasks") {
-        let mut dependents: std::collections::BTreeSet<i64> =
-            downstream_before.iter().copied().collect();
+        let mut dependents: BTreeSet<i64> = downstream_before.iter().copied().collect();
         dependents.extend(dependency::downstream_ids(schema, transaction, id, false)?);
         for dependent in dependents {
             dependency::refresh(schema, transaction, dependent, Snap::Unpinned)?;

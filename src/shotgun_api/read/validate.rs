@@ -225,7 +225,9 @@ fn resolve<'a>(
                 disallowed_hop,
             };
         }
-        let Some(field) = owner.fields.get(name) else {
+        // The source has no `tag_list` field; JSON-RPC requests that name it
+        // were already rewritten to use `tags` (see `tag_names`).
+        let Some(field) = owner.fields.get(name).filter(|_| name != "tag_list") else {
             return Path::Missing;
         };
         let leaf = Leaf {
@@ -279,6 +281,19 @@ fn resolve<'a>(
         owner = target;
         index += 2;
     }
+}
+
+/// Tell whether a filter path names a field, as opposed to one Shotgun says doesn't exist.
+pub(in crate::shotgun_api) fn path_exists(
+    schema: &Schema,
+    entity_name: &str,
+    entity: &Entity,
+    path: &str,
+) -> bool {
+    matches!(
+        resolve(schema, entity_name, entity, path),
+        Path::Leaf { .. }
+    )
 }
 
 /// Single-type entity fields Shotgun filters without checking reference types,
@@ -337,13 +352,37 @@ pub(super) struct Validator<'a> {
     deferred: Deferred,
     /// The current filter path, used to discard deferred errors for hidden fields.
     current_path: Option<String>,
-    /// Whether `tag_list` paths name the `tags` field (`enable_tag_list_translation`).
-    tag_list_alias: bool,
     /// How string values for numeric and checkbox fields are treated.
     style: ReadStyle,
 }
 
 impl<'a> Validator<'a> {
+    /// Start checking filters on one entity type.
+    fn new(schema: &'a Schema, entity_name: &'a str, entity: &'a Entity, style: ReadStyle) -> Self {
+        Self {
+            schema,
+            entity_name,
+            entity,
+            deferred: Deferred::default(),
+            current_path: None,
+            style,
+        }
+    }
+
+    /// Validate a request's filters, returning false when they aren't a group or a list.
+    fn filters(&mut self, filters: &'a Value) -> ReadResult<bool> {
+        match filters {
+            Value::Object(object) => self.group(object, filters)?,
+            Value::Array(conditions) => {
+                for condition in conditions {
+                    self.node(condition)?;
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     /// Defer a fault Shotgun only raises while running the query.
     fn defer(&mut self, detail: Option<String>) {
         self.deferred.messages.push((
@@ -454,24 +493,7 @@ impl<'a> Validator<'a> {
             relation,
             values,
         };
-        let tag_values;
-        let condition = if self.tag_list_alias && path == "tag_list" {
-            tag_values = tag_list_values(relation, values)?;
-            Condition {
-                path: "tags",
-                relation,
-                values: &tag_values,
-            }
-        } else {
-            condition
-        };
-        let resolved_path = match path.strip_prefix("tag_list") {
-            Some(rest) if self.tag_list_alias && (rest.is_empty() || rest.starts_with('.')) => {
-                format!("tags{rest}")
-            }
-            _ => path.to_string(),
-        };
-        match resolve(schema, entity_name, entity, &resolved_path) {
+        match resolve(schema, entity_name, entity, &path) {
             Path::Missing => Err(missing_field_fault(entity_name, &condition)),
             Path::Leaf {
                 leaf,
@@ -765,26 +787,6 @@ impl<'a> Validator<'a> {
         }
         Ok(())
     }
-}
-
-/// Return the values Shotgun compares when a `tag_list` filter is turned into one on `tags`.
-///
-/// Name relations keep their text. Every other relation compares Tag links, so
-/// the source drops the tag names it was given and usually faults on the
-/// empty list that leaves.
-pub(super) fn tag_list_values(relation: &str, values: &[Value]) -> ReadResult<Vec<Value>> {
-    if relation.starts_with("name_") {
-        return Ok(values.to_vec());
-    }
-    if values
-        .iter()
-        .any(|v| !v.is_string() && !v.is_array() && !v.is_null())
-    {
-        return Err(fault(
-            "Uncaught exception! Name List must be a string or array of strings",
-        ));
-    }
-    Ok(values.iter().filter(|v| v.is_null()).cloned().collect())
 }
 
 /// A simple condition with its path rendered as the string Shotgun compares.
@@ -1314,6 +1316,41 @@ pub(super) fn normalized_uuid(text: &str) -> Option<String> {
     ))
 }
 
+/// Validate the filters of another API method, whose faults name that method.
+///
+/// Faults that depend on stored records, and filters that aren't a group or a
+/// list, are left to the caller.
+pub(in crate::shotgun_api) fn filters(
+    schema: &Schema,
+    entity_name: &str,
+    entity: &Entity,
+    filters: &Value,
+    style: ReadStyle,
+    method: &str,
+) -> ReadResult<()> {
+    Validator::new(schema, entity_name, entity, style)
+        .filters(filters)
+        .map(|_| ())
+        .map_err(|error| for_method(error, method))
+}
+
+/// Make a `read` fault name the API method that ran the shared filter code.
+pub(in crate::shotgun_api) fn for_method(
+    error: super::ReadError,
+    method: &str,
+) -> super::ReadError {
+    let rename = |message: &str| message.replacen("API read()", &format!("API {method}()"), 1);
+    match error {
+        super::ReadError::Fault(message) => super::ReadError::Fault(rename(&message)),
+        super::ReadError::Structured(mut fault) => {
+            fault.message = rename(&fault.message);
+            fault.summary = fault.summary.as_deref().map(rename);
+            super::ReadError::Structured(fault)
+        }
+        other => other,
+    }
+}
+
 /// Validate a read request's parameters in Shotgun's order.
 ///
 /// Returns the entity type name and the faults the source would still raise
@@ -1444,28 +1481,12 @@ pub(super) fn request<'a>(
             echo()
         )));
     };
-    let mut validator = Validator {
-        schema,
-        entity_name,
-        entity,
-        deferred: Deferred::default(),
-        current_path: None,
-        tag_list_alias: prefs.enable_tag_list_translation() && entity.fields.contains_key("tags"),
-        style,
-    };
-    match filters {
-        Value::Object(object) => validator.group(object, filters)?,
-        Value::Array(conditions) => {
-            for condition in conditions {
-                validator.node(condition)?;
-            }
-        }
-        _ => {
-            return Err(fault(format!(
-                "API read() invalid/missing hash 'filters' (general condition):\n{}",
-                echo()
-            )));
-        }
+    let mut validator = Validator::new(schema, entity_name, entity, style);
+    if !validator.filters(filters)? {
+        return Err(fault(format!(
+            "API read() invalid/missing hash 'filters' (general condition):\n{}",
+            echo()
+        )));
     }
     if page_values.iter().any(|value| *value <= 0) {
         validator.current_path = None;
@@ -1706,7 +1727,6 @@ mod tests {
             entity: &entity,
             deferred: Deferred::default(),
             current_path: Some("session_uuid".into()),
-            tag_list_alias: false,
             style: ReadStyle::JsonRpc,
         };
         validator.defer(Some(

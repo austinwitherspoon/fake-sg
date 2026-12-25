@@ -87,6 +87,67 @@ def test_batches_log_read_states_before_everything_else(site):
     assert (cause["event_type"], cause["attribute_name"]) == ("Shotgun_Version_Change", "entity")
 
 
+def test_batches_return_the_events_they_create(site):
+    """Give a batch's own events its first IDs and return them, except IDs the request chose."""
+    client, project = site.client, site.project
+    client.create("ApiUser", {"firstname": "bot", "salted_password": "bot-key"})
+    script = Shotgun(site.server.url, script_name="bot", api_key="bot-key")
+
+    def event(name, **data):
+        """Return a batch request that creates an event."""
+        return {"request_type": "create", "entity_type": "EventLogEntry",
+                "data": {"event_type": name, "description": name, "project": project, **data}}
+
+    version = {"request_type": "create", "entity_type": "Version", "data": {"code": "v", "project": project}}
+    chosen = latest_event(client) + 50
+    results, events = logged(site, lambda: script.batch(
+        [version, event("My_A"), event("My_B"), event("My_C", id=chosen)]))
+    kinds = {event["id"]: event["event_type"] for event in events}
+    assert [event["event_type"] for event in events[:3]] == ["My_A", "My_B", "Shotgun_Version_New"]
+    assert [kinds[result["id"]] for result in results[1:]] == ["My_A", "My_B", "My_C"]
+    assert results[3]["id"] == chosen
+    assert client.find_one("EventLogEntry", [["id", "is", chosen]], ["event_type"])["event_type"] == "My_C"
+
+
+def test_scripts_have_no_read_states(site):
+    """Keep records unread for a script, whose text also makes Notes unread for people."""
+    client, project = site.client, site.project
+    client.create("ApiUser", {"firstname": "bot", "salted_password": "bot-key"})
+    script = Shotgun(site.server.url, script_name="bot", api_key="bot-key")
+    state = "read_by_current_user"
+    note, events = logged(site, lambda: script.create("Note", {"subject": "s", "content": "c", "project": project}))
+    assert reading(events) == []
+    mine = [["id", "is", note["id"]]]
+    script.update("Note", note["id"], {state: "read"})
+    assert script.find_one("Note", mine, [state])[state] == "unread"
+    client.update("Note", note["id"], {state: "read"})
+    assert reading(logged(site, lambda: script.update("Note", note["id"], {"content": "d"}))[1]) == [("Note", "unread")]
+    assert client.find_one("Note", mine, [state])[state] == "unread"
+    assert reading(logged(site, lambda: script.update("Note", note["id"], {"content": "e"}))[1]) == []
+
+
+def test_multi_entity_change_wording(site):
+    """Sort linked names and describe the other side of a reverse field as a plain link."""
+    client, project = site.client, site.project
+    shots = {code: link(client.create("Shot", {"code": code, "project": project})) for code in ("b", "a", "B")}
+    sequence = client.create("Sequence", {"code": "sq", "project": project, "shots": [shots["b"], shots["a"]]})
+    _, events = logged(site, lambda: client.update("Sequence", sequence["id"], {"shots": [shots["B"]]}))
+    assert events[0]["description"] == 'Fake Admin changed "Shots" on Sequence sq: removed a, b, added B.'
+    assert [event["description"] for event in events[1:]] == [
+        'Fake Admin changed "Sequence" on b: removed "sq".', 'Fake Admin changed "Sequence" on a: removed "sq".',
+        'Fake Admin changed "Sequence" on B: added "sq".',
+    ]
+    meta = events[-1]["meta"]
+    assert meta["field_data_type"] == "entity" and meta["old_value"] is None
+    assert link(meta["new_value"]) == link(sequence)
+    _, events = logged(site, lambda: client.update("Sequence", sequence["id"], {"shots": []}))
+    assert events[0]["description"] == 'Fake Admin changed "Shots" on Sequence sq: removed B, '
+    client.update("Sequence", sequence["id"], {"shots": [shots["a"]]})
+    _, events = logged(site, lambda: client.update(
+        "Sequence", sequence["id"], {"shots": [shots["a"]]}, multi_entity_update_modes={"shots": "remove"}))
+    assert events == []
+
+
 def test_links_touch_their_targets(site):
     """Move ``updated_at`` on both ends of a link, but not when a record is retired."""
     client, project = site.client, site.project

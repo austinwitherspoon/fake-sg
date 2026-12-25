@@ -9,6 +9,7 @@
 //! `EventLogEntry` table.
 
 use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDate};
@@ -781,6 +782,9 @@ pub(super) fn log_entity_new(
     if display.is_empty() && matches!(entity_type, "PublishedFile" | "Playlist" | "Contract") {
         display = "ERROR - No display_name".to_owned();
     }
+    if display.is_empty() && entity_type == "Phase" {
+        display = "Noname Phase".to_owned();
+    }
     let description = format!("{actor_name} created new {type_label} {display}");
     let effective_project = if entity_type == "Project" {
         None
@@ -983,7 +987,17 @@ fn emit_reverse_multi_change(
         .map(str::to_owned)
         .unwrap_or_else(|| format_added_removed_quoted(added, removed));
     let description = format!("{actor_name} changed \"{attr_label}\" on {target_name}: {summary}");
-    let project_id = entity_project_id(schema, transaction, target_type, target_id)?;
+    // The other side of a reverse field is a plain link that changed from or to one record.
+    let single = target_entity
+        .and_then(|entity| entity.fields.get(reverse_field))
+        .is_some_and(|field| matches!(field.data_type, FieldType::Entity(_)));
+    // A record taken off its Project is still logged under that Project.
+    let project_id = match removed {
+        [project] if single && reverse_field == "project" => {
+            extract_entity_ref(project).map(|(_, id)| id)
+        }
+        _ => entity_project_id(schema, transaction, target_type, target_id)?,
+    };
     let mut meta = Map::new();
     meta.insert("type".to_owned(), json!("attribute_change"));
     meta.insert("attribute_name".to_owned(), json!(reverse_field));
@@ -992,11 +1006,21 @@ fn emit_reverse_multi_change(
     if in_create {
         meta.insert("in_create".to_owned(), json!(true));
     }
-    meta.insert("field_data_type".to_owned(), json!("multi_entity"));
-    let links = [
-        ("added", Value::Array(added.to_vec())),
-        ("removed", Value::Array(removed.to_vec())),
-    ];
+    meta.insert(
+        "field_data_type".to_owned(),
+        json!(if single { "entity" } else { "multi_entity" }),
+    );
+    let links = if single {
+        [
+            ("old_value", json!(removed.first())),
+            ("new_value", json!(added.first())),
+        ]
+    } else {
+        [
+            ("added", Value::Array(added.to_vec())),
+            ("removed", Value::Array(removed.to_vec())),
+        ]
+    };
     let cause = [
         (
             "original_event_log_entry_id",
@@ -1004,8 +1028,8 @@ fn emit_reverse_multi_change(
         ),
         ("actual_attribute_changed", json!(actual_attribute_changed)),
     ];
-    // The source orders these keys the other way round for a new record's links.
-    let (first, last) = if in_create {
+    // The source orders these keys the other way round for plain links and a new record's links.
+    let (first, last) = if in_create || single {
         (cause, links)
     } else {
         (links, cause)
@@ -1046,20 +1070,26 @@ fn format_added_removed_quoted(added: &[Value], removed: &[Value]) -> String {
 }
 
 /// Format added/removed item names for primary multi-entity change descriptions.
+///
+/// The source sorts the names, and ends a list of removed names with a comma
+/// and a space even when nothing follows it.
 fn format_added_removed_plain(added: &[Value], removed: &[Value]) -> String {
     let names = |items: &[Value]| {
-        items
+        let mut names: Vec<&str> = items
             .iter()
             .map(|item| item.get("name").and_then(Value::as_str).unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join(", ")
+            .collect();
+        names.sort_unstable();
+        names.join(", ")
     };
-    match (!added.is_empty(), !removed.is_empty()) {
-        (true, false) => format!("added {}.", names(added)),
-        (false, true) => format!("removed {}.", names(removed)),
-        (true, true) => format!("added {}; removed {}.", names(added), names(removed)),
-        (false, false) => String::new(),
+    let mut summary = String::new();
+    if !removed.is_empty() {
+        summary.push_str(&format!("removed {}, ", names(removed)));
     }
+    if !added.is_empty() {
+        summary.push_str(&format!("added {}.", names(added)));
+    }
+    summary
 }
 
 /// Emit `Shotgun_{EntityType}_Change` for a multi-entity field diff and its reverse fields.
@@ -1275,23 +1305,33 @@ pub(super) fn log_note_reread(
     Ok(())
 }
 
-/// Move the read-state events logged after event `start` ahead of the rest.
+/// Move the events a batch's requests logged as they ran ahead of the rest.
 ///
-/// The source logs a batch's read states as its requests run and everything
-/// else once they are done, so read states get the batch's first event IDs.
+/// The source logs read states, and creates the EventLogEntry records in
+/// `created`, while the requests run and logs everything else once they are
+/// done, so those get the batch's first event IDs. Events whose IDs the request
+/// chose, in `fixed`, never move. `start` is the last event before the batch.
+/// Returns the new ID of every event that moved, by its old ID.
 pub(super) fn order_batch_events(
     transaction: &Transaction<'_>,
     start: i64,
-) -> Result<(), ReadError> {
+    created: &BTreeSet<i64>,
+    fixed: &BTreeSet<i64>,
+) -> Result<BTreeMap<i64, i64>, ReadError> {
     let events = transaction
         .prepare(
             "SELECT id, event_type = 'Shotgun_Reading_Change' FROM \"EventLogEntry\" \
              WHERE id > ?1 ORDER BY id",
         )?
         .query_map([start], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<Result<Vec<(i64, bool)>, _>>()?;
-    let (reading, other): (Vec<_>, Vec<_>) = events.iter().partition(|(_, reading)| *reading);
-    let moved: std::collections::BTreeMap<i64, i64> = reading
+        .collect::<Result<Vec<(i64, bool)>, _>>()?
+        .into_iter()
+        .filter(|(id, _)| !fixed.contains(id))
+        .collect::<Vec<_>>();
+    let (immediate, other): (Vec<_>, Vec<_>) = events
+        .iter()
+        .partition(|(id, reading)| *reading || created.contains(id));
+    let moved: BTreeMap<i64, i64> = immediate
         .iter()
         .chain(&other)
         .zip(&events)
@@ -1306,7 +1346,7 @@ pub(super) fn order_batch_events(
         )?;
     }
     if moved.is_empty() {
-        return Ok(());
+        return Ok(moved);
     }
     transaction.execute("UPDATE \"EventLogEntry\" SET id = -id WHERE id < 0", [])?;
     let metas = transaction
@@ -1326,7 +1366,7 @@ pub(super) fn order_batch_events(
             )?;
         }
     }
-    Ok(())
+    Ok(moved)
 }
 
 /// Return the newest event's ID, or `None` when this database logs no events.
@@ -2144,13 +2184,50 @@ enum Tracked {
     Always,
 }
 
+/// A scalar field to compare once a mutation has applied.
+struct TrackedField {
+    name: String,
+    before: Value,
+    /// The new value to log, or `None` to read the stored one.
+    after: Option<Value>,
+    tracked: Tracked,
+}
+
 /// Snapshot of an entity's tracked field values taken before a mutation applies.
 pub(super) struct EventSnapshot {
-    scalar_before: Vec<(String, Value, Tracked)>,
+    scalar_before: Vec<TrackedField>,
     user_state_before: Vec<(String, super::user_state::Kind, Value)>,
     multi_before: Vec<(String, Vec<(String, i64)>)>,
     tag_names_before: Option<Vec<String>>,
     password_updated: bool,
+}
+
+impl EventSnapshot {
+    /// Log a Phase's date and milestone changes step by step.
+    ///
+    /// Each requested field is replaced by the changes it caused, which include
+    /// dates it dragged along and values later fields changed again.
+    pub(super) fn use_phase_changes(&mut self, changes: &[super::write::phase::Change]) {
+        let mut fields = Vec::with_capacity(self.scalar_before.len());
+        for field in self.scalar_before.drain(..) {
+            if !matches!(field.name.as_str(), "start_date" | "end_date" | "milestone") {
+                fields.push(field);
+                continue;
+            }
+            fields.extend(
+                changes
+                    .iter()
+                    .filter(|change| change.cause == field.name)
+                    .map(|change| TrackedField {
+                        name: change.field.to_owned(),
+                        before: change.old.clone(),
+                        after: Some(change.new.clone()),
+                        tracked: Tracked::Explicit,
+                    }),
+            );
+        }
+        self.scalar_before = fields;
+    }
 }
 
 /// Read the current JSON value of a scalar or single-entity field for event diffing.
@@ -2638,6 +2715,15 @@ pub(super) fn capture_before(
         if let Some(field) = entity.fields.get(field_name)
             && matches!(field.data_type, FieldType::MultiEntity(_))
         {
+            // The source logs nothing for links removed through a reverse field.
+            if entry
+                .get("multi_entity_update_mode")
+                .and_then(Value::as_str)
+                == Some("remove")
+                && super::write::is_reverse_link(schema, entity_type, field_name, field)?
+            {
+                continue;
+            }
             if !multi_before.iter().any(|(n, _)| n == field_name) {
                 let links = if creating {
                     Vec::new()
@@ -2779,7 +2865,12 @@ pub(super) fn capture_before(
         } else {
             read_field_value(schema, transaction, entity, entity_type, id, &field_name)?
         };
-        scalar_before.push((field_name, before, tracked));
+        scalar_before.push(TrackedField {
+            name: field_name,
+            before,
+            after: None,
+            tracked,
+        });
     }
 
     Ok(Some(EventSnapshot {
@@ -2896,8 +2987,17 @@ pub(super) fn emit_after_with(
         log_password_change(schema, transaction, id, &login)?;
     }
 
-    for (field_name, old_val, tracked) in snapshot.scalar_before {
-        let new_val = read_field_value(schema, transaction, entity, entity_type, id, &field_name)?;
+    for TrackedField {
+        name: field_name,
+        before: old_val,
+        after,
+        tracked,
+    } in snapshot.scalar_before
+    {
+        let new_val = match after {
+            Some(value) => value,
+            None => read_field_value(schema, transaction, entity, entity_type, id, &field_name)?,
+        };
         let always = tracked == Tracked::Always;
         // A new Attachment goes by its URL or path until it is named.
         let old_val =

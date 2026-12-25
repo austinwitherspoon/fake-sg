@@ -340,13 +340,50 @@ pub(super) fn is_own_filmstrip(stored: &str, entity_type: &str, entity_id: i64) 
         == Some(format!("{THUMBNAIL_PREFIX}filmstrip/{entity_type}/{entity_id}").as_str())
 }
 
-/// Serve a plain gray picture in place of the source's "thumbnail pending" one.
-pub(super) async fn pending_thumbnail() -> Response {
+/// Draw a plain gray PNG in place of the source's "thumbnail pending" picture.
+fn pending_picture() -> image::ImageResult<Vec<u8>> {
     let mut png = std::io::Cursor::new(Vec::new());
-    match image::GrayImage::from_pixel(232, 130, image::Luma([96]))
-        .write_to(&mut png, image::ImageFormat::Png)
-    {
-        Ok(()) => ([(header::CONTENT_TYPE, "image/png")], png.into_inner()).into_response(),
+    image::GrayImage::from_pixel(232, 130, image::Luma([96]))
+        .write_to(&mut png, image::ImageFormat::Png)?;
+    Ok(png.into_inner())
+}
+
+/// Serve the picture shown while a thumbnail is pending.
+pub(super) async fn pending_thumbnail() -> Response {
+    match pending_picture() {
+        Ok(png) => ([(header::CONTENT_TYPE, "image/png")], png).into_response(),
+        Err(error) => {
+            eprintln!("Pending thumbnail encoding error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Answer a REST download of an image whose thumbnail is still pending.
+///
+/// The source sends its placeholder PNG, labelled as a JPEG, as the thumbnail,
+/// and a bare message instead of its usual fault for the original.
+pub(super) fn pending_download(original: bool) -> Response {
+    if original {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+            "File not found",
+        )
+            .into_response();
+    }
+    match pending_picture() {
+        Ok(png) => (
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "inline; filename=\"thumbnail_pending.png\"",
+                ),
+            ],
+            png,
+        )
+            .into_response(),
         Err(error) => {
             eprintln!("Pending thumbnail encoding error: {error}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

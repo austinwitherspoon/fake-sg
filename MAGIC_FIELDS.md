@@ -52,7 +52,9 @@ Details the capture settled, beyond the tables below:
 - Every write to a `PlaylistShare`, even a deletion, first logs
   `CRS_PlaylistShare_Create` (one per field for an update). It always reports
   required sign-in and no thumbnails in emails, and `Playlist` logs
-  `external_share_count` as it changes.
+  `external_share_count` as it changes. Sharing with a record that isn't a
+  person, or that doesn't exist, faults, and so does reviving a share whose
+  Playlist or person is retired or already joined by another active share.
 - `PlaylistShare.require_user_authentication` always stays true, though turning
   it off is logged as a change from true to true.
 - `HumanUser.password_set` is a plain checkbox as far as the API goes. It starts
@@ -67,7 +69,10 @@ Details the capture settled, beyond the tables below:
 
 Known differences: fake-sg never transcodes, so the status stays 0; it lets a
 Playlist be shared with any active person, while the reference refused people
-with the artist and manager roles (`invalid_permissions`); events describing a
+whose role isn't an administrator's (`invalid_permissions`); Phases report an
+unset `milestone` as false rather than null in the event that first sets it, and
+name themselves in events by their new name when the same request renames them;
+events describing a
 file uploaded through REST leave out its `attachment_uuid`; and `autodesk_*`
 always read `Not invited` and 0.
 
@@ -169,15 +174,20 @@ editing Phases through the API.
 - **Phase validation:** create faults with `CRUD ERROR #6 … Invalid properties for
   new Phase: end_date is required` / `start_date is required` / `start_date must
   be before end_date`, and `missing 'project' attribute` without a project.
-- **Milestones:** a milestone has one date. Created with only `start_date`, its
-  `end_date` copies it. Created with both, **`end_date` wins** and `start_date` is
-  overwritten (`09-01 .. 09-20` became `09-20 .. 09-20`).
+- **Milestones:** a milestone has one date. Created with `start_date`, `end_date`,
+  and then `milestone`, **`end_date` wins** and `start_date` is overwritten
+  (`09-01 .. 09-20` became `09-20 .. 09-20`); without an end date that order
+  faults. Dates sent after `milestone` set both dates, and the last one wins.
 - **`Project.phases` is writable** (schema says the field is editable) and is the
   reverse of `Phase.project`. Setting it to `[]` logged `Shotgun_Phase_Change
   project … removed` for each Phase, and those Phases then **stopped existing**:
   they vanished from `find` (live and `retired_only`), and `delete` faults
   `CRUD ERROR #3: Entity of type [Phase] with id=1 does not exist`. Setting it to
   a Phase from another Project moves that Phase.
+- **Field order:** fields apply in request order. A milestone's two dates always
+  move together, so the last date sent wins, and turning `milestone` on copies
+  the end date over the start. `update` returns the dates that were sent, while
+  the record keeps the dragged ones, and each step logs its own events.
 - **Read-only, unsummarizable:** writes to the Project fields fault `is read
   only`. `summarize` offers no summary types for `duration`. Filters on them work
   against the computed value.

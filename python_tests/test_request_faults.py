@@ -5,12 +5,14 @@ methods, and search filters. Expected results were recorded on a real site.
 """
 
 import json
+from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import pytest
 from shotgun_api3.shotgun import Fault
 
-from vanilla_site import admin_site
+from vanilla_site import PASSWORD, admin_site
 
 
 @pytest.fixture(scope="module")
@@ -128,3 +130,52 @@ def test_text_search_filters_must_be_hashes(site, value):
     assert fault(lambda: site.client._call_rpc("query_display_name_cache", params)) == (
         "API query_display_name_cache() invalid filter for Shot"
     )
+
+
+def test_summary_filter_counts(site):
+    """Check how many values a summary's filters have, as a read does."""
+    def summarize(path, relation, values):
+        """Count Assets with one condition, sent without the client's own checks."""
+        condition = {"path": path, "relation": relation, "values": values}
+        return site.client._call_rpc("summarize", {
+            "type": "Asset", "filters": {"logical_operator": "and", "conditions": [condition]},
+            "summaries": [{"field": "id", "type": "count"}],
+        })
+
+    for path in ("tags", "project", "code", "id"):
+        assert fault(lambda: summarize(path, "is", [])) == (
+            "API summarize() 'is' 'relation' expects a 1-element array:\n[]"
+        )
+        assert fault(lambda: summarize(path, "in", [])) == (
+            "API summarize() 'in' 'relation' expects at least a 1-element array:\n[]"
+        )
+
+
+def test_rest_text_search_checks_filters(site):
+    """Refuse unknown fields in a REST search, which JSON-RPC searches let match."""
+    client = site.client
+    client.create("Asset", {"code": "searchable", "project": site.project})
+    grant = {"grant_type": "password", "username": client.config.user_login, "password": PASSWORD}
+    with urlopen(Request(f"{site.server.url}/api/v1.1/auth/access_token", urlencode(grant).encode())) as answer:
+        token = json.load(answer)["access_token"]
+
+    def search(condition):
+        """Search Assets with one condition and return the status and answer."""
+        request = Request(
+            f"{site.server.url}/api/v1.1/entity/_text_search",
+            json.dumps({"text": "searchable", "entity_types": {"Asset": [condition]}}).encode(),
+            {"Authorization": f"Bearer {token}", "Content-Type": "application/vnd+shotgun.api3_array+json"},
+        )
+        try:
+            response = urlopen(request)
+        except HTTPError as error:
+            response = error
+        with response:
+            return response.status, json.load(response)
+
+    assert len(search(["code", "is", "searchable"])[1]["data"]) == 1
+    for path in ("tag_list", "zork", "project.Project.zork"):
+        status, answer = search([path, "is", "x"])
+        assert (status, answer["errors"][0]["title"]) == (400, f"API _text_search() Asset.{path} doesn't exist.")
+        assert len(client.text_search("searchable", {"Asset": [[path, "is", "x"]]})["matches"]) == 1
+        assert client.text_search("searchable", {"Asset": [[path, "is", None]]})["matches"] == []

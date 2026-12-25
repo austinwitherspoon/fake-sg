@@ -15,6 +15,7 @@ pub(super) mod dotted;
 mod filter;
 mod project;
 mod sort;
+mod tag_names;
 mod validate;
 
 use filter::{
@@ -31,7 +32,8 @@ pub(super) use project::{
 };
 pub(super) use sort::text_sort_key;
 use sort::{compare_sort_values, json_to_sort_sql_value, shotgun_lower, sort_expression};
-pub(super) use validate::ReadStyle;
+pub(super) use tag_names::translate_filters;
+pub(super) use validate::{ReadStyle, filters as validate_filters, for_method, path_exists};
 
 /// Distinct error categories for Shotgun `read` execution.
 #[derive(Debug)]
@@ -681,10 +683,18 @@ impl<'a> FilterNode<'a> {
             .get("values")
             .and_then(Value::as_array)
             .ok_or_else(|| fault("Filter values must be a list"))?;
+        let relation = ParsedRelation::parse(relation);
+        // The source compares an empty type name like null.
+        let values = match relation {
+            ParsedRelation::Known(Relation::TypeIs | Relation::TypeIsNot) if matches!(values.as_slice(), [Value::String(name)] if name.is_empty()) => {
+                &[Value::Null]
+            }
+            _ => values.as_slice(),
+        };
         Ok(Self::Condition {
             path,
-            relation: ParsedRelation::parse(relation),
-            values: values.as_slice(),
+            relation,
+            values,
         })
     }
 
@@ -1280,6 +1290,11 @@ fn read_in_transaction_with(
 ) -> ReadResult<Value> {
     register_read_functions(transaction)?;
     let prefs = SitePreferences::load(transaction)?;
+    let translated = match style {
+        ReadStyle::JsonRpc => translate_filters(schema, transaction, &prefs, params)?,
+        ReadStyle::Rest => None,
+    };
+    let params = translated.as_ref().or(params);
     let (name, entity, deferred) = validate::request(schema, &prefs, params, style)?;
     let permissions = if visibility == VisibilityMode::Internal {
         None
@@ -1318,6 +1333,9 @@ fn read_in_transaction_with(
         }
     }
     let mut request = ReadRequest::parse(params)?;
+    let translate_tag_list = style == ReadStyle::JsonRpc
+        && prefs.enable_tag_list_translation()
+        && entity.fields.contains_key("tags");
     if let Some(permissions) = &permissions {
         if !request.filters.retain_visible(permissions, name)? {
             request.filters = FilterNode::Group {
@@ -1326,11 +1344,9 @@ fn read_in_transaction_with(
             };
         }
         // A translated `tag_list` is visible exactly when `tags` is.
-        let tag_list_alias =
-            prefs.enable_tag_list_translation() && entity.fields.contains_key("tags");
         let mut visible = Vec::with_capacity(request.return_fields.len());
         for field in &request.return_fields {
-            let path = if tag_list_alias && *field == "tag_list" {
+            let path = if translate_tag_list && *field == "tag_list" {
                 "tags"
             } else {
                 field
@@ -1348,8 +1364,6 @@ fn read_in_transaction_with(
         }
         request.sorts = visible_sorts;
     }
-    let translate_tag_list =
-        prefs.enable_tag_list_translation() && entity.fields.contains_key("tags");
     let requested_tag_list = translate_tag_list && request.return_fields.contains(&"tag_list");
     // The source silently omits plain return fields that the entity does not have.
     request.return_fields.retain(|field_name| {

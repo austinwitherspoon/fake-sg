@@ -167,20 +167,10 @@ pub(super) fn filter(
             let name = *name;
             let relation = *relation;
             let values = *values;
-            if name == "tag_list" || name.starts_with("tag_list.") {
-                return tag_list_filter(
-                    schema,
-                    entity_name,
-                    entity,
-                    name,
-                    relation,
-                    values,
-                    clock,
-                    has_retired_table,
-                    prefs,
-                );
-            }
-            if name != "id" && !name.contains('.') && !entity.fields.contains_key(name) {
+            // `tag_list` is only a JSON-RPC spelling of `tags`; see `tag_names`.
+            if name == "tag_list"
+                || name != "id" && !name.contains('.') && !entity.fields.contains_key(name)
+            {
                 return Err(validate::missing_field_fault(
                     entity_name,
                     &validate::Condition {
@@ -388,59 +378,6 @@ pub(super) fn filter(
             }
         }
     }
-}
-
-/// Compile filters targeting `tag_list` (or `tag_list.*`) according to
-/// `enable_tag_list_translation`.
-#[allow(clippy::too_many_arguments)]
-fn tag_list_filter(
-    schema: &Schema,
-    entity_name: &str,
-    entity: &Entity,
-    name: &str,
-    relation: ParsedRelation<'_>,
-    values: &[Value],
-    clock: &str,
-    has_retired_table: bool,
-    prefs: &SitePreferences,
-) -> ReadResult<SqlExpr> {
-    if !prefs.enable_tag_list_translation() || !entity.fields.contains_key("tags") {
-        return Err(validate::missing_field_fault(
-            entity_name,
-            &validate::Condition {
-                path: name,
-                relation: relation.as_str(),
-                values,
-            },
-        ));
-    }
-    let tags_field = field(entity, "tags")?;
-    if let Some(rest) = name.strip_prefix("tag_list.") {
-        let rewritten = format!("tags.{rest}");
-        return dotted::filter(
-            schema,
-            entity_name,
-            entity,
-            &rewritten,
-            relation,
-            values,
-            clock,
-            has_retired_table,
-        );
-    }
-    multi_filter(
-        schema,
-        LinkContext {
-            root: entity_name,
-            owner: entity_name,
-            alias: "t",
-            path: "tags",
-        },
-        tags_field,
-        relation,
-        &validate::tag_list_values(relation.as_str(), values)?,
-        has_retired_table,
-    )
 }
 
 /// Compile an `AND` filter group with `enable_strong_and_multi_entity_filtering`
@@ -1148,6 +1085,7 @@ pub(super) fn multi_filter(
     validate_entity_values(schema, owner, path, entity_relation, values, true)?;
     // Wrong-type references in strict `in` / `not_in` filters fail the read only
     // when they exist; `validate::request` reports those before SQL runs.
+    let relation_is_plain = matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot);
     let entity_relation = null_type_relation(entity_relation, values);
     // The source's SQL for sibling Tasks can only compare one Task.
     if (owner, name) == ("Task", "sibling_tasks")
@@ -1173,17 +1111,17 @@ pub(super) fn multi_filter(
             },
         ));
     }
-    // A null link, or an empty type name, matches records with no links.
-    let empty_type = matches!(
-        entity_relation,
-        EntityRelation::TypeIs | EntityRelation::TypeIsNot
-    ) && values == [json!("")];
-    if (matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot)
-        && values == [Value::Null])
-        || empty_type
-    {
+    // Only `is` and `is_not` null, and dotted filters, keep to open Notes; the
+    // source compares everything else with every linked Note.
+    let null = matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot)
+        && values == [Value::Null];
+    if name == "open_notes" && !(null && relation_is_plain) {
+        route = stored_route(schema, owner, name, link)?;
+    }
+    // A null link matches records with no links.
+    if null {
         return Ok(SqlExpr::wrap(
-            if matches!(entity_relation, EntityRelation::Is | EntityRelation::TypeIs) {
+            if entity_relation == EntityRelation::Is {
                 "NOT EXISTS ("
             } else {
                 "EXISTS ("
@@ -1191,11 +1129,6 @@ pub(super) fn multi_filter(
             multi_base_query(&route, owner, alias, has_retired_table),
             ")",
         ));
-    }
-    // Only null and dotted filters keep to open Notes; the source compares the
-    // rest with every linked Note.
-    if name == "open_notes" {
-        route = stored_route(schema, owner, name, link)?;
     }
     let negate = matches!(
         entity_relation,
@@ -1352,23 +1285,9 @@ pub(in crate::shotgun_api) fn ruby_value(value: &Value) -> String {
     crate::shotgun_api::ruby::pretty(value)
 }
 
-/// Render a source filter condition using its compact or multiline Ruby layout.
+/// Render a filter condition the way the source echoes it in fault messages.
 pub(super) fn ruby_condition(name: &str, relation: &str, values: &[Value]) -> String {
-    let values = format!(
-        "[{}]",
-        values.iter().map(ruby_value).collect::<Vec<_>>().join(", ")
-    );
-    let parts = [
-        format!("\"path\" => {name:?}"),
-        format!("\"relation\" => {relation:?}"),
-        format!("\"values\" => {values}"),
-    ];
-    let compact = format!("{{{}}}", parts.join(", "));
-    if compact.chars().count() <= 79 {
-        compact
-    } else {
-        format!("{{{},\n {},\n {}}}", parts[0], parts[1], parts[2])
-    }
+    ruby_value(&json!({"path": name, "relation": relation, "values": values}))
 }
 
 /// Format a source-compatible error for unsupported filter relations.
