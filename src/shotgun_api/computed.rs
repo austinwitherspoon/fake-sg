@@ -1861,9 +1861,17 @@ fn json_to_calc_value(value: Value, data_type: &FieldType) -> CalcValue {
     }
 }
 
-/// Parse SQLite's `datetime('now')` string (`YYYY-MM-DD HH:MM:SS`) into a `NaiveDateTime`.
+/// Parse a reference clock (`YYYY-MM-DD HH:MM:SS`) into its UTC `NaiveDateTime`.
+///
+/// REST reads with a timezone offset append it (`-08:00`) to a local time.
 fn parse_clock_datetime(clock: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(clock, "%Y-%m-%d %H:%M:%S").ok()
+    NaiveDateTime::parse_from_str(clock, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .or_else(|| {
+            chrono::DateTime::parse_from_str(clock, "%Y-%m-%d %H:%M:%S%:z")
+                .ok()
+                .map(|clock| clock.naive_utc())
+        })
 }
 
 /// Parse stored ISO-8601 / UTC datetime strings into a `NaiveDateTime`.

@@ -531,70 +531,34 @@ def test_user_subscriptions_not_stored_by_default(sg_env):
 
 
 def test_user_subscriptions_read_and_create(subscriptions_env):
-    """Verify opt-in user_subscriptions_create and user_subscriptions_read storage, retirement, and validation."""
+    """Store opt-in subscriptions with the hash shapes an 8.91 site was seen to use."""
     sg, base_url, auth, _caller = subscriptions_env
-    u1 = sg.create("HumanUser", {"login": "sub_u1", "name": "Sub U1"})
-    u2 = sg.create("HumanUser", {"login": "sub_u2", "name": "Sub U2"})
-    u3 = sg.create("HumanUser", {"login": "sub_u3", "name": "Sub U3"})
+    users = [sg.create("HumanUser", {"login": f"sub_u{index}", "name": f"Sub U{index}"})["id"] for index in range(3)]
+    first, second, third = map(str, users)
 
-    assert sg.user_subscriptions_read() == []
+    def assign(subscriptions):
+        """Send subscriptions keyed by user ID, which the client's own method can't."""
+        return raw_rpc(base_url, auth, "user_subscriptions_create", subscriptions)[1]
 
-    # Assign single string, array of strings, and None.
-    assert (
-        sg.user_subscriptions_create(
-            [
-                {"humanUserId": u2["id"], "subscription": ["flex", "pro"]},
-                {"humanUserId": u1["id"], "subscription": "standard"},
-                {"humanUserId": u3["id"], "subscription": None},
-            ]
-        )
-        is True
-    )
-
-    # Results are sorted by humanUserId.
-    assert sg.user_subscriptions_read() == [
-        {"humanUserId": u1["id"], "subscription": "standard"},
-        {"humanUserId": u2["id"], "subscription": ["flex", "pro"]},
-        {"humanUserId": u3["id"], "subscription": None},
-    ]
-
-    # Updating an existing user's subscription overwrites the previous value.
-    assert sg.user_subscriptions_create([{"humanUserId": u1["id"], "subscription": None}]) is True
-    assert sg.user_subscriptions_read() == [
-        {"humanUserId": u1["id"], "subscription": None},
-        {"humanUserId": u2["id"], "subscription": ["flex", "pro"]},
-        {"humanUserId": u3["id"], "subscription": None},
-    ]
+    assert sg.user_subscriptions_read() == {}
+    assert assign({second: ["flex", "pro"], first: "standard", third: None}) == {
+        second: None, first: None, third: None,
+    }
+    assert sg.user_subscriptions_read() == {first: "standard", second: ["flex", "pro"], third: None}
 
     # Retiring a user hides their subscription; reviving restores it.
-    sg.delete("HumanUser", u2["id"])
-    assert sg.user_subscriptions_read() == [
-        {"humanUserId": u1["id"], "subscription": None},
-        {"humanUserId": u3["id"], "subscription": None},
-    ]
-    sg.revive("HumanUser", u2["id"])
-    assert sg.user_subscriptions_read() == [
-        {"humanUserId": u1["id"], "subscription": None},
-        {"humanUserId": u2["id"], "subscription": ["flex", "pro"]},
-        {"humanUserId": u3["id"], "subscription": None},
-    ]
+    sg.delete("HumanUser", users[1])
+    assert sg.user_subscriptions_read() == {first: "standard", third: None}
+    sg.revive("HumanUser", users[1])
 
-    # Validation faults roll back the whole batch.
-    with pytest.raises(Fault, match="user not found: HumanUser 999999"):
-        sg.user_subscriptions_create(
-            [
-                {"humanUserId": u1["id"], "subscription": "should-rollback"},
-                {"humanUserId": 999999, "subscription": "bad"},
-            ]
-        )
-    assert sg.user_subscriptions_read()[0] == {"humanUserId": u1["id"], "subscription": None}
+    # A failed assignment reports its error beside the ones that were stored.
+    errors = assign({first: "pro", "999999": "pro", third: 123})
+    assert errors[first] is None
+    assert "999999" in errors["999999"]
+    assert "123" in errors[third]
+    assert sg.user_subscriptions_read() == {first: "pro", second: ["flex", "pro"], third: None}
 
-    with pytest.raises(Fault, match="invalid 'subscription' value"):
-        sg.user_subscriptions_create([{"humanUserId": u1["id"], "subscription": 123}])
-
-    _, resp = raw_rpc(base_url, auth, "user_subscriptions_create", {"users": "not-a-list"})
-    assert resp == {
-        "exception": True,
-        "error_code": 103,
-        "message": "API user_subscriptions_create() 'users' must be an array.",
-    }
+    # The documented client call faults on real servers (python-api issue 463).
+    with pytest.raises(Fault, match="^Uncaught exception! Invalid humanUserId users$"):
+        sg.user_subscriptions_create([{"humanUserId": users[0], "subscription": "standard"}])
+    assert assign([])["message"] == "Uncaught exception! no implicit conversion of Array into Hash"

@@ -146,7 +146,9 @@ server = start_server("schema.sqlite", file_storage="uploads")
 Like the reference server, a site without subscription management,
 `user_subscriptions_read()` and `user_subscriptions_create()` fail with
 `Not Found`. Pass `user_subscriptions=True` (or `--user-subscriptions`) to store
-subscriptions locally instead, following `shotgun_api3`'s documented contract.
+subscriptions locally instead, as hashes keyed by user ID
+(`{"42": "subscription name"}`) like Shotgun 8.91. The `{"users": [...]}` list
+that `shotgun_api3` documents faults, as it does there.
 
 Unit tests often want records with known IDs, so by default `create()` accepts
 an `id` field and uses it when no record of that type, active or retired,

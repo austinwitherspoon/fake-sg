@@ -438,6 +438,9 @@ pub(super) fn refresh_task(
     let (versus, percent) = estimate_figures(estimate, logged);
     let after = [versus, percent, Some(logged)];
     store(task, transaction, task_id, after)?;
+    if before != after {
+        super::write::touch_updated_at(task, transaction, "Task", task_id)?;
+    }
     for ((field, data_type), (old, new)) in FIELDS.iter().zip(before.into_iter().zip(after)) {
         if old != new {
             super::event_log::log_attribute_change(

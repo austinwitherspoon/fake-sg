@@ -454,12 +454,21 @@ impl<'a> Validator<'a> {
             relation,
             values,
         };
-        // `tag_list` itself compares tag names, which its own filter checks.
-        if self.tag_list_alias && path == "tag_list" {
-            return Ok(());
-        }
-        let resolved_path = match path.strip_prefix("tag_list.") {
-            Some(rest) if self.tag_list_alias => format!("tags.{rest}"),
+        let tag_values;
+        let condition = if self.tag_list_alias && path == "tag_list" {
+            tag_values = tag_list_values(relation, values)?;
+            Condition {
+                path: "tags",
+                relation,
+                values: &tag_values,
+            }
+        } else {
+            condition
+        };
+        let resolved_path = match path.strip_prefix("tag_list") {
+            Some(rest) if self.tag_list_alias && (rest.is_empty() || rest.starts_with('.')) => {
+                format!("tags{rest}")
+            }
             _ => path.to_string(),
         };
         match resolve(schema, entity_name, entity, &resolved_path) {
@@ -599,6 +608,10 @@ impl<'a> Validator<'a> {
     ) -> ReadResult<()> {
         let expected = |classes: &[&str]| Err(expected_classes(leaf, classes, value));
         self.rest_comparison(leaf, relation, value)?;
+        if value.as_str().is_some_and(|text| text.contains('\0')) {
+            // PostgreSQL refuses NUL bytes, so the source's query fails.
+            self.defer(None);
+        }
         if self.style == ReadStyle::Rest
             && let Some(text) = value.as_str()
             && coerce_string(leaf.data_type(), text).is_some_and(|coerced| coerced.is_none())
@@ -752,6 +765,26 @@ impl<'a> Validator<'a> {
         }
         Ok(())
     }
+}
+
+/// Return the values Shotgun compares when a `tag_list` filter is turned into one on `tags`.
+///
+/// Name relations keep their text. Every other relation compares Tag links, so
+/// the source drops the tag names it was given and usually faults on the
+/// empty list that leaves.
+pub(super) fn tag_list_values(relation: &str, values: &[Value]) -> ReadResult<Vec<Value>> {
+    if relation.starts_with("name_") {
+        return Ok(values.to_vec());
+    }
+    if values
+        .iter()
+        .any(|v| !v.is_string() && !v.is_array() && !v.is_null())
+    {
+        return Err(fault(
+            "Uncaught exception! Name List must be a string or array of strings",
+        ));
+    }
+    Ok(values.iter().filter(|v| v.is_null()).cloned().collect())
 }
 
 /// A simple condition with its path rendered as the string Shotgun compares.

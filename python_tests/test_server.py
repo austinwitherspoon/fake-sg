@@ -15,11 +15,10 @@ import sys
 from importlib.resources import files
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-from xmlrpc.client import ProtocolError
 
 import pytest
 from shotgun_api3 import Shotgun
-from shotgun_api3.shotgun import AuthenticationFault
+from shotgun_api3.shotgun import AuthenticationFault, Fault
 
 
 @pytest.fixture(scope="module")
@@ -163,9 +162,11 @@ def test_shotgun_client_receives_rpc_error(server_url: str) -> None:
     """Keep unknown RPC methods distinct from supported API methods."""
     client = Shotgun(server_url, login="test", password="test", connect=False)
     try:
-        with pytest.raises(ProtocolError) as error:
+        with pytest.raises(Fault) as error:
             client._call_rpc("unimplemented_method", {})
-        assert error.value.errcode == 501
+        assert str(error.value) == (
+            "Uncaught exception! undefined method 'unimplemented_method' for an instance of API3Handler"
+        )
     finally:
         client.close()
 

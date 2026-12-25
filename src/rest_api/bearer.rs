@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::{
     SharedSchema,
     database::Database,
-    shotgun_api::identity::{self, AccountStatus, Claim},
+    shotgun_api::identity::{self, AccountStatus, Claim, SignedIn},
 };
 
 use super::{error::RestError, jwt, secrets};
@@ -122,6 +122,16 @@ fn verify(
         _ => return Err(invalid()),
     }
     .checked_if(authentication);
+    // A sudo token names the target as its caller and keeps the account that signed in.
+    let claim = match (
+        sudo_login,
+        kind,
+        claims.pointer("/user/id").and_then(Value::as_i64),
+    ) {
+        (Some(_), "HumanUser", Some(id)) => claim.acting_for(SignedIn::Record("HumanUser", id)),
+        (Some(_), "ApiUser", Some(id)) => claim.acting_for(SignedIn::Record("ApiUser", id)),
+        _ => claim,
+    };
     if authentication {
         let schema = schema
             .read()

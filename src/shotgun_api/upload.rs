@@ -31,6 +31,7 @@ use crate::{
 
 const STORED_URL_PREFIX: &str = "/_fake_sg/upload/";
 const THUMBNAIL_PREFIX: &str = "/_fake_sg/thumbnail/";
+const PENDING_PATH: &str = "pending/";
 const DEFAULT_MEDIA_ACCESS_KEY: &str = "fake_sg_media_key";
 const MEDIA_SIGNING_SECRET: &str = "fake_sg_media_signing_secret";
 
@@ -306,7 +307,56 @@ pub(super) fn stored_url(id: i64) -> String {
     format!("{STORED_URL_PREFIX}{id}")
 }
 
+/// Path of the picture shown while the source makes a thumbnail from uploaded media.
+pub(super) const PENDING_THUMBNAIL_PATH: &str = "/images/status/transient/thumbnail_pending.png";
+
+/// Build the stored value of an image that reads as [`PENDING_THUMBNAIL_PATH`].
+///
+/// It keeps the ID of the thumbnail being waited for, which events report.
+pub(super) fn stored_pending_url(id: i64) -> String {
+    format!("{THUMBNAIL_PREFIX}{PENDING_PATH}{id}")
+}
+
+/// Tell whether a stored image value is still a placeholder.
+pub(super) fn is_pending(stored: &str) -> bool {
+    stored
+        .strip_prefix(THUMBNAIL_PREFIX)
+        .is_some_and(|path| path.starts_with(PENDING_PATH))
+}
+
+/// Read the thumbnail ID held by a stored image value of any kind.
+pub(super) fn stored_thumbnail_id(stored: &str) -> Option<i64> {
+    let (path, query) = stored.split_once('?').unwrap_or((stored, ""));
+    if path.contains("/filmstrip/") {
+        query.parse().ok()
+    } else {
+        path.rsplit('/').next()?.parse().ok()
+    }
+}
+
+/// Tell whether a stored value is the given entity's own filmstrip.
+pub(super) fn is_own_filmstrip(stored: &str, entity_type: &str, entity_id: i64) -> bool {
+    stored.split('?').next()
+        == Some(format!("{THUMBNAIL_PREFIX}filmstrip/{entity_type}/{entity_id}").as_str())
+}
+
+/// Serve a plain gray picture in place of the source's "thumbnail pending" one.
+pub(super) async fn pending_thumbnail() -> Response {
+    let mut png = std::io::Cursor::new(Vec::new());
+    match image::GrayImage::from_pixel(232, 130, image::Luma([96]))
+        .write_to(&mut png, image::ImageFormat::Png)
+    {
+        Ok(()) => ([(header::CONTENT_TYPE, "image/png")], png.into_inner()).into_response(),
+        Err(error) => {
+            eprintln!("Pending thumbnail encoding error: {error}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 /// Build a stored URL for the thumbnail or entity-specific filmstrip.
+///
+/// A filmstrip's path names its entity, and its query names the thumbnail.
 pub(super) fn stored_thumbnail_url(
     id: i64,
     entity_type: &str,
@@ -314,7 +364,7 @@ pub(super) fn stored_thumbnail_url(
     filmstrip: bool,
 ) -> String {
     if filmstrip {
-        format!("{THUMBNAIL_PREFIX}filmstrip/{entity_type}/{entity_id}")
+        format!("{THUMBNAIL_PREFIX}filmstrip/{entity_type}/{entity_id}?{id}")
     } else {
         format!("{THUMBNAIL_PREFIX}api_image/{id}")
     }
@@ -363,6 +413,8 @@ pub(super) fn expand_urls(
                         *value = Value::String(format!(
                             "{origin}/thumbnail/{path}?AccessKeyId={DEFAULT_MEDIA_ACCESS_KEY}&Expires={expires}&Signature={signature}"
                         ));
+                    } else if path.starts_with(PENDING_PATH) {
+                        *value = Value::String(format!("{origin}{PENDING_THUMBNAIL_PATH}"));
                     } else {
                         *value = Value::String(format!("{origin}/thumbnail/{path}"));
                     }
@@ -683,6 +735,10 @@ pub(super) async fn share_thumbnail(
     {
         Ok(Ok(Some(id))) => format!("1:{id}").into_response(),
         Ok(Ok(None)) => "1:".into_response(),
+        // `shotgun_api3` raises `ShotgunThumbnailNotReady` for replies that start with 2.
+        Ok(Err(ReadError::Fault(message))) if message == write::THUMBNAIL_PENDING => {
+            format!("2:{message}").into_response()
+        }
         Ok(Err(ReadError::Fault(message))) => format!("0:{message}").into_response(),
         Ok(Err(ReadError::Structured(fault))) => format!("0:{}", fault.message).into_response(),
         Ok(Err(ReadError::Internal(error))) => {
@@ -856,6 +912,7 @@ pub(super) fn stored_file(
     if !crate::file_storage::table_exists(&connection, "_fake_sg_thumbnails")? {
         return Ok(None);
     }
+    let path = path.split('?').next().unwrap_or_default();
     let thumbnail: Option<i64> = match path.split('/').collect::<Vec<_>>().as_slice() {
         ["api_image", id] => id.parse::<i64>().ok(),
         ["filmstrip", entity_type, id] => connection
@@ -1002,14 +1059,14 @@ async fn thumbnail_response(
                 else {
                     return Ok(None);
                 };
-                let active: bool = connection.query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM {} e WHERE e.id = ?1 AND e.{} = ?2 \
-                     AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?3 AND r.entity_id = e.id))",
-                     crate::schema::quote(&entity_type), crate::schema::quote(column)),
-                    (id, stored_thumbnail_url(0, &entity_type, id, true), &entity_type),
+                let shown: Option<String> = connection.query_row(
+                    &format!("SELECT e.{} FROM {} e WHERE e.id = ?1 \
+                     AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?2 AND r.entity_id = e.id)",
+                     crate::schema::quote(column), crate::schema::quote(&entity_type)),
+                    (id, &entity_type),
                     |row| row.get(0),
-                )?;
-                if !active {
+                ).optional()?.flatten();
+                if !shown.is_some_and(|url| is_own_filmstrip(&url, &entity_type, id)) {
                     return Ok(None);
                 }
                 connection.query_row(

@@ -1,8 +1,8 @@
 //! Fill in fields the server sets as a side effect of writing others.
 //!
 //! Covers a Version's client approval stamp, a PublishedFile's
-//! `path_cache_storage`, the names of Tickets and Deliveries, and the rules
-//! for sharing a Playlist.
+//! `path_cache_storage`, a Project's `layout_project`, the names of Tickets and
+//! Deliveries, and the rules for sharing a Playlist.
 
 use rusqlite::{OptionalExtension, Transaction};
 use serde_json::Value;
@@ -94,6 +94,51 @@ pub(super) fn stamp_client_approval(
         )? != 0;
     }
     Ok(changed)
+}
+
+/// Give a new Project the site's "Start From Scratch" Project as its `layout_project`.
+///
+/// Shotgun marks that one Project with `is_template_project`. Sites without
+/// it, such as the bundled empty site, leave the field empty.
+pub(super) fn link_layout_project(
+    entity: &Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<(), ReadError> {
+    let columns = entity
+        .fields
+        .get("layout_project")
+        .and_then(|field| field.storage.entity_columns());
+    let (Some(marker), Some((kind_column, id_column))) =
+        (column(entity, "is_template_project"), columns)
+    else {
+        return Ok(());
+    };
+    let active = if crate::shotgun_api::read::has_retired_table(transaction)? {
+        "AND id NOT IN (SELECT entity_id FROM _fake_sg_retired_entities WHERE entity_type = 'Project')"
+    } else {
+        ""
+    };
+    let template: Option<i64> = transaction
+        .query_row(
+            &format!(
+                "SELECT id FROM \"Project\" WHERE {marker} = 1 AND id <> ?1 {active} ORDER BY id LIMIT 1"
+            ),
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(template) = template {
+        transaction.execute(
+            &format!(
+                "UPDATE \"Project\" SET {} = 'Project', {} = ?1 WHERE id = ?2",
+                schema::quote(kind_column),
+                schema::quote(id_column)
+            ),
+            [template, id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Point a PublishedFile's `path_cache_storage` at the LocalStorage of its path.

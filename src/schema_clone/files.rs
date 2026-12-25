@@ -252,7 +252,9 @@ fn download_filmstrip_fields(
                     entity_type,
                     column,
                     entity_id,
-                    &format!("/_fake_sg/thumbnail/filmstrip/{owner_type}/{owner_id}"),
+                    &format!(
+                        "/_fake_sg/thumbnail/filmstrip/{owner_type}/{owner_id}?{thumbnail_id}"
+                    ),
                 )?;
                 continue;
             }
@@ -272,7 +274,9 @@ fn download_filmstrip_fields(
                         entity_type,
                         column,
                         entity_id,
-                        &format!("/_fake_sg/thumbnail/filmstrip/{owner_type}/{owner_id}"),
+                        &format!(
+                            "/_fake_sg/thumbnail/filmstrip/{owner_type}/{owner_id}?{thumbnail_id}"
+                        ),
                     )?;
                 }
                 Err(error) => warnings.push(format!(

@@ -436,8 +436,8 @@ const DEFAULT_PASSWORD: &str = "fake-sg";
 /// limit; otherwise SQLite stores them with a 64 MiB limit.
 /// user_subscriptions_read() and user_subscriptions_create() fail with
 /// "Not Found", as on a site without subscription management. Set
-/// user_subscriptions=True to store subscriptions locally instead, following
-/// shotgun_api3's documented contract.
+/// user_subscriptions=True to store subscriptions locally instead, as hashes
+/// keyed by user ID like Shotgun 8.91: {"42": "subscription name"}.
 /// create() accepts an "id" field for a new record when no record of that type,
 /// active or retired, already has it; set create_with_ids=False to reject it as
 /// read only, like the reference server.

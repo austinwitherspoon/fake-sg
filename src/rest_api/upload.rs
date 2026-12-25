@@ -1635,7 +1635,11 @@ mod tests {
             )
             .unwrap();
         assert!(image.unwrap().starts_with("/_fake_sg/thumbnail/api_image/"));
-        assert_eq!(filmstrip.unwrap(), "/_fake_sg/thumbnail/filmstrip/Asset/1");
+        assert!(
+            filmstrip
+                .unwrap()
+                .starts_with("/_fake_sg/thumbnail/filmstrip/Asset/1?")
+        );
     }
 
     /// Verify `POST /transcode/attachment_metadata/{id}` for missing and existing Attachments.

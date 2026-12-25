@@ -428,41 +428,17 @@ fn tag_list_filter(
             has_retired_table,
         );
     }
-    if values == [Value::Null]
-        || matches!(
-            relation,
-            ParsedRelation::Known(
-                Relation::NameIs | Relation::NameContains | Relation::NameNotContains
-            )
-        )
-    {
-        return multi_filter(
-            schema,
-            LinkContext {
-                root: entity_name,
-                owner: entity_name,
-                alias: "t",
-                path: "tags",
-            },
-            tags_field,
-            relation,
-            values,
-            has_retired_table,
-        );
-    }
-    if values.iter().any(|v| !v.is_string() && !v.is_null()) {
-        return Err(fault(
-            "Uncaught exception! Name List must be a string or array of strings",
-        ));
-    }
-    dotted::filter(
+    multi_filter(
         schema,
-        entity_name,
-        entity,
-        "tags.Tag.name",
+        LinkContext {
+            root: entity_name,
+            owner: entity_name,
+            alias: "t",
+            path: "tags",
+        },
+        tags_field,
         relation,
-        values,
-        clock,
+        &validate::tag_list_values(relation.as_str(), values)?,
         has_retired_table,
     )
 }
@@ -1885,7 +1861,24 @@ fn date_filter(
     }
 }
 
+/// Split a reference clock into its wall time and the modifier turning UTC into that time.
+///
+/// A clock normally is SQLite's `YYYY-MM-DD HH:MM:SS` UTC time. A REST read
+/// with `local_timezone_offset` uses the local time followed by its offset
+/// (`2024-03-31 04:00:00-08:00`), which SQLite reads as the same instant.
+fn local_clock(clock: &str) -> (&str, Option<String>) {
+    match clock.split_at_checked(19) {
+        Some((wall, offset)) if !offset.is_empty() => {
+            let hours = offset.split(':').next().unwrap_or("+0");
+            (wall, Some(format!("{hours} hours")))
+        }
+        _ => (clock, None),
+    }
+}
+
 /// Match UTC date or datetime ranges, including nulls in negative filters.
+///
+/// Calendar periods follow the clock's local time when it carries an offset.
 pub(super) fn relative_date_filter(
     column: &SqlExpr,
     relation: RelativeDateRelation,
@@ -1906,6 +1899,19 @@ pub(super) fn relative_date_filter(
                 .filter(|count| *count >= 0)
                 .ok_or_else(|| fault("Relative date count must be a nonnegative integer"))?;
             let (count, unit) = RelativeDateUnit::parse(unit)?.to_sqlite_modifier(count)?;
+            if count == 0 {
+                // The source's zero-width window holds nothing, not even this instant.
+                return Ok(SqlExpr::raw(
+                    if matches!(
+                        relation,
+                        RelativeDateRelation::NotInLast | RelativeDateRelation::NotInNext
+                    ) {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                ));
+            }
             let past = matches!(
                 relation,
                 RelativeDateRelation::InLast | RelativeDateRelation::NotInLast
@@ -1945,10 +1951,17 @@ pub(super) fn relative_date_filter(
             let offset = offset
                 .as_i64()
                 .ok_or_else(|| fault("Calendar offset must be an integer"))?;
-            let col = if is_datetime {
-                SqlExpr::wrap("date(", column.clone(), ")")
-            } else {
-                column.clone()
+            // Calendar days are the caller's local days when it named an offset.
+            let (clock, shift) = local_clock(clock);
+            let col = match shift {
+                Some(shift) if is_datetime => {
+                    let mut local = SqlExpr::wrap("date(", column.clone(), ", ");
+                    local.push_param(SqlValue::Text(shift));
+                    local.push_sql(")");
+                    local
+                }
+                None if is_datetime => SqlExpr::wrap("date(", column.clone(), ")"),
+                _ => column.clone(),
             };
             match period {
                 CalendarPeriod::Day => {

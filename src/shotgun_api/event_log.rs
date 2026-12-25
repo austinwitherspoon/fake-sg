@@ -105,6 +105,27 @@ fn current_actor(connection: &Connection) -> Result<Option<(String, i64)>, ReadE
         .optional()?)
 }
 
+/// Read the account that signed in when the caller acts as someone else with `sudo_as_login`.
+///
+/// `write::initialize_actor` creates the table only for such callers.
+fn sudo_actor(connection: &Connection) -> Result<Option<(String, i64)>, ReadError> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='_fake_sg_sudo_actor')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(None);
+    }
+    Ok(connection
+        .query_row(
+            "SELECT entity_type, entity_id FROM temp._fake_sg_sudo_actor LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
 /// Check whether `EventLogEntry` is enabled for the database and the current caller.
 ///
 /// Returns `false` if the `EventLogEntry` table or required columns are absent,
@@ -254,12 +275,13 @@ fn entity_type_label(schema: &Schema, entity_type: &str) -> String {
 
 /// Read the human-readable display label for a field from its schema metadata.
 fn field_label(entity: Option<&Entity>, field_name: &str) -> String {
-    entity
-        .and_then(|entity| entity.fields.get(field_name))
+    let field = entity.and_then(|entity| entity.fields.get(field_name));
+    field
         .and_then(Field::official_schema)
         .and_then(|official| official.get("name"))
         .and_then(|name| name.get("value"))
         .and_then(Value::as_str)
+        .or_else(|| field.and_then(|field| field.display_name.as_deref()))
         .unwrap_or(match field_name {
             "tag_list" => "Tags",
             other => other,
@@ -471,8 +493,21 @@ fn insert_event(
         Some((kind, uid)) => (Some(kind.as_str()), Some(*uid)),
         None => (None, None),
     };
-    let meta_json =
-        serde_json::to_string(meta).map_err(|error| ReadError::Internal(Box::new(error)))?;
+    // Every event of a `sudo_as_login` request starts by naming who really signed in.
+    let sudo_meta = match (sudo_actor(transaction)?, meta.as_object()) {
+        (Some((kind, uid)), Some(meta)) => {
+            let mut with_user = Map::new();
+            with_user.insert(
+                "sudo_actual_user".to_owned(),
+                entity_ref_meta(schema, transaction, &kind, uid)?,
+            );
+            with_user.extend(meta.clone());
+            Some(Value::Object(with_user))
+        }
+        _ => None,
+    };
+    let meta_json = serde_json::to_string(sudo_meta.as_ref().unwrap_or(meta))
+        .map_err(|error| ReadError::Internal(Box::new(error)))?;
     transaction.execute(
         "INSERT INTO \"EventLogEntry\" \
          (\"id\", \"event_type\", \"attribute_name\", \"created_at\", \"description\", \
@@ -657,33 +692,42 @@ pub(super) fn field_data_type_name(data_type: &FieldType) -> Option<&'static str
     })
 }
 
-/// Resolve the reverse multi-entity field name on `target_type` for `owner_type.field_name`.
-fn resolve_reverse_field(
+/// List the fields on `target_type` that mirror `owner_type.field_name`.
+///
+/// Usually there is one, named by the link field's own metadata. When that
+/// says nothing, every target field that names the link as its inverse counts:
+/// `Note.tasks` shows up in both `Task.notes` and `Task.open_notes`.
+fn resolve_reverse_fields(
     schema: &Schema,
     owner_type: &str,
     field_name: &str,
     target_type: &str,
-) -> Option<String> {
-    let field = schema
+) -> Vec<String> {
+    let Some(field) = schema
         .entities
         .get(owner_type)
-        .and_then(|entity| entity.fields.get(field_name))?;
+        .and_then(|entity| entity.fields.get(field_name))
+    else {
+        return Vec::new();
+    };
     if field
         .javascript_schema()
         .and_then(|metadata| metadata.get("fake_sg_synthetic"))
         .and_then(Value::as_bool)
         == Some(true)
     {
-        return None;
+        return Vec::new();
     }
-    let target_entity = schema.entities.get(target_type)?;
+    let Some(target_entity) = schema.entities.get(target_type) else {
+        return Vec::new();
+    };
     // 1. Explicit polymorphic `reverse_fields` mapping on single-entity fields.
     if let FieldType::Entity(meta) = &field.data_type
         && let Ok(Some(reverse_map)) = meta.javascript_reverse_fields()
         && let Some(rev) = reverse_map.get(target_type).and_then(Value::as_str)
         && target_entity.fields.contains_key(rev)
     {
-        return Some(rev.to_owned());
+        return vec![rev.to_owned()];
     }
     // 2. Inverse association metadata on entity or multi-entity fields.
     let inverses = match &field.data_type {
@@ -700,11 +744,22 @@ fn resolve_reverse_field(
                 .and_then(|(prefix, name)| (prefix == target_type).then_some(name))
                 .unwrap_or(candidate);
             if target_entity.fields.contains_key(rev_name) {
-                return Some(rev_name.to_owned());
+                return vec![rev_name.to_owned()];
             }
         }
     }
-    None
+    // 3. Target fields that name this link as their inverse.
+    let inverse = format!("{owner_type}.{field_name}");
+    target_entity
+        .fields
+        .iter()
+        .filter(|(_, field)| {
+            matches!(&field.data_type, FieldType::MultiEntity(meta)
+                if meta.javascript_inverse_associations().ok().flatten()
+                    .is_some_and(|names| names.contains(&inverse.as_str())))
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 /// Emit `Shotgun_{EntityType}_New` when a new entity record is created.
@@ -844,41 +899,39 @@ fn log_attribute_change_with(
         && let Some(orig_id) = primary_id
     {
         let self_ref = entity_ref_meta(schema, transaction, entity_type, id)?;
-        if let Some((old_type, old_id)) = extract_entity_ref(&old_value)
-            && let Some(rev_field) =
-                resolve_reverse_field(schema, entity_type, field_name, old_type)
-        {
-            emit_reverse_multi_change(
-                schema,
-                transaction,
-                old_type,
-                old_id,
-                &rev_field,
-                &[],
-                std::slice::from_ref(&self_ref),
-                &format!("{entity_type}.{field_name}"),
-                orig_id,
-                in_create,
-                None,
-            )?;
+        if let Some((old_type, old_id)) = extract_entity_ref(&old_value) {
+            for rev_field in resolve_reverse_fields(schema, entity_type, field_name, old_type) {
+                emit_reverse_multi_change(
+                    schema,
+                    transaction,
+                    old_type,
+                    old_id,
+                    &rev_field,
+                    &[],
+                    std::slice::from_ref(&self_ref),
+                    &format!("{entity_type}.{field_name}"),
+                    orig_id,
+                    in_create,
+                    None,
+                )?;
+            }
         }
-        if let Some((new_type, new_id)) = extract_entity_ref(&new_value)
-            && let Some(rev_field) =
-                resolve_reverse_field(schema, entity_type, field_name, new_type)
-        {
-            emit_reverse_multi_change(
-                schema,
-                transaction,
-                new_type,
-                new_id,
-                &rev_field,
-                std::slice::from_ref(&self_ref),
-                &[],
-                &format!("{entity_type}.{field_name}"),
-                orig_id,
-                in_create,
-                None,
-            )?;
+        if let Some((new_type, new_id)) = extract_entity_ref(&new_value) {
+            for rev_field in resolve_reverse_fields(schema, entity_type, field_name, new_type) {
+                emit_reverse_multi_change(
+                    schema,
+                    transaction,
+                    new_type,
+                    new_id,
+                    &rev_field,
+                    std::slice::from_ref(&self_ref),
+                    &[],
+                    &format!("{entity_type}.{field_name}"),
+                    orig_id,
+                    in_create,
+                    None,
+                )?;
+            }
         }
     }
     Ok(primary_id)
@@ -893,6 +946,10 @@ fn extract_entity_ref(value: &Value) -> Option<(&str, i64)> {
 }
 
 /// Emit a reverse `Shotgun_{TargetType}_Change` event caused by a link change on another entity.
+///
+/// The source also counts it as a change of the target, whose `updated_at`
+/// moves. Links that log no reverse event, such as `Note.note_links`, leave
+/// their targets alone, and so do retired Connections.
 #[allow(clippy::too_many_arguments)]
 fn emit_reverse_multi_change(
     schema: &Schema,
@@ -915,6 +972,11 @@ fn emit_reverse_multi_change(
     let actor = current_actor(transaction)?;
     let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
     let target_entity = schema.entities.get(target_type);
+    if let Some(target_entity) = target_entity
+        && !actual_attribute_changed.ends_with(".retirement_date")
+    {
+        super::write::touch_updated_at(target_entity, transaction, target_type, target_id)?;
+    }
     let attr_label = field_label(target_entity, reverse_field);
     let target_name = entity_display_name(schema, transaction, target_type, target_id)?;
     let summary = empty_change_summary
@@ -931,16 +993,26 @@ fn emit_reverse_multi_change(
         meta.insert("in_create".to_owned(), json!(true));
     }
     meta.insert("field_data_type".to_owned(), json!("multi_entity"));
-    meta.insert("added".to_owned(), Value::Array(added.to_vec()));
-    meta.insert("removed".to_owned(), Value::Array(removed.to_vec()));
-    meta.insert(
-        "original_event_log_entry_id".to_owned(),
-        json!(original_event_log_entry_id),
-    );
-    meta.insert(
-        "actual_attribute_changed".to_owned(),
-        json!(actual_attribute_changed),
-    );
+    let links = [
+        ("added", Value::Array(added.to_vec())),
+        ("removed", Value::Array(removed.to_vec())),
+    ];
+    let cause = [
+        (
+            "original_event_log_entry_id",
+            json!(original_event_log_entry_id),
+        ),
+        ("actual_attribute_changed", json!(actual_attribute_changed)),
+    ];
+    // The source orders these keys the other way round for a new record's links.
+    let (first, last) = if in_create {
+        (cause, links)
+    } else {
+        (links, cause)
+    };
+    for (key, value) in first.into_iter().chain(last) {
+        meta.insert(key.to_owned(), value);
+    }
     insert_event(
         schema,
         transaction,
@@ -1060,18 +1132,17 @@ pub(super) fn log_multi_entity_change(
     if let Some(orig_id) = primary_id {
         let self_ref = entity_ref_meta(schema, transaction, entity_type, id)?;
         let actual = format!("{entity_type}.{field_name}");
-        for (target_type, target_id) in added_links {
-            if let Some(rev_field) =
-                resolve_reverse_field(schema, entity_type, field_name, target_type)
-            {
+        // The source logs dropped links before new ones.
+        for (target_type, target_id) in removed_links {
+            for rev_field in resolve_reverse_fields(schema, entity_type, field_name, target_type) {
                 emit_reverse_multi_change(
                     schema,
                     transaction,
                     target_type,
                     *target_id,
                     &rev_field,
-                    std::slice::from_ref(&self_ref),
                     &[],
+                    std::slice::from_ref(&self_ref),
                     &actual,
                     orig_id,
                     in_create,
@@ -1079,18 +1150,16 @@ pub(super) fn log_multi_entity_change(
                 )?;
             }
         }
-        for (target_type, target_id) in removed_links {
-            if let Some(rev_field) =
-                resolve_reverse_field(schema, entity_type, field_name, target_type)
-            {
+        for (target_type, target_id) in added_links {
+            for rev_field in resolve_reverse_fields(schema, entity_type, field_name, target_type) {
                 emit_reverse_multi_change(
                     schema,
                     transaction,
                     target_type,
                     *target_id,
                     &rev_field,
-                    &[],
                     std::slice::from_ref(&self_ref),
+                    &[],
                     &actual,
                     orig_id,
                     in_create,
@@ -1112,12 +1181,51 @@ pub(super) fn log_reading_change(
     old_state: &str,
     new_state: &str,
 ) -> Result<(), ReadError> {
-    if old_state == new_state || !is_enabled(schema, transaction)? {
+    if old_state == new_state {
         return Ok(());
     }
-    let actor = current_actor(transaction)?;
-    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
     let project_id = entity_project_id(schema, transaction, entity_type, id)?;
+    log_reading(
+        schema,
+        transaction,
+        entity_type,
+        id,
+        field_name,
+        new_state,
+        project_id,
+    )?;
+    log_attribute_change(
+        schema,
+        transaction,
+        entity_type,
+        id,
+        field_name,
+        Some("list"),
+        json!(old_state),
+        json!(new_state),
+        false,
+    )?;
+    Ok(())
+}
+
+/// Emit only `Shotgun_Reading_Change`, as when a record is read by being written.
+///
+/// Nothing is logged without a known caller, whose read state it would be.
+/// `project_id` is passed in because a new record's Project isn't stored yet.
+pub(super) fn log_reading(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity_type: &str,
+    id: i64,
+    field_name: &str,
+    new_state: &str,
+    project_id: Option<i64>,
+) -> Result<(), ReadError> {
+    let actor = current_actor(transaction)?;
+    if actor.is_none() || !is_enabled(schema, transaction)? {
+        return Ok(());
+    }
+    let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
     let reading_desc = format!("{actor_name} {new_state} {entity_type} {id}");
     let reading_meta = json!({
         "type": "attribute_change",
@@ -1135,16 +1243,125 @@ pub(super) fn log_reading_change(
         project_id,
         &reading_meta,
     )?;
-    log_attribute_change(
+    Ok(())
+}
+
+/// Log that new text on a Note made it unread, and that its writer has read it.
+///
+/// A Note that was already unread for the caller only logs that it was read.
+pub(super) fn log_note_reread(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    note_id: i64,
+    project_id: Option<i64>,
+    was_read: bool,
+) -> Result<(), ReadError> {
+    let states: &[&str] = if was_read {
+        &["unread", "read"]
+    } else {
+        &["read"]
+    };
+    for state in states {
+        log_reading(
+            schema,
+            transaction,
+            "Note",
+            note_id,
+            "read_by_current_user",
+            state,
+            project_id,
+        )?;
+    }
+    Ok(())
+}
+
+/// Move the read-state events logged after event `start` ahead of the rest.
+///
+/// The source logs a batch's read states as its requests run and everything
+/// else once they are done, so read states get the batch's first event IDs.
+pub(super) fn order_batch_events(
+    transaction: &Transaction<'_>,
+    start: i64,
+) -> Result<(), ReadError> {
+    let events = transaction
+        .prepare(
+            "SELECT id, event_type = 'Shotgun_Reading_Change' FROM \"EventLogEntry\" \
+             WHERE id > ?1 ORDER BY id",
+        )?
+        .query_map([start], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<(i64, bool)>, _>>()?;
+    let (reading, other): (Vec<_>, Vec<_>) = events.iter().partition(|(_, reading)| *reading);
+    let moved: std::collections::BTreeMap<i64, i64> = reading
+        .iter()
+        .chain(&other)
+        .zip(&events)
+        .map(|((old, _), (new, _))| (*old, *new))
+        .filter(|(old, new)| old != new)
+        .collect();
+    // Negative IDs keep the renumbered rows from colliding with each other.
+    for (old, new) in &moved {
+        transaction.execute(
+            "UPDATE \"EventLogEntry\" SET id = -?2 WHERE id = ?1",
+            (old, new),
+        )?;
+    }
+    if moved.is_empty() {
+        return Ok(());
+    }
+    transaction.execute("UPDATE \"EventLogEntry\" SET id = -id WHERE id < 0", [])?;
+    let metas = transaction
+        .prepare("SELECT id, meta FROM \"EventLogEntry\" WHERE id > ?1 AND meta IS NOT NULL")?
+        .query_map([start], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<(i64, String)>, _>>()?;
+    for (id, meta) in metas {
+        let mut meta: Value =
+            serde_json::from_str(&meta).map_err(|error| ReadError::Internal(Box::new(error)))?;
+        if let Some(original) = meta.get_mut("original_event_log_entry_id")
+            && let Some(new) = original.as_i64().and_then(|old| moved.get(&old))
+        {
+            *original = json!(new);
+            transaction.execute(
+                "UPDATE \"EventLogEntry\" SET meta = ?1 WHERE id = ?2",
+                (meta.to_string(), id),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Return the newest event's ID, or `None` when this database logs no events.
+pub(super) fn latest_event(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+) -> Result<Option<i64>, ReadError> {
+    if !is_enabled(schema, transaction)? {
+        return Ok(None);
+    }
+    Ok(Some(transaction.query_row(
+        "SELECT COALESCE(MAX(id), 0) FROM \"EventLogEntry\"",
+        [],
+        |row| row.get(0),
+    )?))
+}
+
+/// Log a rejected password for an existing person, as an event about and by them.
+///
+/// The caller must have recorded that person as the transaction's actor.
+pub(super) fn log_failed_login(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    user_id: i64,
+) -> Result<(), ReadError> {
+    let name = entity_display_name(schema, transaction, "HumanUser", user_id)?;
+    insert_event(
         schema,
         transaction,
-        entity_type,
-        id,
-        field_name,
-        Some("list"),
-        json!(old_state),
-        json!(new_state),
-        false,
+        "Shotgun_User_FailedLogin",
+        None,
+        &format!("{name} Invalid password"),
+        Some(("HumanUser", user_id)),
+        None,
+        &json!({"failure_type": "Invalid password"}),
     )?;
     Ok(())
 }
@@ -1352,8 +1569,7 @@ pub(super) fn log_join_model_deletion(
         let actual = format!("{join_entity_type}.retirement_date");
         let owner_ref = entity_ref_meta(schema, transaction, owner_type, owner_id)?;
         let target_ref = entity_ref_meta(schema, transaction, target_type, target_id)?;
-        if let Some(rev_field) = resolve_reverse_field(schema, owner_type, owner_field, target_type)
-        {
+        for rev_field in resolve_reverse_fields(schema, owner_type, owner_field, target_type) {
             emit_reverse_multi_change(
                 schema,
                 transaction,
@@ -1586,7 +1802,9 @@ pub(super) fn log_cascade_connection_change(
                 continue;
             }
             let Some(reverse_field) =
-                resolve_reverse_field(schema, join_type, field_name, endpoint_type)
+                resolve_reverse_fields(schema, join_type, field_name, endpoint_type)
+                    .into_iter()
+                    .next()
             else {
                 continue;
             };
@@ -1851,7 +2069,9 @@ pub(super) fn log_display_column_retirement(
 
 /// Emit `Shotgun_{EntityType}_Change` when an entity's thumbnail or filmstrip image changes.
 ///
-/// `transient` marks a placeholder shown until the real image is made.
+/// Values are the field's stored URLs, logged by thumbnail ID. `transient`
+/// marks a placeholder shown until the real image is made; the source leaves
+/// it out when an image is cleared.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn log_image_change(
     schema: &Schema,
@@ -1859,14 +2079,11 @@ pub(super) fn log_image_change(
     entity_type: &str,
     id: i64,
     field_name: &str,
-    old_value: Value,
-    new_value: Value,
-    old_url: &str,
-    new_url: &str,
-    transient: bool,
+    old_url: Option<&str>,
+    new_url: Option<&str>,
+    transient: Option<bool>,
 ) -> Result<(), ReadError> {
-    if entity_type == "EventLogEntry" || old_value == new_value || !is_enabled(schema, transaction)?
-    {
+    if entity_type == "EventLogEntry" || old_url == new_url || !is_enabled(schema, transaction)? {
         return Ok(());
     }
     let actor = current_actor(transaction)?;
@@ -1875,23 +2092,34 @@ pub(super) fn log_image_change(
     let type_label = entity_type_label(schema, entity_type);
     let attr_label = field_label(entity, field_name);
     let entity_name = entity_display_name(schema, transaction, entity_type, id)?;
-    // Stored image paths carry a prefix that is only replaced in responses.
-    let [old_url, new_url] =
-        [old_url, new_url].map(|url| url.strip_prefix("/_fake_sg").unwrap_or(url));
+    // Filmstrips are described by their thumbnail too, not by their own URL.
+    let [(old_value, old_url), (new_value, new_url)] = [old_url, new_url].map(|url| {
+        let id = url.and_then(super::upload::stored_thumbnail_id);
+        let path = match (url, id) {
+            (Some(url), _) if super::upload::is_pending(url) => {
+                super::upload::PENDING_THUMBNAIL_PATH.to_owned()
+            }
+            (Some(_), Some(id)) => format!("/thumbnail/api_image/{id}"),
+            (url, _) => url.unwrap_or_default().to_owned(),
+        };
+        (json!(id), path)
+    });
     let description = format!(
         "{actor_name} changed \"{attr_label}\" from \"{old_url}\" to \"{new_url}\" on {type_label} {entity_name}"
     );
     let project_id = entity_project_id(schema, transaction, entity_type, id)?;
-    let meta = json!({
-        "type": "attribute_change",
-        "attribute_name": field_name,
-        "entity_type": entity_type,
-        "entity_id": id,
-        "field_data_type": "image",
-        "is_transient": transient,
-        "old_value": old_value,
-        "new_value": new_value,
-    });
+    let mut meta = Map::new();
+    meta.insert("type".to_owned(), json!("attribute_change"));
+    meta.insert("attribute_name".to_owned(), json!(field_name));
+    meta.insert("entity_type".to_owned(), json!(entity_type));
+    meta.insert("entity_id".to_owned(), json!(id));
+    meta.insert("field_data_type".to_owned(), json!("image"));
+    if let Some(transient) = transient {
+        meta.insert("is_transient".to_owned(), json!(transient));
+    }
+    meta.insert("old_value".to_owned(), old_value);
+    meta.insert("new_value".to_owned(), new_value);
+    let meta = Value::Object(meta);
     insert_event(
         schema,
         transaction,
@@ -2141,6 +2369,7 @@ fn create_identifier(entity_type: &str) -> Option<&'static str> {
         "Task" => Some("content"),
         "TimeLog" => Some("description"),
         "Project" | "Tag" | "Page" => Some("name"),
+        "Delivery" => Some("title"),
         _ => super::write::generated_identifier(entity_type),
     }
 }
@@ -2164,6 +2393,7 @@ fn create_later_defaults(entity_type: &str) -> &'static [&'static str] {
         "Attachment" => &["display_name"],
         "HumanUser" => &["email_inbox_notes", "email_inbox_general"],
         "Page" => &["page_type", "ui_category"],
+        "Project" => &["layout_project"],
         _ => &[],
     }
 }
@@ -2421,10 +2651,8 @@ pub(super) fn capture_before(
                     )?
                     .unwrap_or_default()
                 };
-                // Attachments log `tag_list` although their schema lacks it.
-                if field_name == "tags"
-                    && (entity.fields.contains_key("tag_list") || entity_type == "Attachment")
-                {
+                // Every tagged type logs `tag_list` too, whether or not its schema lists it.
+                if field_name == "tags" {
                     tag_names_before = Some(read_tag_names(schema, transaction, &links)?);
                 }
                 multi_before.push((field_name.to_owned(), links));
@@ -2439,6 +2667,13 @@ pub(super) fn capture_before(
                 && matches!(field_name, "playlist" | "user")
         {
             continue;
+        }
+        if field_name == "filmstrip_image" {
+            continue;
+        }
+        // Clearing the image clears the filmstrip first.
+        if field_name == "image" {
+            push_scalar("filmstrip_image", Tracked::Explicit);
         }
         // Turning off sign-in for a share is ignored but still logged.
         let ignored_write = (entity_type, field_name)
@@ -2508,6 +2743,9 @@ pub(super) fn capture_before(
         }
     }
 
+    if creating && entity_type == "Delivery" {
+        push_scalar("delivery_number", Tracked::Default);
+    }
     if entity_type == "Playlist" {
         for lock_field in ["locked_by", "locked_at"] {
             push_scalar(lock_field, Tracked::Default);
@@ -2675,10 +2913,21 @@ pub(super) fn emit_after_with(
         {
             continue;
         }
-        let data_type = entity
-            .fields
-            .get(&field_name)
-            .and_then(|field| field_data_type_name(&field.data_type));
+        let field = entity.fields.get(&field_name);
+        if field.is_some_and(|field| matches!(field.data_type, FieldType::Image(_))) {
+            log_image_change(
+                schema,
+                transaction,
+                entity_type,
+                id,
+                &field_name,
+                old_val.as_str(),
+                new_val.as_str(),
+                None,
+            )?;
+            continue;
+        }
+        let data_type = field.and_then(|field| field_data_type_name(&field.data_type));
         log_attribute_change_with(
             schema,
             transaction,

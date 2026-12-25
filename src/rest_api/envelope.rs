@@ -143,7 +143,7 @@ fn cgi_escape(text: &str) -> String {
 /// Strings and other scalars become `key=value`. An array becomes one
 /// `key[]=item` pair per item, kept together in the array's order, which is
 /// how `_search` links repeat `fields` and `sort` arrays from the body.
-fn to_query(key: &str, value: &Value) -> String {
+pub(super) fn to_query(key: &str, value: &Value) -> String {
     match value {
         Value::Array(items) if !items.is_empty() => items
             .iter()
@@ -191,6 +191,9 @@ fn query_entries(params: &ReadParams) -> Vec<String> {
     }
     if let Some(return_only) = &params.return_only {
         entries.push(to_query("options[return_only]", &json!(return_only)));
+    }
+    if let Some(offset) = params.local_timezone_offset {
+        entries.push(to_query("options[local_timezone_offset]", &json!(offset)));
     }
     entries
 }

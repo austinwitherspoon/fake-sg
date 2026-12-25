@@ -14,6 +14,7 @@ pub type SharedSchema = Arc<RwLock<Schema>>;
 mod rest_api;
 mod shotgun_api;
 mod thumbnail;
+mod webhooks;
 
 pub mod credentials;
 pub mod database;
@@ -45,8 +46,9 @@ pub struct ServerOptions {
     ///
     /// Off by default: like a site without subscription management,
     /// `user_subscriptions_read` and `user_subscriptions_create` fail with
-    /// `Not Found`. When on, they keep subscriptions in SQLite following
-    /// `shotgun_api3`'s documented contract, which no observed server shows.
+    /// `Not Found`. When on, they keep subscriptions in SQLite with the shapes
+    /// Shotgun 8.91 is reported to use: hashes keyed by user ID, not the lists
+    /// `shotgun_api3` documents.
     pub user_subscriptions: bool,
     /// Let `create` set a new record's `id`, so tests can choose stable IDs.
     ///
@@ -72,6 +74,7 @@ impl Default for ServerOptions {
 
 /// Build shared web routes using the loaded schema and its SQLite database.
 pub fn app(schema: SharedSchema, database: Database, options: ServerOptions) -> Router {
+    let dispatcher = webhooks::Dispatcher::new(database.clone());
     Router::new()
         .route("/", get(|| async { "Server running" }))
         .merge(shotgun_api::routes(&options.file_storage))
@@ -79,6 +82,11 @@ pub fn app(schema: SharedSchema, database: Database, options: ServerOptions) -> 
         .layer(Extension(schema))
         .layer(Extension(database))
         .layer(Extension(options))
+        .layer(Extension(dispatcher.clone()))
+        .layer(axum::middleware::from_fn_with_state(
+            dispatcher,
+            webhooks::watch,
+        ))
 }
 
 /// Gather the Python API metadata so the generator can write types and docs from Rust.

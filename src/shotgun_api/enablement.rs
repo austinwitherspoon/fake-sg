@@ -49,12 +49,35 @@ const CATEGORIES: [(&str, &str); 3] = [
     ("CustomEntity", "custom_entity"),
 ];
 
+/// Update site preferences, and the schema when they turn entity types on or off.
+///
+/// Returns the changed schema, or `None` when it stays the same. The caller
+/// commits `transaction` and then replaces the shared schema it has locked.
+pub(super) fn update_preferences(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    updates: &[(String, String)],
+) -> schema::Result<Option<Schema>> {
+    let before = SitePreferences::load(transaction)?;
+    SitePreferences::apply_updates_in(transaction, updates)?;
+    let after = SitePreferences::load(transaction)?;
+    let mut changed = schema.clone();
+    for warning in apply(&mut changed, transaction, &before, &after)? {
+        eprintln!("Shotgun preference update warning: {warning}");
+    }
+    if changed == *schema {
+        return Ok(None);
+    }
+    changed.save_changes(schema, transaction)?;
+    Ok(Some(changed))
+}
+
 /// Apply every entity type's `use_*` change between two preference states.
 ///
 /// Disables run before enables. The caller saves the changed schema with
 /// [`Schema::save_changes`] in the same transaction as the preferences.
 /// Returns warnings for new fields that could not be routed.
-pub(super) fn apply(
+fn apply(
     schema: &mut Schema,
     transaction: &Transaction<'_>,
     before: &SitePreferences,

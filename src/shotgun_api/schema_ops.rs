@@ -66,7 +66,7 @@ fn valid_entity_types(schema: &Schema, prefs: &SitePreferences) -> Vec<Value> {
 }
 
 /// Resolve and validate the `type` parameter against enabled API-visible entities.
-fn require_entity_type<'a>(
+pub(super) fn require_entity_type<'a>(
     schema: &'a Schema,
     prefs: &SitePreferences,
     method: &str,

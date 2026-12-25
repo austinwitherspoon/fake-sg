@@ -70,9 +70,8 @@ def test_authentication_reference_cases(database, snapshot):
     assert [step["label"] for step in actual] == [step["label"] for step in expected]
     for observed, reference in zip(actual, expected):
         if reference["label"] == "info":
-            # fake-sg reports its own feature flags, but the same keys in the same order.
+            # fake-sg reports its own version and feature flags, but the same keys in the same order.
             assert list(observed["result"]) == list(reference["result"])
-            assert observed["result"]["version"] == reference["result"]["version"]
         else:
             assert observed == reference, reference["label"]
 
@@ -83,7 +82,7 @@ def test_info_reports_supported_features(database):
 
     url = fake_sg.start_server(str(database), authentication=True).url
     info = rpc(url, {"method_name": "info", "params": []})
-    assert info["full_version"][:3] == info["version"] == [8, 87, 0]
+    assert info["full_version"][:3] == info["version"] == [8, 91, 0]
     assert info["s3_uploads_enabled"] is info["s3_direct_uploads_enabled"] is False
     assert info["s3_enabled_upload_types"] == {}
     assert info["unified_login_flow_enabled"] is False

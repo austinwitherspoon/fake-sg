@@ -3,29 +3,33 @@
 Known differences from a real Shotgun server that fake-sg does not handle yet.
 [COMPATIBILITY.md](COMPATIBILITY.md) describes what is supported.
 
-## `Version.tasks` has no link routing
+## A new Project's Pages
 
-Reading `Version.tasks` faults with `No connection routing for Version.tasks`,
-even on the bundled empty site (`src/vanilla.db`) with no records. Its catalog
-row has no `inferred_schema`, so fake-sg cannot tell which Connection table
-holds the links. It is the only multi-entity field on the bundled site that
-cannot be read.
+Shotgun copies the Pages of the "Start From Scratch" template Project into each
+new Project (57 on the reference server). fake-sg creates none, because the
+bundled empty site has no template Project and clones skip Pages by default.
 
-Cloning a fake-sg server with `all_data=True`, or with `Version` among
-`entity_types`, fails for the same reason, because cloning reads every
-multi-entity field. Cloning other record types works.
+## `Version.tasks` is unverified
 
-To fix it: find how the reference server stores these links (the reverse field
-appears to be `Task.sg_versions`), record their routing in the bundled site,
-and check that clones of a real site record it too.
+fake-sg reads `Version.tasks` as the Tasks whose `entity` is the Version,
+because the field's `inverse_association` is `Task.entity`. Compare it with a
+real site that has Tasks turned on for Versions.
 
-## A new Project's `layout_project`
+## Features newer than the reference server
 
-Shotgun links a new Project's `layout_project` to the site's "Start From
-Scratch" template Project and logs that change when the Project is created.
-fake-sg leaves the field empty, because the bundled empty site has no template
-Project. Matching it would need that Project on the bundled site, or a rule
-for picking one on cloned sites.
+Webhooks, custom entity methods, permission group methods, and stored user
+subscriptions follow Autodesk's documentation and issue reports. Capture their
+results and fault text from a Shotgun 8.91 or hosted site.
+
+## Localized names
+
+`shotgun_api3` can ask for translated schema names (`sg.config.localized`).
+fake-sg ignores the request and returns the stored names.
+
+## Account lockout
+
+Shotgun locks an account after repeated wrong passwords. fake-sg logs the
+failures but never locks an account.
 
 ## A new HumanUser's logged old values
 

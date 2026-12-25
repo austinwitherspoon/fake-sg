@@ -187,7 +187,7 @@ def test_rest_uploaded_attachment_and_thumbnails_match_reference(
             "image_path_matches": with_images["image"].startswith(
                 f"{rest.base_url}/thumbnail/api_image/"
             ),
-            "filmstrip_path_matches": with_images["filmstrip_image"]
+            "filmstrip_path_matches": with_images["filmstrip_image"].split("?")[0]
             == f"{rest.base_url}/thumbnail/filmstrip/Asset/{asset['id']}",
             "both_cleared": cleared["image"] is None and cleared["filmstrip_image"] is None,
         }

@@ -50,7 +50,9 @@ def test_thumbnail_uploads_through_create_and_update(client, snapshot, tmp_path)
     })
     try:
         assert asset["image"].startswith(f"{client.base_url}/thumbnail/api_image/")
-        assert asset["filmstrip_image"] == f"{client.base_url}/thumbnail/filmstrip/Asset/{asset['id']}"
+        film_path, _, thumbnail_id = asset["filmstrip_image"].partition("?")
+        assert film_path == f"{client.base_url}/thumbnail/filmstrip/Asset/{asset['id']}"
+        assert thumbnail_id.isdigit()
         with urlopen(asset["image"]) as response:
             assert response.headers["Content-Type"] == "image/jpeg"
             assert response.read().startswith(b"\xff\xd8")
@@ -72,7 +74,7 @@ def test_thumbnail_uploads_through_create_and_update(client, snapshot, tmp_path)
         cleared = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
         observed = {
             "image_path_matches": asset["image"].startswith(f"{client.base_url}/thumbnail/api_image/"),
-            "filmstrip_path_matches": asset["filmstrip_image"] == f"{client.base_url}/thumbnail/filmstrip/Asset/{asset['id']}",
+            "filmstrip_path_matches": asset["filmstrip_image"].split("?")[0] == f"{client.base_url}/thumbnail/filmstrip/Asset/{asset['id']}",
             "both_cleared": cleared["image"] is None and cleared["filmstrip_image"] is None,
         }
         assert observed == snapshot["thumbnail_mutations"]
@@ -118,7 +120,7 @@ def test_share_thumbnails_and_filmstrips(client, snapshot, tmp_path):
             "image_id_matches": shared_image == image_id,
             "film_id_matches": shared_film == film_id,
             "image_url_matches": target_row["image"].split("?")[0] == source_row["image"].split("?")[0],
-            "film_url_targets_entity": target_row["filmstrip_image"].endswith(f"/Asset/{target['id']}"),
+            "film_url_targets_entity": target_row["filmstrip_image"].split("?")[0].endswith(f"/Asset/{target['id']}"),
             "chained_film_id_matches": chained_film == film_id,
             "empty_clears_only_image": empty_result is None and cleared["image"] is None
             and cleared["filmstrip_image"] == target_row["filmstrip_image"],

@@ -10,9 +10,10 @@ use serde_json::{Map, Value, json};
 
 use crate::shotgun_api::{
     OpContext, fault::OpError, op_activity_stream, op_export_page, op_follow, op_followers,
-    op_following, op_nav_expand, op_nav_search, op_note_thread, op_preferences_read, op_unfollow,
-    op_update_project_last_accessed, op_user_subscriptions_create, op_user_subscriptions_read,
-    op_work_schedule_read, op_work_schedule_update,
+    op_following, op_nav_expand, op_nav_search, op_note_thread, op_permission_access,
+    op_permission_groups, op_preferences_read, op_unfollow, op_update_project_last_accessed,
+    op_user_subscriptions_create, op_user_subscriptions_read, op_work_schedule_read,
+    op_work_schedule_update,
 };
 
 use super::{
@@ -47,6 +48,16 @@ pub(super) fn is_route(method: &Method, route: &str) -> bool {
             read && export_path(layout).is_some() && !page.is_empty()
         }
         ["spec.json" | "spec.yaml"] => read,
+        ["schema", "permission_groups"] => read,
+        ["schema", "permission_groups", code, "entity_types", entity]
+        | [
+            "schema",
+            "permission_groups",
+            code,
+            "entity_types",
+            entity,
+            "fields",
+        ] => read && !code.is_empty() && entity_name(entity),
         _ => false,
     }
 }
@@ -105,6 +116,9 @@ pub(super) async fn dispatch(
         ["exports", "page", page, layout] => {
             export_page(page, Some(layout), context, accept, content_type).await
         }
+        ["schema", "permission_groups", ..] => {
+            permission_groups(&parts, prefix, query, context, content_type).await
+        }
         ["spec.json"] => spec("spec.json", context, content_type).await,
         ["spec.yaml"] => spec("spec.yaml", context, content_type).await,
         _ => error::not_found(content_type, false),
@@ -135,7 +149,7 @@ fn no_content() -> Response {
 }
 
 /// Return JSON with the negotiated response media type.
-fn json_response(body: Value, content_type: &'static str) -> Response {
+pub(super) fn json_response(body: Value, content_type: &'static str) -> Response {
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, content_type)],
@@ -691,6 +705,57 @@ async fn preferences(
     }
 }
 
+/// Read permission groups, or one group's access to an entity type or its fields.
+async fn permission_groups(
+    parts: &[&str],
+    prefix: &str,
+    query: Option<&str>,
+    context: OpContext,
+    content_type: &'static str,
+) -> Response {
+    let raw = super::params::parse_query(query.unwrap_or_default());
+    let mut parameters = Map::new();
+    if let Some(kind) = raw.get("permission_rule_set_entity_type") {
+        if !matches!(kind.as_str(), Some("HumanUser" | "ApiUser")) {
+            let mut failures = Failures::default();
+            failures.add(
+                &["permission_rule_set_entity_type"],
+                "must be one of: HumanUser, ApiUser",
+            );
+            return validation_error(failures, content_type);
+        }
+        parameters.insert("permission_rule_set_entity_type".into(), kind.clone());
+    }
+    let path = format!("{prefix}/{}", parts.join("/"));
+    let fields = parts.last() == Some(&"fields");
+    let group = match parts {
+        [_, _, code, _, entity, ..] => {
+            match resolve_entity_type(entity, &context, content_type).await {
+                Ok(kind) => {
+                    parameters.insert("type".into(), json!(kind));
+                    parameters.insert("permission_group_code".into(), json!(code));
+                    true
+                }
+                Err(response) => return response,
+            }
+        }
+        _ => false,
+    };
+    match run_operation(context, content_type, false, move |context| {
+        let parameters = Value::Object(parameters);
+        if group {
+            op_permission_access(context, Some(&parameters), fields)
+        } else {
+            op_permission_groups(context, Some(&parameters))
+        }
+    })
+    .await
+    {
+        Ok(value) => data_response(value, Some(json!({"self": path})), content_type),
+        Err(response) => response,
+    }
+}
+
 /// Return the source server's stable preference-update failure.
 fn preferences_update(content_type: &'static str) -> Response {
     RestError {
@@ -925,18 +990,6 @@ async fn subscriptions_read(context: OpContext, content_type: &'static str) -> R
         return subscription_not_found(content_type);
     }
     match run_operation(context, content_type, false, op_user_subscriptions_read).await {
-        Ok(Value::Array(users)) => {
-            let mut assignments = Map::new();
-            for user in users {
-                if let (Some(id), Some(value)) = (
-                    user.get("humanUserId").and_then(Value::as_i64),
-                    user.get("subscription"),
-                ) {
-                    assignments.insert(id.to_string(), value.clone());
-                }
-            }
-            json_response(Value::Object(assignments), content_type)
-        }
         Ok(value) => json_response(value, content_type),
         Err(response) => response,
     }
@@ -967,18 +1020,17 @@ async fn subscriptions_create(
         let mut results = Map::new();
         let mut failures = 0usize;
         for (user_id, key, subscription) in operations {
-            let Some(user_id) = user_id else {
+            if user_id.is_none() {
                 failures += 1;
                 results.insert(key, json!("Invalid HumanUser ID"));
                 continue;
-            };
-            let request = json!({"users": [{
-                "humanUserId": user_id,
-                "subscription": subscription,
-            }]});
+            }
+            let request = json!({key.clone(): subscription});
             match op_user_subscriptions_create(&context, Some(&request)) {
-                Ok(_) => {
-                    results.insert(key, Value::Null);
+                Ok(answer) => {
+                    let error = answer.get(&key).cloned().unwrap_or(Value::Null);
+                    failures += usize::from(!error.is_null());
+                    results.insert(key, error);
                 }
                 Err(OpError::Fault(fault)) => {
                     failures += 1;

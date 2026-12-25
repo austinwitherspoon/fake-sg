@@ -647,8 +647,7 @@ impl SitePreferences {
 
     /// Return a custom entity display name from `display_name_<snake>` if configured and non-empty.
     pub fn entity_display_name(&self, entity_type: &str) -> Option<&str> {
-        let key = format!("display_name_{}", pascal_to_snake(entity_type));
-        self.raw_value(&key)
+        self.raw_value(&display_name_pref_key(entity_type))
             .and_then(Value::as_str)
             .filter(|name| !name.is_empty())
     }
@@ -890,6 +889,11 @@ pub(crate) fn entity_use_pref_keys(entity_type: &str) -> Vec<String> {
         keys.push(format!("use_{snake}es"));
     }
     keys
+}
+
+/// Return the preference key that holds an entity type's display name.
+pub(crate) fn display_name_pref_key(entity_type: &str) -> String {
+    format!("display_name_{}", pascal_to_snake(entity_type))
 }
 
 /// Convert a PascalCase entity name (e.g. `CustomEntity01`) to `snake_case` (`custom_entity01`).
