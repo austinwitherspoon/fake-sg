@@ -530,8 +530,12 @@ def test_enable_tag_list_translation(pref_env) -> None:
     res_both = sg.find_one("Shot", [["id", "is", shot["id"]]], ["tags", "tag_list"])
     assert res_both == {"type": "Shot", "id": shot["id"], "tag_list": ["hero"]}
 
-    # Filtering on tag_list works with string names and name_is.
-    assert len(sg.find("Shot", [["id", "is", shot["id"]], ["tag_list", "is", "hero"]])) == 1
+    # Only the name relations take names; the others drop them, as on the reference.
+    for value in ("hero", ["hero"]):
+        with pytest.raises(Fault) as exc_info:
+            sg.find("Shot", [["tag_list", "is", value]])
+        assert str(exc_info.value) == "API read() 'is' 'relation' expects a 1-element array:\n[]"
+    assert sg.find("Shot", [["id", "is", shot["id"]], ["tag_list", "is", None]]) == []
     assert len(sg.find("Shot", [["id", "is", shot["id"]], ["tag_list", "name_is", "hero"]])) == 1
 
     # Passing a Tag dict to tag_list filter faults like Shotgun.

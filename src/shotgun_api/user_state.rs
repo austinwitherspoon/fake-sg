@@ -187,19 +187,36 @@ pub(super) fn set(
     Ok(())
 }
 
-/// Mark a new record read or viewed for its author.
+/// Tell whether a flag is set for the calling user; unknown callers have none.
+pub(super) fn is_set(
+    connection: &Connection,
+    entity: &str,
+    id: i64,
+    field: &str,
+) -> Result<bool, ReadError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM _fake_sg_user_flags f JOIN temp._fake_sg_actor a \
+         ON f.user_type = a.entity_type AND f.user_id = a.entity_id \
+         WHERE f.entity_type = ?1 AND f.entity_id = ?2 AND f.field = ?3)",
+        (entity, id, field),
+        |row| row.get(0),
+    )?)
+}
+
+/// Mark a new record read or viewed for its author, returning the field that says so.
 pub(super) fn mark_created(
     transaction: &Transaction<'_>,
     entity: &str,
     id: i64,
-) -> Result<(), ReadError> {
+) -> Result<Option<&'static str>, ReadError> {
     let field = match entity {
         "Note" | "Ticket" | "Delivery" => "read_by_current_user",
         "Version" => "viewed_by_current_user",
         "Playlist" => "media_center_viewed_by_current_user",
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
-    set(transaction, entity, id, field, true)
+    set(transaction, entity, id, field, true)?;
+    Ok(Some(field))
 }
 
 /// Update the last-accessed Project and return a structured fault on failure.

@@ -220,6 +220,7 @@ fn search_body(
         page_number: params.page_number.filter(|_| sent("page")),
         return_only: params.return_only.clone().filter(|_| sent("options")),
         include_archived_projects: params.include_archived_projects.filter(|_| sent("options")),
+        local_timezone_offset: params.local_timezone_offset.filter(|_| sent("options")),
         ..ReadParams::default()
     };
     let path = format!("{}/entity/{}/_search", request.prefix, request.segment);
@@ -622,7 +623,7 @@ pub(super) fn list_filters(params: &ReadParams) -> Result<Value, Box<RestError>>
 /// without `fields`, `default_fields` decides between no fields and all of
 /// them. `sort` becomes `sorts` (`-` for descending), `page` becomes
 /// `paging` (500 records on page 1 by default), and `options` become
-/// `return_only` and `include_archived_projects`. `filters` is already in
+/// `return_only`, `include_archived_projects`, and `local_timezone_offset`. `filters` is already in
 /// the engine's filter format.
 pub(super) fn engine_read_params(
     schema: &Schema,
@@ -669,6 +670,9 @@ pub(super) fn engine_read_params(
     });
     if let Some(include) = params.include_archived_projects {
         read["include_archived_projects"] = json!(include);
+    }
+    if let Some(offset) = params.local_timezone_offset {
+        read["local_timezone_offset"] = json!(offset);
     }
     read
 }

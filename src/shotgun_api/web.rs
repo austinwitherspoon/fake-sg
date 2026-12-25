@@ -738,18 +738,10 @@ async fn update_prefs(
         // preferences and schema commit together under the schema lock.
         let mut schema = schema.write().unwrap_or_else(|error| error.into_inner());
         let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let before = SitePreferences::load(&transaction)?;
-        SitePreferences::apply_updates_in(&transaction, &updates)?;
-        let after = SitePreferences::load(&transaction)?;
-        let mut changed = schema.clone();
-        let warnings = enablement::apply(&mut changed, &transaction, &before, &after)?;
-        if changed != *schema {
-            changed.save_changes(&schema, &transaction)?;
-        }
+        let changed = enablement::update_preferences(&schema, &transaction, &updates)?;
         transaction.commit()?;
-        *schema = changed;
-        for warning in warnings {
-            eprintln!("Shotgun update_prefs warning: {warning}");
+        if let Some(changed) = changed {
+            *schema = changed;
         }
         Ok(true)
     })

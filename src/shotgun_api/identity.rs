@@ -17,7 +17,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -39,6 +39,17 @@ pub(crate) struct Claim {
     /// Only such a claim may name a user missing from the database, and it is
     /// then given full permissions instead of a role.
     unchecked: bool,
+    /// The account that signed in, when it acts as this one with `sudo_as_login`.
+    signed_in: Option<SignedIn>,
+}
+
+/// The account behind a `sudo_as_login` caller, by name or by record.
+#[derive(Clone, Debug)]
+pub(crate) enum SignedIn {
+    /// The credential a JSON-RPC request or token grant signed in with.
+    Claim(Box<Claim>),
+    /// The user type and ID stored in a REST token.
+    Record(&'static str, i64),
 }
 
 impl Claim {
@@ -48,6 +59,7 @@ impl Claim {
             human: true,
             name: login.into(),
             unchecked: false,
+            signed_in: None,
         }
     }
 
@@ -57,6 +69,7 @@ impl Claim {
             human: false,
             name: name.into(),
             unchecked: false,
+            signed_in: None,
         }
     }
 
@@ -67,6 +80,17 @@ impl Claim {
     pub(crate) fn checked_if(mut self, authentication: bool) -> Self {
         self.unchecked = !authentication;
         self
+    }
+
+    /// Record the account that signed in to act as this one.
+    pub(crate) fn acting_for(mut self, signed_in: SignedIn) -> Self {
+        self.signed_in = Some(signed_in);
+        self
+    }
+
+    /// Return the account that signed in, if it acts as this one with `sudo_as_login`.
+    pub(crate) fn signed_in(&self) -> Option<&SignedIn> {
+        self.signed_in.as_ref()
     }
 
     /// Tell whether the claim was accepted without checking it against a record.
@@ -328,8 +352,23 @@ fn find_account(
         .optional()
 }
 
+/// Log a `Shotgun_User_FailedLogin` event for a person whose password was wrong.
+fn log_failed_login(
+    schema: &Schema,
+    connection: &mut Connection,
+    claim: &Claim,
+    user_id: i64,
+) -> Result<(), super::read::ReadError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    super::write::initialize_actor(schema, &transaction, Some(claim))?;
+    super::event_log::log_failed_login(schema, &transaction, user_id)?;
+    transaction.commit()?;
+    Ok(())
+}
+
 /// Check a name and secret against the stored hash, returning the record ID.
 ///
+/// A person's wrong password is logged as a failed login; a script's is not.
 /// With authentication off, the secret is ignored and unknown names are allowed.
 fn check_secret(
     schema: &Schema,
@@ -341,7 +380,7 @@ fn check_secret(
     if !authentication {
         return Ok(None);
     }
-    let connection = open(database)?;
+    let mut connection = open(database)?;
     let account = find_account(schema, &connection, claim)?;
     let denied = || {
         let name = claim.name();
@@ -352,13 +391,18 @@ fn check_secret(
         })
     };
     let account = account.ok_or_else(denied)?;
+    let verified = credentials::verify_secret(secret, account.secret.as_deref());
+    if claim.is_human() && !verified {
+        log_failed_login(schema, &mut connection, claim, account.id)
+            .map_err(|error| AuthError::Internal(error.to_string()))?;
+    }
     if claim.is_human() && account.disabled {
         return Err(AuthError::Denied(format!(
             "Can't authenticate user '{}' because the account is disabled.",
             claim.name()
         )));
     }
-    if credentials::verify_secret(secret, account.secret.as_deref()) {
+    if verified {
         Ok(Some(account.id))
     } else {
         Err(denied())
@@ -584,7 +628,9 @@ pub(crate) fn sudo(
     if login.is_empty() {
         return Err(unknown());
     }
-    let claim = Claim::human(login).checked_if(authentication);
+    let claim = Claim::human(login)
+        .checked_if(authentication)
+        .acting_for(SignedIn::Claim(Box::new(caller.claim)));
     if !authentication {
         return Ok(Caller {
             claim,

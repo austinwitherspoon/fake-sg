@@ -230,6 +230,11 @@ impl ReadPermissions {
             .unwrap_or(false))
     }
 
+    /// Return the caller's stored role with its rules.
+    pub(super) fn role(&self) -> &Value {
+        &self.role
+    }
+
     /// Tell whether the role may act as another user through `sudo_as_login`.
     ///
     /// Roles without an allowing `sudo` rule can't; on the source server only

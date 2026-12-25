@@ -1361,7 +1361,18 @@ fn read_in_transaction_with(
         }
         field_name.contains('.') || *field_name == "id" || entity.fields.contains_key(*field_name)
     });
-    let clock: String = transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+    let offset = params
+        .and_then(|params| params.get("local_timezone_offset"))
+        .and_then(Value::as_i64)
+        .filter(|_| style == ReadStyle::Rest);
+    let clock: String = match offset {
+        Some(hours) => transaction.query_row(
+            "SELECT datetime('now', ?1) || ?2",
+            (format!("{hours:+} hours"), format!("{hours:+03}:00")),
+            |row| row.get(0),
+        )?,
+        None => transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?,
+    };
     let image_view = super::image_source::View::from_params(params);
 
     let mut select_columns = vec![SqlExpr::raw("t.id")];
@@ -2239,6 +2250,60 @@ mod tests {
                 clock
             ),
             vec![Some("2024-03-31".into()), Some("2024-04-01".into())]
+        );
+    }
+
+    /// Empty windows match nothing, and their negations match every record.
+    #[test]
+    fn zero_width_date_windows() {
+        let clock = "2024-03-31 12:00:00";
+        for unit in ["HOUR", "DAY", "WEEK", "MONTH", "YEAR"] {
+            let values = [json!(0), json!(unit)];
+            for (relation, count) in [
+                (RelativeDateRelation::InLast, 0),
+                (RelativeDateRelation::InNext, 0),
+                (RelativeDateRelation::NotInLast, 6),
+                (RelativeDateRelation::NotInNext, 6),
+            ] {
+                assert_eq!(matching_dates(relation, &values, clock).len(), count);
+            }
+        }
+    }
+
+    /// Calendar days follow the clock's offset, and dates are compared as they are.
+    #[test]
+    fn calendar_days_follow_local_offsets() {
+        let database = Connection::open_in_memory().unwrap();
+        let matches = |clock: &str, day: i64| -> bool {
+            let expression = relative_date_filter(
+                &SqlExpr::raw("'2024-03-30T23:30:00Z'"),
+                RelativeDateRelation::Calendar(CalendarPeriod::Day),
+                &[json!(day)],
+                clock,
+                true,
+            )
+            .unwrap();
+            database
+                .query_row(
+                    &format!("SELECT {}", expression.sql),
+                    params_from_iter(&expression.params),
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        // It is 01:51 UTC, so 23:30 UTC was yesterday there but today at -8 and +8.
+        assert!(!matches("2024-03-31 01:51:00", 0));
+        assert!(matches("2024-03-31 01:51:00", -1));
+        assert!(!matches("2024-03-31 01:51:00+00:00", 0));
+        assert!(matches("2024-03-30 17:51:00-08:00", 0));
+        assert!(matches("2024-03-31 09:51:00+08:00", 0));
+        assert_eq!(
+            matching_dates(
+                RelativeDateRelation::Calendar(CalendarPeriod::Day),
+                &[json!(0)],
+                "2024-03-30 17:51:00-08:00"
+            ),
+            vec![Some("2024-03-30".into())]
         );
     }
 

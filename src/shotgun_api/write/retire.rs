@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::booking::validate_contract_revival;
 use super::{
     fault, is_retired, missing_record_fault, recalculate_rule_tasks, request_entity, request_id,
-    touch_updated_at, validate_unique_name,
+    touch_updated_at, validate_unique_value,
 };
 use crate::shotgun_api::read::ReadError;
 use crate::{
@@ -140,11 +140,8 @@ pub(super) fn retire(
         if method == "revive" && name == "Contract" {
             validate_contract_revival(entity, transaction, id)?;
         }
-        if method == "revive" && matches!(name, "Tag" | "Project") {
-            validate_unique_name(entity, transaction, name, id, "revive")?;
-        }
-        if method == "revive" && matches!(name, "HumanUser" | "PublishedFileType") {
-            validate_revival_uniqueness(entity, transaction, name, id)?;
+        if method == "revive" {
+            validate_unique_value(entity, transaction, name, id, "revive")?;
         }
         if method == "delete" {
             record_retirement_time(transaction, name, id)?;
@@ -1231,66 +1228,6 @@ fn log_automatic_retirement_event(
     Ok(())
 }
 
-/// Reject reviving HumanUser or PublishedFileType records that conflict with active unique fields.
-fn validate_revival_uniqueness(
-    entity: &schema::Entity,
-    transaction: &Transaction<'_>,
-    kind: &str,
-    id: i64,
-) -> Result<(), ReadError> {
-    let (field_name, case_insensitive) = match kind {
-        "HumanUser" => ("login", true),
-        "PublishedFileType" => ("code", false),
-        _ => return Ok(()),
-    };
-    let Some(column) = entity
-        .fields
-        .get(field_name)
-        .and_then(|field| field.storage.scalar_column())
-        .map(schema::quote)
-    else {
-        return Ok(());
-    };
-    let value: Option<String> = transaction.query_row(
-        &format!("SELECT {column} FROM {} WHERE id = ?1", schema::quote(kind)),
-        [id],
-        |row| row.get(0),
-    )?;
-    let Some(value) = value.filter(|text| !text.is_empty()) else {
-        return Ok(());
-    };
-    let mut statement = transaction.prepare(&format!(
-        "SELECT t.{column} FROM {} t WHERE t.id != ?1 AND t.{column} IS NOT NULL AND NOT EXISTS \
-         (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?2 AND r.entity_id = t.id)",
-        schema::quote(kind)
-    ))?;
-    let existing_values = statement.query_map((id, kind), |row| row.get::<_, String>(0))?;
-    for existing in existing_values {
-        let existing = existing?;
-        let conflicts = if case_insensitive {
-            existing.to_lowercase() == value.to_lowercase()
-        } else {
-            existing == value
-        };
-        if conflicts {
-            return Err(crate::shotgun_api::fault::crud_failure_with_uuid(
-                "revive",
-                10,
-                match kind {
-                    "HumanUser" => format!(
-                        "Revive failed for [HumanUser with id={id}]: Can't revive the Person because the column 'Login' (login) has a non-unique value '{value}'."
-                    ),
-                    "PublishedFileType" => format!(
-                        "Revive failed for [PublishedFileType with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'PublishedFileType'"
-                    ),
-                    _ => unreachable!(),
-                },
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Report a dependency loop when a retired dependency is revived.
 fn dependency_loop_revival_fault(id: i64) -> ReadError {
     crate::shotgun_api::fault::crud_failure_with_uuid(
@@ -1679,7 +1616,7 @@ mod tests {
                 },
             );
             let Err(ReadError::Structured(fault)) =
-                validate_revival_uniqueness(&entity, &transaction, kind, 2)
+                validate_unique_value(&entity, &transaction, kind, 2, "revive")
             else {
                 panic!("expected a structured duplicate revival fault");
             };

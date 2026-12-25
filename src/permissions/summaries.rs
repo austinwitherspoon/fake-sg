@@ -461,7 +461,7 @@ fn field_summary(
 }
 
 /// Tell whether a condition is the hidden rule the source adds for status transitions.
-fn system_update_denial(rule: &Value) -> bool {
+pub(super) fn system_update_denial(rule: &Value) -> bool {
     rule.get("retrieve_value")
         .and_then(Value::as_str)
         .and_then(|value| serde_json::from_str::<Value>(value).ok())
@@ -564,7 +564,7 @@ fn exceptions(mut rules: Vec<&Value>) -> Value {
 }
 
 /// Return a role's rules of one type, in stored order, or none.
-fn group<'a>(role: &'a Value, rule_type: &str) -> &'a [Value] {
+pub(super) fn group<'a>(role: &'a Value, rule_type: &str) -> &'a [Value] {
     role.get("rule_groups")
         .and_then(Value::as_array)
         .into_iter()
@@ -576,13 +576,13 @@ fn group<'a>(role: &'a Value, rule_type: &str) -> &'a [Value] {
 }
 
 /// Read a rule's `parameter_{index}` text, treating null as absent.
-fn parameter(rule: &Value, index: usize) -> Option<&str> {
+pub(super) fn parameter(rule: &Value, index: usize) -> Option<&str> {
     rule.get(format!("parameter_{index}"))
         .and_then(Value::as_str)
 }
 
 /// Tell whether a rule allows its action.
-fn allows(rule: &Value) -> bool {
+pub(super) fn allows(rule: &Value) -> bool {
     rule.get("allow").and_then(Value::as_bool).unwrap_or(false)
 }
 
@@ -600,7 +600,7 @@ fn global_allow(role: &Value, rule_type: &str) -> bool {
 /// field beats one for every field. Among equally specific rules the first
 /// in stored order wins; stored order puts denials before allowances for the
 /// same parameters. Without `field`, `parameter_2` is ignored.
-fn best<'a>(
+pub(super) fn best<'a>(
     rules: impl Iterator<Item = &'a Value>,
     entity: &str,
     field: Option<&str>,

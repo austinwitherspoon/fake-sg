@@ -201,6 +201,8 @@ Enforcement of these rules on API calls is in `shotgun_api/permissions.rs`.
 | `text_search.rs` | `text_search` (`query_display_name_cache`) |
 | `follow.rs` | `follow`, `unfollow`, `followers`, `following` |
 | `subscriptions.rs` | `user_subscriptions_read`/`_create` |
+| `custom_entities.rs` | `custom_entity_read`/`_enable`/`_configure`/`_disable` |
+| `permission_groups.rs` | `schema_permission_group_read`/`_entity_read`/`_field_read` (built by `src/permissions/groups.rs`) |
 | `note_thread.rs` | `note_thread_read` (`note_thread_contents`) |
 | `activity.rs` | `activity_stream_read` |
 | `nav.rs` | `nav_expand`, `nav_search_*` |
@@ -214,6 +216,11 @@ Enforcement of these rules on API calls is in `shotgun_api/permissions.rs`.
 | `web.rs` | Session-cookie web pages: permissions, preferences, schema reload, Page exports |
 | `web/roles.rs` | Permission role editing pages |
 | `enablement.rs` | Turns entity types on and off for `use_<plural>` preferences; default fields in `entity_defaults.json` |
+
+### `webhooks.rs`: webhook deliveries
+
+`src/webhooks.rs` stores webhooks and deliveries, and posts new `EventLogEntry`
+rows to subscribed URLs after each request that may write.
 
 ### `rest_api/`: REST API
 
@@ -235,7 +242,8 @@ Enforcement of these rules on API calls is in `shotgun_api/permissions.rs`.
 | `query.rs` | `_summarize` and `_text_search` |
 | `schema.rs` | Schema read and field create/update/delete/revive |
 | `upload.rs` | File, thumbnail, filmstrip uploads and transcode metadata |
-| `site.rs` | Social, navigation, preferences, schedule, subscriptions, export, spec routes |
+| `site.rs` | Social, navigation, preferences, schedule, subscriptions, permission groups, export, spec routes |
+| `webhooks.rs` | Webhook and delivery routes |
 
 ### `thumbnail/`: source-compatible thumbnails
 
@@ -255,7 +263,7 @@ Each module starts its own server and checks behavior over HTTP with
 | File | Role |
 | --- | --- |
 | `conftest.py` | Loads the reference snapshots; builds the shared synthetic site (`client`) and permission callers (`permission_clients`) |
-| `synthetic_site.py`, `permission_catalog.py`, `web_session.py` | Shared helpers |
+| `synthetic_site.py`, `vanilla_site.py`, `permission_catalog.py`, `web_session.py` | Shared helpers |
 | `rest_reference.py` | REST replay binding and cleanup helpers |
 | `test_data/shotgun_queries.pkl` | JSON-RPC reference captures from a real site |
 | `test_data/shotgun_rest_queries.pkl` | REST reference captures |
@@ -264,11 +272,11 @@ Each module starts its own server and checks behavior over HTTP with
 
 Tests by area:
 
-- Reads: `test_find.py`, `test_reading_fields.py`, `test_link_filters_and_sorting.py`, `test_presets.py`
-- Writes: `test_mutations.py`, `test_relationship_mutations.py`, `test_retirement.py`, `test_standard_mutations.py`, `test_task_scheduling.py`, `test_event_log_entry.py`
+- Reads: `test_find.py`, `test_reading_fields.py`, `test_link_filters_and_sorting.py`, `test_presets.py`, `test_calendar_filters.py`
+- Writes: `test_mutations.py`, `test_relationship_mutations.py`, `test_retirement.py`, `test_standard_mutations.py`, `test_task_scheduling.py`, `test_event_log_entry.py`, `test_event_side_effects.py`, `test_unique_values.py`, `test_request_faults.py`, `test_link_defaults.py`
 - Files: `test_files_and_images.py`, `test_thumbnail_queries.py`
 - Identity and permissions: `test_authentication.py`, `test_identity_attribution.py`, `test_permissions_reads.py`, `test_permissions_writes.py`, `test_permissions_web.py`, `test_permission_queries.py`
-- Other RPCs: `test_schema_endpoints.py`, `test_follow_subscriptions.py`, `test_activity_navigation_export.py`, `test_site_preferences.py`
+- Other RPCs: `test_schema_endpoints.py`, `test_follow_subscriptions.py`, `test_activity_navigation_export.py`, `test_site_preferences.py`, `test_site_configuration.py`, `test_webhooks.py`
 - REST: `test_rest_protocol.py`, `test_rest_reads.py`, `test_rest_uploads.py`, `test_rest_social_site.py`, `test_rest_reference.py`, `test_rest_client.py`
 - Cloning and packaging: `test_schema_clone.py`, `test_server.py`, `test_shotgun_reference.py`
 

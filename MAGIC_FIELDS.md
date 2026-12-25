@@ -19,7 +19,7 @@ implements everything listed as confirmed; the next section says where.
 | --- | --- |
 | Values computed on read: `open_notes`, `sibling_tasks`, `step_N`, Project dates and `landing_page_url`, `Tag.usage`, `task_count`, `workload_assignee_count`, `external_share_count`, Page hits, `Ticket.time_logs_sum`, `autodesk_*` | `src/shotgun_api/derived.rs` |
 | Per-caller read, viewed, and favorite flags and their times | `src/shotgun_api/user_state.rs` |
-| Approval stamps, `path_cache_storage`, Ticket and Delivery names, Playlist sharing | `src/shotgun_api/write/stamps.rs` |
+| Approval stamps, `path_cache_storage`, a new Project's `layout_project`, Ticket and Delivery names, Playlist sharing | `src/shotgun_api/write/stamps.rs` |
 | Phase validation, milestones, and date dragging | `src/shotgun_api/write/phase.rs` |
 | HumanUser and ClientUser names, `cached_display_name`, server defaults | `src/shotgun_api/write.rs` |
 | `step_N` columns following Steps, Phases following the Project Timeline preference | `src/shotgun_api/enablement.rs` |

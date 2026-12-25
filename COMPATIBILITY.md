@@ -46,7 +46,7 @@ listed separately; they are not behavior differences.
 
 | Method | Status | Differences from Shotgun |
 | --- | --- | --- |
-| `info` | Supported | Returns the source's keys in its order. Values describe `fake-sg`: version `8.87.0`, no S3 uploads, no browser, unified, or app-session-launcher login flows, the `default` authentication method, no analytics site, and the cloned `api_max_entities_per_page`. |
+| `info` | Supported | Returns the source's keys in its order. Values describe `fake-sg`: version `8.91.0` (the oldest that `shotgun_api3` 3.11 accepts for its custom entity methods; the reference reports `8.87.0`), no S3 uploads, no browser, unified, or app-session-launcher login flows, the `default` authentication method, no analytics site, and the cloned `api_max_entities_per_page`. |
 | `get_session_token` | Supported | Issues a real session (`session_id`, `user_type`, `user_id`). Tokens are checked on later requests and expire; see [Authentication](#authentication-sessions-and-user-attribution). |
 | `get_auth_cookie_handler` | Supported | Client-side helper used for authenticated downloads that wraps `get_session_token()` in a `urllib` `_session_id` cookie handler. Because `shotgun_api3` scopes that cookie to the host and port and `urllib` omits it on explicit-port URLs, `fake-sg` serves `/file_serve/attachment/{id}` without the cookie (skipping Attachment permission checks unless `_session_id` is sent explicitly), while web pages still require `_session_id`; see [Download identity](#files-urls-and-thumbnails). |
 | `authenticate_human_user` | Supported | Checks the password when the server is started with authentication. Otherwise any password is accepted, as described below. |
@@ -62,7 +62,9 @@ listed separately; they are not behavior differences.
 | `work_schedule_read`, `work_schedule_update` | Supported | With cloned permissions, updates need `create_entity` on `WorkDayRule`, even for days that already have a rule. See [Task scheduling and workday calendars](#task-scheduling-and-workday-calendars). |
 | `preferences_read` | Supported | Returns API-visible and hidden whitelisted site preferences matching Shotgun's whitelists and yes/no boolean coercion. |
 | `follow`, `unfollow`, `followers`, `following` | Supported | Matches Shotgun's response shapes, ordering, filters, faults, retirement/revival visibility, and auto-follow side effects for Task assignees, Notes, and Replies. With cloned permissions, `follow()` refuses records the follower (not the caller) can't see, as observed. Data clones do not copy follow relationships from the source; follow relationships are maintained locally by `fake-sg`. |
-| `user_subscriptions_read`, `user_subscriptions_create` | Reference fault by default | The reference server (self-hosted, without subscription management) answers both with `API <method>(): Not Found` (error code 100) for any valid credential and any parameters, so `shotgun_api3` raises `Fault`; `fake-sg` does the same. Other site configurations, such as Autodesk-hosted sites, have not been observed. The opt-in `user_subscriptions=True` / `--user-subscriptions` mode instead stores subscriptions in SQLite following `shotgun_api3`'s documented contract (`humanUserId` / `subscription` entries ordered by user, hiding retired users); its validation faults are `fake-sg`'s own, since no server has been seen storing subscriptions. |
+| `user_subscriptions_read`, `user_subscriptions_create` | Reference fault by default | The reference server (self-hosted, without subscription management) answers both with `API <method>(): Not Found` (error code 100) for any valid credential and any parameters, so `shotgun_api3` raises `Fault`; `fake-sg` does the same. Other site configurations, such as Autodesk-hosted sites, have not been observed. The opt-in `user_subscriptions=True` / `--user-subscriptions` mode instead stores subscriptions in SQLite with the shapes reported for Shotgun 8.91 ([python-api#463](https://github.com/shotgunsoftware/python-api/issues/463)): `create` takes and `read` returns a hash from user ID to subscription, and the documented `{"users": [...]}` list faults with `Uncaught exception! Invalid humanUserId users`. Per-user error text is `fake-sg`'s own. |
+| `custom_entity_read`, `custom_entity_enable`, `custom_entity_configure`, `custom_entity_disable` | Unverified | New in `shotgun_api3` 3.11 and Shotgun 8.91, newer than the reference server. They follow the client's documentation and change the same preferences as the web preferences page. Fault text is `fake-sg`'s own, descriptions are always available, and the detail page, search, and menu switches are only stored. |
+| `schema_permission_group_read`, `schema_permission_entity_read`, `schema_permission_field_read` | Unverified | Also new in 3.11. They describe the stored permission rules; callers without `set_permissions` see only their own group. Fault text is `fake-sg`'s own. |
 | `nav_expand`, `nav_search_entity`, `nav_search_string` | Supported | Expands cloned project navigation chains and supports entity and substring searches. |
 | `export_page` | Supported | Exports configured Page layouts as CSV when `enable_export_csv_api` is `yes`; see [Page export layouts](UNOFFICIAL_APIS.md#page-export-layouts). |
 | `update_project_last_accessed` | Supported | Stores access times for the effective caller or requested HumanUser without changing the Project record. |
@@ -90,7 +92,9 @@ grants use a bearer access token. The implemented route groups are:
 | `GET /preferences`, `PUT /preferences/update` | Supported | Preference updates return the reference code 111 fault. |
 | `GET`, `PUT /schedule/work_day_rules` | Supported | Uses the shared schedule engine and returns date-range self links. |
 | `GET /license_info` | Supported | Returns the reference 401/code 110 response on non-Identity sites. |
-| `/subscription_seat/user_subscriptions` | Supported | Returns the reference 404 by default; `user_subscriptions=True` enables the local store and per-user 207 results. |
+| `GET /schema/permission_groups[/{code}/entity_types/{entity}[/fields]]` | Unverified | Follows the 3.11 documentation, like the JSON-RPC methods. |
+| `/webhook/hooks[...]`, `/webhook/deliveries[...]` | Unverified | Webhooks work, while the reference server answers `Feature not yet available.` after checking parameters. See [Webhooks](#webhooks). |
+| `/subscription_seat/user_subscriptions` | Supported | Returns the reference 404 by default; `user_subscriptions=True` enables the local store, with the same user ID hashes as JSON-RPC. |
 | `GET /exports/page/{id}[/{layout}].csv` | Supported | Exports configured Page layouts; a retired Page returns the reference 422 `text/csv` fault. |
 | `GET /spec.json`, `GET /spec.yaml` | Partial | Cloning stores available documents and serves them with server URLs rewritten to the request origin; an absent document returns 404. |
 | Other paths and methods | Unsupported | Return the generic REST not-found response. |
@@ -292,11 +296,26 @@ PostgreSQL's key order and number format, and password rules (3 to 40
 characters, not blank, and an empty password on update keeps the old one). This includes multi-entity
 `set`/`add`/`remove` modes, Connection entities, Shot smart cut fields, per-user
 fields such as `read_by_current_user` and `current_user_favorite`, Note and Reply
-publishing and read state, locked Playlists, unique Tag and Project names,
+publishing and read state, locked Playlists, unique Tag, Project, and
+PublishedFileType names, person logins, script names, and storage codes,
 `Status.code` six-character and active/retired uniqueness rules, standard text
 column length limits, writable schema-read-only fields (such as
 `HumanUser.oxygen_user_id`, `permission_rule_set`, and `TaskTemplate.entity_type`),
-Booking and Contract date rules, and `url` writes that create linked Attachments.
+Booking and Contract date rules, and `url` writes that create linked Attachments,
+including `local_storage` with `relative_path`. NUL characters are trimmed from
+the ends of text and refused inside it.
+
+A new Project's `layout_project` links the site's "Start From Scratch" Project,
+the one marked `is_template_project`. The bundled empty site has none, so the
+field stays empty there.
+
+Writes also move `updated_at` on the records they link, and log the change on
+the other side of the link. New Versions, Playlists, and Notes log that their
+author has read them, and a Note logs `unread` then `read` whenever its
+conversation gains text. `sudo_as_login` events carry `sudo_actual_user`, and a
+wrong password logs `Shotgun_User_FailedLogin`. These follow the reference
+server. They need a site whose schema includes `EventLogEntry`, and read states
+also need a caller with a user record.
 
 `PageSetting.settings_json` is a `text` field that holds a JSON document, as on
 Shotgun: writes take only a JSON string or `None` (blank text stores `None`),
@@ -371,10 +390,15 @@ clone the site again.
 
 ### Differences
 
-- **Logged values fake-sg can't reproduce:** A new Project's
-  `layout_project` stays empty: Shotgun links it to the site's "Start From
-  Scratch" template Project. A new HumanUser's events start from empty
-  values, not Shotgun's random placeholder names.
+- **Logged values fake-sg can't reproduce:** A new HumanUser's events start
+  from empty values, not Shotgun's random placeholder names.
+- **Account lockout:** The reference locks an account after repeated wrong
+  passwords (`Can't authenticate user '<login>' because the account is
+  locked.`). fake-sg logs the failures but never locks anyone out.
+- **Pending thumbnails:** An image or movie uploaded to
+  `Version.sg_uploaded_movie` shows the reference's
+  `/images/status/transient/thumbnail_pending.png` placeholder, and keeps it,
+  because nothing is transcoded.
 
 - **Pages and PageSettings:** Oj parse faults were captured for the common
   malformed inputs (truncated, unterminated, missing separators or keys,
@@ -633,6 +657,26 @@ Such a rule may affect site-wide precedence if the calendar can't tell it apart.
   see per-user fields as `unread` / `False`. Ambiguous names return a fault.
 
 ---
+
+## Webhooks
+
+Webhooks are managed through REST (`/webhook/hooks` and `/webhook/deliveries`)
+by callers whose role allows `api_webhooks_access`. After each request that
+writes, fake-sg posts the new matching `EventLogEntry` rows to the subscribed
+URLs, one webhook's deliveries in order. It supports entity, field, project,
+and single-event-type subscriptions, `X-SG-SIGNATURE` signing, batches of up to
+50 events, test connections, acknowledgements, redelivery, seven days of
+history, and stopping after 100 failures in a day.
+
+All of this follows Autodesk's documentation. The reference server has webhooks
+turned off, so only its parameter checks were compared; delivery payloads were
+never compared with a real one. Known differences:
+
+- Any `http` or `https` URL is accepted, since test consumers usually run on
+  local addresses.
+- Every event has its own event batch ID, even when one request logs several.
+- Writes made directly through `ServerInfo.db()` are delivered only after the
+  next API request that may write.
 
 ## Server basics
 

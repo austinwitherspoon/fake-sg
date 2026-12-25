@@ -197,6 +197,7 @@ planned features as already implemented.
   captured `rest_protocol` cases that do not need record reads,
   `python_tests/test_rest_reads.py` replays the captured read cases, and
   `python_tests/test_rest_uploads.py` replays the captured upload and transcode cases.
+  `webhooks.rs` serves the webhook endpoints over `src/webhooks.rs`.
   `python_tests/test_rest_social_site.py` checks the social, navigation, and
   site routes; `python_tests/test_schema_clone.py` checks cloned REST metadata.
   The normalized REST fixture is
@@ -234,6 +235,13 @@ planned features as already implemented.
   (captured by `scripts/capture_entity_defaults.py`); disabling moves fields
   that link only to the type into `Schema::disabled_fields`, which keeps their
   columns and catalog rows, and `Schema::save_changes` persists the changes.
+- `src/webhooks.rs`: webhook storage and delivery. Its `watch` middleware runs
+  after every request that may write and sends the new `EventLogEntry` rows.
+  It follows Autodesk's documentation, because the reference has no webhooks.
+- `src/shotgun_api/custom_entities.rs`, `src/shotgun_api/permission_groups.rs`,
+  and `src/permissions/groups.rs`: the `custom_entity_*` and
+  `schema_permission_*` methods of `shotgun_api3` 3.11. They need server 8.91,
+  so `info()` and REST report 8.91.0; the reference is 8.87 and lacks them.
 - `src/shotgun_api/web.rs`: session-cookie web pages (permissions, preferences,
   schema, and Page export configuration) documented in `UNOFFICIAL_APIS.md`;
   `web/roles.rs` serves the role create, rename, reset, retire, and rule
@@ -300,7 +308,11 @@ planned features as already implemented.
   `test_retirement.py`, `test_task_scheduling.py`, `test_files_and_images.py`,
   `test_identity_attribution.py`, and `test_permissions_{reads,writes,web}.py`.
   `test_schema_editable.py` checks per-caller `editable` values on the
-  bundled vanilla site.
+  bundled vanilla site. `test_unique_values.py`, `test_event_side_effects.py`,
+  `test_request_faults.py`, `test_link_defaults.py`, `test_calendar_filters.py`,
+  `test_site_configuration.py`, and `test_webhooks.py` also use that site,
+  through `vanilla_site.py`, with results observed on the reference or, for the
+  last two, taken from documentation.
   Keep fault, ordering, side-effect, and rollback checks with the behavior they
   cover, and shared helpers in plain modules (`permission_catalog.py`,
   `web_session.py`, `synthetic_site.py`).
@@ -375,7 +387,8 @@ interfaces and shut down through `atexit` on normal Python exit. Forced
 termination bypasses these hooks. Files default to SQLite with a 64 MiB limit;
 `file_storage` selects a directory with no per-file limit. User subscription
 methods return the reference server's `Not Found` fault unless
-`user_subscriptions=True` / `--user-subscriptions` stores them locally
+`user_subscriptions=True` / `--user-subscriptions` stores them locally, in the
+user ID hashes reported for Shotgun 8.91
 (`src/shotgun_api/subscriptions.rs`). By default mutations write to the on-disk
 SQLite file; `in_memory=True` / `--in-memory` loads the on-disk database into an
 ephemeral in-memory SQLite copy without modifying the source file.

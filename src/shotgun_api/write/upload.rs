@@ -493,8 +493,8 @@ pub(crate) fn upload_thumbnail(
 
 /// Store a thumbnail inside an open transaction and point its owner's image field at it.
 ///
-/// With `transient`, the change is logged as the placeholder the source shows
-/// while it transcodes a movie.
+/// With `transient`, the field shows the placeholder that the source uses
+/// while it transcodes uploaded media, until another thumbnail replaces it.
 fn save_thumbnail(
     schema: &Schema,
     transaction: &Transaction<'_>,
@@ -551,17 +551,16 @@ fn save_thumbnail(
         )
         .optional()?
         .flatten();
-    let old_val = old_url
-        .as_deref()
-        .and_then(|u| u.rsplit('/').next())
-        .and_then(|s| s.parse::<i64>().ok())
-        .map_or(Value::Null, |v| json!(v));
-    let url = crate::shotgun_api::upload::stored_thumbnail_url(
-        id,
-        &thumbnail.entity_type,
-        thumbnail.entity_id,
-        thumbnail.filmstrip,
-    );
+    let url = if transient {
+        crate::shotgun_api::upload::stored_pending_url(id)
+    } else {
+        crate::shotgun_api::upload::stored_thumbnail_url(
+            id,
+            &thumbnail.entity_type,
+            thumbnail.entity_id,
+            thumbnail.filmstrip,
+        )
+    };
     transaction.execute(
         &format!(
             "UPDATE {} SET {} = ?1 WHERE id = ?2",
@@ -582,15 +581,9 @@ fn save_thumbnail(
         &thumbnail.entity_type,
         thumbnail.entity_id,
         name,
-        old_val,
-        json!(id),
-        old_url.as_deref().unwrap_or(""),
-        if transient {
-            "/images/status/transient/thumbnail_pending.png"
-        } else {
-            &url
-        },
-        transient,
+        old_url.as_deref(),
+        Some(&url),
+        Some(transient),
     )?;
     Ok(id)
 }
@@ -634,6 +627,9 @@ fn thumbnail_owner<'a>(
     Ok((entity, column))
 }
 
+/// Fault for sharing a thumbnail that is still a placeholder; the wording is ours.
+pub(in crate::shotgun_api) const THUMBNAIL_PENDING: &str = "Source thumbnail is still pending";
+
 /// Share a thumbnail atomically, retaining filmstrip bytes and the original thumbnail ID.
 pub(in crate::shotgun_api) fn share_thumbnail(
     schema: &Schema,
@@ -666,12 +662,9 @@ pub(in crate::shotgun_api) fn share_thumbnail(
     let thumbnail_id = if source_url.is_none() {
         None
     } else if filmstrip {
-        if source_url.as_deref()
-            != Some(
-                crate::shotgun_api::upload::stored_thumbnail_url(0, &source.0, source.1, true)
-                    .as_str(),
-            )
-        {
+        if !source_url.as_deref().is_some_and(|url| {
+            crate::shotgun_api::upload::is_own_filmstrip(url, &source.0, source.1)
+        }) {
             return Err(fault("Source filmstrip bytes are unavailable"));
         }
         let stored: bool = transaction.query_row(
@@ -707,11 +700,10 @@ pub(in crate::shotgun_api) fn share_thumbnail(
         let url = source_url
             .as_deref()
             .ok_or_else(|| fault("Source thumbnail is unavailable"))?;
-        let id = url
-            .split('?')
-            .next()
-            .and_then(|url| url.rsplit('/').next())
-            .and_then(|id| id.parse::<i64>().ok())
+        if crate::shotgun_api::upload::is_pending(url) {
+            return Err(fault(THUMBNAIL_PENDING));
+        }
+        let id = crate::shotgun_api::upload::stored_thumbnail_id(url)
             .filter(|id| *id > 0)
             .ok_or_else(|| fault("Source thumbnail ID is unavailable"))?;
         Some(id)
@@ -828,6 +820,7 @@ fn upload_tags(
 pub(super) fn reject_uploaded_urls(
     schema: &Schema,
     transaction: &Transaction<'_>,
+    method: &str,
     params: &Value,
     origin: Option<&str>,
 ) -> Result<(), ReadError> {
@@ -892,7 +885,7 @@ pub(super) fn reject_uploaded_urls(
             )?
         {
             return Err(fault(format!(
-                "API update() url hash string 'url' can't refer to an uploaded file:\n{}",
+                "API {method}() url hash string 'url' can't refer to an uploaded file:\n{}",
                 crate::shotgun_api::read::ruby_value(value)
             )));
         }

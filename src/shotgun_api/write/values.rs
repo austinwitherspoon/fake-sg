@@ -44,6 +44,13 @@ const SERIALIZABLE_CLASSES: &str = "Hash,
  Array,
  NilClass";
 
+/// Ruby classes listed in faults for values a `url` field can't store.
+const URL_CLASSES: &str = "Hash,
+ ActiveSupport::HashWithIndifferentAccess,
+ ActionDispatch::Http::Parameters,
+ ActionDispatch::Http::ParamsHashWithIndifferentAccess,
+ NilClass";
+
 /// Ruby classes listed in faults for values a `jsonb` field can't store.
 const JSONB_CLASSES: &str = "Hash,
  ActiveSupport::HashWithIndifferentAccess,
@@ -97,6 +104,7 @@ pub(super) fn scalar_class(
         FieldType::Serializable(_) => {
             (!value.is_object() && !value.is_array()).then_some(SERIALIZABLE_CLASSES)
         }
+        FieldType::Url(_) => (!value.is_object()).then_some(URL_CLASSES),
         FieldType::Duration(_) => (!value.is_number()).then_some("Integer, NilClass, Float"),
         FieldType::Float(_) | FieldType::Currency(_) => {
             (!value.is_f64()).then_some("BigDecimal, Float, NilClass")
@@ -899,6 +907,42 @@ pub(super) fn normalized_text(value: &str) -> Option<&str> {
     (!value.chars().all(char::is_whitespace)).then_some(value)
 }
 
+/// Reject text, or a link's name, that still holds a NUL byte once its ends are trimmed.
+///
+/// PostgreSQL can't store one, so the source's write fails.
+pub(super) fn validate_no_null_byte(
+    creating: bool,
+    name: &str,
+    field_name: &str,
+    kind: &FieldType,
+    value: &Value,
+) -> Result<(), ReadError> {
+    let text = match kind {
+        FieldType::Text(_) => value.as_str(),
+        FieldType::Url(_) => value.get("name").and_then(Value::as_str),
+        _ => None,
+    };
+    if !text
+        .and_then(normalized_text)
+        .is_some_and(|text| text.contains('\0'))
+    {
+        return Ok(());
+    }
+    Err(if creating {
+        crate::shotgun_api::fault::crud_failure(
+            "create",
+            6,
+            format!("Create failed for [{name}]: string contains null byte"),
+        )
+    } else {
+        crate::shotgun_api::fault::crud_failure(
+            "update",
+            5,
+            format!("Update failed for [{name}.{field_name}]: string contains null byte"),
+        )
+    })
+}
+
 /// Match source create and update fault envelopes for an invalid list or status value.
 pub(super) fn invalid_choice(
     creating: bool,
@@ -970,7 +1014,7 @@ pub(super) fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, 
             .filter(|value| crate::shotgun_api::read::valid_datetime(value))
             .map(|value| SqlValue::Text(value.to_owned())),
         FieldType::Timecode(_) => value.as_i64().map(SqlValue::Integer),
-        FieldType::Url(_) => return web_url_value(value, None),
+        FieldType::Url(_) => return web_url_value(value, None, "update"),
         _ => {
             return Err(fault(format!(
                 "Updating {} fields is not implemented",
@@ -982,34 +1026,19 @@ pub(super) fn scalar_value(kind: &FieldType, value: &Value) -> Result<SqlValue, 
 }
 
 /// Normalize a web URL to the object returned by Shotgun, rejecting unsupported uploads.
+///
+/// An unchanged URL keeps the `existing` value's name and content type, and
+/// faults name the API `method` being served.
 pub(super) fn web_url_value(
     value: &Value,
     existing: Option<&Value>,
+    method: &str,
 ) -> Result<SqlValue, ReadError> {
     let object = value
         .as_object()
         .ok_or_else(|| fault("URL mutations require a URL object or null"))?;
-    for key in object.keys() {
-        if !matches!(
-            key.as_str(),
-            "url"
-                | "name"
-                | "content_type"
-                | "link_type"
-                | "id"
-                | "type"
-                | "storage"
-                | "relative_path"
-                | "local_path_linux"
-                | "local_path_mac"
-                | "local_path_windows"
-        ) {
-            return Err(fault(format!(
-                "API update() unrecognized {key:?} key:\n{}",
-                crate::shotgun_api::read::ruby_value(value)
-            )));
-        }
-    }
+    crate::shotgun_api::url::check_keys(method, value)?;
+    let invalid = |key: &str| crate::shotgun_api::url::invalid_part(method, "url", key, value);
     let url = object
         .get("url")
         .and_then(Value::as_str)
@@ -1020,20 +1049,12 @@ pub(super) fn web_url_value(
                     .ok()
                     .is_some_and(|url| url.host_str().is_some())
         })
-        .ok_or_else(|| {
-            fault(format!(
-                "API update() invalid/missing url hash string 'url':\n{}",
-                crate::shotgun_api::read::ruby_value(value)
-            ))
-        })?;
+        .ok_or_else(|| invalid("url"))?;
     let optional_string = |key: &str| -> Result<Option<&str>, ReadError> {
         match object.get(key) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(value)) => Ok(Some(value)),
-            _ => Err(fault(format!(
-                "API update() invalid/missing url hash string '{key}':\n{}",
-                crate::shotgun_api::read::ruby_value(value)
-            ))),
+            _ => Err(invalid(key)),
         }
     };
     let existing = existing.filter(|existing| {

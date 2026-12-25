@@ -129,6 +129,11 @@ fn text_search_in_transaction(
                             "API query_display_name_cache() invalid entity type. Found: {etype}"
                         )));
                     };
+                    if !filter_val.is_object() {
+                        return Err(fault(format!(
+                            "API query_display_name_cache() invalid filter for {key}"
+                        )));
+                    }
                     targets.push((key.as_str(), entity, Some(filter_val)));
                 }
                 targets
