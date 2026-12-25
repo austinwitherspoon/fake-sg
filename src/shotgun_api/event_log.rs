@@ -8,6 +8,7 @@
 //! silently skipping logging when the database schema does not include an
 //! `EventLogEntry` table.
 
+use std::cell::Cell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, NaiveDate};
@@ -17,6 +18,28 @@ use serde_json::{Map, Value, json};
 use crate::schema::{self, Entity, Field, FieldType, Schema};
 
 use super::read::ReadError;
+
+pub(super) mod shares;
+pub(super) mod urls;
+
+thread_local! {
+    /// Whether this thread's writes are being kept out of the event log.
+    static QUIET: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run a write without logging it, for steps the source leaves out of its log.
+pub(super) fn quietly<T>(write: impl FnOnce() -> Result<T, ReadError>) -> Result<T, ReadError> {
+    /// Restores the previous setting even if the write panics.
+    struct Restore(bool);
+    impl Drop for Restore {
+        /// Put back the setting that was active before the quiet write.
+        fn drop(&mut self) {
+            QUIET.set(self.0);
+        }
+    }
+    let _restore = Restore(QUIET.replace(true));
+    write()
+}
 
 /// SQLite temporary table holding the caller's optional `session_uuid`.
 const SESSION_TABLE: &str = "_fake_sg_session";
@@ -85,9 +108,12 @@ fn current_actor(connection: &Connection) -> Result<Option<(String, i64)>, ReadE
 /// Check whether `EventLogEntry` is enabled for the database and the current caller.
 ///
 /// Returns `false` if the `EventLogEntry` table or required columns are absent,
-/// or if the active caller is an `ApiUser` whose `generate_event_log_entries`
-/// checkbox is `false` (`0`).
+/// if the active caller is an `ApiUser` whose `generate_event_log_entries`
+/// checkbox is `false` (`0`), or during a [`quietly`] write.
 pub(super) fn is_enabled(schema: &Schema, connection: &Connection) -> Result<bool, ReadError> {
+    if QUIET.get() {
+        return Ok(false);
+    }
     let Some(entity) = schema.entities.get("EventLogEntry") else {
         return Ok(false);
     };
@@ -209,7 +235,12 @@ pub(super) fn now_retirement_utc() -> String {
 }
 
 /// Read the human-readable display label for an entity type from its schema metadata.
+///
+/// Shotgun's events spell PlaylistShare without the space its label has.
 fn entity_type_label(schema: &Schema, entity_type: &str) -> String {
+    if entity_type == "PlaylistShare" {
+        return entity_type.to_owned();
+    }
     schema
         .entities
         .get(entity_type)
@@ -229,7 +260,10 @@ fn field_label(entity: Option<&Entity>, field_name: &str) -> String {
         .and_then(|official| official.get("name"))
         .and_then(|name| name.get("value"))
         .and_then(Value::as_str)
-        .unwrap_or(field_name)
+        .unwrap_or(match field_name {
+            "tag_list" => "Tags",
+            other => other,
+        })
         .to_owned()
 }
 
@@ -370,10 +404,38 @@ pub(super) fn entity_ref_meta(
         } else {
             None
         };
-        map.insert(
-            "uuid".to_owned(),
-            json!(stored_uuid.unwrap_or_else(|| super::write::generated_uuid(entity_type, id))),
-        );
+        if entity_type == "Note"
+            && let Some(col) = entity
+                .fields
+                .get("client_note")
+                .and_then(|field| field.storage.scalar_column())
+        {
+            let client_note: bool = connection
+                .query_row(
+                    &format!(
+                        "SELECT COALESCE({}, 0) FROM {table} WHERE id = ?1",
+                        schema::quote(col)
+                    ),
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            // Shotgun sends this as JSON text, not as an object.
+            map.insert(
+                "entity_state".to_owned(),
+                json!(json!({"client_note": client_note}).to_string()),
+            );
+        }
+        // Shotgun's Tags and uploaded files have no UUID.
+        let lacks_uuid = entity_type == "Tag"
+            || entity_type == "Attachment" && urls::is_uploaded_file(schema, connection, id)?;
+        if !lacks_uuid {
+            map.insert(
+                "uuid".to_owned(),
+                json!(stored_uuid.unwrap_or_else(|| super::write::generated_uuid(entity_type, id))),
+            );
+        }
     }
     Ok(Value::Object(map))
 }
@@ -548,6 +610,7 @@ fn format_display_value(field_name: &str, data_type: Option<&str>, value: &Value
         }
         Value::Object(map) => map
             .get("name")
+            .or_else(|| map.get("display_name"))
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned(),
@@ -573,6 +636,7 @@ pub(super) fn field_data_type_name(data_type: &FieldType) -> Option<&'static str
         FieldType::DateTime(_) => "date_time",
         FieldType::Duration(_) => "duration",
         FieldType::Entity(_) => "entity",
+        FieldType::EntityType(_) => "entity_type",
         FieldType::Float(_) => "float",
         FieldType::Footage(_) => "footage",
         FieldType::Image(_) => "image",
@@ -657,7 +721,11 @@ pub(super) fn log_entity_new(
     let actor = current_actor(transaction)?;
     let actor_name = actor_display_name(schema, transaction, actor.as_ref())?;
     let type_label = entity_type_label(schema, entity_type);
-    let display = entity_display_name(schema, transaction, entity_type, id)?;
+    let mut display = entity_display_name(schema, transaction, entity_type, id)?;
+    // Shotgun complains about these types' missing names but leaves others' empty.
+    if display.is_empty() && matches!(entity_type, "PublishedFile" | "Playlist" | "Contract") {
+        display = "ERROR - No display_name".to_owned();
+    }
     let description = format!("{actor_name} created new {type_label} {display}");
     let effective_project = if entity_type == "Project" {
         None
@@ -1782,6 +1850,8 @@ pub(super) fn log_display_column_retirement(
 }
 
 /// Emit `Shotgun_{EntityType}_Change` when an entity's thumbnail or filmstrip image changes.
+///
+/// `transient` marks a placeholder shown until the real image is made.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn log_image_change(
     schema: &Schema,
@@ -1793,6 +1863,7 @@ pub(super) fn log_image_change(
     new_value: Value,
     old_url: &str,
     new_url: &str,
+    transient: bool,
 ) -> Result<(), ReadError> {
     if entity_type == "EventLogEntry" || old_value == new_value || !is_enabled(schema, transaction)?
     {
@@ -1804,6 +1875,9 @@ pub(super) fn log_image_change(
     let type_label = entity_type_label(schema, entity_type);
     let attr_label = field_label(entity, field_name);
     let entity_name = entity_display_name(schema, transaction, entity_type, id)?;
+    // Stored image paths carry a prefix that is only replaced in responses.
+    let [old_url, new_url] =
+        [old_url, new_url].map(|url| url.strip_prefix("/_fake_sg").unwrap_or(url));
     let description = format!(
         "{actor_name} changed \"{attr_label}\" from \"{old_url}\" to \"{new_url}\" on {type_label} {entity_name}"
     );
@@ -1814,7 +1888,7 @@ pub(super) fn log_image_change(
         "entity_type": entity_type,
         "entity_id": id,
         "field_data_type": "image",
-        "is_transient": false,
+        "is_transient": transient,
         "old_value": old_value,
         "new_value": new_value,
     });
@@ -1838,7 +1912,7 @@ enum Tracked {
     Explicit,
     /// A default or side effect may fill the field; an empty value is not logged on create.
     Default,
-    /// The source logs the field on every create, even when it stays empty (status lists).
+    /// The source logs the field even when it does not change (a new record's status lists).
     Always,
 }
 
@@ -1852,7 +1926,7 @@ pub(super) struct EventSnapshot {
 }
 
 /// Read the current JSON value of a scalar or single-entity field for event diffing.
-fn read_field_value(
+pub(super) fn read_field_value(
     schema: &Schema,
     transaction: &Transaction<'_>,
     entity: &Entity,
@@ -1962,7 +2036,7 @@ fn read_field_value(
                 None => Value::Null,
             })
         }
-        FieldType::Serializable(_) | FieldType::Url(_) | FieldType::Jsonb(_) => {
+        FieldType::Url(_) | FieldType::Serializable(_) | FieldType::Jsonb(_) => {
             let raw: Option<String> = transaction
                 .query_row(
                     &format!("SELECT {col} FROM {table} WHERE id = ?1"),
@@ -1972,7 +2046,14 @@ fn read_field_value(
                 .optional()?
                 .flatten();
             Ok(match raw {
-                Some(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+                Some(text) => {
+                    let value = serde_json::from_str(&text).unwrap_or(Value::String(text));
+                    if matches!(field.data_type, FieldType::Url(_)) {
+                        urls::event_value(schema, transaction, &value)?
+                    } else {
+                        value
+                    }
+                }
                 None => Value::Null,
             })
         }
@@ -2059,7 +2140,7 @@ fn create_identifier(entity_type: &str) -> Option<&'static str> {
     match entity_type {
         "Task" => Some("content"),
         "TimeLog" => Some("description"),
-        "Project" | "Tag" => Some("name"),
+        "Project" | "Tag" | "Page" => Some("name"),
         _ => super::write::generated_identifier(entity_type),
     }
 }
@@ -2079,7 +2160,10 @@ fn create_later_defaults(entity_type: &str) -> &'static [&'static str] {
     match entity_type {
         "Shot" => &["sg_shot_type"],
         "Version" | "TimeLog" => &["user"],
+        // Logged only when a name other than the link itself is given.
+        "Attachment" => &["display_name"],
         "HumanUser" => &["email_inbox_notes", "email_inbox_general"],
+        "Page" => &["page_type", "ui_category"],
         _ => &[],
     }
 }
@@ -2124,6 +2208,21 @@ fn create_old_value(
         || entity_type == "TimeLog" && field_name == "duration"
     {
         return json!(0);
+    }
+    if (entity_type, field_name) == ("Page", "name") {
+        return json!("");
+    }
+    if matches!(entity_type, "HumanUser" | "ClientUser")
+        && field_name == "password_change_next_login"
+    {
+        return json!(true);
+    }
+    if entity_type == "PlaylistShare" {
+        match field_name {
+            "can_see_notes" | "require_user_authentication" => return json!(true),
+            "access_count" => return json!(0),
+            _ => {}
+        }
     }
     if tracked == Tracked::Explicit
         && entity
@@ -2187,7 +2286,11 @@ fn task_schedule_order(requested: &[&str]) -> Vec<&'static str> {
 fn order_create_events(entity: &Entity, entity_type: &str, names: &mut Vec<(String, Tracked)>) {
     let requested_names: Vec<String> = names
         .iter()
-        .filter(|(_, tracked)| *tracked == Tracked::Explicit)
+        .filter(|(name, tracked)| match tracked {
+            Tracked::Explicit => true,
+            Tracked::Always => !is_status_list(entity, name),
+            Tracked::Default => false,
+        })
         .map(|(name, _)| name.clone())
         .collect();
     let requested: Vec<&str> = requested_names.iter().map(String::as_str).collect();
@@ -2235,7 +2338,7 @@ fn order_create_events(entity: &Entity, entity_type: &str, names: &mut Vec<(Stri
         match (entity_type, name) {
             ("Playlist", "locked_by") => (6, 0, 0),
             ("Playlist", "locked_at") => (6, 1, 0),
-            ("HumanUser", "name") => (6, 0, 0),
+            ("HumanUser" | "ClientUser", "name") => (6, 0, 0),
             _ => (7, position, 0),
         }
     };
@@ -2318,14 +2421,37 @@ pub(super) fn capture_before(
                     )?
                     .unwrap_or_default()
                 };
-                if field_name == "tags" && entity.fields.contains_key("tag_list") {
+                // Attachments log `tag_list` although their schema lacks it.
+                if field_name == "tags"
+                    && (entity.fields.contains_key("tag_list") || entity_type == "Attachment")
+                {
                     tag_names_before = Some(read_tag_names(schema, transaction, &links)?);
                 }
                 multi_before.push((field_name.to_owned(), links));
             }
             continue;
         }
-        push_scalar(field_name, Tracked::Explicit);
+        // An uploaded or linked file is described by its Attachment's other events, and a
+        // new share's links by its `CRS_PlaylistShare_Create` event.
+        if (entity_type, field_name) == ("Attachment", "this_file")
+            || creating
+                && entity_type == "PlaylistShare"
+                && matches!(field_name, "playlist" | "user")
+        {
+            continue;
+        }
+        // Turning off sign-in for a share is ignored but still logged.
+        let ignored_write = (entity_type, field_name)
+            == ("PlaylistShare", "require_user_authentication")
+            && entry.get("value") == Some(&json!(false));
+        push_scalar(
+            field_name,
+            if ignored_write {
+                Tracked::Always
+            } else {
+                Tracked::Explicit
+            },
+        );
     }
 
     // Track default-populated and side-effect scalar fields.
@@ -2376,7 +2502,7 @@ pub(super) fn capture_before(
         ] {
             push_scalar(cut_field, Tracked::Default);
         }
-    } else if entity_type == "HumanUser" {
+    } else if matches!(entity_type, "HumanUser" | "ClientUser") {
         for name_field in ["name", "firstname", "lastname"] {
             push_scalar(name_field, Tracked::Default);
         }
@@ -2385,6 +2511,10 @@ pub(super) fn capture_before(
     if entity_type == "Playlist" {
         for lock_field in ["locked_by", "locked_at"] {
             push_scalar(lock_field, Tracked::Default);
+        }
+    } else if entity_type == "Version" {
+        for approval_field in ["client_approved_at", "client_approved_by"] {
+            push_scalar(approval_field, Tracked::Default);
         }
     }
     if creating {
@@ -2530,7 +2660,14 @@ pub(super) fn emit_after_with(
 
     for (field_name, old_val, tracked) in snapshot.scalar_before {
         let new_val = read_field_value(schema, transaction, entity, entity_type, id, &field_name)?;
-        let always = creating && tracked == Tracked::Always;
+        let always = tracked == Tracked::Always;
+        // A new Attachment goes by its URL or path until it is named.
+        let old_val =
+            if creating && (entity_type, field_name.as_str()) == ("Attachment", "display_name") {
+                urls::unnamed_display(schema, transaction, id)?
+            } else {
+                old_val
+            };
         if old_val == new_val && !always {
             continue;
         }

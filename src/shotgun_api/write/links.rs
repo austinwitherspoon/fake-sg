@@ -202,7 +202,11 @@ pub(super) fn update_multi(
                 desired.contains(link)
             };
             if remove && *visible {
-                if let Some((kind, target)) = route.reverse_columns {
+                if route.join == "Phase" {
+                    // A Project's Phases can't outlive it, so the source destroys them.
+                    initialize_id_sequence(transaction, route.join)?;
+                    transaction.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?;
+                } else if let Some((kind, target)) = route.reverse_columns {
                     transaction.execute(
                         &format!(
                             "UPDATE {table} SET {} = NULL, {} = NULL WHERE id = ?1",

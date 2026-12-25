@@ -1315,12 +1315,15 @@ impl<'a> CalcContext<'a> {
             }
             FieldType::PivotColumn(_) => Ok(CalcValue::Null(NullKind::Any)),
             _ => {
-                let Some(column) = target_field.storage.scalar_column() else {
+                let computed =
+                    super::derived::expression(self.schema, self.entity_name, name, "t")?;
+                let Some(value) =
+                    computed.or_else(|| target_field.storage.scalar_column().map(schema::quote))
+                else {
                     return Ok(CalcValue::Null(NullKind::Any));
                 };
                 let sql = format!(
-                    "SELECT {} FROM {} WHERE id = ?1",
-                    schema::quote(column),
+                    "SELECT {value} FROM {} t WHERE id = ?1",
                     schema::quote(self.entity_name)
                 );
                 let raw: Option<SqlValue> = self

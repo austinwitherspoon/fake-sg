@@ -22,6 +22,7 @@ mod activity;
 mod computed;
 mod decimal;
 mod dependency;
+mod derived;
 mod enablement;
 mod event_log;
 mod export_page;
@@ -615,21 +616,57 @@ pub(crate) fn op_write(
     session_uuid: Option<&str>,
     rules: write::ValueRules,
 ) -> Result<Value, fault::OpError> {
-    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    operation_result(
-        write::write(
-            &schema,
-            &context.database,
-            method,
-            params,
-            context.origin.as_deref(),
-            context.claim.as_ref(),
-            session_uuid,
-            rules,
-            context.options.create_with_ids,
-        ),
-        104,
-    )
+    let result = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        operation_result(
+            write::write(
+                &schema,
+                &context.database,
+                method,
+                params,
+                context.origin.as_deref(),
+                context.claim.as_ref(),
+                session_uuid,
+                rules,
+                context.options.create_with_ids,
+            ),
+            104,
+        )?
+    };
+    if params.is_some_and(names_step) {
+        update_step_columns(context).map_err(fault::OpError::Internal)?;
+    }
+    Ok(result)
+}
+
+/// Tell whether mutation parameters, or any request of a batch, write a pipeline Step.
+fn names_step(params: &Value) -> bool {
+    match params {
+        Value::Array(requests) => requests.iter().any(names_step),
+        Value::Object(request) => {
+            request.get("type").and_then(Value::as_str) == Some("Step")
+                || request.get("requests").is_some_and(names_step)
+        }
+        _ => false,
+    }
+}
+
+/// Bring the `step_<id>` columns in line with the site's pipeline Steps.
+fn update_step_columns(
+    context: &OpContext,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut connection = context.database.open_read_write()?;
+    let mut schema = context.schema.write().unwrap_or_else(|e| e.into_inner());
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut changed = schema.clone();
+    enablement::sync_step_columns(&mut changed, &transaction)?;
+    if changed != *schema {
+        changed.save_changes(&schema, &transaction)?;
+        transaction.commit()?;
+        *schema = changed;
+    }
+    Ok(())
 }
 
 /// Run a summary against the shared engine for the current caller.

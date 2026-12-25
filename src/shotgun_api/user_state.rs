@@ -1,11 +1,11 @@
 //! Store per-caller flags behind Shotgun's `*_current_user` fields.
 //!
 //! Some fields answer for whoever is asking: whether a Note, Version, or
-//! Playlist has been read or viewed, whether a Project or Playlist is a
-//! favorite, and when a Project was last accessed. Their values are kept per
-//! user in `_fake_sg_user_flags`, and every connection exposes the calling
-//! user's flags through a temporary view so reads and filters can compute
-//! these fields. A record's author starts with it read or viewed; everyone
+//! Playlist has been read or viewed (and when), whether a Project, Playlist, or
+//! Page is a favorite, and when a Project was last accessed. Their values are
+//! kept per user in `_fake_sg_user_flags`, and every connection exposes the
+//! calling user's flags through a temporary view so reads and filters can
+//! compute these fields. A record's author starts with it read or viewed; everyone
 //! else, including unknown callers, sees it unread and not a favorite.
 //!
 //! `update_project_last_accessed()` (RPC
@@ -46,27 +46,45 @@ pub(super) enum Kind {
 /// Identify the per-caller fields verified against the source server.
 pub(super) fn kind(entity: &str, field: &str) -> Option<Kind> {
     match (entity, field) {
-        ("Note", "read_by_current_user")
+        ("Note" | "Ticket" | "Delivery", "read_by_current_user")
         | ("Version", "viewed_by_current_user")
         | ("Playlist", "media_center_viewed_by_current_user") => Some(Kind::ReadState),
-        ("Project" | "Playlist", "current_user_favorite") => Some(Kind::Favorite),
+        ("Project" | "Playlist" | "Page", "current_user_favorite") => Some(Kind::Favorite),
         ("Project", "last_accessed_by_current_user") => Some(Kind::LastAccessed),
         _ => None,
     }
 }
 
-/// Return SQL computing a per-caller field for the record aliased `t`.
-pub(super) fn expression(entity: &str, field: &str) -> Option<String> {
+/// Return the flag whose time a read-only `*_at` field reports.
+fn timed_flag(entity: &str, field: &str) -> Option<&'static str> {
+    match (entity, field) {
+        ("Version", "viewed_by_current_user_at") => Some("viewed_by_current_user"),
+        ("Playlist", "media_center_viewed_by_current_user_at") => {
+            Some("media_center_viewed_by_current_user")
+        }
+        _ => None,
+    }
+}
+
+/// Return SQL computing a per-caller field for the record aliased `alias`.
+pub(super) fn expression(entity: &str, field: &str, alias: &str) -> Option<String> {
+    if let Some(flag) = timed_flag(entity, field) {
+        return Some(format!(
+            "(SELECT f.flagged_at FROM temp._fake_sg_user_flag_state f WHERE f.entity_type = '{entity}' \
+             AND f.field = '{flag}' AND f.entity_id = {alias}.id)"
+        ));
+    }
     let flagged = format!(
         "EXISTS (SELECT 1 FROM temp._fake_sg_user_flag_state f WHERE f.entity_type = '{entity}' \
-         AND f.field = '{field}' AND f.entity_id = t.id)"
+         AND f.field = '{field}' AND f.entity_id = {alias}.id)"
     );
     Some(match kind(entity, field)? {
         Kind::ReadState => format!("(CASE WHEN {flagged} THEN 'read' ELSE 'unread' END)"),
         Kind::Favorite => format!("(CASE WHEN {flagged} THEN 1 ELSE 0 END)"),
-        Kind::LastAccessed => "(SELECT s.accessed_at FROM temp._fake_sg_project_access_state s \
-             WHERE s.project_id = t.id)"
-            .to_owned(),
+        Kind::LastAccessed => format!(
+            "(SELECT s.accessed_at FROM temp._fake_sg_project_access_state s \
+             WHERE s.project_id = {alias}.id)"
+        ),
     })
 }
 
@@ -75,7 +93,7 @@ pub(super) fn ensure_table(connection: &Connection) -> Result<(), ReadError> {
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS _fake_sg_user_flags (
             entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL, field TEXT NOT NULL,
-            user_type TEXT NOT NULL, user_id INTEGER NOT NULL,
+            user_type TEXT NOT NULL, user_id INTEGER NOT NULL, flagged_at TEXT NOT NULL,
             PRIMARY KEY (entity_type, entity_id, field, user_type, user_id)
         )",
     )?;
@@ -91,18 +109,19 @@ fn has_table(connection: &Connection, name: &str) -> Result<bool, ReadError> {
     )?)
 }
 
-/// Expose the caller's flags and project access times through temporary
-/// views, empty when none are stored.
+/// Expose the caller's flags, project access times, and the site's retired
+/// records through temporary views, empty when none are stored.
 ///
 /// The caller must already be recorded in `temp._fake_sg_actor`.
 pub(super) fn initialize(connection: &Connection) -> Result<(), ReadError> {
     connection.execute_batch(if has_table(connection, "_fake_sg_user_flags")? {
         "CREATE TEMP VIEW _fake_sg_user_flag_state AS \
-         SELECT f.entity_type, f.entity_id, f.field FROM main._fake_sg_user_flags f \
+         SELECT f.entity_type, f.entity_id, f.field, f.flagged_at FROM main._fake_sg_user_flags f \
          JOIN temp._fake_sg_actor a ON f.user_type = a.entity_type AND f.user_id = a.entity_id"
     } else {
         "CREATE TEMP VIEW _fake_sg_user_flag_state AS \
-         SELECT NULL AS entity_type, NULL AS entity_id, NULL AS field WHERE 0"
+         SELECT NULL AS entity_type, NULL AS entity_id, NULL AS field, \
+         NULL AS flagged_at WHERE 0"
     })?;
     connection.execute_batch(if has_table(connection, "_fake_sg_project_accesses")? {
         "CREATE TEMP VIEW _fake_sg_project_access_state AS \
@@ -112,10 +131,19 @@ pub(super) fn initialize(connection: &Connection) -> Result<(), ReadError> {
         "CREATE TEMP VIEW _fake_sg_project_access_state AS \
          SELECT NULL AS project_id, NULL AS accessed_at WHERE 0"
     })?;
+    connection.execute_batch(if has_table(connection, "_fake_sg_retired_entities")? {
+        "CREATE TEMP VIEW _fake_sg_retirement_state AS \
+         SELECT entity_type, entity_id FROM main._fake_sg_retired_entities"
+    } else {
+        "CREATE TEMP VIEW _fake_sg_retirement_state AS \
+         SELECT NULL AS entity_type, NULL AS entity_id WHERE 0"
+    })?;
     Ok(())
 }
 
 /// Set or clear one flag for the calling user; unknown callers change nothing.
+///
+/// Setting a flag again moves its time, as marking a viewed record viewed does.
 pub(super) fn set(
     transaction: &Transaction<'_>,
     entity: &str,
@@ -139,8 +167,15 @@ pub(super) fn set(
     };
     if flagged {
         transaction.execute(
-            "INSERT OR IGNORE INTO _fake_sg_user_flags VALUES (?1, ?2, ?3, ?4, ?5)",
-            (entity, id, field, kind, user_id),
+            "INSERT OR REPLACE INTO _fake_sg_user_flags VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            (
+                entity,
+                id,
+                field,
+                kind,
+                user_id,
+                super::event_log::now_iso_utc(),
+            ),
         )?;
     } else {
         transaction.execute(
@@ -159,7 +194,7 @@ pub(super) fn mark_created(
     id: i64,
 ) -> Result<(), ReadError> {
     let field = match entity {
-        "Note" => "read_by_current_user",
+        "Note" | "Ticket" | "Delivery" => "read_by_current_user",
         "Version" => "viewed_by_current_user",
         "Playlist" => "media_center_viewed_by_current_user",
         _ => return Ok(()),

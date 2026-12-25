@@ -96,11 +96,15 @@ pub(crate) struct Upload {
     pub entity_type: String,
     pub entity_id: i64,
     pub field_name: Option<String>,
+    /// Name of the uploaded file, which `display_name` may hide.
+    pub filename: String,
     pub display_name: String,
     pub content_type: String,
     pub created_at: Option<String>,
     pub tag_list: Option<String>,
     pub tags: Option<Vec<Value>>,
+    /// Whether the file came through the REST API, which logs its steps in another order.
+    pub rest: bool,
     pub contents: Contents,
 }
 
@@ -406,11 +410,13 @@ pub(super) async fn upload_file(
                 .fields
                 .get("display_name")
                 .cloned()
-                .unwrap_or(form.filename),
+                .unwrap_or_else(|| form.filename.clone()),
+            filename: form.filename,
             content_type: form.content_type,
             created_at: form.fields.get("created_at").cloned(),
             tag_list: form.fields.get("tag_list").cloned(),
             tags: None,
+            rest: false,
             contents: form.contents,
         })
     };
@@ -484,7 +490,12 @@ async fn parse_form(
                 .content_type()
                 .unwrap_or("application/octet-stream")
                 .to_owned();
-            let filename = field.file_name().unwrap_or("").to_owned();
+            // On Windows the Python client sends the file's whole path.
+            let filename = field
+                .file_name()
+                .and_then(|name| name.rsplit(['/', '\\']).next())
+                .unwrap_or("")
+                .to_owned();
             let contents = match storage.temporary_file().map_err(internal)? {
                 Some(temporary) => {
                     let mut writer =

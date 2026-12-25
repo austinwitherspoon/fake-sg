@@ -484,7 +484,9 @@ def test_web_url_mutations_and_readback(client, snapshot):
         "content_type": None, "link_type": "web",
     }
     try:
-        assert record["sg_creative_brief"] == expected
+        # Creates and reads name the Attachment holding the link, but updates don't.
+        holder = {"type": "Attachment", "id": record["sg_creative_brief"]["id"]}
+        assert record["sg_creative_brief"] == expected | holder
         expected["name"] = "Example"
         expected["content_type"] = "text/plain"
         result = client.update("Asset", record["id"], {"sg_creative_brief": {
@@ -495,7 +497,9 @@ def test_web_url_mutations_and_readback(client, snapshot):
             client.update("Asset", record["id"], {
                 "sg_fake_sg_text": "must roll back", "sg_creative_brief": {"url": "not-url"},
             })
-        assert client.find_one("Asset", filters, ["sg_creative_brief"])["sg_creative_brief"] == expected
+        found = client.find_one("Asset", filters, ["sg_creative_brief"])["sg_creative_brief"]
+        assert found["id"] > holder["id"]
+        assert found == expected | {"type": "Attachment", "id": found["id"]}
         assert client.find_one("Asset", filters, ["sg_fake_sg_text"])["sg_fake_sg_text"] is None
         assert client.update("Asset", record["id"], {
             "sg_creative_brief": {"link_type": "local", "url": expected["url"]},

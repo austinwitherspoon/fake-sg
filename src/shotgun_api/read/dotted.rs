@@ -15,9 +15,10 @@
 use super::filter::{LinkContext, entity_filter, multi_filter, null_type_relation, scalar_filter};
 use super::{
     EntityRelation, MultiRoute, ParsedRelation, ReadResult, Relation, SqlExpr,
-    connection_visibility, entity_columns, fault, field, multi_route, route_source, scalar_column,
+    connection_visibility, entity_columns, fault, field, multi_route, route_source,
 };
 use crate::schema::{self, Entity, FieldType, Schema};
+use crate::shotgun_api::derived::{self, scalar_sql};
 use rusqlite::types::Value as SqlValue;
 use serde_json::Value;
 
@@ -96,9 +97,11 @@ impl<'a> DottedPath<'a> {
             let allowed_types = match &link.data_type {
                 FieldType::Entity(metadata) => metadata.allowed_types()?,
                 FieldType::MultiEntity(metadata) => metadata.allowed_types()?,
+                // Pipeline step columns hold the entity's Tasks on that Step.
+                FieldType::PivotColumn(_) => Some(vec!["Task"]),
                 _ => return Ok(Err(PathError::Missing)),
             };
-            if index + 2 == parts.len() {
+            if index + 2 == parts.len() || derived::unfollowable(owner, name) {
                 return Ok(Err(PathError::Unreadable));
             }
             let target_name = parts[index + 1];
@@ -193,55 +196,98 @@ pub(in crate::shotgun_api) fn scalar_through(
     column: &str,
     has_retired_table: bool,
 ) -> ReadResult<SqlExpr> {
-    /// Add one hop per nesting level, giving each target its own SQL alias.
-    fn resolve(
-        hops: &[Hop<'_>],
-        alias: &str,
-        column: &str,
-        depth: usize,
-        has_retired_table: bool,
-    ) -> ReadResult<SqlExpr> {
-        let Some((hop, rest)) = hops.split_first() else {
-            return Ok(SqlExpr::raw(format!("{alias}.{}", schema::quote(column))));
-        };
-        let Hop::Single {
-            kind_column,
-            id_column,
-            target,
-            allowed,
-            visibility,
-        } = hop
-        else {
-            return Err(fault(
-                "Dotted values cannot pass through multi-entity links",
-            ));
-        };
-        let child = format!("d{depth}");
-        let inner = resolve(rest, &child, column, depth + 1, has_retired_table)?;
-        let mut expr = SqlExpr::raw("(SELECT ");
-        expr.push_expr(inner);
-        expr.push_sql(&format!(" FROM {} {child} WHERE ", schema::quote(target)));
-        expr.push_expr(single_join(
-            alias,
-            &child,
-            kind_column,
-            id_column,
-            target,
-            *allowed,
-            has_retired_table,
-        ));
-        if let Some(condition) = visibility {
-            expr.push_sql(&format!(
-                " AND EXISTS (SELECT 1 FROM {} t WHERE t.id = {child}.id AND (",
-                schema::quote(target)
-            ));
-            expr.push_expr(condition.clone());
-            expr.push_sql("))");
-        }
-        expr.push_sql(")");
-        Ok(expr)
+    resolve_through(
+        hops,
+        alias,
+        &|alias| Ok(format!("{alias}.{}", schema::quote(column))),
+        0,
+        has_retired_table,
+    )
+}
+
+/// Build SQL for a field of an entity type's row, which may be `id` or computed.
+pub(in crate::shotgun_api) fn leaf_sql(
+    schema: &Schema,
+    owner: &str,
+    entity: &Entity,
+    leaf: &str,
+    alias: &str,
+) -> ReadResult<String> {
+    if leaf == "id" {
+        return Ok(format!("{alias}.id"));
     }
-    resolve(hops, alias, column, 0, has_retired_table)
+    scalar_sql(schema, owner, entity, leaf, alias)
+}
+
+/// Build a correlated scalar subquery for a path's final field.
+///
+/// `leaf` is the owning type's name, its schema, and the field, which may be
+/// computed on read. See [`scalar_through`] for when the value is `NULL`.
+pub(in crate::shotgun_api) fn leaf_through(
+    schema: &Schema,
+    hops: &[Hop<'_>],
+    alias: &str,
+    leaf: (&str, &Entity, &str),
+    has_retired_table: bool,
+) -> ReadResult<SqlExpr> {
+    let (owner, entity, name) = leaf;
+    resolve_through(
+        hops,
+        alias,
+        &|alias| leaf_sql(schema, owner, entity, name, alias),
+        0,
+        has_retired_table,
+    )
+}
+
+/// Follow single-entity hops one nesting level at a time, giving each target
+/// its own SQL alias, and read `leaf` from the last row.
+fn resolve_through(
+    hops: &[Hop<'_>],
+    alias: &str,
+    leaf: &dyn Fn(&str) -> ReadResult<String>,
+    depth: usize,
+    has_retired_table: bool,
+) -> ReadResult<SqlExpr> {
+    let Some((hop, rest)) = hops.split_first() else {
+        return Ok(SqlExpr::raw(leaf(alias)?));
+    };
+    let Hop::Single {
+        kind_column,
+        id_column,
+        target,
+        allowed,
+        visibility,
+    } = hop
+    else {
+        return Err(fault(
+            "Dotted values cannot pass through multi-entity links",
+        ));
+    };
+    let child = format!("d{depth}");
+    let inner = resolve_through(rest, &child, leaf, depth + 1, has_retired_table)?;
+    let mut expr = SqlExpr::raw("(SELECT ");
+    expr.push_expr(inner);
+    expr.push_sql(&format!(" FROM {} {child} WHERE ", schema::quote(target)));
+    expr.push_expr(single_join(
+        alias,
+        &child,
+        kind_column,
+        id_column,
+        target,
+        *allowed,
+        has_retired_table,
+    ));
+    if let Some(condition) = visibility {
+        expr.push_sql(&format!(
+            " AND EXISTS (SELECT 1 FROM {} t WHERE t.id = {child}.id AND (",
+            schema::quote(target)
+        ));
+        expr.push_expr(condition.clone());
+        expr.push_sql("))");
+    }
+    expr.push_sql(")");
+    Ok(expr)
 }
 
 /// Build a SQL expression giving why a returned dotted value could not follow its links.
@@ -469,14 +515,11 @@ pub(super) fn filter(
             })
         }
         _ if !dotted.has_multi_hop() => {
-            let column = scalar_through(
+            let column = leaf_through(
+                schema,
                 &dotted.hops,
                 "t",
-                if leaf == "id" {
-                    "id"
-                } else {
-                    scalar_column(entity, leaf)?
-                },
+                (owner, entity, leaf),
                 has_retired_table,
             )?;
             scalar_filter(
@@ -484,11 +527,6 @@ pub(super) fn filter(
             )
         }
         _ => {
-            let column = if leaf == "id" {
-                "id"
-            } else {
-                scalar_column(entity, leaf)?
-            };
             let empty_value = values == [Value::String(String::new())];
             // Shotgun treats empty containment operands as constants on dotted JSONB paths.
             if matches!(leaf_type, Some(FieldType::Jsonb(_))) && empty_value {
@@ -568,7 +606,7 @@ pub(super) fn filter(
                     positive,
                     values,
                     clock,
-                    SqlExpr::raw(format!("{alias}.{}", schema::quote(column))),
+                    SqlExpr::raw(leaf_sql(schema, owner, entity, leaf, alias)?),
                 )
             };
             let matched = exists_through(&dotted.hops, "t", 0, has_retired_table, &predicate)?;

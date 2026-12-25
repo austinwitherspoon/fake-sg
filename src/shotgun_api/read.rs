@@ -138,6 +138,8 @@ pub(super) struct MultiRoute<'a> {
     pub(super) join: &'a str,
     pub(super) symmetric: bool,
     pub(super) reverse_columns: Option<(&'a str, &'a str)>,
+    /// SQL that yields the links in place of the join table, for links worked out on read.
+    pub(super) source: Option<String>,
     pub(super) source_type: &'a str,
     pub(super) source_id: &'a str,
     pub(super) target_type: &'a str,
@@ -935,6 +937,20 @@ pub(super) fn multi_route<'a>(
     name: &str,
     link: &'a Field,
 ) -> ReadResult<MultiRoute<'a>> {
+    if let Some(route) = super::derived::route(schema, owner, name, link)? {
+        return Ok(route);
+    }
+    stored_route(schema, owner, name, link)
+}
+
+/// Resolve a multi-entity field's route from its own metadata, ignoring any
+/// narrower set of links Shotgun shows for it.
+pub(super) fn stored_route<'a>(
+    schema: &'a Schema,
+    owner: &str,
+    name: &str,
+    link: &'a Field,
+) -> ReadResult<MultiRoute<'a>> {
     let FieldType::MultiEntity(metadata) = &link.data_type else {
         return Err(fault("Not a multi-entity field"));
     };
@@ -956,6 +972,7 @@ pub(super) fn multi_route<'a>(
             join: target_name,
             symmetric: false,
             reverse_columns: Some((kind, id)),
+            source: None,
             source_type: "_fake_sg_reverse_source_type",
             source_id: "_fake_sg_reverse_source_id",
             target_type: "_fake_sg_reverse_target_type",
@@ -978,6 +995,7 @@ pub(super) fn multi_route<'a>(
         join,
         symmetric,
         reverse_columns: None,
+        source: None,
         source_type,
         source_id,
         target_type,
@@ -987,6 +1005,9 @@ pub(super) fn multi_route<'a>(
 
 /// Read a symmetric relationship in both directions without duplicating self-links.
 pub(super) fn route_source(route: &MultiRoute<'_>) -> String {
+    if let Some(source) = &route.source {
+        return source.clone();
+    }
     let table = schema::quote(route.join);
     if let Some((kind, id)) = route.reverse_columns {
         return format!(
@@ -1129,6 +1150,18 @@ pub(super) fn register_read_functions(transaction: &Connection) -> ReadResult<()
         |context| {
             let value: Option<String> = context.get(0)?;
             Ok(value.map(|value| text_sort_key(&value)))
+        },
+    )?;
+    transaction.create_scalar_function(
+        "fake_sg_project_days",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let start: Option<String> = context.get(0)?;
+            let end: Option<String> = context.get(1)?;
+            Ok(start
+                .zip(end)
+                .and_then(|(start, end)| super::derived::project_days(&start, &end)))
         },
     )?;
     for (name, contains) in [
@@ -1424,6 +1457,7 @@ fn read_in_transaction_with(
                     )?);
                     fields.push(Projection::Dotted {
                         name: field_name,
+                        owner: dotted.owner,
                         target,
                         leaf,
                         column_index,
@@ -1451,20 +1485,17 @@ fn read_in_transaction_with(
                     });
                 }
                 _ => {
-                    let column = if leaf == "id" {
-                        "id"
-                    } else {
-                        scalar_column(target, leaf)?
-                    };
                     let column_index = select_columns.len();
-                    select_columns.push(dotted::scalar_through(
+                    select_columns.push(dotted::leaf_through(
+                        schema,
                         &dotted.hops,
                         "t",
-                        column,
+                        (dotted.owner, target, leaf),
                         has_retired_table,
                     )?);
                     fields.push(Projection::Dotted {
                         name: field_name,
+                        owner: dotted.owner,
                         target,
                         leaf,
                         column_index,
@@ -1527,21 +1558,11 @@ fn read_in_transaction_with(
                         metadata,
                     });
                 }
-                _ if super::user_state::kind(name, field_name).is_some() => {
-                    let column_index = select_columns.len();
-                    select_columns.push(SqlExpr::raw(
-                        super::user_state::expression(name, field_name)
-                            .ok_or_else(|| fault("Per-user field has no expression"))?,
-                    ));
-                    fields.push(Projection::Scalar {
-                        name: field_name,
-                        column_index,
-                    });
-                }
                 _ => {
-                    let column = scalar_column(entity, field_name)?;
                     let column_index = select_columns.len();
-                    select_columns.push(SqlExpr::raw(format!("t.{}", schema::quote(column))));
+                    select_columns.push(SqlExpr::raw(super::derived::scalar_sql(
+                        schema, name, entity, field_name, "t",
+                    )?));
                     fields.push(Projection::Scalar {
                         name: field_name,
                         column_index,
@@ -1744,6 +1765,10 @@ fn read_in_transaction_with(
                         column_index,
                     } => {
                         let value: SqlValue = row.get(*column_index)?;
+                        if let Some(value) = super::derived::present(name, field_name, &value) {
+                            record.insert((*field_name).into(), value);
+                            continue;
+                        }
                         if crate::credentials::is_script_key(name, field_name) {
                             record.insert((*field_name).into(), script_key_mask(&value));
                             continue;
@@ -1767,11 +1792,16 @@ fn read_in_transaction_with(
                     }
                     Projection::Dotted {
                         name: field_name,
+                        owner,
                         target,
                         leaf,
                         column_index,
                     } => {
                         let value: SqlValue = row.get(*column_index)?;
+                        if let Some(value) = super::derived::present(owner, leaf, &value) {
+                            record.insert((*field_name).into(), value);
+                            continue;
+                        }
                         if schema
                             .entities
                             .get(crate::credentials::SCRIPT_KEY_ENTITY)

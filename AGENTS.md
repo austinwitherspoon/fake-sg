@@ -63,6 +63,20 @@ Task `time_logs_sum`, `time_vs_est`, and `time_percent_of_est` are stored and
 recalculated as TimeLogs and estimates change, with Shotgun's events
 (`src/shotgun_api/time_log.rs`); clones store `time_logs_sum` although its
 JavaScript schema gives it a query.
+Fields the server works out or rewrites without the schema saying so are listed
+in `MAGIC_FIELDS.md` and implemented: `open_notes`, `sibling_tasks`, `step_N`
+pivot filters, Project dates from Phases, counts, Page hits, and Ticket time
+totals are computed on read (`src/shotgun_api/derived.rs`); Version approval,
+`path_cache_storage`, Playlist shares, and Ticket and Delivery names are set on
+write (`write/stamps.rs`). Phases (`write/phase.rs`) exist only while the
+`project_timeline_app_active` preference is `yes`, and taking one off
+`Project.phases` destroys it. Uploads to `Version.sg_uploaded_movie` set the
+thumbnail and transcoding status, but nothing is transcoded.
+Uploads, URL field writes, and Playlist shares log the reference's events:
+`write/upload.rs` fills an uploaded Attachment field by field (the REST order
+differs), `event_log/urls.rs` describes URL values in event `meta`, and
+`event_log/shares.rs` logs `CRS_PlaylistShare_Create`. `event_log::quietly` runs
+a write whose events the source leaves out.
 Setting an entity's `task_template` copies the template's Tasks and
 dependencies onto it, and setting it again refreshes them, as on the reference
 server (`write/task_template.rs`).
@@ -202,6 +216,7 @@ planned features as already implemented.
   `read/filter.rs` compiles filters to SQL, `read/project.rs` decodes returned
   values, `read/sort.rs` orders results with Shotgun's text collation,
   `read/dotted.rs` resolves dotted paths, and `read/validate.rs` checks requests.
+  `derived.rs` computes fields that look stored but aren't,
   `url_template.rs` fills `url_template` fields from their template, and
   `image_source.rs` works out query-driven thumbnails and `image_source_entity`.
 - `src/shotgun_api/write.rs`: mutation transactions, CRUD, and batch ordering.
@@ -210,8 +225,9 @@ planned features as already implemented.
   revival, and their cascades, `write/booking.rs` validates Booking and
   Contract writes, `write/task_template.rs` copies a TaskTemplate's Tasks
   and dependencies onto an entity when its `task_template` is set (and
-  refreshes them when it is set again), and `write/upload.rs` stores uploads
-  and thumbnails.
+  refreshes them when it is set again), `write/phase.rs` keeps Phase dates
+  valid, `write/stamps.rs` fills fields the server sets beside others, and
+  `write/upload.rs` stores uploads and thumbnails.
 - `src/shotgun_api/enablement.rs`: turns entity types on and off when
   `update_prefs` changes a `use_<plural>` preference. Enabling a never-used
   type adds the default fields bundled in `src/shotgun_api/entity_defaults.json`
@@ -320,6 +336,12 @@ records are created, ordered by `order_create_events` in
 `python_tests/test_time_log_totals.py` replays the JSON-RPC-only
 `time_log_totals` (Task time totals and their events as TimeLogs and
 estimates change; it also needs a HumanUser caller),
+`python_tests/test_magic_fields.py` replays the JSON-RPC-only
+`magic_field_mutations` (one scenario per family of server-computed fields; it
+needs a HumanUser administrator and a site with Tickets, Deliveries, and
+Contracts enabled, changes `project_timeline_app_active` and restores it, and
+leaves two ClientUsers and some PageHits behind because the API can't delete
+them; run it alone, since other activity shows up in its event steps),
   `python_tests/test_permission_queries.py` replays `permission_queries`, and
   `python_tests/test_calculated_fields.py` replays `calculated_field_queries`
   (formulas set one by one on synthetic `sg_fake_sg_calculated` fields on Asset
