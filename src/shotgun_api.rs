@@ -657,6 +657,13 @@ pub(crate) fn op_stored_file(
     )?)
 }
 
+/// Answer a REST download of an unexpanded image value whose thumbnail is pending.
+///
+/// Returns `None` for any other value; see `upload::pending_download`.
+pub(crate) fn pending_download(reference: &str, original: bool) -> Option<Response> {
+    upload::is_pending(reference).then(|| upload::pending_download(original))
+}
+
 /// Serve stored file bytes with their content type, streaming directory-backed files.
 pub(crate) async fn stored_file_response(
     content_type: &str,
@@ -728,14 +735,37 @@ fn update_step_columns(
     Ok(())
 }
 
-/// Run a summary against the shared engine for the current caller.
+/// Run a JSON-RPC summary against the shared engine for the current caller.
 pub(crate) fn op_summarize(
     context: &OpContext,
     params: Option<&Value>,
 ) -> Result<Value, fault::OpError> {
+    summarize_as(context, params, read::ReadStyle::JsonRpc)
+}
+
+/// Run a REST summary, whose filters can't use the legacy `tag_list` field.
+pub(crate) fn op_rest_summarize(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, fault::OpError> {
+    summarize_as(context, params, read::ReadStyle::Rest)
+}
+
+/// Run a summary whose filters follow the given transport's rules.
+fn summarize_as(
+    context: &OpContext,
+    params: Option<&Value>,
+    style: read::ReadStyle,
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     operation_result(
-        summarize::summarize(&schema, &context.database, params, context.claim.as_ref()),
+        summarize::summarize(
+            &schema,
+            &context.database,
+            params,
+            context.claim.as_ref(),
+            style,
+        ),
         104,
     )
 }

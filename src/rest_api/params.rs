@@ -445,9 +445,11 @@ fn read_options(
     Ok(())
 }
 
-/// Validate a timezone offset: a whole number of hours from -11 to 13.
+/// Validate a timezone offset: hours between -12 and 14, not counting either end.
 ///
-/// Query strings send it as text. Returns `None` after recording why it is invalid.
+/// Query strings send it as text, which must be a whole number. A JSON body
+/// may send a decimal number, whose fraction the source ignores. Returns `None`
+/// after recording why it is invalid.
 fn timezone_offset(value: &Value, failures: &mut Failures) -> Option<i64> {
     let path = ["options", "local_timezone_offset"];
     let hours = match value {
@@ -459,14 +461,22 @@ fn timezone_offset(value: &Value, failures: &mut Failures) -> Option<i64> {
             failures.add(&path, "must be filled");
             return None;
         }
-        Value::String(text) => ruby_integer(text),
-        value => value.as_i64(),
+        Value::Array(items) if items.is_empty() => {
+            failures.add(&path, "must be filled");
+            return None;
+        }
+        Value::Object(items) if items.is_empty() => {
+            failures.add(&path, "must be filled");
+            return None;
+        }
+        Value::String(text) => ruby_integer(text).map(|hours| hours as f64),
+        value => value.as_f64(),
     };
     match hours {
         None => failures.add(&path, "must be an integer"),
-        Some(hours) if hours <= -12 => failures.add(&path, "must be greater than -12"),
-        Some(hours) if hours >= 14 => failures.add(&path, "must be less than 14"),
-        Some(hours) => return Some(hours),
+        Some(hours) if hours <= -12.0 => failures.add(&path, "must be greater than -12"),
+        Some(hours) if hours >= 14.0 => failures.add(&path, "must be less than 14"),
+        Some(hours) => return Some(hours.trunc() as i64),
     }
     None
 }

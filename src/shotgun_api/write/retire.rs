@@ -107,6 +107,9 @@ pub(super) fn retire(
         )?
     };
     if changed != 0 {
+        if method == "revive" && name == "PlaylistShare" {
+            super::stamps::check_share_revival(entity, transaction, id)?;
+        }
         let share = if name == "PlaylistShare" {
             crate::shotgun_api::event_log::shares::stored_share(schema, transaction, id)?
         } else {

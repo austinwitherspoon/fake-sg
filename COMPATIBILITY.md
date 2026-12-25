@@ -312,7 +312,10 @@ field stays empty there.
 Writes also move `updated_at` on the records they link, and log the change on
 the other side of the link. New Versions, Playlists, and Notes log that their
 author has read them, and a Note logs `unread` then `read` whenever its
-conversation gains text. `sudo_as_login` events carry `sudo_actual_user`, and a
+conversation gains text. Scripts have no read states: records stay unread to
+them, and their text only makes a Note unread for the people who had read it. A
+batch's read states and the EventLogEntry records it creates get its first event
+IDs. `sudo_as_login` events carry `sudo_actual_user`, and a
 wrong password logs `Shotgun_User_FailedLogin`. These follow the reference
 server. They need a site whose schema includes `EventLogEntry`, and read states
 also need a caller with a user record.
@@ -398,7 +401,9 @@ clone the site again.
 - **Pending thumbnails:** An image or movie uploaded to
   `Version.sg_uploaded_movie` shows the reference's
   `/images/status/transient/thumbnail_pending.png` placeholder, and keeps it,
-  because nothing is transcoded.
+  because nothing is transcoded. REST downloads serve the placeholder for
+  `alt=thumbnail`, though fake-sg's picture is a plain gray one, and answer
+  `404 File not found` for `alt=original`.
 
 - **Pages and PageSettings:** Oj parse faults were captured for the common
   malformed inputs (truncated, unterminated, missing separators or keys,
@@ -437,6 +442,10 @@ clone the site again.
   rest of a standalone write faults, but roll back with a failed batch. A
   `tag_list` naming a Tag the caller can't see faults like a missing link, and
   results report `tag_list` names (hidden when `tags` is) instead of `tags`.
+  JSON-RPC `read` and `summarize` filters are rewritten the same way before any
+  other check, and names in them become the active Tags with those names; REST
+  has no `tag_list`, so naming it faults, while JSON-RPC `text_search` treats it
+  as an unknown field, which matches anything except null.
   An entity-level update condition still applies
   to a field that has its own allow rule, a field-level condition replaces the
   entity-level one, and an explicit field deny is reported before conditions.
@@ -663,7 +672,8 @@ Such a rule may affect site-wide precedence if the calendar can't tell it apart.
 Webhooks are managed through REST (`/webhook/hooks` and `/webhook/deliveries`)
 by callers whose role allows `api_webhooks_access`. After each request that
 writes, fake-sg posts the new matching `EventLogEntry` rows to the subscribed
-URLs, one webhook's deliveries in order. It supports entity, field, project,
+URLs, one webhook's deliveries in order. Editing a webhook doesn't affect events
+already waiting for it. It supports entity, field, project,
 and single-event-type subscriptions, `X-SG-SIGNATURE` signing, batches of up to
 50 events, test connections, acknowledgements, redelivery, seven days of
 history, and stopping after 100 failures in a day.

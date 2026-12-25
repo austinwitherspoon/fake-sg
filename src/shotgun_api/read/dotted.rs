@@ -12,7 +12,7 @@
 //!   relation", so records without links match them.
 //! - Returned fields through a multi-entity link are left out of the result.
 
-use super::filter::{LinkContext, entity_filter, multi_filter, null_type_relation, scalar_filter};
+use super::filter::{LinkContext, entity_filter, multi_filter, scalar_filter};
 use super::{
     EntityRelation, MultiRoute, ParsedRelation, ReadResult, Relation, SqlExpr,
     connection_visibility, entity_columns, fault, field, multi_route, route_source,
@@ -633,9 +633,11 @@ fn positive_link_relation<'a>(
     values: &[Value],
 ) -> (ParsedRelation<'a>, bool) {
     let null = values == [Value::Null];
-    match EntityRelation::from_parsed(relation).map(|known| null_type_relation(known, values)) {
+    match EntityRelation::from_parsed(relation) {
         Some(EntityRelation::Is) if null => (ParsedRelation::Known(Relation::IsNot), true),
-        Some(EntityRelation::IsNot) if null => (relation, false),
+        // `open_notes` counts different Notes for these, so the relation is kept.
+        Some(EntityRelation::TypeIs) if null => (ParsedRelation::Known(Relation::TypeIsNot), true),
+        Some(EntityRelation::IsNot | EntityRelation::TypeIsNot) if null => (relation, false),
         Some(EntityRelation::IsNot) => (ParsedRelation::Known(Relation::Is), true),
         Some(EntityRelation::NotIn) => (ParsedRelation::Known(Relation::In), true),
         Some(EntityRelation::TypeIsNot) => (ParsedRelation::Known(Relation::TypeIs), true),

@@ -254,11 +254,99 @@ pub(super) fn share_count(
     )?)
 }
 
+/// Tell whether a record exists and isn't retired.
+fn is_active(transaction: &Transaction<'_>, kind: &str, id: i64) -> Result<bool, ReadError> {
+    let exists: bool = transaction.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {} WHERE id = ?1)",
+            schema::quote(kind)
+        ),
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(exists && !super::is_retired(transaction, kind, id)?)
+}
+
+/// Refuse to revive a PlaylistShare that the source can't share again.
+///
+/// Its Playlist and person must still be active, and the Playlist can't already
+/// be shared with the person through another active PlaylistShare.
+pub(super) fn check_share_revival(
+    entity: &Entity,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<(), ReadError> {
+    let failed = |reason: &str| {
+        faults::crud_failure_with_uuid(
+            "revive",
+            10,
+            format!("Revive failed for [PlaylistShare with id={id}]: {reason}"),
+        )
+    };
+    let columns = |name: &str| {
+        entity
+            .fields
+            .get(name)
+            .and_then(|field| field.storage.entity_columns())
+            .map(|(kind, id)| (schema::quote(kind), schema::quote(id)))
+            .ok_or_else(|| fault(format!("PlaylistShare {name} storage is unavailable")))
+    };
+    let (playlist_type, playlist_id) = columns("playlist")?;
+    let (user_type, user_id) = columns("user")?;
+    let links = transaction.query_row(
+        &format!(
+            "SELECT {playlist_type}, {playlist_id}, {user_type}, {user_id} \
+             FROM \"PlaylistShare\" WHERE id = ?1"
+        ),
+        [id],
+        |row| {
+            Ok([
+                (
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                ),
+                (row.get(2)?, row.get(3)?),
+            ])
+        },
+    )?;
+    for link in &links {
+        let active = match link {
+            (Some(kind), Some(id)) => is_active(transaction, kind, *id)?,
+            _ => false,
+        };
+        if !active {
+            return Err(failed("undefined method 'id' for nil"));
+        }
+    }
+    let shared: bool = transaction.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM \"PlaylistShare\" s JOIN \"PlaylistShare\" r ON r.id = ?1 \
+             WHERE s.id <> r.id AND s.{playlist_id} = r.{playlist_id} \
+             AND s.{user_type} = r.{user_type} AND s.{user_id} = r.{user_id} \
+             AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities e \
+             WHERE e.entity_type = 'PlaylistShare' AND e.entity_id = s.id))"
+        ),
+        [id],
+        |row| row.get(0),
+    )?;
+    if shared {
+        // The source's own message, from a query it runs after the failed one.
+        return Err(failed(
+            "PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored \
+             until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  \
+             WHERE \"display_columns\".\"retirement_date\" IS NULL AND \
+             \"display_columns\".\"entity_type\" = 'PlaylistShare'",
+        ));
+    }
+    Ok(())
+}
+
 /// Check a new PlaylistShare's links and retire the share it replaces.
 ///
 /// A Playlist can be shared with a person once, so sharing it again retires
-/// the earlier PlaylistShare without logging it. Disabled people are refused.
-/// Returns `None` for malformed links, which fault once the fields are written.
+/// the earlier PlaylistShare without logging it. Links to anything but an
+/// active person and Playlist, and to disabled people, fail as the source's
+/// checks do: the person first, then the Playlist. Returns `None` for malformed links, which fault once the fields are written.
 pub(super) fn prepare_playlist_share(
     schema: &Schema,
     entity: &Entity,
@@ -291,7 +379,28 @@ pub(super) fn prepare_playlist_share(
             None => return Ok(None),
         }
     }
+    let failed = |reason: &str| {
+        faults::crud_failure_with_uuid(
+            "create",
+            2,
+            format!("Create failed for [PlaylistShare]: {reason}"),
+        )
+    };
     let (user_kind, user_id) = links[1];
+    if [links[0].0, user_kind]
+        .iter()
+        .any(|kind| !super::is_api_entity(schema, kind))
+    {
+        return Ok(None);
+    }
+    if !is_active(transaction, user_kind, user_id)? {
+        return Err(failed("undefined method 'disabled?' for nil"));
+    }
+    if !matches!(user_kind, "HumanUser" | "ClientUser") {
+        return Err(failed(&format!(
+            "undefined method 'disabled?' for an instance of {user_kind}"
+        )));
+    }
     if let Some(person) = schema.entities.get(user_kind)
         && let Some(status) = column(person, "sg_status_list")
     {
@@ -306,12 +415,11 @@ pub(super) fn prepare_playlist_share(
             )
             .optional()?;
         if status.flatten().as_deref() == Some("dis") {
-            return Err(faults::crud_failure(
-                "create",
-                2,
-                "Create failed for [PlaylistShare]: invalid_permissions".to_owned(),
-            ));
+            return Err(failed("invalid_permissions"));
         }
+    }
+    if links[0].0 != "Playlist" || !is_active(transaction, "Playlist", links[0].1)? {
+        return Err(failed("undefined method 'project' for nil"));
     }
     let reference = |name: &str| {
         entity

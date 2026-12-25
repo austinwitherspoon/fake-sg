@@ -63,8 +63,9 @@ def test_rest_timezone_offset(site):
         shot = site.client.create("Shot", {"code": f"tz {hours}", "project": site.project, "created_at": made})
         times[shot["id"]] = made
 
-    for offset in (-11, -8, 0, 8, 13):
-        shift = timedelta(hours=offset)
+    for offset in (-11, -8, 0, 8, 13, 5.5, -3.5, 13.9, 5.0, -0.5):
+        # The source drops the fraction of an hour.
+        shift = timedelta(hours=int(offset))
         while True:
             # The local day can only change on the hour, so repeat a search that crossed one.
             now = datetime.now(timezone.utc)
@@ -75,7 +76,8 @@ def test_rest_timezone_offset(site):
         assert (status, {record["id"] for record in body["data"]}) == (200, expected), offset
 
     for offset, message in (
-        (-12, "must be greater than -12"), (14, "must be less than 14"), ("x", "must be an integer"),
+        (-12, "must be greater than -12"), (14, "must be less than 14"), (14.0, "must be less than 14"),
+        (-12.5, "must be greater than -12"), (True, "must be an integer"), ({}, "must be filled"), ("x", "must be an integer"),
     ):
         status, body = search(offset)
         assert status == 400

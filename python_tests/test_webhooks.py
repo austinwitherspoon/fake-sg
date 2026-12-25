@@ -315,6 +315,22 @@ def test_failures_and_redelivery(site, consumer):
     site.rest("DELETE", f"hooks/{hook_id}")
 
 
+def test_editing_keeps_the_delivery_position(site, consumer):
+    """Send each event once while the webhook's name keeps changing."""
+    hook_id = hook(site, consumer, {"Shot": {"create": []}})
+    shots = site.client.batch([
+        {"request_type": "create", "entity_type": "Shot", "data": {"code": f"s{n}", "project": site.project}}
+        for n in range(80)
+    ])
+    for n in range(40):
+        assert site.rest("PUT", f"hooks/{hook_id}", {"name": f"name {n}"})[0] == 200
+    received = [delivery.json["data"]["entity"]["id"] for delivery in consumer.wait(len(shots))]
+    stored(site, hook_id, len(shots), "?page[size]=500")
+    assert received == [shot["id"] for shot in shots]
+    assert len(consumer.received) == len(shots)
+    site.rest("DELETE", f"hooks/{hook_id}")
+
+
 def test_disabled_hooks_skip_events(site, consumer):
     """Send nothing while disabled, and don't catch up once active again."""
     hook_id = hook(site, consumer, {"Shot": {"create": []}})

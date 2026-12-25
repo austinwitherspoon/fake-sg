@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     preferences::SitePreferences,
     schema::FieldType,
-    shotgun_api::{OpContext, op_summarize, op_text_search},
+    shotgun_api::{OpContext, op_rest_summarize, op_text_search},
 };
 
 use super::{
@@ -317,7 +317,7 @@ pub(super) async fn summarize(
     let params = Value::Object(params);
 
     let result = match run_op(context, content_type, false, move |ctx| {
-        op_summarize(ctx, Some(&params))
+        op_rest_summarize(ctx, Some(&params))
     })
     .await
     {

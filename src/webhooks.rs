@@ -243,12 +243,14 @@ pub(crate) fn create(
 }
 
 /// Write a webhook's settings over its stored row.
+///
+/// Its delivery position is left alone, since deliveries move it meanwhile.
 fn save(connection: &Connection, webhook: &Webhook) -> rusqlite::Result<()> {
     let settings = &webhook.settings;
     connection.execute(
         "UPDATE _fake_sg_webhooks SET url = ?2, entity_types = ?3, event_type = ?4, token = ?5, \
          projects = ?6, name = ?7, description = ?8, validate_ssl_cert = ?9, \
-         batch_deliveries = ?10, disabled = ?11, last_event = ?12, healthy_since = ?13 WHERE id = ?1",
+         batch_deliveries = ?10, disabled = ?11 WHERE id = ?1",
         params![
             webhook.id,
             settings.url,
@@ -261,8 +263,6 @@ fn save(connection: &Connection, webhook: &Webhook) -> rusqlite::Result<()> {
             settings.validate_ssl_cert,
             settings.batch_deliveries,
             settings.disabled,
-            webhook.last_event,
-            webhook.healthy_since,
         ],
     )?;
     Ok(())
@@ -284,7 +284,15 @@ pub(crate) fn update(
         webhook.healthy_since = Utc::now().timestamp();
         if matches!(stopped, "disabled" | "failed") {
             webhook.last_event = newest_event(&connection)?;
+            connection.execute(
+                "UPDATE _fake_sg_webhooks SET last_event = MAX(last_event, ?2) WHERE id = ?1",
+                params![webhook.id, webhook.last_event],
+            )?;
         }
+        connection.execute(
+            "UPDATE _fake_sg_webhooks SET healthy_since = ?2 WHERE id = ?1",
+            params![webhook.id, webhook.healthy_since],
+        )?;
     }
     webhook.settings = settings;
     save(&connection, webhook)?;

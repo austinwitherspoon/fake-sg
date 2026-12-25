@@ -70,7 +70,7 @@ totals are computed on read (`src/shotgun_api/derived.rs`); Version approval,
 `path_cache_storage`, Playlist shares, and Ticket and Delivery names are set on
 write (`write/stamps.rs`). Phases (`write/phase.rs`) exist only while the
 `project_timeline_app_active` preference is `yes`, and taking one off
-`Project.phases` destroys it. Uploads to `Version.sg_uploaded_movie` set the
+`Project.phases` destroys it, after its events are logged. Uploads to `Version.sg_uploaded_movie` set the
 thumbnail and transcoding status, but nothing is transcoded.
 Uploads, URL field writes, and Playlist shares log the reference's events:
 `write/upload.rs` fills an uploaded Attachment field by field (the REST order
@@ -216,7 +216,8 @@ planned features as already implemented.
 - `src/shotgun_api/read.rs`: read request parsing and query execution.
   `read/filter.rs` compiles filters to SQL, `read/project.rs` decodes returned
   values, `read/sort.rs` orders results with Shotgun's text collation,
-  `read/dotted.rs` resolves dotted paths, and `read/validate.rs` checks requests.
+  `read/dotted.rs` resolves dotted paths, `read/validate.rs` checks requests, and
+  `read/tag_names.rs` first rewrites JSON-RPC `tag_list` filters to `tags`.
   `derived.rs` computes fields that look stored but aren't,
   `url_template.rs` fills `url_template` fields from their template, and
   `image_source.rs` works out query-driven thumbnails and `image_source_entity`.
@@ -310,7 +311,8 @@ planned features as already implemented.
   `test_schema_editable.py` checks per-caller `editable` values on the
   bundled vanilla site. `test_unique_values.py`, `test_event_side_effects.py`,
   `test_request_faults.py`, `test_link_defaults.py`, `test_calendar_filters.py`,
-  `test_site_configuration.py`, and `test_webhooks.py` also use that site,
+  `test_open_notes_filters.py`, `test_pending_thumbnails.py`, `test_phases.py`,
+  `test_playlist_shares.py`, `test_site_configuration.py`, and `test_webhooks.py` also use that site,
   through `vanilla_site.py`, with results observed on the reference or, for the
   last two, taken from documentation.
   Keep fault, ordering, side-effect, and rollback checks with the behavior they

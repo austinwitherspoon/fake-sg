@@ -6,7 +6,8 @@
 //! kept per user in `_fake_sg_user_flags`, and every connection exposes the
 //! calling user's flags through a temporary view so reads and filters can
 //! compute these fields. A record's author starts with it read or viewed; everyone
-//! else, including unknown callers, sees it unread and not a favorite.
+//! else, including unknown callers, sees it unread and not a favorite. Scripts
+//! have no read states: to them every record stays unread.
 //!
 //! `update_project_last_accessed()` (RPC
 //! `update_project_last_accessed_by_current_user`) records per-user access
@@ -141,8 +142,27 @@ pub(super) fn initialize(connection: &Connection) -> Result<(), ReadError> {
     Ok(())
 }
 
+/// Tell whether the caller is a script, which can't read or view records.
+pub(super) fn is_script(connection: &Connection) -> Result<bool, ReadError> {
+    Ok(connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM temp._fake_sg_actor WHERE entity_type = 'ApiUser')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+/// Make a Note unread for everyone, returning whether anyone had read it.
+pub(super) fn forget_readers(transaction: &Transaction<'_>, note: i64) -> Result<bool, ReadError> {
+    Ok(transaction.execute(
+        "DELETE FROM _fake_sg_user_flags WHERE entity_type = 'Note' AND entity_id = ?1 \
+         AND field = 'read_by_current_user'",
+        [note],
+    )? > 0)
+}
+
 /// Set or clear one flag for the calling user; unknown callers change nothing.
 ///
+/// Scripts' read states are ignored, as the source ignores them.
 /// Setting a flag again moves its time, as marking a viewed record viewed does.
 pub(super) fn set(
     transaction: &Transaction<'_>,
@@ -165,6 +185,9 @@ pub(super) fn set(
     else {
         return Ok(());
     };
+    if kind == "ApiUser" && self::kind(entity, field) == Some(Kind::ReadState) {
+        return Ok(());
+    }
     if flagged {
         transaction.execute(
             "INSERT OR REPLACE INTO _fake_sg_user_flags VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -204,6 +227,8 @@ pub(super) fn is_set(
 }
 
 /// Mark a new record read or viewed for its author, returning the field that says so.
+///
+/// Returns `None` for types without such a field and for records made by scripts.
 pub(super) fn mark_created(
     transaction: &Transaction<'_>,
     entity: &str,
@@ -215,6 +240,9 @@ pub(super) fn mark_created(
         "Playlist" => "media_center_viewed_by_current_user",
         _ => return Ok(None),
     };
+    if is_script(transaction)? {
+        return Ok(None);
+    }
     set(transaction, entity, id, field, true)?;
     Ok(Some(field))
 }
