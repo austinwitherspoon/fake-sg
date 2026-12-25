@@ -6,7 +6,7 @@ use std::time::Duration;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{Value, json};
 
-use super::{attachment_project, create, fault, initialize_actor, touch_updated_at};
+use super::{attachment_project, create, fault, initialize_actor, touch_updated_at, update};
 use crate::shotgun_api::{identity::Claim, read::ReadError};
 use crate::{
     database::Database,
@@ -22,6 +22,14 @@ pub(crate) fn upload(
     claim: Option<&Claim>,
     storage: &FileStorage,
 ) -> Result<i64, ReadError> {
+    let image = rendered_image(&upload)?;
+    let preview = if (upload.entity_type.as_str(), upload.field_name.as_deref())
+        == ("Version", Some("sg_uploaded_movie"))
+    {
+        Some(movie_preview(&upload, image.clone()))
+    } else {
+        None
+    };
     let mut database = database.open_read_write()?;
     database.busy_timeout(Duration::from_secs(5))?;
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -48,7 +56,14 @@ pub(crate) fn upload(
             .fields
             .get(name)
             .ok_or_else(|| fault("Upload field does not exist"))?;
-        if !matches!(field.data_type, FieldType::Url(_))
+        // Links to Attachments, such as a Note's `attachments`, need no write of their own.
+        let links_files = match &field.data_type {
+            FieldType::MultiEntity(metadata) => metadata
+                .allowed_types()?
+                .is_some_and(|types| types.contains(&"Attachment")),
+            _ => false,
+        };
+        if !links_files && !matches!(field.data_type, FieldType::Url(_))
             || field
                 .official_schema()
                 .and_then(|schema| schema.get("editable"))
@@ -58,12 +73,17 @@ pub(crate) fn upload(
         {
             return Err(fault("Upload field is not an editable URL field"));
         }
-        Some(
-            field
-                .storage
-                .scalar_column()
-                .ok_or_else(|| fault("Upload field storage is unavailable"))?,
-        )
+        if links_files {
+            None
+        } else {
+            Some((
+                name.as_str(),
+                field
+                    .storage
+                    .scalar_column()
+                    .ok_or_else(|| fault("Upload field storage is unavailable"))?,
+            ))
+        }
     } else {
         None
     };
@@ -74,68 +94,58 @@ pub(crate) fn upload(
         upload.entity_id,
         &[],
     )?;
-    let mut fields = vec![json!({
-        "field_name": "attachment_links",
-        "value": [{"type": upload.entity_type, "id": upload.entity_id}]
-    })];
-    if let Some(project) = project {
-        fields.push(json!({"field_name": "project", "value": project}));
-    }
-    if let Some(tags) = &upload.tags {
-        fields.push(json!({"field_name": "tags", "value": tags}));
-    } else if let Some(tag_list) = &upload.tag_list {
-        let tags = upload_tags(schema, &transaction, tag_list)?;
-        fields.push(json!({"field_name": "tags", "value": tags}));
-    }
-    let result = create(
-        schema,
-        &transaction,
-        &json!({"type": "Attachment", "fields": fields}),
-        false,
-    )?;
-    let id = result
-        .get("id")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| fault("Created Attachment has no ID"))?;
     let attachment = schema
         .entities
         .get("Attachment")
         .ok_or_else(|| fault("Attachment schema is unavailable"))?;
-    let file_column = attachment
-        .fields
-        .get("this_file")
-        .and_then(|field| field.storage.scalar_column())
-        .ok_or_else(|| fault("Attachment file storage is unavailable"))?;
+    let id = create_file_record(schema, &transaction, attachment)?;
+    let file = NewFile {
+        schema,
+        transaction: &transaction,
+        attachment,
+        id,
+    };
     let value = json!({
         "url": crate::shotgun_api::upload::stored_url(id), "name": upload.display_name,
         "content_type": upload.content_type, "link_type": "upload",
         "type": "Attachment", "id": id,
     })
     .to_string();
-    transaction.execute(
-        &format!(
-            "UPDATE \"Attachment\" SET {} = ?1 WHERE id = ?2",
-            schema::quote(file_column)
-        ),
-        (&value, id),
-    )?;
-    let column = attachment
-        .fields
-        .get("file_size")
-        .and_then(|field| field.storage.scalar_column())
-        .ok_or_else(|| fault("Attachment file size storage is unavailable"))?;
     let size = upload
         .contents
         .len()
         .map_err(|error| ReadError::Internal(error.into()))?;
     let size = i64::try_from(size).map_err(|_| fault("Upload file is too large"))?;
-    transaction.execute(
-        &format!(
-            "UPDATE \"Attachment\" SET {} = ?1 WHERE id = ?2",
-            schema::quote(column)
-        ),
-        (size, id),
-    )?;
+    let owner_link = json!([{"type": upload.entity_type, "id": upload.entity_id}]);
+    // The legacy upload route and the REST API fill in an Attachment in different orders.
+    if upload.rest {
+        file.set("this_file", &value)?;
+        file.name(&upload.filename)?;
+        file.describe(&upload.filename, size)?;
+        file.show_image(image.clone(), storage)?;
+        file.name(&upload.display_name)?;
+        if let Some(project) = &project {
+            file.link("project", project)?;
+        }
+        file.link("attachment_links", &owner_link)?;
+        file.log_name(&upload.filename, &upload.display_name)?;
+        file.tag(&upload)?;
+    } else {
+        // Its tags come first, while it still has no name.
+        file.tag(&upload)?;
+        file.set("this_file", &value)?;
+        file.name(&upload.display_name)?;
+        if let Some(project) = &project {
+            crate::shotgun_api::event_log::quietly(|| file.link("project", project))?;
+        }
+        file.link("attachment_links", &owner_link)?;
+        file.describe(&upload.filename, size)?;
+        file.show_image(image.clone(), storage)?;
+        file.log_name(&upload.filename, &upload.display_name)?;
+        if let Some(project) = &project {
+            file.log_project(project)?;
+        }
+    }
     if let Some(created_at) = &upload.created_at {
         let column = attachment
             .fields
@@ -171,7 +181,28 @@ pub(crate) fn upload(
             (normalized, id),
         )?;
     }
-    if let Some(column) = target_column {
+    if let Some(preview) = preview {
+        show_movie_preview(
+            schema,
+            &transaction,
+            owner,
+            upload.entity_id,
+            preview,
+            storage,
+        )?;
+    }
+    if let Some((field_name, column)) = target_column {
+        let read = || {
+            crate::shotgun_api::event_log::read_field_value(
+                schema,
+                &transaction,
+                owner,
+                &upload.entity_type,
+                upload.entity_id,
+                field_name,
+            )
+        };
+        let before = read()?;
         transaction.execute(
             &format!(
                 "UPDATE {} SET {} = ?1 WHERE id = ?2",
@@ -180,11 +211,266 @@ pub(crate) fn upload(
             ),
             (&value, upload.entity_id),
         )?;
+        crate::shotgun_api::event_log::log_attribute_change(
+            schema,
+            &transaction,
+            &upload.entity_type,
+            upload.entity_id,
+            field_name,
+            Some("url"),
+            before,
+            read()?,
+            false,
+        )?;
         touch_updated_at(owner, &transaction, &upload.entity_type, upload.entity_id)?;
     }
     storage.store_attachment(&transaction, id, &upload.content_type, upload.contents)?;
     transaction.commit()?;
     Ok(id)
+}
+
+/// Create the empty Attachment an upload fills in, logging only that it is new.
+///
+/// Unlike a link's Attachment, an uploaded file's status stays empty.
+fn create_file_record(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    attachment: &schema::Entity,
+) -> Result<i64, ReadError> {
+    let mut params = json!({"type": "Attachment"});
+    if attachment.fields.contains_key("sg_status_list") {
+        params["fields"] = json!([{"field_name": "sg_status_list", "value": null}]);
+    }
+    create(schema, transaction, &params, false)?
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| fault("Created Attachment has no ID"))
+}
+
+/// An uploaded file's new Attachment, filled in and logged one field at a time.
+struct NewFile<'a> {
+    schema: &'a Schema,
+    transaction: &'a Transaction<'a>,
+    attachment: &'a schema::Entity,
+    id: i64,
+}
+
+impl NewFile<'_> {
+    /// Store one scalar value without logging it, skipping fields this site lacks.
+    fn set(&self, field: &str, value: impl rusqlite::ToSql) -> Result<(), ReadError> {
+        if let Some(column) = self
+            .attachment
+            .fields
+            .get(field)
+            .and_then(|field| field.storage.scalar_column())
+        {
+            self.transaction.execute(
+                &format!(
+                    "UPDATE \"Attachment\" SET {} = ?1 WHERE id = ?2",
+                    schema::quote(column)
+                ),
+                rusqlite::params![value, self.id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Log one field's change, if this site has the field and the value differs.
+    fn log(&self, field: &str, old: Value, new: Value) -> Result<(), ReadError> {
+        let Some(definition) = self.attachment.fields.get(field) else {
+            return Ok(());
+        };
+        crate::shotgun_api::event_log::log_attribute_change(
+            self.schema,
+            self.transaction,
+            "Attachment",
+            self.id,
+            field,
+            crate::shotgun_api::event_log::field_data_type_name(&definition.data_type),
+            old,
+            new,
+            false,
+        )?;
+        Ok(())
+    }
+
+    /// Store the name the Attachment is shown by.
+    fn name(&self, name: &str) -> Result<(), ReadError> {
+        self.set("display_name", name)?;
+        self.set("cached_display_name", name)
+    }
+
+    /// Log a display name that differs from the file's own name.
+    fn log_name(&self, filename: &str, display_name: &str) -> Result<(), ReadError> {
+        self.log("display_name", json!(filename), json!(display_name))
+    }
+
+    /// Store and log the file's name, made safe for its URL, its size, and its original name.
+    fn describe(&self, filename: &str, size: i64) -> Result<(), ReadError> {
+        let served = crate::shotgun_api::event_log::urls::path_name(filename);
+        self.set("filename", &served)?;
+        self.log("filename", Value::Null, json!(served))?;
+        self.set("file_size", size)?;
+        self.log("file_size", Value::Null, json!(size))?;
+        self.set("original_fname", filename)?;
+        self.log("original_fname", Value::Null, json!(filename))
+    }
+
+    /// Give an image file its own rendered thumbnail.
+    fn show_image(&self, image: Option<Vec<u8>>, storage: &FileStorage) -> Result<(), ReadError> {
+        if image.is_none() || !self.attachment.fields.contains_key("image") {
+            return Ok(());
+        }
+        let thumbnail = crate::shotgun_api::upload::Thumbnail {
+            entity_type: "Attachment".to_owned(),
+            entity_id: self.id,
+            filmstrip: false,
+            content_type: "image/jpeg".to_owned(),
+            bytes: image,
+        };
+        save_thumbnail(self.schema, self.transaction, thumbnail, storage, false)?;
+        Ok(())
+    }
+
+    /// Write and log one link field.
+    fn link(&self, field: &str, value: &Value) -> Result<(), ReadError> {
+        update(
+            self.schema,
+            self.transaction,
+            &json!({
+                "type": "Attachment", "id": self.id,
+                "fields": [{"field_name": field, "value": value}],
+            }),
+            false,
+            false,
+        )?;
+        Ok(())
+    }
+
+    /// Log a Project link that was stored earlier.
+    fn log_project(&self, project: &Value) -> Result<(), ReadError> {
+        let Some(id) = project.get("id").and_then(Value::as_i64) else {
+            return Ok(());
+        };
+        let project = crate::shotgun_api::event_log::entity_ref_meta(
+            self.schema,
+            self.transaction,
+            "Project",
+            id,
+        )?;
+        self.log("project", Value::Null, project)
+    }
+
+    /// Link the upload's tags, creating any that are named but don't exist.
+    fn tag(&self, upload: &crate::shotgun_api::upload::Upload) -> Result<(), ReadError> {
+        let tags = match (&upload.tags, &upload.tag_list) {
+            (Some(tags), _) => tags.clone(),
+            (None, Some(names)) => upload_tags(self.schema, self.transaction, names)?,
+            (None, None) => return Ok(()),
+        };
+        self.link("tags", &json!(tags))
+    }
+}
+
+/// Render the thumbnail of an upload whose file name says it is an image.
+fn rendered_image(
+    upload: &crate::shotgun_api::upload::Upload,
+) -> Result<Option<Vec<u8>>, ReadError> {
+    let is_image = mime_guess::from_path(&upload.filename)
+        .first()
+        .is_some_and(|mime| mime.type_() == mime_guess::mime::IMAGE);
+    if !is_image {
+        return Ok(None);
+    }
+    Ok(match &upload.contents {
+        Contents::Bytes(bytes) => crate::thumbnail::render(bytes),
+        Contents::File(path) => crate::thumbnail::render(
+            &std::fs::read(path).map_err(|error| ReadError::Internal(error.into()))?,
+        ),
+    })
+}
+
+/// What the source makes of a file uploaded to `Version.sg_uploaded_movie`.
+enum MoviePreview {
+    /// An image or movie, with its rendered picture when fake-sg can read one.
+    Media(Option<Vec<u8>>),
+    /// Any other file, which the source's transcoder gives up on.
+    Unsupported,
+}
+
+/// Judge an uploaded movie by its file name; `image` is its picture if it is an image.
+fn movie_preview(
+    upload: &crate::shotgun_api::upload::Upload,
+    image: Option<Vec<u8>>,
+) -> MoviePreview {
+    let kind = mime_guess::from_path(&upload.filename)
+        .first()
+        .map(|mime| mime.type_().as_str().to_owned());
+    match kind.as_deref() {
+        Some("image" | "video") => MoviePreview::Media(image),
+        _ => MoviePreview::Unsupported,
+    }
+}
+
+/// Give a Version the thumbnail and transcoding status its uploaded movie brings.
+///
+/// The status is 0 for media waiting to be transcoded, which fake-sg never
+/// does, and 2 for files the source can't transcode.
+fn show_movie_preview(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    version: &schema::Entity,
+    id: i64,
+    preview: MoviePreview,
+    storage: &FileStorage,
+) -> Result<(), ReadError> {
+    let status = match preview {
+        MoviePreview::Media(bytes) => {
+            if version.fields.contains_key("image") {
+                let thumbnail = crate::shotgun_api::upload::Thumbnail {
+                    entity_type: "Version".to_owned(),
+                    entity_id: id,
+                    filmstrip: false,
+                    content_type: "image/jpeg".to_owned(),
+                    bytes,
+                };
+                save_thumbnail(schema, transaction, thumbnail, storage, true)?;
+            }
+            0
+        }
+        MoviePreview::Unsupported => 2,
+    };
+    let Some(column) = version
+        .fields
+        .get("sg_uploaded_movie_transcoding_status")
+        .and_then(|field| field.storage.scalar_column())
+        .map(schema::quote)
+    else {
+        return Ok(());
+    };
+    let before: Option<i64> = transaction.query_row(
+        &format!("SELECT {column} FROM \"Version\" WHERE id = ?1"),
+        [id],
+        |row| row.get(0),
+    )?;
+    if before != Some(status) {
+        transaction.execute(
+            &format!("UPDATE \"Version\" SET {column} = ?1 WHERE id = ?2"),
+            (status, id),
+        )?;
+        crate::shotgun_api::event_log::log_attribute_change(
+            schema,
+            transaction,
+            "Version",
+            id,
+            "sg_uploaded_movie_transcoding_status",
+            Some("number"),
+            json!(before),
+            json!(status),
+            false,
+        )?;
+    }
+    Ok(())
 }
 
 /// Store a thumbnail and atomically set its entity image field.
@@ -200,6 +486,22 @@ pub(crate) fn upload_thumbnail(
     let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
     crate::schema_clone::records::ensure_connection_constraints(schema, &transaction)?;
     initialize_actor(schema, &transaction, claim)?;
+    let id = save_thumbnail(schema, &transaction, thumbnail, storage, false)?;
+    transaction.commit()?;
+    Ok(id)
+}
+
+/// Store a thumbnail inside an open transaction and point its owner's image field at it.
+///
+/// With `transient`, the change is logged as the placeholder the source shows
+/// while it transcodes a movie.
+fn save_thumbnail(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    thumbnail: crate::shotgun_api::upload::Thumbnail,
+    storage: &FileStorage,
+    transient: bool,
+) -> Result<i64, ReadError> {
     let entity = schema
         .entities
         .get(&thumbnail.entity_type)
@@ -230,7 +532,7 @@ pub(crate) fn upload_thumbnail(
         return Err(fault("Thumbnail owner does not exist or is retired"));
     }
     let id = storage.store_thumbnail(
-        &transaction,
+        transaction,
         None,
         (&thumbnail.entity_type, thumbnail.entity_id),
         thumbnail.filmstrip,
@@ -270,22 +572,26 @@ pub(crate) fn upload_thumbnail(
     )?;
     touch_updated_at(
         entity,
-        &transaction,
+        transaction,
         &thumbnail.entity_type,
         thumbnail.entity_id,
     )?;
     crate::shotgun_api::event_log::log_image_change(
         schema,
-        &transaction,
+        transaction,
         &thumbnail.entity_type,
         thumbnail.entity_id,
         name,
         old_val,
         json!(id),
         old_url.as_deref().unwrap_or(""),
-        &url,
+        if transient {
+            "/images/status/transient/thumbnail_pending.png"
+        } else {
+            &url
+        },
+        transient,
     )?;
-    transaction.commit()?;
     Ok(id)
 }
 
@@ -493,18 +799,23 @@ fn upload_tags(
         let id = if let Some(id) = existing {
             id
         } else {
-            let result = create(
-                schema,
-                transaction,
-                &json!({
-                    "type": "Tag", "fields": [{"field_name": "name", "value": name}]
-                }),
-                false,
-            )?;
-            result
+            // The source logs a tag made this way as new and already named.
+            let result = crate::shotgun_api::event_log::quietly(|| {
+                create(
+                    schema,
+                    transaction,
+                    &json!({
+                        "type": "Tag", "fields": [{"field_name": "name", "value": name}]
+                    }),
+                    false,
+                )
+            })?;
+            let id = result
                 .get("id")
                 .and_then(Value::as_i64)
-                .ok_or_else(|| fault("Created Tag has no ID"))?
+                .ok_or_else(|| fault("Created Tag has no ID"))?;
+            crate::shotgun_api::event_log::log_entity_new(schema, transaction, "Tag", id, None)?;
+            id
         };
         if ids.insert(id) {
             links.push(json!({"type": "Tag", "id": id}));

@@ -6,9 +6,10 @@ use serde_json::Value;
 
 use super::{
     ReadResult, SortDirection, SqlExpr, connection_visibility, display_column, entity_columns,
-    multi_route, route_source, scalar_column, validate,
+    multi_route, route_source, validate,
 };
 use crate::schema::{self, Entity, FieldType, Schema};
+use crate::shotgun_api::derived::scalar_sql;
 
 /// Lowercase text the way Shotgun's PostgreSQL `LOWER()` does.
 pub(super) fn shotgun_lower(value: &str) -> String {
@@ -239,20 +240,23 @@ pub(super) fn sort_expression(
             // Shotgun ignores sorts on URL template fields.
             FieldType::UrlTemplate(_) => Ok(None),
             FieldType::Timecode(_) => Ok(Some(SqlExpr::raw(format!(
-                "CAST({alias}.{} AS INTEGER)",
-                schema::quote(scalar_column(entity, name)?)
+                "CAST({} AS INTEGER)",
+                scalar_sql(schema, entity_name, entity, name, alias)?
             )))),
             FieldType::Text(_)
             | FieldType::List(_)
             | FieldType::StatusList(_)
             | FieldType::EntityType(_) => Ok(Some(SqlExpr::raw(format!(
-                "fake_sg_sort_key({alias}.{})",
-                schema::quote(scalar_column(entity, name)?)
+                "fake_sg_sort_key({})",
+                scalar_sql(schema, entity_name, entity, name, alias)?
             )))),
-            _ => Ok(Some(SqlExpr::raw(format!(
-                "{alias}.{}",
-                schema::quote(scalar_column(entity, name)?)
-            )))),
+            _ => Ok(Some(SqlExpr::raw(scalar_sql(
+                schema,
+                entity_name,
+                entity,
+                name,
+                alias,
+            )?))),
         };
     };
     let Some((target_name, rest)) = rest.split_once('.') else {

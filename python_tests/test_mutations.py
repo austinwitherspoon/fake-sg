@@ -127,7 +127,7 @@ def test_human_user_name_creation_and_updates(client):
         assert len(suffix) == 10 and all(char in "0123456789abcdef" for char in suffix)
         assert fallback["name"] == f"First User {suffix}"
         client.update("HumanUser", user["id"], {
-            "name": " Alpha   Beta Gamma ", "firstname": "ignored",
+            "firstname": "ignored", "name": " Alpha   Beta Gamma ",
         })
         row = client.find_one("HumanUser", [["id", "is", user["id"]]], fields)
         assert (row["name"], row["firstname"], row["lastname"]) == ("Alpha   Beta Gamma", "Alpha Beta", "Gamma")

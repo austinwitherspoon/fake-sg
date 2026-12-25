@@ -125,6 +125,13 @@ def _create_database(path):
                 entity__type TEXT,
                 entity__id INTEGER
             );
+            CREATE TABLE TaskAssignment (
+                id INTEGER PRIMARY KEY,
+                task__type TEXT,
+                task__id INTEGER,
+                user__type TEXT,
+                user__id INTEGER
+            );
             CREATE TABLE Task (
                 id INTEGER PRIMARY KEY,
                 content TEXT,
@@ -161,6 +168,7 @@ def _create_database(path):
             "Shot",
             "Note",
             "NoteLinkConnection",
+            "TaskAssignment",
             "Task",
             "Version",
         ]:
@@ -309,6 +317,39 @@ def _create_database(path):
                         "summary_default": {"value": mode},
                         "query": {"value": task_query},
                     },
+                },
+            )
+
+        # TaskAssignment
+        _add_field(
+            db,
+            "Task",
+            "task_assignees",
+            "multi_entity",
+            official={
+                "data_type": {"value": "multi_entity"},
+                "editable": {"value": True},
+                "properties": {"valid_types": {"value": ["HumanUser"]}},
+            },
+            inferred={
+                "through_join_entity_type": "TaskAssignment",
+                "fake_sg_source_field": "task",
+                "fake_sg_target_field": "user",
+            },
+        )
+        _add_field(db, "TaskAssignment", "id", "number", "id")
+        for side, target in (("task", "Task"), ("user", "HumanUser")):
+            _add_field(
+                db,
+                "TaskAssignment",
+                side,
+                "entity",
+                entity_type_column=f"{side}__type",
+                entity_id_column=f"{side}__id",
+                official={
+                    "data_type": {"value": "entity"},
+                    "editable": {"value": True},
+                    "properties": {"valid_types": {"value": [target]}},
                 },
             )
 
@@ -561,6 +602,8 @@ def _create_database(path):
         db.execute(
             "INSERT INTO Task VALUES (303, 'Empty', 'Empty', 'wtg', NULL, NULL, NULL, 0, NULL, NULL, 'Project', 1, NULL, NULL)"
         )
+        db.execute("INSERT INTO TaskAssignment VALUES (1, 'Task', 301, 'HumanUser', 10)")
+        db.execute("INSERT INTO TaskAssignment VALUES (2, 'Task', 302, 'HumanUser', 10)")
 
         # Versions
         db.execute("INSERT INTO Version VALUES (400, 'v001', 'v001', 'Project', 1, 'Task', 300)")

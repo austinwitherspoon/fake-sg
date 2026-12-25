@@ -55,6 +55,7 @@ pub struct SitePreferences {
 const CLONED_PREFERENCES: &[&str] = &[
     // Entity types: enablement, display names, and Task/Note/Version/Publish links.
     "use_*",
+    "project_timeline_app_active",
     "display_name_*",
     "has_notes",
     "has_publishes",
@@ -869,7 +870,12 @@ fn parse_csv_list(raw: &str) -> Vec<String> {
 }
 
 /// Return candidate `use_<plural>` preference keys for a PascalCase Shotgun entity type.
+///
+/// Phases have no preference of their own: they come with the Project Timeline app.
 pub(crate) fn entity_use_pref_keys(entity_type: &str) -> Vec<String> {
+    if entity_type == "Phase" {
+        return vec!["project_timeline_app_active".to_owned()];
+    }
     let snake = pascal_to_snake(entity_type);
     let mut keys = Vec::with_capacity(3);
     keys.push(format!("use_{snake}s"));

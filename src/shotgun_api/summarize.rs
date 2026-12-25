@@ -20,15 +20,14 @@ use crate::{
 };
 
 use super::{
-    computed,
+    computed, derived,
     fault::{Fault, FaultKind},
     identity::Claim,
     read::{
         ReadError, ReadResult, SqlExpr, archived_project_predicate, compile_visible_filter_value,
-        dotted::{DottedPath, PathError, scalar_through},
+        dotted::{DottedPath, PathError, leaf_through, scalar_through},
         entity_columns, fault, field, has_retired_table, multi_route, multi_values,
-        register_read_functions, ruby_value, scalar_column, stored_display_name,
-        valid_entity_types,
+        register_read_functions, ruby_value, stored_display_name, valid_entity_types,
     },
 };
 
@@ -540,13 +539,13 @@ fn summarize_in_transaction(
         let dt_name = FieldKind::data_type_name(resolved.leaf_type);
 
         let raw_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-        // The source offers no summaries of `image_source_entity`, which it
-        // works out on read.
-        let valid_types = if resolved.leaf == "image_source_entity" && kind == FieldKind::Entity {
-            &[]
-        } else {
-            kind.valid_summary_types()
-        };
+        // The source offers no summaries of most fields it works out on read.
+        let valid_types =
+            if derived::unsummarizable(resolved.owner, resolved.leaf, resolved.leaf_type) {
+                &[]
+            } else {
+                kind.valid_summary_types()
+            };
         let Some(summary_type) =
             SummaryType::parse(raw_type).filter(|st| valid_types.contains(&st.as_str()))
         else {
@@ -1093,17 +1092,13 @@ fn ensure_source<'a>(
             });
         }
         _ => {
-            let col_name = if resolved.leaf == "id" {
-                "id"
-            } else {
-                scalar_column(resolved.entity, resolved.leaf)?
-            };
             let col_idx = select_columns.len();
-            if let Some(dotted) = &resolved.dotted {
-                select_columns.push(scalar_through(&dotted.hops, "t", col_name, has_retired)?);
-            } else {
-                select_columns.push(SqlExpr::raw(format!("t.{}", schema::quote(col_name))));
-            }
+            let leaf = (resolved.owner, resolved.entity, resolved.leaf);
+            let hops = resolved
+                .dotted
+                .as_ref()
+                .map_or(&[][..], |dotted| &dotted.hops);
+            select_columns.push(leaf_through(schema, hops, "t", leaf, has_retired)?);
             sources.push(FieldSource::Scalar { col_idx });
         }
     }

@@ -120,12 +120,29 @@ pub(super) fn materialize(
     Ok(value)
 }
 
+/// Return the name a stored link is shown by.
+///
+/// Reads name an unnamed local file by its last path part, but its Attachment
+/// and its events go by the whole path inside the storage.
+pub(super) fn link_name(stored: &Value) -> Option<&str> {
+    let text = |key: &str| stored.get(key).and_then(Value::as_str);
+    let name = text("name");
+    let path = text("relative_path").filter(|_| text("link_type") == Some("local"));
+    match path {
+        Some(path) if name.is_none() || name == path.trim_end_matches('/').rsplit('/').next() => {
+            Some(path)
+        }
+        _ => name,
+    }
+}
+
 /// Validate a local URL, select the longest matching live storage, and build its value.
 pub(super) fn local_value(
     schema: &Schema,
     database: &Connection,
     value: &Value,
     explicit_storage: Option<i64>,
+    method: &str,
 ) -> Result<SqlValue, ReadError> {
     let object = value
         .as_object()
@@ -227,7 +244,7 @@ pub(super) fn local_value(
     }
     let (_, storage_id, relative) = selected.ok_or_else(|| {
         fault(format!(
-            "API update() CRUD ERROR #6: Create failed for [Attachment]: Path {path} doesn't match any defined Local Storage."
+            "API {method}() CRUD ERROR #6: Create failed for [Attachment]: Path {path} doesn't match any defined Local Storage."
         ))
     })?;
     let basename = relative

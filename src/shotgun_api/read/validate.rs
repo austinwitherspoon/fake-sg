@@ -15,6 +15,7 @@ use super::{ReadResult, fault};
 use crate::preferences::SitePreferences;
 use crate::schema::{Entity, Field, FieldType, Schema};
 use crate::shotgun_api::{
+    derived,
     fault::{Fault, FaultKind},
     ruby, write,
 };
@@ -241,6 +242,7 @@ fn resolve<'a>(
         let allowed = match &field.data_type {
             FieldType::Entity(metadata) => metadata.allowed_types(),
             FieldType::MultiEntity(metadata) => metadata.allowed_types(),
+            FieldType::PivotColumn(_) => Ok(Some(vec!["Task"])),
             _ => return Path::Missing,
         };
         let target_name = parts[index + 1];
@@ -257,11 +259,13 @@ fn resolve<'a>(
         else {
             return Path::Missing;
         };
-        let rejects = matches!(field.data_type, FieldType::MultiEntity(_))
-            || strict_link_type(owner_name, name, field)
-                .ok()
-                .flatten()
-                .is_some();
+        let rejects = matches!(
+            field.data_type,
+            FieldType::MultiEntity(_) | FieldType::PivotColumn(_)
+        ) || strict_link_type(owner_name, name, field)
+            .ok()
+            .flatten()
+            .is_some();
         if rejects
             && allowed
                 .ok()
@@ -270,6 +274,7 @@ fn resolve<'a>(
         {
             disallowed_hop = true;
         }
+        disallowed_hop |= derived::unfollowable(owner_name, name);
         owner_name = target_name;
         owner = target;
         index += 2;

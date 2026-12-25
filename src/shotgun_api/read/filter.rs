@@ -14,12 +14,13 @@ use super::{
     CalendarPeriod, DateRelation, EntityRelation, EqualityRelation, FilterNode, LatestPreset,
     LogicalOperator, NumericKind, NumericRelation, ParsedRelation, ReadError, ReadResult, Relation,
     RelativeDateRelation, RelativeDateUnit, SqlExpr, TextRelation, connection_visibility,
-    display_column, dotted, entity_columns, fault, field, multi_base_query, multi_route,
-    route_source, scalar_column, validate,
+    display_column, dotted, dotted::leaf_sql, entity_columns, fault, field, multi_base_query,
+    multi_route, route_source, scalar_column, stored_route, validate,
 };
 use crate::{
     preferences::SitePreferences,
     schema::{self, Entity, Field, FieldType, Schema},
+    shotgun_api::derived,
 };
 
 /// Parse and compile a raw JSON filter object into a parameterized SQL predicate.
@@ -223,6 +224,7 @@ pub(super) fn filter(
                 );
             }
             let target_field = field(entity, name)?;
+            let computed = derived::expression(schema, entity_name, name, "t")?.map(SqlExpr::raw);
             match &target_field.data_type {
                 FieldType::Number(_) | FieldType::Duration(_) | FieldType::Percent(_) => {
                     number_filter(
@@ -233,7 +235,7 @@ pub(super) fn filter(
                         NumericKind::Integer,
                         relation,
                         values,
-                        None,
+                        computed,
                     )
                 }
                 FieldType::Float(_) | FieldType::Currency(_) => number_filter(
@@ -244,7 +246,7 @@ pub(super) fn filter(
                     NumericKind::Real,
                     relation,
                     values,
-                    None,
+                    computed,
                 ),
                 FieldType::Timecode(_) => number_filter(
                     entity_name,
@@ -254,7 +256,7 @@ pub(super) fn filter(
                     NumericKind::Integer,
                     relation,
                     values,
-                    None,
+                    computed,
                 ),
                 FieldType::Footage(_) => number_filter(
                     entity_name,
@@ -264,7 +266,7 @@ pub(super) fn filter(
                     NumericKind::Footage,
                     relation,
                     values,
-                    None,
+                    computed,
                 ),
                 FieldType::Text(_) => {
                     let expression = text_filter(
@@ -275,7 +277,7 @@ pub(super) fn filter(
                         false,
                         relation,
                         values,
-                        None,
+                        computed,
                     )?;
                     // The source ignores conditions on JSON text fields: every
                     // record matches, whatever the relation or value.
@@ -293,12 +295,12 @@ pub(super) fn filter(
                     true,
                     relation,
                     values,
-                    crate::shotgun_api::user_state::expression(entity_name, name).map(SqlExpr::raw),
+                    computed,
                 ),
                 FieldType::EntityType(_) => {
-                    entity_type_filter(entity, name, relation, values, None)
+                    entity_type_filter(entity, name, relation, values, computed)
                 }
-                FieldType::Jsonb(_) => jsonb_filter(entity, name, relation, values, None),
+                FieldType::Jsonb(_) => jsonb_filter(entity, name, relation, values, computed),
                 FieldType::Image(_) => image_filter(
                     entity_name,
                     name,
@@ -321,7 +323,7 @@ pub(super) fn filter(
                     relation,
                     values,
                     clock,
-                    None,
+                    computed,
                 ),
                 FieldType::DateTime(_) => date_filter(
                     entity_name,
@@ -331,7 +333,7 @@ pub(super) fn filter(
                     relation,
                     values,
                     clock,
-                    crate::shotgun_api::user_state::expression(entity_name, name).map(SqlExpr::raw),
+                    computed,
                 ),
                 FieldType::Entity(_) => entity_filter(
                     schema,
@@ -359,13 +361,7 @@ pub(super) fn filter(
                     values,
                     has_retired_table,
                 ),
-                FieldType::Checkbox(_) => checkbox_filter(
-                    entity,
-                    name,
-                    relation,
-                    values,
-                    crate::shotgun_api::user_state::expression(entity_name, name).map(SqlExpr::raw),
-                ),
+                FieldType::Checkbox(_) => checkbox_filter(entity, name, relation, values, computed),
                 FieldType::Uuid(_) => uuid_filter(
                     entity_name,
                     entity_name,
@@ -540,15 +536,10 @@ fn strong_and_filter(
             let parts: Vec<_> = path.split('.').collect();
             let rest = parts[2..].join(".");
             let (leaf_entity, leaf_name, column) = if !rest.contains('.') {
-                let col = if rest == "id" {
-                    "id"
-                } else {
-                    scalar_column(target, &rest)?
-                };
                 (
                     target,
                     parts[2],
-                    SqlExpr::raw(format!("m.{}", schema::quote(col))),
+                    SqlExpr::raw(leaf_sql(schema, target_name, target, &rest, "m")?),
                 )
             } else {
                 let Ok(sub) = dotted::DottedPath::resolve(schema, target_name, target, &rest)?
@@ -560,12 +551,13 @@ fn strong_and_filter(
                     all_simple = false;
                     break;
                 }
-                let col = if sub.leaf == "id" {
-                    "id"
-                } else {
-                    scalar_column(sub.entity, sub.leaf)?
-                };
-                let expr = dotted::scalar_through(&sub.hops, "m", col, has_retired_table)?;
+                let expr = dotted::leaf_through(
+                    schema,
+                    &sub.hops,
+                    "m",
+                    (sub.owner, sub.entity, sub.leaf),
+                    has_retired_table,
+                )?;
                 (sub.entity, sub.leaf, expr)
             };
             let predicate = scalar_filter(
@@ -1156,7 +1148,7 @@ pub(super) fn multi_filter(
         owner, alias, path, ..
     } = context;
     let name = leaf_name(path);
-    let route = multi_route(schema, owner, name, link)?;
+    let mut route = multi_route(schema, owner, name, link)?;
     let Some(entity_relation) = EntityRelation::from_parsed(relation) else {
         return Err(unsupported_relation(
             owner,
@@ -1181,6 +1173,13 @@ pub(super) fn multi_filter(
     // Wrong-type references in strict `in` / `not_in` filters fail the read only
     // when they exist; `validate::request` reports those before SQL runs.
     let entity_relation = null_type_relation(entity_relation, values);
+    // The source's SQL for sibling Tasks can only compare one Task.
+    if (owner, name) == ("Task", "sibling_tasks")
+        && (!matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot)
+            || values == [Value::Null])
+    {
+        return Err(validate::crud_error(context.root));
+    }
     let kind = format!("c.{}", schema::quote(route.target_type));
     let id = format!("c.{}", schema::quote(route.target_id));
     // An empty name always matches `name_contains`, even without links, and never
@@ -1216,6 +1215,11 @@ pub(super) fn multi_filter(
             multi_base_query(&route, owner, alias, has_retired_table),
             ")",
         ));
+    }
+    // Only null and dotted filters keep to open Notes; the source compares the
+    // rest with every linked Note.
+    if name == "open_notes" {
+        route = stored_route(schema, owner, name, link)?;
     }
     let negate = matches!(
         entity_relation,

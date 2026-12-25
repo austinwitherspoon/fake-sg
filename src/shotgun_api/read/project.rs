@@ -4,7 +4,10 @@
 use rusqlite::{Connection, OptionalExtension, types::Value as SqlValue};
 use serde_json::{Value, json};
 
-use super::{ReadResult, connection_visibility, display_column, fault, multi_route, route_source};
+use super::{
+    ReadResult, connection_visibility, display_column, fault, multi_route, route_source,
+    scalar_column,
+};
 use crate::{
     preferences::SitePreferences,
     schema::{self, Entity, Field, FieldType, Schema},
@@ -18,6 +21,7 @@ pub(super) enum Projection<'a> {
     },
     Dotted {
         name: &'a str,
+        owner: &'a str,
         target: &'a Entity,
         leaf: &'a str,
         column_index: usize,
@@ -201,6 +205,12 @@ pub(in crate::shotgun_api) fn multi_values(
     for (kind, id, display) in values {
         let mut link = serde_json::Map::new();
         link.insert("id".to_owned(), json!(id));
+        // Open Notes also carry when and with what subject they were written.
+        if name == "open_notes" {
+            for (key, value) in note_details(schema, database, id)? {
+                link.insert(key.to_owned(), value);
+            }
+        }
         // Connection-backed Task links also expose the Task's template.
         if kind == "Task" && route.reverse_columns.is_none() {
             link.insert(
@@ -213,6 +223,31 @@ pub(in crate::shotgun_api) fn multi_values(
         results.push(Value::Object(link));
     }
     Ok(Value::Array(results))
+}
+
+/// Read the `created_at` and `subject` that `open_notes` links include.
+fn note_details(
+    schema: &Schema,
+    database: &Connection,
+    id: i64,
+) -> ReadResult<[(&'static str, Value); 2]> {
+    let note = schema
+        .entities
+        .get("Note")
+        .ok_or_else(|| fault("Note schema is unavailable"))?;
+    let (created_at, subject): (Option<String>, Option<String>) = database.query_row(
+        &format!(
+            "SELECT strftime('%Y-%m-%d %H:%M:%S UTC', {}), {} FROM \"Note\" WHERE id = ?1",
+            schema::quote(scalar_column(note, "created_at")?),
+            schema::quote(scalar_column(note, "subject")?),
+        ),
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok([
+        ("created_at", json!(created_at)),
+        ("subject", json!(subject)),
+    ])
 }
 
 /// Return a script key as the source reads it: empty when unset, otherwise a mask.

@@ -107,10 +107,32 @@ pub(super) fn retire(
         )?
     };
     if changed != 0 {
-        let time_log_task = if name == "TimeLog" {
-            crate::shotgun_api::time_log::time_log_task(schema, transaction, id)?
+        let share = if name == "PlaylistShare" {
+            crate::shotgun_api::event_log::shares::stored_share(schema, transaction, id)?
         } else {
             None
+        };
+        if let Some(share) = &share {
+            crate::shotgun_api::event_log::shares::log_share(schema, transaction, share)?;
+        }
+        // The record is already marked, so the count before is one off the count now.
+        let log_share_count = || match &share {
+            Some(share) => {
+                let after = super::stamps::share_count(schema, transaction, share.playlist)?;
+                let before = if method == "delete" {
+                    after + 1
+                } else {
+                    after - 1
+                };
+                crate::shotgun_api::event_log::shares::log_share_count(
+                    schema,
+                    transaction,
+                    share.playlist,
+                    before,
+                    after,
+                )
+            }
+            None => Ok(()),
         };
         if method == "delete" && name == "Reply" {
             validate_reply_deletion(schema, entity, transaction, id)?;
@@ -228,8 +250,8 @@ pub(super) fn retire(
             )?;
             if name == "Project" {
                 crate::shotgun_api::event_log::log_revival_event(schema, transaction, name, id)?;
-            } else if let Some(task) = time_log_task {
-                // A TimeLog's Task is recalculated between its date change and Revival events.
+            } else if matches!(name, "TimeLog" | "PlaylistShare") {
+                // Totals that count the record change between its date change and Revival events.
                 crate::shotgun_api::event_log::log_retirement_date_change(
                     schema,
                     transaction,
@@ -238,7 +260,16 @@ pub(super) fn retire(
                     previous_utc.as_deref(),
                     None,
                 )?;
-                crate::shotgun_api::time_log::refresh_task(schema, transaction, task, false, None)?;
+                if name == "TimeLog" {
+                    crate::shotgun_api::time_log::count_changed(
+                        schema,
+                        transaction,
+                        id,
+                        true,
+                        false,
+                    )?;
+                }
+                log_share_count()?;
                 crate::shotgun_api::event_log::log_revival_event(schema, transaction, name, id)?;
             } else {
                 crate::shotgun_api::event_log::log_entity_revival(
@@ -260,8 +291,8 @@ pub(super) fn retire(
                     id,
                     &ret_utc,
                 )?;
-            } else if let Some(task) = time_log_task {
-                // A TimeLog's Task is recalculated between its date change and Retirement events.
+            } else if matches!(name, "TimeLog" | "PlaylistShare") {
+                // Totals that count the record change between its date change and Retirement events.
                 crate::shotgun_api::event_log::log_retirement_date_change(
                     schema,
                     transaction,
@@ -270,7 +301,16 @@ pub(super) fn retire(
                     None,
                     Some(&ret_utc),
                 )?;
-                crate::shotgun_api::time_log::refresh_task(schema, transaction, task, false, None)?;
+                if name == "TimeLog" {
+                    crate::shotgun_api::time_log::count_changed(
+                        schema,
+                        transaction,
+                        id,
+                        false,
+                        false,
+                    )?;
+                }
+                log_share_count()?;
                 crate::shotgun_api::event_log::log_retirement_event(
                     schema,
                     transaction,

@@ -261,3 +261,35 @@ def test_rest_sqlite_upload_size_limit(tmp_path) -> None:
     finally:
         setup.delete("Project", project["id"])
         setup.close()
+
+
+def test_rest_upload_events_follow_reference_order(
+    rest_upload_site: tuple[RestShotgun, Shotgun], tmp_path
+) -> None:
+    """Log a REST upload's steps in the order observed on the reference server.
+
+    The legacy upload route logs the same steps in another order, which
+    ``test_magic_fields.py`` replays.
+    """
+    rest, setup = rest_upload_site
+    project = setup.create("Project", {"name": f"rest events {uuid4().hex}"})
+    shot = setup.create("Shot", {"project": project, "code": "s"})
+    text = tmp_path / "a b.txt"
+    text.write_bytes(b"x")
+    try:
+        attachment_id = rest.upload("Shot", shot["id"], str(text), display_name="Shown", tag_list="rest event tag")
+        events = setup.find(
+            "EventLogEntry", [["entity", "is", {"type": "Attachment", "id": attachment_id}]],
+            ["event_type", "attribute_name", "description", "project"], order=[{"field_name": "id", "direction": "asc"}],
+        )
+        assert events[0]["event_type"] == "Shotgun_Attachment_New"
+        assert [event["attribute_name"] for event in events] == [
+            None, "filename", "file_size", "original_fname", "project", "attachment_links", "display_name", "tags",
+            "tag_list",
+        ]
+        # The file goes by its own name, outside any Project, until both are set.
+        assert [event["project"] is not None for event in events] == [False] * 4 + [True] * 5
+        assert events[1]["description"].endswith('to "a_b.txt" on File a b.txt')
+        assert events[4]["description"].endswith("on File Shown")
+    finally:
+        setup.delete("Project", project["id"])

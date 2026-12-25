@@ -19,7 +19,9 @@ use crate::{
 mod booking;
 mod links;
 mod page;
+mod phase;
 mod retire;
+mod stamps;
 mod task_template;
 mod upload;
 mod values;
@@ -534,7 +536,8 @@ fn link_type_error(
 /// Give an unnamed Attachment the name of its file.
 ///
 /// After every write the source fills an empty `display_name` from the stored
-/// `original_fname`, or else from the name of the stored `this_file` value,
+/// `original_fname`, or else from the name of the stored `this_file` value (an
+/// unnamed local file's path within its storage),
 /// and displays the Attachment by that name.
 fn fill_attachment_display_name(
     entity: &schema::Entity,
@@ -570,7 +573,7 @@ fn fill_attachment_display_name(
     }
     let file_name = stored("this_file")?
         .and_then(|file| serde_json::from_str::<Value>(&file).ok())
-        .and_then(|file| file.get("name").and_then(Value::as_str).map(str::to_owned));
+        .and_then(|file| super::url::link_name(&file).map(str::to_owned));
     let candidate = stored("original_fname")?
         .or(file_name)
         .filter(|name| normalized_text(name).is_some());
@@ -771,7 +774,7 @@ fn quoted_choices(choices: &[&str]) -> String {
     format!("'{}'", choices.join("', '"))
 }
 
-/// The fixed text the source returns for every Note's `reply_content` field.
+/// The fixed text the source returns for the `reply_content` of Notes, Tickets, and Deliveries.
 const NOTE_REPLY_CONTENT: &str = "Warning: If you see this displayed in the UI, it means the widget is not respecting grid_column = false.";
 
 /// Recompute a Note's display name from its subject and content like the source.
@@ -968,6 +971,7 @@ pub(super) fn generated_identifier(entity_type: &str) -> Option<&'static str> {
         | "SavedFilter"
         | "RvLicense"
         | "PublishedFileType"
+        | "Phase"
         | "Scene" => Some("code"),
         "Project" | "Tag" => Some("name"),
         "Task" => Some("content"),
@@ -1060,6 +1064,9 @@ fn requires_project(entity_type: &str) -> bool {
             | "Note"
             | "TimeLog"
             | "FilesystemLocation"
+            | "Phase"
+            | "Ticket"
+            | "Delivery"
     )
 }
 
@@ -1858,6 +1865,11 @@ fn create_with_schedule_mode(
         };
         return Err(missing_project_fault(&rendered, fields));
     }
+    let new_share = if name == "PlaylistShare" {
+        stamps::prepare_playlist_share(schema, entity, transaction, fields)?
+    } else {
+        None
+    };
     task_template::check_template_task_create(name, fields)?;
     if check_permissions
         && let Some(permissions) = super::permissions::ReadPermissions::load(schema, transaction)?
@@ -1908,7 +1920,8 @@ fn create_with_schedule_mode(
             && default.is_none()
             && !supplied.contains(field_name.as_str())
             && generated_identifier(name) != Some(field_name.as_str())
-            && !(name == "HumanUser" && field_name == "name")
+            && !(is_person(name) && field_name == "name")
+            && !(name == "Delivery" && field_name == "delivery_number")
             && !(name == "Note" && field_name == "subject")
             && !(name == "Reply" && field_name == "content")
             && !(name == "Page" && field_name == "name")
@@ -2092,7 +2105,7 @@ fn create_with_schedule_mode(
     {
         defaults.push((column, SqlValue::Text("published".to_owned())));
     }
-    if name == "Note"
+    if has_reply_content(name)
         && let Some(column) = entity
             .fields
             .get("reply_content")
@@ -2100,6 +2113,17 @@ fn create_with_schedule_mode(
         && !defaults.iter().any(|(existing, _)| *existing == column)
     {
         defaults.push((column, SqlValue::Text(NOTE_REPLY_CONTENT.to_owned())));
+    }
+    for (field_name, value) in fixed_defaults(name, id)? {
+        if !supplied.contains(field_name)
+            && let Some(column) = entity
+                .fields
+                .get(field_name)
+                .and_then(|field| field.storage.scalar_column())
+        {
+            defaults.retain(|(existing, _)| *existing != column);
+            defaults.push((column, value));
+        }
     }
     if name == "WorkDayRule" {
         if let Some(column) = entity
@@ -2205,12 +2229,26 @@ fn create_with_schedule_mode(
             None
         }
     });
+    // Shotgun makes a new record's linked files before the record itself.
+    let attachments = create_field_attachments(schema, transaction, entity, name, fields)?;
+    if let Some(share) = &new_share {
+        super::event_log::shares::log_share(schema, transaction, &share.describe(id, fields))?;
+    }
     let new_entity_event =
         super::event_log::log_entity_new(schema, transaction, name, id, initial_project_id)?;
+    if let Some(share) = &new_share {
+        super::event_log::shares::log_share_count(
+            schema,
+            transaction,
+            share.playlist,
+            share.count_before,
+            share.count_after,
+        )?;
+    }
     update(
         schema,
         transaction,
-        &json!({"type":name, "id":id, "fields":fields}),
+        &json!({"type":name, "id":id, "fields":fields, ATTACHMENTS_KEY: attachments}),
         true,
         check_permissions,
     )
@@ -2242,6 +2280,9 @@ fn create_with_schedule_mode(
         )?;
     }
     validate_connection_links(schema, transaction, name, id)?;
+    if matches!(name, "Ticket" | "Delivery") {
+        stamps::update_numbered_display_name(entity, transaction, name, id)?;
+    }
     if name == "Booking" {
         validate_booking_create(entity, transaction, id)?;
         if prefs.bookings_link_people_to_projects() {
@@ -2278,6 +2319,101 @@ fn create_with_schedule_mode(
     }
     ordered.insert("type".to_owned(), json!(name));
     Ok(Value::Object(ordered))
+}
+
+/// List the values a new record of some types starts with that no schema default gives.
+///
+/// A Delivery is numbered and titled by its ID, a shared Playlist gets a
+/// random link key and lets its viewer see Notes, a person must choose a
+/// new password when first signing in, and a Page starts as an entity query
+/// before it is made a canvas.
+fn fixed_defaults(name: &str, id: i64) -> Result<Vec<(&'static str, SqlValue)>, ReadError> {
+    let text = |value: &str| SqlValue::Text(value.to_owned());
+    Ok(match name {
+        "Delivery" => vec![
+            ("delivery_number", SqlValue::Text(id.to_string())),
+            ("title", SqlValue::Text(format!("New Delivery {id}"))),
+        ],
+        "HumanUser" | "ClientUser" => vec![("password_change_next_login", SqlValue::Integer(1))],
+        "PlaylistShare" => vec![
+            ("access_key", SqlValue::Text(stamps::access_key()?)),
+            ("can_see_notes", SqlValue::Integer(1)),
+            ("require_user_authentication", SqlValue::Integer(1)),
+            ("cached_display_name", text("ERROR - No display_name")),
+        ],
+        "Page" => vec![
+            ("page_type", text("entity_query")),
+            ("ui_category", text("reports")),
+        ],
+        _ => Vec::new(),
+    })
+}
+
+/// Return the field a type's `cached_display_name` copies when it is written.
+fn display_source(name: &str) -> Option<&'static str> {
+    match name {
+        "Tag" | "Department" | "Page" => Some("name"),
+        "Reply" => Some("content"),
+        "TimeLog" => Some("description"),
+        "Attachment" => Some("display_name"),
+        "LocalStorage" => Some("code"),
+        "WorkDayRule" => Some("description"),
+        _ if caches_identifier(name) => generated_identifier(name),
+        _ => None,
+    }
+}
+
+/// Read the display name an update reports when it lists `cached_display_name`
+/// before the field that renames the record.
+///
+/// The source answers field by field, so the record still has its old name
+/// there. Returns `None` when the stored name after the update is right.
+fn earlier_display_name(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    name: &str,
+    id: i64,
+    fields: &[Value],
+) -> Result<Option<Value>, ReadError> {
+    let position = |wanted: &str| {
+        fields
+            .iter()
+            .position(|entry| entry.get("field_name").and_then(Value::as_str) == Some(wanted))
+    };
+    let display = entity
+        .fields
+        .get("cached_display_name")
+        .and_then(|field| field.storage.scalar_column());
+    let (Some(column), Some(asked), Some(renamed)) = (
+        display,
+        position("cached_display_name"),
+        display_source(name).and_then(position),
+    ) else {
+        return Ok(None);
+    };
+    if asked > renamed {
+        return Ok(None);
+    }
+    let text: Option<String> = transaction.query_row(
+        &format!(
+            "SELECT {} FROM {} WHERE id = ?1",
+            schema::quote(column),
+            schema::quote(name)
+        ),
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(Some(json!(text)))
+}
+
+/// Return whether a type holds people whose first, last, and full names follow each other.
+fn is_person(entity_type: &str) -> bool {
+    matches!(entity_type, "HumanUser" | "ClientUser")
+}
+
+/// Return whether a type's `reply_content` always reads as [`NOTE_REPLY_CONTENT`].
+fn has_reply_content(entity_type: &str) -> bool {
+    matches!(entity_type, "Note" | "Ticket" | "Delivery")
 }
 
 /// Generate a stable UUID for records and entity references.
@@ -2349,9 +2485,14 @@ fn recalculate_rule_tasks_with_mode(
     Ok(())
 }
 
-/// Normalize source-compatible HumanUser names before comparing or storing them.
-fn human_user_names(
+/// Work out a person's names before they are compared or stored.
+///
+/// HumanUsers and ClientUsers follow the same rules: writing `name` splits it
+/// into a first and last name, writing either of those rebuilds `name`, and a
+/// request with both applies its fields in order.
+fn person_names(
     entity: &schema::Entity,
+    kind: &str,
     transaction: &Transaction<'_>,
     id: i64,
     fields: &[Value],
@@ -2384,8 +2525,8 @@ fn human_user_names(
             let field = entity
                 .fields
                 .get(name)
-                .ok_or_else(|| fault(format!("HumanUser.{name} is unavailable")))?;
-            validate_scalar_input(method, "HumanUser", name, &field.data_type, value)?;
+                .ok_or_else(|| fault(format!("{kind}.{name} is unavailable")))?;
+            validate_scalar_input(method, kind, name, &field.data_type, value)?;
         }
     }
     let column = |name: &str| {
@@ -2394,14 +2535,14 @@ fn human_user_names(
             .get(name)
             .and_then(|field| field.storage.scalar_column())
             .map(schema::quote)
-            .ok_or_else(|| fault(format!("HumanUser.{name} storage is unavailable")))
+            .ok_or_else(|| fault(format!("{kind}.{name} storage is unavailable")))
     };
     let (existing_first, existing_last): (Option<String>, Option<String>) = transaction.query_row(
         &format!(
             "SELECT {}, {} FROM {} WHERE id = ?1",
             column("firstname")?,
             column("lastname")?,
-            schema::quote("HumanUser")
+            schema::quote(kind)
         ),
         [id],
         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -2424,57 +2565,64 @@ fn human_user_names(
                 .collect::<String>()
         })
     };
-    let (name, first, last) = if let Some(value) = provided_name {
-        let Some(name) = normalized(value) else {
-            return Err(if creating {
-                super::fault::crud_failure_with_uuid(
-                    "create",
-                    6,
-                    "Create failed for [HumanUser]: undefined method 'split' for nil".into(),
-                )
-            } else {
-                super::fault::crud_failure(
-                    "update",
-                    5,
-                    "Update failed for [HumanUser.name]: undefined method 'split' for nil".into(),
-                )
-            });
-        };
-        let parts: Vec<_> = name.split_whitespace().collect();
-        let (first, last) = if parts.len() == 1 {
-            (Some(parts[0].to_owned()), None)
-        } else {
-            (
-                Some(parts[..parts.len() - 1].join(" ")),
-                Some(parts[parts.len() - 1].to_owned()),
-            )
-        };
-        (name, first, last)
-    } else {
-        let first = match provided_first {
-            Some(value) => normalized(value),
-            None if creating => Some("New".to_owned()),
-            None => existing_first,
-        };
-        let last = match provided_last {
-            Some(value) => normalized(value),
-            None if creating => {
-                let mut random = [0_u8; 5];
-                getrandom::fill(&mut random)
-                    .map_err(|error| ReadError::Internal(Box::new(error)))?;
-                let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-                Some(format!("User {suffix}"))
+    let (mut first, mut last) = (existing_first, existing_last);
+    if creating && provided_name.is_none() {
+        first = Some("New".to_owned());
+        if provided_last.is_none() {
+            let mut random = [0_u8; 5];
+            getrandom::fill(&mut random).map_err(|error| ReadError::Internal(Box::new(error)))?;
+            let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            last = Some(format!("User {suffix}"));
+        }
+    }
+    let mut full = None;
+    for entry in fields {
+        let value = entry.get("value").unwrap_or(&Value::Null);
+        match entry.get("field_name").and_then(Value::as_str) {
+            Some("name") => {
+                let Some(name) = normalized(value) else {
+                    let detail = "undefined method 'split' for nil";
+                    return Err(if creating {
+                        super::fault::crud_failure_with_uuid(
+                            "create",
+                            6,
+                            format!("Create failed for [{kind}]: {detail}"),
+                        )
+                    } else {
+                        super::fault::crud_failure(
+                            "update",
+                            5,
+                            format!("Update failed for [{kind}.name]: {detail}"),
+                        )
+                    });
+                };
+                let parts: Vec<_> = name.split_whitespace().collect();
+                (first, last) = if let [only] = parts[..] {
+                    (Some(only.to_owned()), None)
+                } else {
+                    (
+                        Some(parts[..parts.len() - 1].join(" ")),
+                        Some(parts[parts.len() - 1].to_owned()),
+                    )
+                };
+                full = Some(name);
             }
-            None => existing_last,
-        };
-        let name = match (&first, &last) {
-            (Some(first), Some(last)) => format!("{first} {last}"),
-            (Some(first), None) => first.clone(),
-            (None, Some(last)) => last.clone(),
-            (None, None) => format!("Anonymous User #{id}"),
-        };
-        (name, first, last)
-    };
+            Some("firstname") => {
+                first = normalized(value);
+                full = None;
+            }
+            Some("lastname") => {
+                last = normalized(value);
+                full = None;
+            }
+            _ => {}
+        }
+    }
+    let name = full.unwrap_or_else(|| match (&first, &last) {
+        (Some(first), Some(last)) => format!("{first} {last}"),
+        (Some(name), None) | (None, Some(name)) => name.clone(),
+        (None, None) => format!("Anonymous User #{id}"),
+    });
     let mut result = vec![
         ("name", SqlValue::Text(name.clone())),
         ("firstname", first.map_or(SqlValue::Null, SqlValue::Text)),
@@ -2587,11 +2735,22 @@ fn update_with(
             "API update() CRUD ERROR #18: Entity can not be accessed by this user.",
         ));
     }
-    let human_names = if name == "HumanUser" {
-        human_user_names(entity, transaction, id, fields, creating)?
+    let person_names = if is_person(name) {
+        person_names(entity, name, transaction, id, fields, creating)?
     } else {
         None
     };
+    let phase_before = if name == "Phase" && !creating {
+        Some(phase::phase_dates(entity, transaction, id)?)
+    } else {
+        None
+    };
+    let earlier_display_name = if creating {
+        None
+    } else {
+        earlier_display_name(entity, transaction, name, id, fields)?
+    };
+    let approved_before = name == "Version" && stamps::client_approved(entity, transaction, id)?;
     let contract_before = if name == "Contract" {
         Some(contract_values(entity, transaction, id)?)
     } else {
@@ -2684,6 +2843,11 @@ fn update_with(
         } else {
             None
         };
+    if name == "PlaylistShare" && !creating {
+        super::event_log::shares::log_share_update(schema, transaction, id, fields)?;
+    }
+    // Attachments made for this write's URL fields, linked once its events are logged.
+    let mut url_attachments = Vec::new();
     let event_snapshot =
         super::event_log::capture_before(schema, transaction, entity, name, id, fields, creating)?;
     // Writing an entity's template link may apply the template once the write is done.
@@ -2740,6 +2904,14 @@ fn update_with(
         let value = entry
             .get("value")
             .ok_or_else(|| fault("Mutation field value is missing"))?;
+        if !creating
+            && name == "Phase"
+            && matches!(field_name, "code" | "start_date" | "end_date")
+            && value.as_str().and_then(normalized_text).is_none()
+            && (value.is_null() || value.is_string())
+        {
+            return Err(phase::required_fault(field_name));
+        }
         if !creating && requires_project(name) && field_name == "project" && value.is_null() {
             return Err(missing_update_project_fault(name));
         }
@@ -2899,6 +3071,11 @@ fn update_with(
                 return_fields.push(field_name.to_owned());
                 continue;
             }
+            if name == "PublishedFile" && field_name == "path_cache_storage" {
+                // The stored path decides this link once every field is written.
+                return_fields.push(field_name.to_owned());
+                continue;
+            }
             let (kind_column, id_column) = field
                 .storage
                 .entity_columns()
@@ -2970,7 +3147,7 @@ fn update_with(
             validate_text_length_limit(creating, name, field_name, &field.data_type, value)?;
             // Display names are computed, so the source ignores supplied values.
             if field_name == "cached_display_name"
-                || name == "Note" && field_name == "reply_content"
+                || has_reply_content(name) && field_name == "reply_content"
                 || smart_cut.is_some() && super::smart_cut::is_smart_field(field_name)
             {
                 return_fields.push(field_name.to_owned());
@@ -2992,7 +3169,7 @@ fn update_with(
                     ),
                 ));
             }
-            if human_names.is_some()
+            if person_names.is_some()
                 && matches!(
                     field_name,
                     "name" | "firstname" | "lastname" | "cached_display_name"
@@ -3045,13 +3222,18 @@ fn update_with(
                     [id],
                     |row| row.get(0),
                 )?;
-                let existing: Option<Value> = stored
+                let mut existing: Option<Value> = stored
                     .as_deref()
                     .map(serde_json::from_str)
                     .transpose()
                     .map_err(|_| fault(format!("Invalid stored URL for {field_name:?}")))?;
-                if existing.as_ref().is_some_and(|value| !value.is_object()) {
-                    return Err(fault(format!("Invalid stored URL for {field_name:?}")));
+                if let Some(existing) = &mut existing {
+                    let object = existing
+                        .as_object_mut()
+                        .ok_or_else(|| fault(format!("Invalid stored URL for {field_name:?}")))?;
+                    // The linked Attachment is not part of what a request compares with.
+                    object.remove("type");
+                    object.remove("id");
                 }
                 let local = value
                     .as_object()
@@ -3081,7 +3263,7 @@ fn update_with(
                     None
                 };
                 let normalized = if local {
-                    super::url::local_value(schema, transaction, value, explicit_storage)?
+                    super::url::local_value(schema, transaction, value, explicit_storage, method)?
                 } else {
                     web_url_value(value, existing.as_ref())?
                 };
@@ -3121,8 +3303,25 @@ fn update_with(
                         ]);
                     }
                 } else if !unchanged {
-                    let attachment_value = if local { value } else { &url };
-                    create_url_attachment(schema, transaction, name, id, fields, attachment_value)?;
+                    let attachment = match params
+                        .get(ATTACHMENTS_KEY)
+                        .and_then(|made| made.get(field_name))
+                        .and_then(Value::as_i64)
+                        .filter(|_| creating)
+                    {
+                        Some(attachment) => attachment,
+                        None => create_url_attachment(
+                            schema,
+                            transaction,
+                            if local { value } else { &url },
+                        )?,
+                    };
+                    url_attachments.push(attachment);
+                    let object = url
+                        .as_object_mut()
+                        .ok_or_else(|| fault("Invalid normalized web URL"))?;
+                    object.insert("type".to_owned(), json!("Attachment"));
+                    object.insert("id".to_owned(), json!(attachment));
                     changed = true;
                 }
                 if unchanged {
@@ -3199,17 +3398,7 @@ fn update_with(
                 changed_columns.push(schema::quote(column));
                 values.push(SqlValue::Null);
             }
-            let display_source = match name {
-                "Tag" | "Department" | "Page" => Some("name"),
-                "Reply" => Some("content"),
-                "TimeLog" => Some("description"),
-                "Attachment" => Some("display_name"),
-                "LocalStorage" => Some("code"),
-                "WorkDayRule" => Some("description"),
-                _ if caches_identifier(name) => generated_identifier(name),
-                _ => None,
-            };
-            if display_source == Some(field_name)
+            if display_source(name) == Some(field_name)
                 && let Some(display) = entity
                     .fields
                     .get("cached_display_name")
@@ -3230,7 +3419,7 @@ fn update_with(
     if name == "Note" {
         changed |= link_note_task_parents(schema, transaction, id, fields, method)?;
     }
-    if let Some(names) = human_names {
+    if let Some(names) = person_names {
         for (field_name, value) in names {
             if matches!(field_name, "firstname" | "lastname")
                 && let SqlValue::Text(text) = &value
@@ -3249,7 +3438,7 @@ fn update_with(
                 .fields
                 .get(field_name)
                 .and_then(|field| field.storage.scalar_column())
-                .ok_or_else(|| fault(format!("HumanUser.{field_name} storage is unavailable")))?;
+                .ok_or_else(|| fault(format!("{name}.{field_name} storage is unavailable")))?;
             assignments.push(format!("{} = ?", schema::quote(column)));
             changed_columns.push(schema::quote(column));
             values.push(value);
@@ -3279,6 +3468,30 @@ fn update_with(
     if name == "Playlist" && has_field("locked") {
         changed |= record_playlist_lock(entity, transaction, id)?;
     }
+    if name == "Version" && has_field("client_approved") {
+        changed |= stamps::stamp_client_approval(
+            entity,
+            transaction,
+            id,
+            fields,
+            approved_before,
+            creating,
+        )?;
+    }
+    if name == "PublishedFile" && (has_field("path") || has_field("path_cache_storage")) {
+        stamps::follow_local_path(entity, transaction, id, fields)?;
+    }
+    if matches!(name, "Ticket" | "Delivery") && has_field("title") {
+        stamps::update_numbered_display_name(entity, transaction, name, id)?;
+    }
+    if name == "Phase" {
+        match phase_before {
+            Some(before) => {
+                changed |= phase::finish_update(entity, transaction, id, fields, before)?;
+            }
+            None => phase::finish_create(entity, transaction, id)?,
+        }
+    }
     if name == "Task" && (creating || has_field("est_in_mins")) {
         super::time_log::refresh_estimate(schema, transaction, id)?;
     }
@@ -3290,6 +3503,9 @@ fn update_with(
     }
     if name == "Attachment" {
         fill_attachment_display_name(entity, transaction, id)?;
+    }
+    if name == "PlaylistShare" {
+        stamps::keep_sign_in(entity, transaction, id)?;
     }
     if let Some(before) = contract_before {
         validate_contract_write(entity, transaction, id, fields, &before, creating)?;
@@ -3378,20 +3594,30 @@ fn update_with(
             )?;
         }
     }
-    // A new TimeLog's Task is recalculated after the TimeLog's own events. This
-    // also settles an update's Tasks when its events were not logged.
-    if name == "TimeLog" && (creating || has_field("entity") || has_field("duration")) {
-        let mut tasks: Vec<i64> = time_log_before
-            .and_then(|tracker| tracker.original_task())
-            .into_iter()
-            .collect();
-        if let Some(task) = super::time_log::time_log_task(schema, transaction, id)?
-            && !tasks.contains(&task)
-        {
-            tasks.push(task);
+    // Shotgun links a changed field's file after the change, and says nothing
+    // about the files a record is created with.
+    for attachment in url_attachments {
+        let link = || link_url_attachment(schema, transaction, attachment, name, id, fields);
+        if creating {
+            super::event_log::quietly(link)?;
+        } else {
+            link()?;
         }
-        for task in tasks {
-            super::time_log::refresh_task(schema, transaction, task, creating, None)?;
+    }
+    // A new TimeLog's Task or Ticket is recalculated after the TimeLog's own
+    // events. An update's Tasks are settled here when its events were not logged.
+    if name == "TimeLog" && creating {
+        super::time_log::count_changed(schema, transaction, id, true, true)?;
+    } else if let Some(tracker) = time_log_before {
+        let mut targets: Vec<_> = tracker.original().into_iter().collect();
+        targets.extend(
+            super::time_log::time_log_target(schema, transaction, id)?
+                .filter(|target| !targets.contains(target)),
+        );
+        for target in targets {
+            if let super::time_log::Target::Task(task) = target {
+                super::time_log::refresh_task(schema, transaction, task, false, None)?;
+            }
         }
     }
     let mut task_pinned = false;
@@ -3478,6 +3704,21 @@ fn update_with(
     ) {
         *value = Value::String(digest);
     }
+    // Unlike a create or a read, an update leaves out which Attachment holds a link.
+    if !creating && let Some(result) = result.as_object_mut() {
+        for (field_name, value) in result.iter_mut() {
+            if entity
+                .fields
+                .get(field_name)
+                .is_some_and(|field| matches!(field.data_type, FieldType::Url(_)))
+                && let Some(link) = value.as_object_mut()
+                && link.get("link_type").and_then(Value::as_str) != Some("upload")
+            {
+                link.remove("type");
+                link.remove("id");
+            }
+        }
+    }
     // An update that pins a Task by moving it still echoes the requested pin state.
     if !creating
         && task_pinned
@@ -3512,10 +3753,18 @@ fn update_with(
             if field_name == "cached_display_name"
                 && let Some(value) = result.get_mut(field_name)
             {
-                *value = match value.take() {
+                let stored = value.take();
+                *value = match earlier_display_name.clone().unwrap_or(stored) {
                     Value::String(text) if !text.is_empty() => json!({"wrapped_string": text}),
                     _ => Value::Null,
                 };
+            }
+            // Names are echoed as written, even when a later field changed them.
+            if is_person(name)
+                && matches!(field_name, "name" | "firstname" | "lastname")
+                && let (Some(value), Some(input)) = (result.get_mut(field_name), entry.get("value"))
+            {
+                *value = json!(input.as_str().and_then(normalized_text));
             }
             // JSON text fields return the stored document as compact JSON text.
             if super::json_text::is_json_text_field(name, field_name) {
@@ -3953,32 +4202,94 @@ fn project(
         .ok_or_else(|| fault("Mutated entity could not be read"))
 }
 
-/// Create the Attachment associated with a URL and link it to its owner.
+/// Request key telling a create's update step which Attachments its URL fields already have.
+const ATTACHMENTS_KEY: &str = "_fake_sg_attachments";
+
+/// Create the Attachment holding a URL and return its ID.
+///
+/// It is linked to its owner separately, because Shotgun does so, and logs it,
+/// only after the owner's field has changed. See [`link_url_attachment`].
 fn create_url_attachment(
     schema: &Schema,
     transaction: &Transaction<'_>,
-    owner: &str,
-    owner_id: i64,
-    fields: &[Value],
     url: &Value,
-) -> Result<(), ReadError> {
-    let project = attachment_project(schema, transaction, owner, owner_id, fields)?;
-    let mut attachment_fields = vec![
-        json!({"field_name": "this_file", "value": url}),
-        json!({
-            "field_name": "attachment_links",
-            "value": [{"type": owner, "id": owner_id}],
-        }),
-    ];
-    if let Some(project) = project {
-        attachment_fields.push(json!({"field_name": "project", "value": project}));
-    }
+) -> Result<i64, ReadError> {
     create(
         schema,
         transaction,
-        &json!({"type": "Attachment", "fields": attachment_fields}),
+        &json!({
+            "type": "Attachment", "fields": [{"field_name": "this_file", "value": url}]
+        }),
         true,
-    )?;
+    )?
+    .get("id")
+    .and_then(Value::as_i64)
+    .ok_or_else(|| fault("Created Attachment has no ID"))
+}
+
+/// Create the Attachments of a new record's URL fields, keyed by field name.
+///
+/// URLs that can't be stored are skipped, so the write that follows faults on
+/// them in its own order.
+fn create_field_attachments(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity: &schema::Entity,
+    name: &str,
+    fields: &[Value],
+) -> Result<Value, ReadError> {
+    let mut made = serde_json::Map::new();
+    if name == "Attachment" {
+        return Ok(Value::Object(made));
+    }
+    for entry in fields {
+        let (Some(field_name), Some(value)) = (
+            entry.get("field_name").and_then(Value::as_str),
+            entry.get("value").filter(|value| value.is_object()),
+        ) else {
+            continue;
+        };
+        if !entity.fields.get(field_name).is_some_and(|field| {
+            matches!(field.data_type, FieldType::Url(_)) && field.storage.scalar_column().is_some()
+        }) {
+            continue;
+        }
+        let valid = if value.get("local_path").is_some() {
+            super::url::local_value(schema, transaction, value, None, "create").is_ok()
+        } else {
+            web_url_value(value, None).is_ok()
+        };
+        if valid {
+            let id = create_url_attachment(schema, transaction, value)?;
+            made.insert(field_name.to_owned(), json!(id));
+        }
+    }
+    Ok(Value::Object(made))
+}
+
+/// Link a URL's Attachment to its owner, then to the owner's Project.
+fn link_url_attachment(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    attachment: i64,
+    owner: &str,
+    owner_id: i64,
+    fields: &[Value],
+) -> Result<(), ReadError> {
+    let project = attachment_project(schema, transaction, owner, owner_id, fields)?;
+    let mut writes = vec![json!({
+        "field_name": "attachment_links", "value": [{"type": owner, "id": owner_id}],
+    })];
+    writes.extend(project.map(|project| json!({"field_name": "project", "value": project})));
+    for write in writes {
+        update(
+            schema,
+            transaction,
+            &json!({"type": "Attachment", "id": attachment, "fields": [write]}),
+            false,
+            false,
+        )?;
+    }
     Ok(())
 }
 
@@ -4506,7 +4817,7 @@ mod tests {
         ] {
             let fields = [json!({"field_name": "name", "value": value})];
             let Err(ReadError::Structured(fault)) =
-                human_user_names(&entity, &transaction, 1, &fields, creating)
+                person_names(&entity, "HumanUser", &transaction, 1, &fields, creating)
             else {
                 panic!("expected structured HumanUser fault");
             };
