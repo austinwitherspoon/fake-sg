@@ -1609,6 +1609,12 @@ fn group_buckets_for_cell(
                     group_name: json!("[x]"),
                     group_value: json!("t"),
                 }]
+            } else if matches!(cell, CellValue::Scalar(SqlValue::Null)) {
+                // A checkbox without a value looks unchecked but has its own group.
+                vec![GroupBucket {
+                    group_name: json!("[ ]"),
+                    ..null_bucket().remove(0)
+                }]
             } else {
                 vec![GroupBucket {
                     dedup_key: "chk:f".to_owned(),

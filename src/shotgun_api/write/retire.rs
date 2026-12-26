@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 
 use super::booking::validate_contract_revival;
 use super::{
-    fault, is_retired, missing_record_fault, recalculate_rule_tasks, request_entity, request_id,
-    touch_updated_at, validate_unique_value,
+    fault, is_retired, missing_record_fault, request_entity, request_id, touch_updated_at,
+    validate_unique_value,
 };
 use crate::shotgun_api::read::ReadError;
 use crate::{
@@ -82,6 +82,13 @@ pub(super) fn retire(
             PRIMARY KEY (entity_type, entity_id)
         )",
     )?;
+    transaction.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _fake_sg_automatic_retirements (
+            entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
+            cause_type TEXT NOT NULL, cause_id INTEGER NOT NULL,
+            PRIMARY KEY (entity_type, entity_id)
+        )",
+    )?;
     let retired_at: Option<i64> = transaction
         .query_row(
             "SELECT retired_at FROM _fake_sg_retirement_times WHERE entity_type = ?1 AND entity_id = ?2",
@@ -94,6 +101,9 @@ pub(super) fn retire(
         return Err(fault(
             "API delete() CRUD ERROR #181: Entity can not be accessed by this user.",
         ));
+    }
+    if name == "Task" && method == "delete" && !is_retired(transaction, name, id)? {
+        release_assignees(schema, transaction, id, ("Task", id))?;
     }
     let changed = if method == "delete" {
         transaction.execute(
@@ -166,13 +176,6 @@ pub(super) fn retire(
         } else {
             None
         };
-        transaction.execute_batch(
-            "CREATE TABLE IF NOT EXISTS _fake_sg_automatic_retirements (
-                entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL,
-                cause_type TEXT NOT NULL, cause_id INTEGER NOT NULL,
-                PRIMARY KEY (entity_type, entity_id)
-            )",
-        )?;
         if method == "revive" {
             transaction.execute(
                 "DELETE FROM _fake_sg_automatic_retirements WHERE entity_type = ?1 AND entity_id = ?2",
@@ -191,64 +194,62 @@ pub(super) fn retire(
             )?;
         }
         crate::shotgun_api::follow::on_retire_or_revive(transaction, name, id, method == "delete")?;
+        let assigned = if name == "HumanUser" && method == "delete" {
+            crate::shotgun_api::schedule::assigned_tasks(schema, transaction, id)?
+        } else {
+            Vec::new()
+        };
         if name == "Project" {
             retire_project_entities(schema, transaction, id, method == "delete", retired_at)?;
         } else {
             cascade_dependents(schema, transaction, name, id, method == "delete")?;
         }
-        if name == "Task" {
-            // Tasks that depended on this one follow their remaining dependencies.
-            for dependent in
-                crate::shotgun_api::dependency::downstream_ids(schema, transaction, id, true)?
-            {
-                crate::shotgun_api::dependency::refresh(
-                    schema,
-                    transaction,
-                    dependent,
-                    crate::shotgun_api::dependency::Snap::Unpinned,
-                )?;
-            }
-            if method == "revive" {
-                crate::shotgun_api::dependency::refresh(
-                    schema,
-                    transaction,
-                    id,
-                    crate::shotgun_api::dependency::Snap::Unpinned,
-                )?;
-            }
+        if name == "Task" && method == "revive" {
+            follow_revived_task(schema, transaction, id, previous_utc.as_deref(), true)
+                .map_err(|error| retirement_fault(error, method, name, id))?;
         } else if name == "TaskDependency" {
-            if let Some(task) =
-                crate::shotgun_api::dependency::dependency_task(schema, transaction, id)?
+            let task = crate::shotgun_api::dependency::dependency_task(schema, transaction, id)?;
+            if let Some(task) = task
+                && method == "revive"
+                && crate::shotgun_api::dependency::causes_loop(schema, transaction, task)?
             {
-                if method == "revive"
-                    && crate::shotgun_api::dependency::causes_loop(schema, transaction, task)?
-                {
-                    return Err(dependency_loop_revival_fault(id));
-                }
-                crate::shotgun_api::dependency::refresh(
-                    schema,
-                    transaction,
-                    task,
-                    crate::shotgun_api::dependency::Snap::Unpinned,
-                )?;
+                return Err(dependency_loop_revival_fault(id));
             }
+            log_dependency_change(
+                schema,
+                transaction,
+                id,
+                method == "delete",
+                previous_utc.as_deref(),
+                None,
+                || match task {
+                    Some(task) => {
+                        crate::shotgun_api::dependency::refresh(schema, transaction, task)
+                    }
+                    None => Ok(()),
+                },
+            )
+            .map_err(|error| retirement_fault(error, method, name, id))?;
         } else if name == "HumanUser" {
-            let tasks = crate::shotgun_api::schedule::recalculate_user(schema, transaction, id)?;
-            if let Some(task) = schema.entities.get("Task") {
-                for task_id in tasks {
-                    touch_updated_at(task, transaction, "Task", task_id)?;
-                    crate::shotgun_api::dependency::cascade(schema, transaction, task_id)?;
-                }
-            }
-        } else if name == "WorkDayRule" {
-            recalculate_rule_tasks(schema, transaction, id, method == "revive")?;
+            let tasks = if method == "delete" {
+                assigned
+            } else {
+                crate::shotgun_api::schedule::assigned_tasks(schema, transaction, id)?
+            };
+            crate::shotgun_api::schedule::recalculate_user(
+                schema,
+                transaction,
+                tasks,
+                crate::shotgun_api::schedule::RecalculateMode::site_default(&prefs),
+            )
+            .map_err(|error| retirement_fault(error, method, name, id))?;
         }
         if method == "revive" {
             transaction.execute(
                 "DELETE FROM _fake_sg_retirement_times WHERE entity_type = ?1 AND entity_id = ?2",
                 (name, id),
             )?;
-            if name == "Project" {
+            if matches!(name, "Project" | "Task" | "TaskDependency") {
                 crate::shotgun_api::event_log::log_revival_event(schema, transaction, name, id)?;
             } else if matches!(name, "TimeLog" | "PlaylistShare") {
                 // Totals that count the record change between its date change and Revival events.
@@ -283,7 +284,9 @@ pub(super) fn retire(
         } else {
             let ret_utc =
                 retirement_utc.unwrap_or_else(crate::shotgun_api::event_log::now_retirement_utc);
-            if name == "Project" {
+            if name == "TaskDependency" {
+                // Its events were logged around the moves they caused.
+            } else if name == "Project" {
                 crate::shotgun_api::event_log::log_retirement_event(
                     schema,
                     transaction,
@@ -327,6 +330,17 @@ pub(super) fn retire(
                     &ret_utc,
                 )?;
             }
+        }
+        if name == "WorkDayRule" {
+            // Tasks follow their calendar only once the rule's own events are logged.
+            crate::shotgun_api::schedule::recalculate_rule_with_mode(
+                schema,
+                transaction,
+                id,
+                method == "revive",
+                crate::shotgun_api::schedule::RecalculateMode::site_default(&prefs),
+            )
+            .map_err(|error| retirement_fault(error, method, name, id))?;
         }
     }
     Ok(json!(changed != 0))
@@ -475,6 +489,10 @@ fn retire_project_entities(
             .query_map([project_id], |row| row.get::<_, i64>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         drop(statement);
+        if kind == "Task" && deleting {
+            retire_tasks(schema, transaction, ids, "Project", project_id, true)?;
+            continue;
+        }
         for id in ids {
             let in_retirement_window = if let Some(time) = project_retired_at {
                 transaction.query_row(
@@ -520,6 +538,12 @@ fn retire_project_entities(
             }
             touch_updated_at(entity, transaction, kind, id)?;
             cascade_dependents(schema, transaction, kind, id, deleting)?;
+            if kind == "Task" {
+                let previous_utc = restored.and_then(|state| state.previous_retirement_utc);
+                follow_revived_task(schema, transaction, id, previous_utc.as_deref(), true)?;
+                crate::shotgun_api::event_log::log_revival_event(schema, transaction, kind, id)?;
+                continue;
+            }
             log_automatic_retirement_event(
                 schema,
                 transaction,
@@ -657,7 +681,11 @@ fn cascade_dependents(
             )?;
         }
         "Task" => {
-            retire_task_dependencies(schema, transaction, id, deleting)?;
+            if deleting {
+                retire_task_dependencies(schema, transaction, &[id])?;
+            } else {
+                restore_task_dependencies(schema, transaction, id)?;
+            }
             retire_entity_connections(schema, transaction, kind, id, deleting)?;
         }
         "TaskTemplate" => {
@@ -824,18 +852,7 @@ fn retire_dependents(
                 .query_map((parent, parent_id), |row| row.get::<_, i64>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(statement);
-            for id in ids {
-                retire_dependent_record(
-                    schema,
-                    transaction,
-                    "Task",
-                    id,
-                    parent,
-                    parent_id,
-                    deleting,
-                    false,
-                )?;
-            }
+            retire_tasks(schema, transaction, ids, parent, parent_id, deleting)?;
         }
     }
     Ok(())
@@ -1243,76 +1260,375 @@ fn dependency_loop_revival_fault(id: i64) -> ReadError {
     )
 }
 
-/// Retire or restore TaskDependency records linked to either side of a Task.
-fn retire_task_dependencies(
+/// Report a Task whose dependency was made again while the Task was retired.
+fn relinked_task_fault(
     schema: &Schema,
     transaction: &Transaction<'_>,
     task_id: i64,
+    dependency_id: i64,
+) -> ReadError {
+    let ends = crate::shotgun_api::dependency::dependency_ends(schema, transaction, dependency_id);
+    let name = crate::shotgun_api::event_log::entity_display_name(
+        schema,
+        transaction,
+        "TaskDependency",
+        dependency_id,
+    );
+    let ((task, upstream), name) = match (ends, name) {
+        (Ok((Some(task), Some(upstream))), Ok(name)) => ((task, upstream), name),
+        (Err(error), _) | (_, Err(error)) => return error,
+        _ => return super::fault("TaskDependency has no Tasks"),
+    };
+    // Reviving a dependency that has no name yet gives it one.
+    let new_name = format!("Task {task} dependent on Task {upstream}");
+    let naming = if name == new_name {
+        String::new()
+    } else {
+        format!(", \"cached_display_name\" = '{new_name}'")
+    };
+    crate::shotgun_api::fault::crud_failure_with_uuid(
+        "revive",
+        10,
+        format!(
+            "Revive failed for [Task with id={task_id}]: PG::UniqueViolation: ERROR:  duplicate key \
+             value violates unique constraint \"sgcu_task_dependencies\"\nDETAIL:  Key \
+             (dependent_task_id, task_id)=({upstream}, {task}) already exists.\n: UPDATE \
+             \"task_dependencies\" SET \"retirement_date\" = NULL{naming} WHERE \
+             \"task_dependencies\".\"id\" = {dependency_id}"
+        ),
+    )
+}
+
+/// Name the record being deleted or revived in a fault raised by moving a Task.
+fn retirement_fault(error: ReadError, method: &str, name: &str, id: i64) -> ReadError {
+    let verb = if method == "delete" {
+        "Delete"
+    } else {
+        "Revive"
+    };
+    match crate::shotgun_api::schedule::failure_detail(&error) {
+        Some(detail) => crate::shotgun_api::fault::crud_failure_with_uuid(
+            method,
+            10,
+            format!("{verb} failed for [{name} with id={id}]: {detail}"),
+        ),
+        None => error,
+    }
+}
+
+/// Take a Task's assignees off before it is retired, and lay it out without them.
+///
+/// Shotgun retires the assignments first, so a Task with people on it moves to
+/// its Project's calendar, and its followers with it, before anything else.
+/// Reviving the Task doesn't undo this. `deleted` is the record that the request
+/// deletes, which a fault names.
+fn release_assignees(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    id: i64,
+    deleted: (&str, i64),
+) -> Result<(), ReadError> {
+    let Some(entity) = schema.entities.get("Task") else {
+        return Ok(());
+    };
+    let Some(field) = entity.fields.get("task_assignees") else {
+        return Ok(());
+    };
+    let route = crate::shotgun_api::read::multi_route(schema, "Task", "task_assignees", field)?;
+    let assigned: bool = transaction.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {} c WHERE c.{} = 'Task' AND c.{} = ?1 AND NOT EXISTS \
+             (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?2 AND r.entity_id = c.id))",
+            crate::shotgun_api::read::route_source(&route),
+            schema::quote(route.source_type),
+            schema::quote(route.source_id),
+        ),
+        (id, route.join),
+        |row| row.get(0),
+    )?;
+    retire_entity_connections(schema, transaction, "Task", id, true)?;
+    if !assigned {
+        return Ok(());
+    }
+    let place = crate::shotgun_api::schedule::Place {
+        schema,
+        entity,
+        transaction,
+        id,
+    };
+    super::task_schedule::follow_assignees(place, true)
+        .map(|_| ())
+        .map_err(|error| retirement_fault(error, "delete", deleted.0, deleted.1))
+}
+
+/// Log a retired or revived TaskDependency, moving Tasks at the right moment.
+///
+/// `cause` is the Task that took the dependency along, if any, and `settle`
+/// moves the Tasks the dependency affects.
+fn log_dependency_change(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    id: i64,
     deleting: bool,
+    previous_utc: Option<&str>,
+    cause: Option<(&str, i64)>,
+    settle: impl FnOnce() -> Result<(), ReadError>,
+) -> Result<(), ReadError> {
+    if !deleting {
+        crate::shotgun_api::dependency::name_dependency(schema, transaction, id)?;
+    }
+    let retirement_utc = transaction
+        .query_row(
+            "SELECT retired_at FROM _fake_sg_retirement_times WHERE entity_type = 'TaskDependency' AND entity_id = ?1",
+            [id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(crate::shotgun_api::event_log::format_retirement_utc)
+        .unwrap_or_else(crate::shotgun_api::event_log::now_retirement_utc);
+    crate::shotgun_api::event_log::log_cascade_connection_change(
+        schema,
+        transaction,
+        "TaskDependency",
+        id,
+        deleting,
+        &retirement_utc,
+        previous_utc,
+        cause,
+        settle,
+    )
+}
+
+/// List the dependencies of some Tasks, each with the Task it was found by.
+///
+/// Those that place one of the Tasks come before those that the Tasks place,
+/// which is the order Shotgun retires and restores them in.
+fn task_dependencies(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    tasks: &[i64],
+) -> Result<Vec<(i64, i64)>, ReadError> {
+    let mut found: Vec<(i64, i64)> = Vec::new();
+    let Some(dep) = schema.entities.get("TaskDependency") else {
+        return Ok(found);
+    };
+    for field_name in ["task", "dependent_task"] {
+        let Some((type_column, id_column)) = dep
+            .fields
+            .get(field_name)
+            .and_then(|field| field.storage.entity_columns())
+        else {
+            continue;
+        };
+        let mut statement = transaction.prepare(&format!(
+            "SELECT id FROM {} WHERE {} = 'Task' AND {} = ?1",
+            schema::quote("TaskDependency"),
+            schema::quote(type_column),
+            schema::quote(id_column),
+        ))?;
+        let mut side = Vec::new();
+        for task in tasks {
+            for id in statement.query_map([task], |row| row.get::<_, i64>(0))? {
+                side.push((id?, *task));
+            }
+        }
+        side.sort_unstable();
+        side.retain(|(id, _)| !found.iter().any(|(known, _)| known == id));
+        found.extend(side);
+    }
+    Ok(found)
+}
+
+/// Retire the dependencies of Tasks that have just been retired.
+///
+/// The Tasks that depend on them move with each dependency they lose, and a
+/// retired Task forgets where its dependencies placed it.
+fn retire_task_dependencies(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    tasks: &[i64],
 ) -> Result<(), ReadError> {
     let Some(dep) = schema.entities.get("TaskDependency") else {
         return Ok(());
     };
-    let mut clauses = Vec::new();
-    for field_name in ["task", "dependent_task"] {
-        if let Some((type_column, id_column)) = dep
-            .fields
-            .get(field_name)
-            .and_then(|field| field.storage.entity_columns())
-        {
-            clauses.push(format!(
-                "({} = 'Task' AND {} = ?1)",
-                schema::quote(type_column),
-                schema::quote(id_column),
-            ));
-        }
-    }
-    if clauses.is_empty() {
-        return Ok(());
-    }
-    let mut statement = transaction.prepare(&format!(
-        "SELECT id FROM {} WHERE {} ORDER BY id",
-        schema::quote("TaskDependency"),
-        clauses.join(" OR "),
-    ))?;
-    let ids = statement
-        .query_map([task_id], |row| row.get::<_, i64>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(statement);
-    for id in ids {
-        let restored = if deleting {
-            if !mark_automatic_retirement(
-                schema,
-                transaction,
-                "TaskDependency",
-                id,
-                "Task",
-                task_id,
-            )? {
-                continue;
-            }
-            None
-        } else {
-            restore_automatic_retirement(
-                transaction,
-                "TaskDependency",
-                id,
-                Some(("Task", task_id)),
-            )?
-        };
-        if !deleting && restored.is_none() {
+    for (id, cause) in task_dependencies(schema, transaction, tasks)? {
+        if !mark_automatic_retirement(schema, transaction, "TaskDependency", id, "Task", cause)? {
             continue;
         }
         touch_updated_at(dep, transaction, "TaskDependency", id)?;
+        let task = crate::shotgun_api::dependency::dependency_task(schema, transaction, id)?;
+        log_dependency_change(
+            schema,
+            transaction,
+            id,
+            true,
+            None,
+            Some(("Task", cause)),
+            || match task {
+                Some(task) if tasks.contains(&task) => {
+                    crate::shotgun_api::dependency::forget(schema, transaction, task)
+                }
+                Some(task) => crate::shotgun_api::dependency::refresh(schema, transaction, task),
+                None => Ok(()),
+            },
+        )
+        .map_err(|error| retirement_fault(error, "delete", "Task", cause))?;
+    }
+    Ok(())
+}
+
+/// Bring back the dependencies that were retired along with a revived Task.
+///
+/// A dependency whose other Task is still retired waits for that Task, unless
+/// this Task is the one that depends on it and took the dependency along.
+/// Nothing moves until all of the Task's dependencies are back.
+fn restore_task_dependencies(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    task_id: i64,
+) -> Result<(), ReadError> {
+    let Some(dep) = schema.entities.get("TaskDependency") else {
+        return Ok(());
+    };
+    for (id, _) in task_dependencies(schema, transaction, &[task_id])? {
+        let (task, upstream) =
+            crate::shotgun_api::dependency::dependency_ends(schema, transaction, id)?;
+        let downstream = task == Some(task_id);
+        let other = if downstream { upstream } else { task };
+        let waiting = match other {
+            Some(other) => is_retired(transaction, "Task", other)?,
+            None => false,
+        };
+        if waiting && !downstream {
+            continue;
+        }
+        let cause = waiting.then_some(("Task", task_id));
+        let restored = restore_automatic_retirement(transaction, "TaskDependency", id, cause)
+            .map_err(|error| {
+                if super::is_duplicate_connection(&error) {
+                    relinked_task_fault(schema, transaction, task_id, id)
+                } else {
+                    error
+                }
+            })?;
+        let Some(restored) = restored else {
+            continue;
+        };
+        // The Tasks may have been linked the other way round in the meantime.
+        if let Some(task) = task
+            && crate::shotgun_api::dependency::causes_loop(schema, transaction, task)?
+        {
+            return Err(crate::shotgun_api::fault::crud_failure_with_uuid(
+                "revive",
+                10,
+                format!(
+                    "Revive failed for [Task with id={task_id}]: {}",
+                    crate::shotgun_api::dependency::LOOP
+                ),
+            ));
+        }
+        touch_updated_at(dep, transaction, "TaskDependency", id)?;
+        log_dependency_change(
+            schema,
+            transaction,
+            id,
+            false,
+            restored.previous_retirement_utc.as_deref(),
+            Some(("Task", task_id)),
+            || Ok(()),
+        )?;
+    }
+    Ok(())
+}
+
+/// Log a revived Task's date change, then move the Tasks that depend on it.
+///
+/// `place` also puts the Task itself where its dependencies place it, which
+/// Shotgun skips when the Task comes back with a record other than its Project.
+fn follow_revived_task(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    id: i64,
+    previous_utc: Option<&str>,
+    place: bool,
+) -> Result<(), ReadError> {
+    crate::shotgun_api::event_log::log_retirement_date_change(
+        schema,
+        transaction,
+        "Task",
+        id,
+        previous_utc,
+        None,
+    )?;
+    crate::shotgun_api::dependency::cascade(schema, transaction, id, None)?;
+    if place {
+        crate::shotgun_api::dependency::refresh(schema, transaction, id)?;
+    }
+    Ok(())
+}
+
+/// Retire or restore the Tasks that belong to a deleted or revived record.
+///
+/// Shotgun first takes everyone off the Tasks and lays them out again, without
+/// logging that for the Tasks it deletes. It then retires all of the Tasks before
+/// their dependencies, and logs the Tasks last. It restores them one at a time.
+fn retire_tasks(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    ids: Vec<i64>,
+    parent: &str,
+    parent_id: i64,
+    deleting: bool,
+) -> Result<(), ReadError> {
+    let Some(entity) = schema.entities.get("Task") else {
+        return Ok(());
+    };
+    if !deleting {
+        for id in ids {
+            let cause = Some((parent, parent_id));
+            let Some(restored) = restore_automatic_retirement(transaction, "Task", id, cause)?
+            else {
+                continue;
+            };
+            touch_updated_at(entity, transaction, "Task", id)?;
+            cascade_dependents(schema, transaction, "Task", id, false)?;
+            let previous_utc = restored.previous_retirement_utc.as_deref();
+            follow_revived_task(schema, transaction, id, previous_utc, false)?;
+        }
+        return Ok(());
+    }
+    let mut active = Vec::new();
+    for id in ids {
+        if !is_retired(transaction, "Task", id)? {
+            active.push(id);
+        }
+    }
+    let ((), mut moves) = crate::shotgun_api::event_log::hold(|| {
+        active
+            .iter()
+            .try_for_each(|id| release_assignees(schema, transaction, *id, (parent, parent_id)))
+    })?;
+    moves.retain(|event| !event.concerns("Task", &active));
+    crate::shotgun_api::event_log::log_held(schema, transaction, moves)?;
+    let mut retired = Vec::new();
+    for id in active {
+        if mark_automatic_retirement(schema, transaction, "Task", id, parent, parent_id)? {
+            touch_updated_at(entity, transaction, "Task", id)?;
+            retired.push(id);
+        }
+    }
+    retire_task_dependencies(schema, transaction, &retired)?;
+    for id in retired {
+        retire_entity_connections(schema, transaction, "Task", id, true)?;
         log_automatic_retirement_event(
             schema,
             transaction,
-            "TaskDependency",
+            "Task",
             id,
-            deleting,
-            restored.as_ref(),
+            true,
+            None,
             false,
-            Some(("Task", task_id)),
+            Some((parent, parent_id)),
         )?;
     }
     Ok(())
@@ -1345,45 +1661,14 @@ fn retire_task_template_tasks(
         .query_map([template_id], |row| row.get::<_, i64>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
-    for id in ids {
-        let restored = if deleting {
-            if !mark_automatic_retirement(
-                schema,
-                transaction,
-                "Task",
-                id,
-                "TaskTemplate",
-                template_id,
-            )? {
-                continue;
-            }
-            None
-        } else {
-            restore_automatic_retirement(
-                transaction,
-                "Task",
-                id,
-                Some(("TaskTemplate", template_id)),
-            )?
-        };
-        if !deleting && restored.is_none() {
-            continue;
-        }
-        touch_updated_at(task, transaction, "Task", id)?;
-        retire_task_dependencies(schema, transaction, id, deleting)?;
-        retire_entity_connections(schema, transaction, "Task", id, deleting)?;
-        log_automatic_retirement_event(
-            schema,
-            transaction,
-            "Task",
-            id,
-            deleting,
-            restored.as_ref(),
-            false,
-            Some(("TaskTemplate", template_id)),
-        )?;
-    }
-    Ok(())
+    retire_tasks(
+        schema,
+        transaction,
+        ids,
+        "TaskTemplate",
+        template_id,
+        deleting,
+    )
 }
 
 /// Retire or restore Connection records referencing a retired or revived endpoint.
@@ -1399,8 +1684,23 @@ fn retire_entity_connections(
     {
         return Ok(());
     }
+    // Task assignments are released too, even where the site doesn't expose them,
+    // and so are the connections that fake-sg had to make up tables for.
+    let assignments = match schema.entities.get(parent) {
+        Some(entity) if parent == "Task" => entity
+            .fields
+            .get("task_assignees")
+            .map(|field| {
+                crate::shotgun_api::read::multi_route(schema, parent, "task_assignees", field)
+            })
+            .transpose()?
+            .map(|route| route.join),
+        _ => None,
+    };
     for (conn_name, conn_entity) in &schema.entities {
         if conn_entity.official_schema.is_none()
+            && Some(conn_name.as_str()) != assignments
+            && !conn_name.starts_with("FakeSg_")
             || !conn_name.ends_with("Connection")
             || matches!(
                 conn_name.as_str(),

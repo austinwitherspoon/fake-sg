@@ -107,7 +107,17 @@ user `WorkDayRule` records the database holds, with no completeness check: a
 clone that skips `WorkDayRule` is the admin's to track. Without a cloned
 calendar they use a new site's defaults (Monday-Friday working, 8-hour days
 unless `hours_per_day` is set), and the first site-wide rule change creates the
-table from that week (`src/shotgun_api/schedule.rs`).
+table from that week (`src/shotgun_api/schedule.rs`). `schedule/plan.rs` holds
+the rules for one Task's dates, duration, milestone, pin, and splits, and
+`write/task_schedule.rs` applies a Task write's moves in Shotgun's order. REST
+sets schedule fields in the request's order and takes text for numbers and
+checkboxes (`write/rest_values.rs`). Every calendar, assignee, and person change
+recalculates the site's `field_to_recalculate_on_task_schedule_changes`
+(`RecalculateMode::site_default`), unless `work_schedule_update` names a field.
+Followers move only when an upstream due date, duration, or milestone flag
+changes. A Task's own fields give up looking for a working day after 112 days;
+dependencies and splits never do, so on the reference server never link or
+split the Tasks of a person who has no working days: it hangs.
 Clones record the source's JavaScript entity order (`javascript_position`),
 which Shotgun uses when it lists valid entity types in `entity_type` write faults.
 Shotgun's field `editable` property depends on the caller's role, so clones
@@ -228,7 +238,8 @@ planned features as already implemented.
   Contract writes, `write/task_template.rs` copies a TaskTemplate's Tasks
   and dependencies onto an entity when its `task_template` is set (and
   refreshes them when it is set again), `write/phase.rs` keeps Phase dates
-  valid, `write/stamps.rs` fills fields the server sets beside others, and
+  valid, `write/stamps.rs` fills fields the server sets beside others,
+  `write/reading.rs` applies the read states an update sets, and
   `write/upload.rs` stores uploads and thumbnails.
 - `src/shotgun_api/enablement.rs`: turns entity types on and off when
   `update_prefs` changes a `use_<plural>` preference. Enabling a never-used
@@ -310,6 +321,7 @@ planned features as already implemented.
   `test_identity_attribution.py`, and `test_permissions_{reads,writes,web}.py`.
   `test_schema_editable.py` checks per-caller `editable` values on the
   bundled vanilla site. `test_unique_values.py`, `test_event_side_effects.py`,
+  `test_event_order.py`,
   `test_request_faults.py`, `test_link_defaults.py`, `test_calendar_filters.py`,
   `test_open_notes_filters.py`, `test_pending_thumbnails.py`, `test_phases.py`,
   `test_playlist_shares.py`, `test_site_configuration.py`, and `test_webhooks.py` also use that site,
@@ -343,7 +355,13 @@ with the new day length), `python_tests/test_thumbnail_queries.py` replays
 Notes, recorded by colour), `python_tests/test_task_templates.py` replays
 `task_template_mutations` through JSON-RPC and REST (both are captured; the
 section adds `sg_fake_sg_tt_*` custom Task fields to the source site if they
-are missing), `python_tests/test_create_events.py` replays the JSON-RPC-only
+are missing), `python_tests/test_task_schedule_rules.py` replays the JSON-RPC-only
+`task_schedule_rules` (named scenarios for the finer scheduling rules, with
+every Task's schedule after each step; add new cases to
+`schedule_rule_scenarios`; the capture needs an administrator, because it
+switches two scheduling preferences and always restores them),
+`python_tests/test_task_rest_writes.py` checks how REST Task writes differ,
+`python_tests/test_create_events.py` replays the JSON-RPC-only
 `create_event_mutations` (the order and values of the events logged when
 records are created, ordered by `order_create_events` in
 `src/shotgun_api/event_log.rs`; it needs a HumanUser caller),

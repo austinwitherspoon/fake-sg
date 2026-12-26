@@ -7,9 +7,13 @@
 use rusqlite::{OptionalExtension, Transaction};
 use serde_json::Value;
 
-use super::{current_actor, fault, illegal_link};
+use super::{current_actor, fault, illegal_link, record_playlist_lock};
 use crate::schema::{self, Entity, FieldType, Schema};
-use crate::shotgun_api::{event_log::shares::Share, fault as faults, read::ReadError};
+use crate::shotgun_api::{
+    event_log::{self, Change, shares::Share},
+    fault as faults,
+    read::ReadError,
+};
 
 /// Return a field's quoted scalar column, or `None` when this site lacks it.
 fn column(entity: &Entity, name: &str) -> Option<String> {
@@ -45,25 +49,22 @@ pub(super) fn client_approved(
 
 /// Record who approved a Version and when, or clear both once it is unapproved.
 ///
-/// Only a change from `before` counts. A create always stamps over supplied
-/// values, while an update keeps those the request lists after
-/// `client_approved`. Returns whether anything changed.
+/// Only a change from `before` counts. A create stamps over supplied values. An
+/// update stamps as soon as it writes `client_approved` (see
+/// [`fields_stamped_by`]), so values the request lists later replace the stamps.
+/// Returns whether anything changed.
 pub(super) fn stamp_client_approval(
     entity: &Entity,
     transaction: &Transaction<'_>,
     id: i64,
-    fields: &[Value],
     before: bool,
-    creating: bool,
 ) -> Result<bool, ReadError> {
     let approved = client_approved(entity, transaction, id)?;
     if approved == before {
         return Ok(false);
     }
-    let written = position(fields, "client_approved");
-    let kept = |name: &str| !creating && position(fields, name) > written;
     let mut changed = false;
-    if let Some(at) = column(entity, "client_approved_at").filter(|_| !kept("client_approved_at")) {
+    if let Some(at) = column(entity, "client_approved_at") {
         changed |= transaction.execute(
             &format!(
                 "UPDATE \"Version\" SET {at} = CASE WHEN ?1 THEN strftime('%Y-%m-%dT%H:%M:%SZ', 'now') END WHERE id = ?2"
@@ -71,8 +72,7 @@ pub(super) fn stamp_client_approval(
             (approved, id),
         )? != 0;
     }
-    if !kept("client_approved_by")
-        && let Some(field) = entity.fields.get("client_approved_by")
+    if let Some(field) = entity.fields.get("client_approved_by")
         && let FieldType::Entity(metadata) = &field.data_type
         && let Some((kind_column, id_column)) = field.storage.entity_columns()
     {
@@ -94,6 +94,66 @@ pub(super) fn stamp_client_approval(
         )? != 0;
     }
     Ok(changed)
+}
+
+/// Return the two fields an update stamps when it writes this checkbox, in event order.
+pub(super) fn fields_stamped_by(
+    name: &str,
+    field: &str,
+) -> Option<(&'static str, [&'static str; 2])> {
+    match (name, field) {
+        ("Version", "client_approved") => Some((
+            "client_approved",
+            ["client_approved_at", "client_approved_by"],
+        )),
+        ("Playlist", "locked") => Some(("locked", ["locked_by", "locked_at"])),
+        _ => None,
+    }
+}
+
+/// Write a checkbox with `store`, stamp the fields beside it, and return every change.
+///
+/// The first change is the checkbox's own, and each has the values from right
+/// before and after it, whether or not they differ.
+pub(super) fn stamp_update(
+    schema: &Schema,
+    entity: &Entity,
+    transaction: &Transaction<'_>,
+    (name, id): (&str, i64),
+    (cause, stamped): (&'static str, [&'static str; 2]),
+    store: impl FnOnce() -> Result<bool, ReadError>,
+) -> Result<(bool, Vec<Change>), ReadError> {
+    let read = || -> Result<Vec<(&'static str, Value)>, ReadError> {
+        [cause, stamped[0], stamped[1]]
+            .into_iter()
+            .filter(|field| entity.fields.contains_key(*field))
+            .map(|field| {
+                let value =
+                    event_log::read_field_value(schema, transaction, entity, name, id, field)?;
+                Ok((field, value))
+            })
+            .collect()
+    };
+    let approved = name == "Version" && client_approved(entity, transaction, id)?;
+    let before = read()?;
+    let mut changed = store()?;
+    changed |= if name == "Version" {
+        stamp_client_approval(entity, transaction, id, approved)?
+    } else {
+        record_playlist_lock(entity, transaction, id)?
+    };
+    let changes = before
+        .into_iter()
+        .zip(read()?)
+        .map(|((field, old), (_, new))| Change {
+            cause,
+            field,
+            old,
+            new,
+            renamed: None,
+        })
+        .collect();
+    Ok((changed, changes))
 }
 
 /// Give a new Project the site's "Start From Scratch" Project as its `layout_project`.
@@ -184,6 +244,11 @@ pub(super) fn follow_local_path(
     Ok(())
 }
 
+/// Name a Ticket or Delivery by its ID and title.
+pub(in crate::shotgun_api) fn numbered_name(id: i64, title: Option<&str>) -> String {
+    format!("#{id}: {}", title.unwrap_or("(No Title)"))
+}
+
 /// Rebuild a Ticket's or Delivery's display name, `#<id>: <title>`.
 pub(super) fn update_numbered_display_name(
     entity: &Entity,
@@ -197,12 +262,15 @@ pub(super) fn update_numbered_display_name(
     ) else {
         return Ok(());
     };
-    transaction.execute(
-        &format!(
-            "UPDATE {} SET {display} = '#' || id || ': ' || COALESCE({title}, '(No Title)') WHERE id = ?1",
-            schema::quote(name)
-        ),
+    let table = schema::quote(name);
+    let title: Option<String> = transaction.query_row(
+        &format!("SELECT {title} FROM {table} WHERE id = ?1"),
         [id],
+        |row| row.get(0),
+    )?;
+    transaction.execute(
+        &format!("UPDATE {table} SET {display} = ?1 WHERE id = ?2"),
+        (numbered_name(id, title.as_deref()), id),
     )?;
     Ok(())
 }

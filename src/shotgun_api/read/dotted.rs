@@ -240,6 +240,49 @@ pub(in crate::shotgun_api) fn leaf_through(
     )
 }
 
+/// Build SQL for the value a read returns for a field of an entity type's row.
+///
+/// Reads show a checkbox without a value as unchecked, while filters, sorts,
+/// and groups tell the two apart.
+pub(in crate::shotgun_api) fn shown_sql(
+    schema: &Schema,
+    owner: &str,
+    entity: &Entity,
+    leaf: &str,
+    alias: &str,
+) -> ReadResult<String> {
+    let sql = leaf_sql(schema, owner, entity, leaf, alias)?;
+    let checkbox = entity
+        .fields
+        .get(leaf)
+        .is_some_and(|field| matches!(field.data_type, FieldType::Checkbox(_)));
+    Ok(if checkbox {
+        format!("COALESCE({sql}, 0)")
+    } else {
+        sql
+    })
+}
+
+/// Build a correlated scalar subquery for the value a read returns for a path's final field.
+///
+/// This is [`leaf_through`] with [`shown_sql`] at its end.
+pub(in crate::shotgun_api) fn shown_through(
+    schema: &Schema,
+    hops: &[Hop<'_>],
+    alias: &str,
+    leaf: (&str, &Entity, &str),
+    has_retired_table: bool,
+) -> ReadResult<SqlExpr> {
+    let (owner, entity, name) = leaf;
+    resolve_through(
+        hops,
+        alias,
+        &|alias| shown_sql(schema, owner, entity, name, alias),
+        0,
+        has_retired_table,
+    )
+}
+
 /// Follow single-entity hops one nesting level at a time, giving each target
 /// its own SQL alias, and read `leaf` from the last row.
 fn resolve_through(

@@ -14,6 +14,8 @@ use crate::{
 };
 
 /// Read the active `(entity_type, entity_id)` targets of a routed multi-entity field.
+///
+/// A retired owner's links count too, although reading the record hides them.
 pub(in crate::shotgun_api) fn read_multi_links(
     schema: &Schema,
     transaction: &Transaction<'_>,
@@ -42,7 +44,7 @@ pub(in crate::shotgun_api) fn read_multi_links(
     let target_type = schema::quote(route.target_type);
     let target_id = schema::quote(route.target_id);
     let visibility = if has_retirement {
-        crate::shotgun_api::read::connection_visibility(&route, "c")
+        crate::shotgun_api::read::target_visibility(&route, "c")
     } else {
         String::new()
     };
@@ -52,9 +54,14 @@ pub(in crate::shotgun_api) fn read_multi_links(
         " AND ?3 IS NOT NULL"
     };
     let source = crate::shotgun_api::read::route_source(&route);
+    let order = if follows_connections(owner, field_name) {
+        "c.id".to_owned()
+    } else {
+        format!("c.{target_type}, c.{target_id}")
+    };
     let mut statement = transaction.prepare(&format!(
         "SELECT c.{target_type}, c.{target_id} FROM {source} c \
-         WHERE c.{source_type} = ?1 AND c.{source_id} = ?2{active_connection}{visibility}"
+         WHERE c.{source_type} = ?1 AND c.{source_id} = ?2{active_connection}{visibility} ORDER BY {order}"
     ))?;
     let rows = statement
         .query_map((owner, owner_id, route.join), |row| {
@@ -64,7 +71,28 @@ pub(in crate::shotgun_api) fn read_multi_links(
     Ok(Some(rows))
 }
 
+/// Tell whether Shotgun goes through a field's links in the order they were made.
+///
+/// It goes through most other fields by the ID of the linked record. Its schema
+/// doesn't say which do what, so these are the fields that were observed. A few,
+/// such as `Shot.assets`, come back in no fixed order there and use IDs here.
+fn follows_connections(owner: &str, field_name: &str) -> bool {
+    matches!(
+        (owner, field_name),
+        ("Task", "upstream_tasks" | "notes")
+            | ("Note", "tasks")
+            | ("Asset", "assets" | "parents")
+            | (
+                "PublishedFile",
+                "upstream_published_files" | "downstream_published_files"
+            )
+    )
+}
+
 /// Reconcile a routed multi-entity field without replacing unchanged Connection rows.
+///
+/// Editing a Task's dependencies moves the Tasks they place after each one it
+/// removes. Added ones are all stored before the first of them moves anything.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update_multi(
     schema: &Schema,
@@ -161,7 +189,7 @@ pub(super) fn update_multi(
     let target_type = schema::quote(route.target_type);
     let target_id = schema::quote(route.target_id);
     let visibility = if has_retirement {
-        crate::shotgun_api::read::connection_visibility(&route, "c")
+        crate::shotgun_api::read::target_visibility(&route, "c")
     } else {
         String::new()
     };
@@ -185,17 +213,33 @@ pub(super) fn update_multi(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     drop(statement);
-    let mut existing = std::collections::BTreeMap::new();
-    for (id, kind, target, visible) in rows {
-        if existing.insert((kind, target), (id, visible)).is_some() {
-            return Err(fault(format!(
-                "Duplicate connection for {owner}.{field_name}"
-            )));
-        }
-    }
+    // A revived Task can have the same assignee twice, and keeps or loses both.
+    let mut existing: Vec<_> = rows
+        .into_iter()
+        .map(|(id, kind, target, visible)| ((kind, target), (id, visible)))
+        .collect();
+    existing.sort();
+    let linked = |link: &(String, i64)| existing.iter().any(|(other, _)| other == link);
     let mut changed = false;
+    let dependencies = route.join == "TaskDependency";
+    let mut moves = dependencies.then(|| {
+        super::task_schedule::LinkMoves::new(
+            schema,
+            transaction,
+            (owner_id, field_name),
+            method == "create",
+        )
+    });
+    if let Some(moves) = &mut moves {
+        moves.read(existing.iter().map(|((_, id), _)| *id))?;
+    }
+    let mut added = Vec::new();
+    let mut current = existing.clone();
+    if dependencies && field_name == "upstream_tasks" {
+        current.sort_by_key(|(_, (id, _))| *id);
+    }
     if mode != "add" {
-        for (link, (id, visible)) in &existing {
+        for (link, (id, visible)) in &current {
             let remove = if mode == "set" {
                 !desired.contains(link)
             } else {
@@ -237,6 +281,9 @@ pub(super) fn update_multi(
                         )?;
                     }
                     transaction.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [id])?;
+                    if let Some(moves) = &mut moves {
+                        moves.follow(link.1)?;
+                    }
                 }
                 changed = true;
             }
@@ -247,7 +294,7 @@ pub(super) fn update_multi(
         && let Some((kind_column, id_column)) = route.reverse_columns
     {
         // The source destroys the named Phases even when another Project has them.
-        for (_, id) in desired.iter().filter(|link| !existing.contains_key(link)) {
+        for (_, id) in desired.iter().filter(|link| !linked(link)) {
             transaction.execute(
                 &format!(
                     "UPDATE {table} SET {} = NULL, {} = NULL WHERE id = ?1",
@@ -261,8 +308,19 @@ pub(super) fn update_multi(
     if mode != "remove" {
         let enforce_polymorphic = prefs.enforce_type_validation_polymorphic_multi_entities_fields();
         let check_projects = prefs.enable_projects_checks_on_entity_field_updates();
-        for (kind, id) in &desired {
-            if !existing.contains_key(&(kind.clone(), *id)) {
+        // Connections are made in the request's order.
+        let mut wanted: Vec<_> = desired.iter().collect();
+        wanted.sort_by_key(|(kind, id)| {
+            links.iter().position(|link| {
+                link.get("type").and_then(Value::as_str) == Some(kind)
+                    && link.get("id").and_then(Value::as_i64) == Some(*id)
+            })
+        });
+        if let Some(moves) = &mut moves {
+            moves.read(desired.iter().map(|(_, id)| *id))?;
+        }
+        for (kind, id) in wanted {
+            if !linked(&(kind.clone(), *id)) {
                 if enforce_polymorphic
                     && let Some(detail) =
                         link_type_error(method, owner, field_name, field, kind, true)?
@@ -285,7 +343,7 @@ pub(super) fn update_multi(
                     )?;
                 }
             }
-            if existing.contains_key(&(kind.clone(), *id)) {
+            if linked(&(kind.clone(), *id)) {
                 continue;
             }
             if owner == "Version"
@@ -317,15 +375,14 @@ pub(super) fn update_multi(
                     &format!("INSERT INTO {table} (id, {source_type}, {source_id}, {target_type}, {target_id}) VALUES (?1, ?2, ?3, ?4, ?5)"),
                     rusqlite::params![connection_id, owner, owner_id, kind, id],
                 )?;
-                if route.join == "TaskDependency" {
+                if dependencies {
                     crate::shotgun_api::dependency::initialize_connection(
                         schema,
                         transaction,
                         connection_id,
                     )?;
-                }
-                if (route.join.ends_with("Connection")
-                    || matches!(route.join, "NoteLink" | "TaskDependency"))
+                    added.push((connection_id, *id));
+                } else if (route.join.ends_with("Connection") || route.join == "NoteLink")
                     && schema
                         .entities
                         .get(route.join)
@@ -337,6 +394,8 @@ pub(super) fn update_multi(
                         owner,
                         owner_id,
                     )?;
+                    // A record being created has no stored Project yet.
+                    let conn_project = conn_project.or(owner_project_id);
                     crate::shotgun_api::event_log::log_entity_new(
                         schema,
                         transaction,
@@ -347,6 +406,27 @@ pub(super) fn update_multi(
                 }
             }
             changed = true;
+        }
+    }
+    let project_of = |kind: &str, id: i64| {
+        crate::shotgun_api::event_log::entity_project_id(schema, transaction, kind, id)
+    };
+    for (connection_id, other) in added {
+        // A Task being created has no stored Project yet.
+        let project = if method == "update" {
+            project_of(route.join, connection_id)?
+        } else {
+            project_of("Task", other)?.filter(|project| owner_project_id == Some(*project))
+        };
+        crate::shotgun_api::event_log::log_entity_new(
+            schema,
+            transaction,
+            route.join,
+            connection_id,
+            project,
+        )?;
+        if let Some(moves) = &mut moves {
+            moves.follow(other)?;
         }
     }
     Ok(changed)

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use super::fault;
 use crate::schema::{self, Entity, Schema};
-use crate::shotgun_api::{fault as faults, read::ReadError};
+use crate::shotgun_api::{event_log::Change, fault as faults, read::ReadError};
 
 /// A Phase's dates and whether it is a milestone.
 pub(super) struct PhaseDates {
@@ -53,16 +53,6 @@ fn column(entity: &Entity, name: &str) -> Result<String, ReadError> {
         .and_then(|field| field.storage.scalar_column())
         .map(schema::quote)
         .ok_or_else(|| fault(format!("Phase {name} storage is unavailable")))
-}
-
-/// One value change made while a Phase's fields were applied in request order.
-pub(in crate::shotgun_api) struct Change {
-    /// The requested field that caused the change.
-    pub(in crate::shotgun_api) cause: &'static str,
-    /// The field that changed: `cause` itself or a date it dragged along.
-    pub(in crate::shotgun_api) field: &'static str,
-    pub(in crate::shotgun_api) old: Value,
-    pub(in crate::shotgun_api) new: Value,
 }
 
 impl PhaseDates {
@@ -144,6 +134,7 @@ impl PhaseDates {
                         field,
                         old: old.clone(),
                         new,
+                        renamed: None,
                     });
                 }
             }
