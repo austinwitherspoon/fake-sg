@@ -201,7 +201,12 @@ fn read_webhook(row: &Row<'_>) -> rusqlite::Result<Webhook> {
 pub(crate) fn list(database: &Database) -> WebhookResult<Vec<Webhook>> {
     let connection = database.open_read_only()?;
     connection.busy_timeout(Duration::from_secs(5))?;
-    if !has_tables(&connection)? {
+    read_all(&connection)
+}
+
+/// Read every webhook through an open connection, oldest first.
+fn read_all(connection: &Connection) -> WebhookResult<Vec<Webhook>> {
+    if !has_tables(connection)? {
         return Ok(Vec::new());
     }
     Ok(connection
@@ -278,24 +283,26 @@ pub(crate) fn update(
     settings: Settings,
     restart: bool,
 ) -> WebhookResult<()> {
-    let stopped = status(database, webhook)?;
-    let connection = open(database)?;
+    let mut connection = open(database)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if restart {
+        let stopped = health(&transaction, webhook)?;
         webhook.healthy_since = Utc::now().timestamp();
         if matches!(stopped, "disabled" | "failed") {
-            webhook.last_event = newest_event(&connection)?;
-            connection.execute(
+            webhook.last_event = newest_event(&transaction)?;
+            transaction.execute(
                 "UPDATE _fake_sg_webhooks SET last_event = MAX(last_event, ?2) WHERE id = ?1",
                 params![webhook.id, webhook.last_event],
             )?;
         }
-        connection.execute(
+        transaction.execute(
             "UPDATE _fake_sg_webhooks SET healthy_since = ?2 WHERE id = ?1",
             params![webhook.id, webhook.healthy_since],
         )?;
     }
     webhook.settings = settings;
-    save(&connection, webhook)?;
+    save(&transaction, webhook)?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -322,11 +329,16 @@ pub(crate) fn delivery_count(database: &Database, id: &str) -> WebhookResult<i64
 ///
 /// One failure in the last day makes it unstable, and 100 stop it.
 pub(crate) fn status(database: &Database, webhook: &Webhook) -> WebhookResult<&'static str> {
+    health(&database.open_read_only()?, webhook)
+}
+
+/// Work out [`status`] through an open connection, as part of its transaction.
+fn health(connection: &Connection, webhook: &Webhook) -> WebhookResult<&'static str> {
     if webhook.settings.disabled {
         return Ok("disabled");
     }
     let since = webhook.healthy_since.max(Utc::now().timestamp() - DAY);
-    let failures: i64 = database.open_read_only()?.query_row(
+    let failures: i64 = connection.query_row(
         "SELECT COUNT(*) FROM _fake_sg_webhook_deliveries \
          WHERE webhook_id = ?1 AND status = 'failed' AND event_time >= ?2",
         params![webhook.id, since],
@@ -539,15 +551,20 @@ fn payload(data: Value) -> Value {
 
 /// Take the next delivery a webhook owes, moving its position past the events used.
 ///
-/// Returns `None` once it has seen every event. A stopped webhook skips them.
+/// Returns `None` once it has seen every event. A stopped webhook skips them. Its
+/// state is read in the transaction that moves its position, so a client that
+/// activates it meanwhile doesn't lose the events that follow.
 fn take_next(database: &Database, id: &str) -> WebhookResult<Option<(Webhook, Pending)>> {
     loop {
-        let Some(mut webhook) = find(database, id)? else {
-            return Ok(None);
-        };
-        let stopped = matches!(status(database, &webhook)?, "disabled" | "failed");
         let mut connection = open(database)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut webhook) = read_all(&transaction)?
+            .into_iter()
+            .find(|webhook| webhook.id == id)
+        else {
+            return Ok(None);
+        };
+        let stopped = matches!(health(&transaction, &webhook)?, "disabled" | "failed");
         let events = events_after(&transaction, webhook.last_event)?;
         let Some(&(newest, _)) = events.last() else {
             return Ok(None);
@@ -1029,6 +1046,65 @@ mod tests {
         shorten(&mut large);
         assert_eq!(large["meta"], json!({"type": "attribute_change"}));
         assert!(large["warning"].is_string());
+    }
+
+    /// Deliver an event logged just after a webhook is active again.
+    ///
+    /// Another connection activates it while a delivery task waits to write, so
+    /// the task must not act on having seen it disabled. The database is a file,
+    /// because in-memory ones don't let the task read while another writes.
+    #[test]
+    fn activating_a_webhook_beats_a_waiting_task() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("site.sqlite");
+        let source = Connection::open(&path).unwrap();
+        source
+            .execute_batch(
+                "CREATE TABLE EventLogEntry (id INTEGER PRIMARY KEY, event_type TEXT, \
+                 attribute_name TEXT, created_at TEXT, session_uuid TEXT, meta TEXT, \
+                 user__type TEXT, user__id INTEGER, entity__type TEXT, entity__id INTEGER, \
+                 project__type TEXT, project__id INTEGER);",
+            )
+            .unwrap();
+        drop(source);
+        let database = Database::file(path);
+        let mut disabled = settings(json!({"Shot": {"create": []}}));
+        disabled.disabled = true;
+        create(&database, "hook".into(), disabled, "http://site.invalid").unwrap();
+        let log = |connection: &Connection, id: i64| {
+            connection
+                .execute(
+                    "INSERT INTO EventLogEntry (id, event_type, entity__type, entity__id) \
+                     VALUES (?1, 'Shotgun_Shot_New', 'Shot', ?1)",
+                    [id],
+                )
+                .unwrap();
+        };
+        let mut writer = open(&database).unwrap();
+        log(&writer, 1);
+        let transaction = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let task = {
+            let database = database.clone();
+            std::thread::spawn(move || {
+                take_next(&database, "hook")
+                    .unwrap()
+                    .map(|(_, pending)| pending.request_body)
+            })
+        };
+        // Give the task time to reach the lock this transaction holds.
+        std::thread::sleep(Duration::from_millis(300));
+        transaction
+            .execute(
+                "UPDATE _fake_sg_webhooks SET disabled = 0, last_event = 1",
+                [],
+            )
+            .unwrap();
+        log(&transaction, 2);
+        transaction.commit().unwrap();
+        let sent = task.join().unwrap().expect("the new event is delivered");
+        assert_eq!(sent["data"]["event_log_entry_id"], 2);
     }
 
     /// Write event times with microseconds and a space.
