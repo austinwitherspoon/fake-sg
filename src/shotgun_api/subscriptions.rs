@@ -5,13 +5,12 @@
 //! for every valid credential, whatever the parameters; a rejected credential
 //! gets its authentication fault first. That is the default here (see
 //! [`not_found`]). The `user_subscriptions` server option instead keeps
-//! subscriptions in SQLite following `shotgun_api3`'s documented contract, so
-//! client code that manages subscriptions can be tested end-to-end. No server
-//! has been observed storing subscriptions, so that mode's validation faults
-//! are fake-sg's own.
+//! subscriptions in SQLite and answers like a hosted 8.91 site, whose request
+//! and result shapes and faults were reported in python-api issue 463. The
+//! per-user error text is fake-sg's own.
 
 use rusqlite::{Connection, params};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::database::Database;
 
@@ -73,13 +72,12 @@ fn is_valid_subscription(value: &Value) -> bool {
 
 /// Handle Shotgun's `user_subscriptions_read` JSON-RPC method.
 ///
-/// Returns an array of `{"humanUserId": <id>, "subscription": <value>}` objects
-/// for active `HumanUser` records that have stored subscriptions, ordered by
-/// `humanUserId`.
+/// Returns the subscriptions of active `HumanUser` records keyed by user ID,
+/// in ID order. `shotgun_api3` documents a list, but servers send this hash.
 pub(super) fn user_subscriptions_read(database: &Database) -> Result<Value, ReadError> {
     let conn = database.open_read_only()?;
     if !has_subscriptions_table(&conn)? {
-        return Ok(json!([]));
+        return Ok(json!({}));
     }
     let has_retired = has_retired_table(&conn)?;
     let query = if has_retired {
@@ -101,88 +99,73 @@ pub(super) fn user_subscriptions_read(database: &Database) -> Result<Value, Read
     let rows: Vec<(i64, String)> = stmt
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut results = Vec::with_capacity(rows.len());
+    let mut results = Map::new();
     for (user_id, raw_json) in rows {
         let subscription: Value = serde_json::from_str(&raw_json).unwrap_or(Value::Null);
-        results.push(json!({
-            "humanUserId": user_id,
-            "subscription": subscription,
-        }));
+        results.insert(user_id.to_string(), subscription);
     }
-    Ok(Value::Array(results))
+    Ok(Value::Object(results))
 }
 
 /// Handle Shotgun's `user_subscriptions_create` JSON-RPC method.
 ///
-/// Validates each entry in `params.users`, checks that each `humanUserId`
-/// exists as a `HumanUser`, upserts all subscriptions in one transaction, and
-/// returns `{"status": "success"}` as expected by `shotgun_api3`.
+/// Takes a hash of user IDs to subscriptions and returns a hash of the same
+/// IDs to an error message, or null for users whose subscription was stored.
+/// As observed on an 8.91 site, `shotgun_api3`'s own `{"users": [...]}`
+/// request faults because `users` is not a user ID (python-api issue 463).
 pub(super) fn user_subscriptions_create(
     database: &Database,
     params: Option<&Value>,
 ) -> Result<Value, ReadError> {
-    let Some(users) = params
-        .and_then(|p| p.get("users"))
-        .and_then(Value::as_array)
-    else {
-        return Err(fault(
-            "API user_subscriptions_create() 'users' must be an array.",
-        ));
-    };
-    let mut parsed = Vec::with_capacity(users.len());
-    for entry in users {
-        let Some(obj) = entry.as_object() else {
+    let assignments = match params {
+        Some(Value::Object(assignments)) => assignments,
+        value => {
+            let class = super::write::ruby_class(value.unwrap_or(&Value::Null));
             return Err(fault(format!(
-                "API user_subscriptions_create() invalid user subscription entry:\n{}",
-                super::read::ruby_value(entry)
-            )));
-        };
-        let Some(user_id) = obj
-            .get("humanUserId")
-            .and_then(Value::as_i64)
-            .filter(|id| *id > 0)
-        else {
-            return Err(fault(format!(
-                "API user_subscriptions_create() invalid/missing integer 'humanUserId':\n{}",
-                super::read::ruby_value(entry)
-            )));
-        };
-        let subscription = obj.get("subscription").unwrap_or(&Value::Null);
-        if !is_valid_subscription(subscription) {
-            return Err(fault(format!(
-                "API user_subscriptions_create() invalid 'subscription' value:\n{}",
-                super::read::ruby_value(subscription)
+                "Uncaught exception! no implicit conversion of {class} into Hash"
             )));
         }
-        parsed.push((user_id, subscription.clone()));
+    };
+    let mut parsed = Vec::with_capacity(assignments.len());
+    for (key, subscription) in assignments {
+        let user_id = key.parse::<i64>().ok().filter(|id| *id > 0);
+        let Some(user_id) = user_id else {
+            return Err(fault(format!(
+                "Uncaught exception! Invalid humanUserId {key}"
+            )));
+        };
+        parsed.push((key, user_id, subscription));
     }
     let mut conn = database.open_read_write()?;
     let transaction = conn.transaction()?;
     ensure_table(&transaction)?;
-    for (user_id, _) in &parsed {
+    let mut results = Map::new();
+    for (key, user_id, subscription) in parsed {
         let exists: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM \"HumanUser\" WHERE id = ?1)",
             [user_id],
             |row| row.get(0),
         )?;
-        if !exists {
-            return Err(fault(format!(
-                "API user_subscriptions_create() user not found: HumanUser {user_id}"
-            )));
-        }
-    }
-    for (user_id, subscription) in parsed {
-        let serialized =
-            serde_json::to_string(&subscription).map_err(|err| ReadError::Internal(err.into()))?;
-        transaction.execute(
-            "INSERT INTO _fake_sg_user_subscriptions (user_id, subscription_json) \
-             VALUES (?1, ?2) \
-             ON CONFLICT(user_id) DO UPDATE SET subscription_json = excluded.subscription_json",
-            params![user_id, serialized],
-        )?;
+        let error = if !exists {
+            json!(format!("HumanUser {user_id} not found"))
+        } else if !is_valid_subscription(subscription) {
+            json!(format!(
+                "Invalid subscription: {}",
+                super::read::ruby_value(subscription)
+            ))
+        } else {
+            transaction.execute(
+                "INSERT INTO _fake_sg_user_subscriptions (user_id, subscription_json) \
+                 VALUES (?1, ?2) \
+                 ON CONFLICT(user_id) DO UPDATE SET subscription_json = excluded.subscription_json",
+                params![user_id, subscription.to_string()],
+            )?;
+            Value::Null
+        };
+        results.insert(key.clone(), error);
     }
     transaction.commit()?;
-    Ok(json!({"status": "success"}))
+    Ok(Value::Object(results))
 }
 
 #[cfg(test)]
@@ -214,31 +197,30 @@ mod tests {
         drop(conn);
         let db = Database::file(db);
 
-        assert_eq!(user_subscriptions_read(&db).unwrap(), json!([]));
-        let created = user_subscriptions_create(
-            &db,
-            Some(&json!({
-                "users": [
-                    {"humanUserId": 2, "subscription": ["a", "b"]},
-                    {"humanUserId": 1, "subscription": "pro"}
-                ]
-            })),
-        )
-        .unwrap();
-        assert_eq!(created, json!({"status": "success"}));
+        assert_eq!(user_subscriptions_read(&db).unwrap(), json!({}));
+        let created =
+            user_subscriptions_create(&db, Some(&json!({"2": ["a", "b"], "1": "pro", "9": "pro"})))
+                .unwrap();
+        assert_eq!(
+            created,
+            json!({"2": null, "1": null, "9": "HumanUser 9 not found"})
+        );
         assert_eq!(
             user_subscriptions_read(&db).unwrap(),
-            json!([
-                {"humanUserId": 1, "subscription": "pro"},
-                {"humanUserId": 2, "subscription": ["a", "b"]}
-            ])
+            json!({"1": "pro", "2": ["a", "b"]})
         );
-        assert!(
-            user_subscriptions_create(
-                &db,
-                Some(&json!({"users": [{"humanUserId": 1, "subscription": 42}]}))
-            )
-            .is_err()
-        );
+        for (request, expected) in [
+            (
+                json!({"users": [{"humanUserId": 1, "subscription": "pro"}]}),
+                "Uncaught exception! Invalid humanUserId users",
+            ),
+            (
+                json!([{"humanUserId": 1, "subscription": "pro"}]),
+                "Uncaught exception! no implicit conversion of Array into Hash",
+            ),
+        ] {
+            let error = user_subscriptions_create(&db, Some(&request)).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
     }
 }

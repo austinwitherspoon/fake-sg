@@ -65,7 +65,9 @@ def test_rest_sections_select_shared_standalone_captures() -> None:
     excluded = {
         "authentication_queries", "permission_queries", "subscription_queries", "hours_per_day_mutations",
         "thumbnail_queries", "calculated_field_queries", "create_event_mutations",
+        "task_schedule_rules",
         "time_log_totals",
+        "magic_field_mutations",
     }
     sections = set(capture_shotgun_queries.REST_SECTIONS)
     assert not sections & excluded
@@ -864,9 +866,11 @@ def test_seed_and_capture_use_one_client_and_save_only_completed_results(
     monkeypatch.setattr(capture_shotgun_queries, "capture_task_split_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_task_dependency_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_hours_per_day_mutations", lambda *_args: [])
+    monkeypatch.setattr(capture_shotgun_queries, "capture_task_schedule_rules", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_task_template_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_create_event_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_time_log_totals", lambda *_args: [])
+    monkeypatch.setattr(capture_shotgun_queries, "capture_magic_field_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_thumbnail_queries", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_project_calendar_mutations", lambda *_args: [])
     monkeypatch.setattr(capture_shotgun_queries, "capture_user_calendar_mutations", lambda *_args: [])

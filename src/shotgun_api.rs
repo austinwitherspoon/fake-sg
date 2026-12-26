@@ -20,8 +20,10 @@ use crate::{ServerOptions, SharedSchema, database::Database, preferences::SitePr
 
 mod activity;
 mod computed;
+mod custom_entities;
 mod decimal;
 mod dependency;
+mod derived;
 mod enablement;
 mod event_log;
 mod export_page;
@@ -33,6 +35,7 @@ mod image_source;
 pub(crate) mod json_text;
 mod nav;
 mod note_thread;
+mod permission_groups;
 mod permissions;
 pub(crate) mod read;
 pub(crate) mod ruby;
@@ -88,6 +91,10 @@ pub fn routes(file_storage: &crate::file_storage::FileStorage) -> Router {
         )
         .route("/thumbnail/api_image/{id}", get(upload::thumbnail_image))
         .route(
+            upload::PENDING_THUMBNAIL_PATH,
+            get(upload::pending_thumbnail),
+        )
+        .route(
             "/thumbnail/filmstrip/{entity_type}/{id}",
             get(upload::thumbnail_filmstrip),
         )
@@ -137,6 +144,10 @@ enum RpcMethod {
     NavSearch,
     ExportPage,
     UpdateProjectLastAccessed,
+    CustomEntity(custom_entities::Action),
+    SchemaPermissionGroupRead,
+    SchemaPermissionEntityRead,
+    SchemaPermissionFieldRead,
 }
 
 impl RpcMethod {
@@ -154,6 +165,10 @@ impl RpcMethod {
                 | Self::SchemaEntityRead
                 | Self::UserSubscriptionsRead
                 | Self::UserSubscriptionsCreate
+                | Self::CustomEntity(_)
+                | Self::SchemaPermissionGroupRead
+                | Self::SchemaPermissionEntityRead
+                | Self::SchemaPermissionFieldRead
         )
     }
 
@@ -191,6 +206,15 @@ impl RpcMethod {
             "nav_search" => Some(Self::NavSearch),
             "export_page" => Some(Self::ExportPage),
             "update_project_last_accessed_by_current_user" => Some(Self::UpdateProjectLastAccessed),
+            "custom_entity_read" => Some(Self::CustomEntity(custom_entities::Action::Read)),
+            "custom_entity_enable" => Some(Self::CustomEntity(custom_entities::Action::Enable)),
+            "custom_entity_configure" => {
+                Some(Self::CustomEntity(custom_entities::Action::Configure))
+            }
+            "custom_entity_disable" => Some(Self::CustomEntity(custom_entities::Action::Disable)),
+            "schema_permission_group_read" => Some(Self::SchemaPermissionGroupRead),
+            "schema_permission_entity_read" => Some(Self::SchemaPermissionEntityRead),
+            "schema_permission_field_read" => Some(Self::SchemaPermissionFieldRead),
             _ => None,
         }
     }
@@ -235,8 +259,8 @@ pub(crate) fn op_info(context: &OpContext) -> Result<Value, fault::OpError> {
     let conn = context.database.open_read_only()?;
     let page_limit = SitePreferences::load(&conn)?.api_max_entities_per_page();
     Ok(json!({
-            "version": [8, 87, 0],
-            "full_version": [8, 87, 0, 0],
+            "version": [8, 91, 0],
+            "full_version": [8, 91, 0, 0],
             // S3 must stay off unless fake-sg implements the S3-style upload
             // endpoints (`/upload/api_get_upload_link_info`,
             // `api_get_upload_link_for_part`, `api_complete_multipart_upload`,
@@ -286,6 +310,22 @@ fn request_session_uuid(payload: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Word the source's fault for a missing, misshapen, or unknown `method_name`.
+///
+/// The source reports it before looking at the credentials, without an error code.
+fn unknown_method(name: Option<&Value>) -> String {
+    match name {
+        Some(Value::String(name)) if !name.is_empty() => format!(
+            "Uncaught exception! undefined method '{name}' for an instance of API3Handler"
+        ),
+        None | Some(Value::Null | Value::String(_)) => "Error: Missing required parameter \"method_name\". Please include a valid method_name in the request payload.".to_owned(),
+        Some(name) => format!(
+            "Uncaught exception! {} is not a symbol nor a string",
+            read::ruby_value(name)
+        ),
+    }
+}
+
 /// Handle JSON-RPC requests carrying a `method_name` and parameters.
 ///
 /// `Shotgun._call_rpc` uses this single endpoint for `info`, `find`/`find_one`
@@ -327,7 +367,11 @@ async fn json_rpc(
         .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
         .map(|authority| format!("http://{authority}"));
     let Some(rpc_method) = method else {
-        return not_implemented().into_response();
+        return Json(json!({
+            "exception": true,
+            "message": unknown_method(payload.get("method_name")),
+        }))
+        .into_response();
     };
     if rpc_method == RpcMethod::Info {
         return server_info(OpContext {
@@ -492,6 +536,7 @@ fn is_argument_fault(method: &str, message: &str) -> bool {
 }
 
 /// Shared state needed to execute an API operation for one caller.
+#[derive(Clone)]
 pub(crate) struct OpContext {
     pub(crate) schema: SharedSchema,
     pub(crate) database: Database,
@@ -506,6 +551,21 @@ fn operation_result(
     code: i64,
 ) -> Result<Value, fault::OpError> {
     result.map_err(|error| fault::OpError::from_read(error, code))
+}
+
+/// Tell whether the caller's role allows a site-wide rule, such as `api_webhooks_access`.
+///
+/// Callers without permission checks are allowed everything.
+pub(crate) fn op_allows(context: &OpContext, rule_type: &str) -> Result<bool, fault::OpError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    let connection = context.database.open_read_only()?;
+    write::initialize_actor(&schema, &connection, context.claim.as_ref())?;
+    Ok(
+        match permissions::ReadPermissions::load(&schema, &connection)? {
+            Some(permissions) => permissions.allows(rule_type)?,
+            None => true,
+        },
+    )
 }
 
 /// Read requested site preferences, rejecting a missing or invalid preference list.
@@ -597,6 +657,13 @@ pub(crate) fn op_stored_file(
     )?)
 }
 
+/// Answer a REST download of an unexpanded image value whose thumbnail is pending.
+///
+/// Returns `None` for any other value; see `upload::pending_download`.
+pub(crate) fn pending_download(reference: &str, original: bool) -> Option<Response> {
+    upload::is_pending(reference).then(|| upload::pending_download(original))
+}
+
 /// Serve stored file bytes with their content type, streaming directory-backed files.
 pub(crate) async fn stored_file_response(
     content_type: &str,
@@ -615,31 +682,90 @@ pub(crate) fn op_write(
     session_uuid: Option<&str>,
     rules: write::ValueRules,
 ) -> Result<Value, fault::OpError> {
-    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
-    operation_result(
-        write::write(
-            &schema,
-            &context.database,
-            method,
-            params,
-            context.origin.as_deref(),
-            context.claim.as_ref(),
-            session_uuid,
-            rules,
-            context.options.create_with_ids,
-        ),
-        104,
-    )
+    let result = {
+        let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+        operation_result(
+            write::write(
+                &schema,
+                &context.database,
+                method,
+                params,
+                context.origin.as_deref(),
+                context.claim.as_ref(),
+                session_uuid,
+                rules,
+                context.options.create_with_ids,
+            ),
+            104,
+        )?
+    };
+    if params.is_some_and(names_step) {
+        update_step_columns(context).map_err(fault::OpError::Internal)?;
+    }
+    Ok(result)
 }
 
-/// Run a summary against the shared engine for the current caller.
+/// Tell whether mutation parameters, or any request of a batch, write a pipeline Step.
+fn names_step(params: &Value) -> bool {
+    match params {
+        Value::Array(requests) => requests.iter().any(names_step),
+        Value::Object(request) => {
+            request.get("type").and_then(Value::as_str) == Some("Step")
+                || request.get("requests").is_some_and(names_step)
+        }
+        _ => false,
+    }
+}
+
+/// Bring the `step_<id>` columns in line with the site's pipeline Steps.
+fn update_step_columns(
+    context: &OpContext,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let mut connection = context.database.open_read_write()?;
+    let mut schema = context.schema.write().unwrap_or_else(|e| e.into_inner());
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut changed = schema.clone();
+    enablement::sync_step_columns(&mut changed, &transaction)?;
+    if changed != *schema {
+        changed.save_changes(&schema, &transaction)?;
+        transaction.commit()?;
+        *schema = changed;
+    }
+    Ok(())
+}
+
+/// Run a JSON-RPC summary against the shared engine for the current caller.
 pub(crate) fn op_summarize(
     context: &OpContext,
     params: Option<&Value>,
 ) -> Result<Value, fault::OpError> {
+    summarize_as(context, params, read::ReadStyle::JsonRpc)
+}
+
+/// Run a REST summary, whose filters can't use the legacy `tag_list` field.
+pub(crate) fn op_rest_summarize(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, fault::OpError> {
+    summarize_as(context, params, read::ReadStyle::Rest)
+}
+
+/// Run a summary whose filters follow the given transport's rules.
+fn summarize_as(
+    context: &OpContext,
+    params: Option<&Value>,
+    style: read::ReadStyle,
+) -> Result<Value, fault::OpError> {
     let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
     operation_result(
-        summarize::summarize(&schema, &context.database, params, context.claim.as_ref()),
+        summarize::summarize(
+            &schema,
+            &context.database,
+            params,
+            context.claim.as_ref(),
+            style,
+        ),
         104,
     )
 }
@@ -856,6 +982,37 @@ pub(crate) fn op_user_subscriptions_create(
     }
     operation_result(
         subscriptions::user_subscriptions_create(&context.database, params),
+        103,
+    )
+}
+
+/// List the permission groups the caller may inspect.
+pub(crate) fn op_permission_groups(
+    context: &OpContext,
+    params: Option<&Value>,
+) -> Result<Value, fault::OpError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    operation_result(
+        permission_groups::group_read(&schema, &context.database, params, context.claim.as_ref()),
+        103,
+    )
+}
+
+/// Read a permission group's access to an entity type, or to its fields with `fields`.
+pub(crate) fn op_permission_access(
+    context: &OpContext,
+    params: Option<&Value>,
+    fields: bool,
+) -> Result<Value, fault::OpError> {
+    let schema = context.schema.read().unwrap_or_else(|e| e.into_inner());
+    operation_result(
+        permission_groups::access_read(
+            &schema,
+            &context.database,
+            params,
+            context.claim.as_ref(),
+            fields,
+        ),
         103,
     )
 }
@@ -1246,12 +1403,13 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
             match result {
                 Ok(Ok((mut value, url_options))) => {
                     match upload::expand_urls(&mut value, origin.as_deref(), url_options) {
-                        Ok(()) => Json(json!({"results": value})).into_response(),
+                        // Unlike most methods, this one's answer isn't wrapped in `results`.
+                        Ok(()) => Json(value).into_response(),
                         Err(message) => (StatusCode::BAD_REQUEST, message).into_response(),
                     }
                 }
                 Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
-                    "exception": true, "error_code": fault.code, "message": fault.message
+                    "exception": true, "message": fault.message, "error_code": fault.code
                 }))
                 .into_response(),
                 Ok(Err(fault::OpError::Internal(error))) => {
@@ -1303,6 +1461,54 @@ async fn dispatch(rpc_method: RpcMethod, payload: Value, context: OpContext) -> 
                 }
                 Err(error) => {
                     eprintln!("Shotgun {method_name} task failed: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+            }
+        }
+        Some(
+            RpcMethod::CustomEntity(_)
+            | RpcMethod::SchemaPermissionGroupRead
+            | RpcMethod::SchemaPermissionEntityRead
+            | RpcMethod::SchemaPermissionFieldRead,
+        ) => {
+            let params = read_params(&payload).cloned();
+            let context = OpContext {
+                schema,
+                database,
+                claim,
+                origin,
+                options,
+            };
+            let result = tokio::task::spawn_blocking(move || match rpc_method {
+                RpcMethod::CustomEntity(action) => custom_entities::run(
+                    action,
+                    &context.schema,
+                    &context.database,
+                    params.as_ref(),
+                    context.claim.as_ref(),
+                ),
+                RpcMethod::SchemaPermissionGroupRead => {
+                    op_permission_groups(&context, params.as_ref())
+                }
+                kind => op_permission_access(
+                    &context,
+                    params.as_ref(),
+                    kind == RpcMethod::SchemaPermissionFieldRead,
+                ),
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => Json(json!({"results": value})).into_response(),
+                Ok(Err(fault::OpError::Fault(fault))) => Json(json!({
+                    "exception": true, "error_code": fault.code, "message": fault.message
+                }))
+                .into_response(),
+                Ok(Err(fault::OpError::Internal(error))) => {
+                    eprintln!("Shotgun site configuration internal error: {error}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
+                Err(error) => {
+                    eprintln!("Shotgun site configuration task failed: {error}");
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
             }
@@ -1807,8 +2013,10 @@ mod tests {
         let fault::OpError::Fault(fault) = error else {
             panic!("expected a validation fault");
         };
-        assert_eq!(fault.code, 103);
-        assert!(fault.message.ends_with("'users' must be an array."));
+        assert_eq!(
+            fault.message,
+            "Uncaught exception! no implicit conversion of NilClass into Hash"
+        );
     }
 
     /// Return HTTP 500 for internal database failures instead of a Shotgun API client fault.

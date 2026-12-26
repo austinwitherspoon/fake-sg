@@ -212,6 +212,8 @@ pub(super) struct ReadParams {
     pub(super) return_only: Option<String>,
     /// `options[include_archived_projects]`, coerced to a boolean.
     pub(super) include_archived_projects: Option<bool>,
+    /// `options[local_timezone_offset]`: whole hours from UTC for calendar filters.
+    pub(super) local_timezone_offset: Option<i64>,
     /// Simple list filters (`filter[path]=value`), still unchecked raw values.
     pub(super) filter: Option<Map<String, Value>>,
     /// `_search` filters: an array, a hash, or null, with its shape still unchecked.
@@ -380,7 +382,8 @@ pub(super) fn validate_record(
     }
 }
 
-/// Validate `options[include_archived_projects]` and `options[return_only]`.
+/// Validate `options[include_archived_projects]`, `options[return_only]`, and
+/// `options[local_timezone_offset]`.
 ///
 /// An `options` value that is not a hash fails with the reference's 500.
 fn read_options(
@@ -433,10 +436,49 @@ fn read_options(
                     }
                 };
             }
+            if let Some(value) = options.get("local_timezone_offset") {
+                result.local_timezone_offset = timezone_offset(value, failures);
+            }
         }
         Some(_) => return Err(ParamError::ServerError),
     }
     Ok(())
+}
+
+/// Validate a timezone offset: hours between -12 and 14, not counting either end.
+///
+/// Query strings send it as text, which must be a whole number. A JSON body
+/// may send a decimal number, whose fraction the source ignores. Returns `None`
+/// after recording why it is invalid.
+fn timezone_offset(value: &Value, failures: &mut Failures) -> Option<i64> {
+    let path = ["options", "local_timezone_offset"];
+    let hours = match value {
+        Value::Null => {
+            failures.add(&path, "must be filled");
+            return None;
+        }
+        Value::String(text) if text.is_empty() => {
+            failures.add(&path, "must be filled");
+            return None;
+        }
+        Value::Array(items) if items.is_empty() => {
+            failures.add(&path, "must be filled");
+            return None;
+        }
+        Value::Object(items) if items.is_empty() => {
+            failures.add(&path, "must be filled");
+            return None;
+        }
+        Value::String(text) => ruby_integer(text).map(|hours| hours as f64),
+        value => value.as_f64(),
+    };
+    match hours {
+        None => failures.add(&path, "must be an integer"),
+        Some(hours) if hours <= -12.0 => failures.add(&path, "must be greater than -12"),
+        Some(hours) if hours >= 14.0 => failures.add(&path, "must be less than 14"),
+        Some(hours) => return Some(hours.trunc() as i64),
+    }
+    None
 }
 
 /// Validate a `fields` or `sort` parameter and split it into names.
@@ -562,7 +604,7 @@ pub(super) fn coerce_boolean(value: &Value) -> Option<bool> {
 }
 
 /// Validate one positive `page` integer, recording the first rule it breaks.
-fn page_integer(
+pub(super) fn page_integer(
     page: &Map<String, Value>,
     name: &str,
     maximum: Option<i64>,

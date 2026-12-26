@@ -230,6 +230,11 @@ impl ReadPermissions {
             .unwrap_or(false))
     }
 
+    /// Return the caller's stored role with its rules.
+    pub(super) fn role(&self) -> &Value {
+        &self.role
+    }
+
     /// Tell whether the role may act as another user through `sudo_as_login`.
     ///
     /// Roles without an allowing `sudo` rule can't; on the source server only
@@ -510,6 +515,7 @@ impl ReadPermissions {
         let mut filter: Value = serde_json::from_str(raw)
             .map_err(|_| fault("Cannot evaluate permissions: invalid update condition"))?;
         self.resolve_tokens(&mut filter)?;
+        expand_id_of_entity(entity, &mut filter);
         let condition = compile_filter_value(
             schema,
             entity,
@@ -679,6 +685,7 @@ impl ReadPermissions {
             let mut filter: Value = serde_json::from_str(raw)
                 .map_err(|_| fault("Cannot evaluate permissions: invalid visibility condition"))?;
             self.resolve_tokens(&mut filter)?;
+            expand_id_of_entity(entity, &mut filter);
             if entity == "Page" {
                 self.expand_page_visibility(schema, &mut filter)?;
             }
@@ -1125,6 +1132,39 @@ impl ReadPermissions {
     }
 }
 
+/// Rewrite `id_of_entity` conditions, which only stored rules may use, as ID filters.
+///
+/// The stock roles use it to let people edit only their own HumanUser record.
+/// A link to another type, such as a script caller, matches no record.
+fn expand_id_of_entity(entity: &str, value: &mut Value) {
+    match value {
+        Value::Object(object)
+            if object.get("relation").and_then(Value::as_str) == Some("id_of_entity") =>
+        {
+            let mut ids: Vec<Value> = object
+                .get("values")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|link| link.get("type").and_then(Value::as_str) == Some(entity))
+                .filter_map(|link| link.get("id").cloned())
+                .collect();
+            if ids.is_empty() {
+                ids.push(Value::from(0));
+            }
+            object.insert("relation".to_owned(), Value::from("in"));
+            object.insert("values".to_owned(), Value::Array(ids));
+        }
+        Value::Object(object) => object
+            .values_mut()
+            .for_each(|child| expand_id_of_entity(entity, child)),
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|child| expand_id_of_entity(entity, child)),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Check rule precedence and condition rewriting against reference observations.
@@ -1349,5 +1389,20 @@ mod tests {
                 .expand_page_visibility(&schema, &mut negated)
                 .is_err()
         );
+    }
+
+    /// Match only links of the filtered type, and nothing for any other caller.
+    #[test]
+    fn id_of_entity_matches_only_its_own_type() {
+        for (kind, ids) in [("HumanUser", json!([7])), ("ApiUser", json!([0]))] {
+            let mut filter = json!({"logical_operator": "and", "conditions": [
+                {"path": "id", "relation": "id_of_entity", "values": [{"type": kind, "id": 7}]},
+            ]});
+            super::expand_id_of_entity("HumanUser", &mut filter);
+            assert_eq!(
+                filter["conditions"][0],
+                json!({"path": "id", "relation": "in", "values": ids})
+            );
+        }
     }
 }

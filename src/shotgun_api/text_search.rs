@@ -20,8 +20,9 @@ use crate::{
 use super::{
     identity::Claim,
     read::{
-        ReadError, ReadResult, SqlExpr, compile_filter_value, entity_columns, fault,
-        has_retired_table, lookup_display_name, register_read_functions, ruby_value,
+        ReadResult, ReadStyle, SqlExpr, compile_filter_value, entity_columns, fault,
+        has_retired_table, lookup_display_name, path_exists, register_read_functions, ruby_value,
+        validate_filters,
     },
 };
 
@@ -64,15 +65,27 @@ fn text_search_in_transaction(
             ruby_value(params_val)
         )));
     };
-    let min_len = if params_obj
+    let rest = params_obj
         .get("_fake_sg_rest")
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        2
-    } else {
-        3
-    };
+        .unwrap_or(false);
+    // REST checks its filters like a read does, before anything else; JSON-RPC
+    // searches don't check them (see `settle_unknown_fields`).
+    if rest && let Some(types) = params_obj.get("entity_types").and_then(Value::as_object) {
+        for (etype, filters) in types {
+            if let Some(entity) = schema.entities.get(etype) {
+                validate_filters(
+                    schema,
+                    etype,
+                    entity,
+                    filters,
+                    ReadStyle::Rest,
+                    "_text_search",
+                )?;
+            }
+        }
+    }
+    let min_len = if rest { 2 } else { 3 };
     if raw_text.chars().count() < min_len {
         return Err(fault(format!(
             "API query_display_name_cache() query text too short! must be {min_len} or more characters :\n{}",
@@ -129,6 +142,11 @@ fn text_search_in_transaction(
                             "API query_display_name_cache() invalid entity type. Found: {etype}"
                         )));
                     };
+                    if !filter_val.is_object() {
+                        return Err(fault(format!(
+                            "API query_display_name_cache() invalid filter for {key}"
+                        )));
+                    }
                     targets.push((key.as_str(), entity, Some(filter_val)));
                 }
                 targets
@@ -315,6 +333,46 @@ fn load_archived_project_ids(
         .query_map([], |row| row.get::<_, i64>(0))?
         .collect::<std::result::Result<BTreeSet<_>, _>>()?;
     Ok(ids)
+}
+
+/// Replace conditions on fields that don't exist with one that always or never matches.
+///
+/// Instead of faulting, the source's JSON-RPC search treats such a field, `tag_list` included, as
+/// if it held whatever it is compared with, though never null: only null
+/// comparisons and negative relations fail.
+fn settle_unknown_fields(schema: &Schema, etype: &str, entity: &Entity, node: &mut Value) {
+    match node {
+        Value::Array(nodes) => {
+            for node in nodes {
+                settle_unknown_fields(schema, etype, entity, node);
+            }
+        }
+        Value::Object(object) => {
+            if let Some(conditions) = object.get_mut("conditions") {
+                settle_unknown_fields(schema, etype, entity, conditions);
+                return;
+            }
+            let Some(path) = object.get("path").and_then(Value::as_str) else {
+                return;
+            };
+            if path_exists(schema, etype, entity, path) {
+                return;
+            }
+            let relation = object.get("relation").and_then(Value::as_str).unwrap_or("");
+            let negative = relation.starts_with("not_") || relation.contains("_not");
+            let null = matches!(
+                object
+                    .get("values")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice),
+                Some([Value::Null])
+            );
+            let operator = if negative == null { "and" } else { "or" };
+            // An empty `and` group matches everything, and an empty `or` group nothing.
+            *node = json!({"logical_operator": operator, "conditions": []});
+        }
+        _ => {}
+    }
 }
 
 /// Query one entity type and append all records matching `terms` and filters to `candidates`.
@@ -505,18 +563,13 @@ fn collect_entity_matches(
             .and_then(Value::as_array)
             .is_some_and(|c| !c.is_empty());
         if has_conditions {
-            match compile_filter_value(schema, etype, entity, filter_val, clock, has_retired) {
-                Ok(expr) => {
-                    where_expr.push_sql(" AND (");
-                    where_expr.push_expr(expr);
-                    where_expr.push_sql(")");
-                }
-                Err(ReadError::Fault(msg)) if msg.contains("doesn't exist") => {
-                    // Shotgun ignores unknown filter fields in query_display_name_cache.
-                }
-                Err(ReadError::Structured(fault)) if fault.message.contains("doesn't exist") => {}
-                Err(other) => return Err(other),
-            }
+            let mut filter_val = filter_val.clone();
+            settle_unknown_fields(schema, etype, entity, &mut filter_val);
+            let expr =
+                compile_filter_value(schema, etype, entity, &filter_val, clock, has_retired)?;
+            where_expr.push_sql(" AND (");
+            where_expr.push_expr(expr);
+            where_expr.push_sql(")");
         }
     }
 

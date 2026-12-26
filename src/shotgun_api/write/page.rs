@@ -69,10 +69,7 @@ pub(super) fn finish_create(
         None => None,
     };
 
-    let mut assignments = vec![
-        ("page_type", SqlValue::Text("canvas".to_owned())),
-        ("ui_category", SqlValue::Text("reports".to_owned())),
-    ];
+    let mut assignments = vec![("page_type", SqlValue::Text("canvas".to_owned()))];
     // A missing name becomes "New Report"; an explicit null or blank name is empty.
     let name = if supplied.contains("name") {
         let stored: Option<String> = match scalar_column(page, "name") {
@@ -108,6 +105,21 @@ pub(super) fn finish_create(
         }
     }
 
+    if page.fields.contains_key("page_type") {
+        crate::shotgun_api::event_log::log_attribute_change(
+            schema,
+            transaction,
+            "Page",
+            id,
+            "page_type",
+            Some("text"),
+            json!("entity_query"),
+            json!("canvas"),
+            true,
+        )?;
+    }
+    record_first_visit(schema, transaction, id)?;
+
     // Schemas without PageSetting layouts get no template copy.
     if !schema.entities.get("PageSetting").is_some_and(|setting| {
         setting.fields.contains_key("page") && setting.fields.contains_key("settings_json")
@@ -130,6 +142,55 @@ pub(super) fn finish_create(
             ],
         }),
         false,
+    )?;
+    Ok(())
+}
+
+/// Add the PageHit that counts creating a Page as its author's first visit.
+///
+/// PageHits only record people, so a script leaves none.
+fn record_first_visit(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    id: i64,
+) -> Result<(), ReadError> {
+    let Some(hit) = schema.entities.get("PageHit") else {
+        return Ok(());
+    };
+    let reference = |name: &str| {
+        hit.fields
+            .get(name)
+            .and_then(|field| field.storage.entity_columns())
+    };
+    let (Some(page), Some(user), Some(at)) = (
+        reference("page"),
+        reference("user"),
+        scalar_column(hit, "created_at"),
+    ) else {
+        return Ok(());
+    };
+    let Some((kind, user_id)) =
+        super::current_actor(transaction)?.filter(|(kind, _)| kind == "HumanUser")
+    else {
+        return Ok(());
+    };
+    let hit_id = super::next_id(transaction, "PageHit")?;
+    transaction.execute(
+        &format!(
+            "INSERT INTO \"PageHit\" (id, {}, {}, {}, {}, {}) VALUES (?1, 'Page', ?2, ?3, ?4, ?5)",
+            schema::quote(page.0),
+            schema::quote(page.1),
+            schema::quote(user.0),
+            schema::quote(user.1),
+            schema::quote(at),
+        ),
+        (
+            hit_id,
+            id,
+            kind,
+            user_id,
+            crate::shotgun_api::event_log::now_iso_utc(),
+        ),
     )?;
     Ok(())
 }

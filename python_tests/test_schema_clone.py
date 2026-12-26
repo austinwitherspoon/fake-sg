@@ -2502,7 +2502,7 @@ def test_clone_downloads_attachments_images_and_filmstrips(
             "/_fake_sg/thumbnail/api_image/11"
         )
         assert db.execute('SELECT filmstrip_image FROM "Asset" WHERE id = 2').fetchone()[0] == (
-            "/_fake_sg/thumbnail/filmstrip/Asset/2"
+            "/_fake_sg/thumbnail/filmstrip/Asset/2?12"
         )
 
         if storage_mode == "sqlite":

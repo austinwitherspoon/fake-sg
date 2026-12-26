@@ -49,12 +49,35 @@ const CATEGORIES: [(&str, &str); 3] = [
     ("CustomEntity", "custom_entity"),
 ];
 
+/// Update site preferences, and the schema when they turn entity types on or off.
+///
+/// Returns the changed schema, or `None` when it stays the same. The caller
+/// commits `transaction` and then replaces the shared schema it has locked.
+pub(super) fn update_preferences(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    updates: &[(String, String)],
+) -> schema::Result<Option<Schema>> {
+    let before = SitePreferences::load(transaction)?;
+    SitePreferences::apply_updates_in(transaction, updates)?;
+    let after = SitePreferences::load(transaction)?;
+    let mut changed = schema.clone();
+    for warning in apply(&mut changed, transaction, &before, &after)? {
+        eprintln!("Shotgun preference update warning: {warning}");
+    }
+    if changed == *schema {
+        return Ok(None);
+    }
+    changed.save_changes(schema, transaction)?;
+    Ok(Some(changed))
+}
+
 /// Apply every entity type's `use_*` change between two preference states.
 ///
 /// Disables run before enables. The caller saves the changed schema with
 /// [`Schema::save_changes`] in the same transaction as the preferences.
 /// Returns warnings for new fields that could not be routed.
-pub(super) fn apply(
+fn apply(
     schema: &mut Schema,
     transaction: &Transaction<'_>,
     before: &SitePreferences,
@@ -262,7 +285,9 @@ fn set_javascript_enabled(schema: &mut Schema, entity_type: &str, enabled: bool)
 /// Add or remove `entity_type` in the official valid types of polymorphic links.
 ///
 /// Shotgun lists a link field's JavaScript `allowed_entity_types` minus the
-/// disabled types, so only fields whose JavaScript list names the type change.
+/// disabled types, so of the fields with such a list only those naming the type
+/// change. Links to any type, such as `Reply.entity`, list every enabled type
+/// alphabetically.
 fn update_valid_types(schema: &mut Schema, entity_type: &str, enabled: bool) {
     let visible: BTreeSet<String> = schema
         .entities
@@ -277,8 +302,12 @@ fn update_valid_types(schema: &mut Schema, entity_type: &str, enabled: bool) {
             let Some(allowed) = field
                 .javascript_schema()
                 .and_then(|javascript| javascript.get("allowed_entity_types"))
-                .and_then(Value::as_array)
-                .filter(|allowed| allowed.iter().any(|item| item == entity_type))
+                .filter(|allowed| {
+                    allowed.is_null()
+                        || allowed
+                            .as_array()
+                            .is_some_and(|allowed| allowed.iter().any(|item| item == entity_type))
+                })
                 .cloned()
             else {
                 continue;
@@ -293,6 +322,16 @@ fn update_valid_types(schema: &mut Schema, entity_type: &str, enabled: bool) {
                 continue;
             };
             let present = types.iter().any(|item| item == entity_type);
+            let Value::Array(allowed) = allowed else {
+                if enabled && !present && !types.is_empty() {
+                    let position =
+                        types.partition_point(|item| item.as_str().unwrap_or("") < entity_type);
+                    types.insert(position, json!(entity_type));
+                } else if !enabled {
+                    types.retain(|item| item != entity_type);
+                }
+                continue;
+            };
             if enabled && !present {
                 // Keep the JavaScript list's order for the types already shown.
                 let shown: BTreeSet<String> = types
@@ -786,6 +825,137 @@ fn update_sorted_field_names(schema: &mut Schema, entity_type: &str) {
             Value::Array(names),
         );
     }
+}
+
+/// Give every pipeline Step its `step_<id>` column on the entity type it serves.
+///
+/// Shotgun adds the column with the Step, names it after the Step, and drops
+/// it while the Step is retired. Columns without a Step record are left alone,
+/// since a clone may hold the schema but not the Steps.
+pub(super) fn sync_step_columns(
+    schema: &mut Schema,
+    transaction: &Transaction<'_>,
+) -> schema::Result<()> {
+    let columns = schema.entities.get("Step").and_then(|step| {
+        let column = |name: &str| step.fields.get(name)?.storage.scalar_column();
+        Some((column("entity_type")?, column("code")?))
+    });
+    let Some((type_column, code_column)) = columns else {
+        return Ok(());
+    };
+    let steps = transaction
+        .prepare(&format!(
+            "SELECT s.id, s.{}, COALESCE(s.{}, ''), EXISTS (SELECT 1 FROM _fake_sg_retired_entities r \
+             WHERE r.entity_type = 'Step' AND r.entity_id = s.id) FROM \"Step\" s ORDER BY s.id",
+            schema::quote(type_column),
+            schema::quote(code_column),
+        ))?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut changed_types = BTreeSet::new();
+    for (id, entity_type, code, retired) in steps {
+        let name = format!("step_{id}");
+        let wanted = entity_type.filter(|_| !retired);
+        for (kind, entity) in &mut schema.entities {
+            if wanted.as_ref() != Some(kind) && entity.fields.remove(&name).is_some() {
+                changed_types.insert(kind.clone());
+            }
+        }
+        let Some(kind) = wanted.filter(|kind| {
+            schema
+                .entities
+                .get(kind)
+                .is_some_and(|entity| entity.official_schema.is_some())
+        }) else {
+            continue;
+        };
+        let current = schema.entities[&kind].fields.get(&name);
+        if current.is_some_and(|field| field.display_name.as_deref() == Some(code.as_str())) {
+            continue;
+        }
+        let (official, javascript) = step_column_metadata(&kind, id, &code);
+        let field = new_field(
+            transaction,
+            &kind,
+            &name,
+            Some(official),
+            Some(javascript),
+            &mut BTreeSet::new(),
+        )?;
+        if let Some(entity) = schema.entities.get_mut(&kind) {
+            entity.fields.insert(name, field);
+            changed_types.insert(kind);
+        }
+    }
+    for kind in changed_types {
+        update_sorted_field_names(schema, &kind);
+    }
+    Ok(())
+}
+
+/// Return the official and JavaScript metadata of one pipeline step column.
+fn step_column_metadata(entity_type: &str, step_id: i64, code: &str) -> (Value, Value) {
+    let fixed = |value: Value| json!({"value": value, "editable": false});
+    let editable = |value: Value| json!({"value": value, "editable": true});
+    let official = json!({
+        "name": editable(json!(code)),
+        "description": editable(json!("")),
+        "custom_metadata": editable(json!("")),
+        "entity_type": fixed(json!(entity_type)),
+        "data_type": fixed(json!("pivot_column")),
+        "editable": fixed(json!(false)),
+        "mandatory": fixed(json!(false)),
+        "unique": fixed(json!(false)),
+        "properties": {
+            "default_value": fixed(Value::Null),
+            "summary_default": fixed(json!("none")),
+        },
+        "visible": fixed(json!(true)),
+        "ui_value_displayable": fixed(json!(true)),
+    });
+    let condition =
+        |path: &str, value: Value| json!({"path": path, "relation": "is", "values": [value]});
+    let javascript = json!({
+        "entity_type": entity_type,
+        "name": format!("step_{step_id}"),
+        "display_name": code,
+        "description": null,
+        "data_type": "pivot_column",
+        "summary_default": "none",
+        "grid_column": true,
+        "configurable": false,
+        "field_type": "permanent",
+        "custom_metadata": null,
+        "query": {
+            "entity_type": "Task",
+            "filters": {
+                "logical_operator": "and",
+                "conditions": [
+                    condition("entity", json!({
+                        "type": "Entity", "id": 0, "name": "Current Entity",
+                        "valid": "parent_entity_token",
+                    })),
+                    condition("step", json!({
+                        "type": "Step", "id": step_id, "name": code, "valid": "valid",
+                    })),
+                ],
+            },
+        },
+        "read_only": true,
+        "image_use_query": false,
+        "editor_properties": {},
+        "is_aggregate": false,
+        "is_derived": false,
+        "has_custom_filter": true,
+    });
+    (official, javascript)
 }
 
 /// Read status codes and names from the site's `Status` records, if any.

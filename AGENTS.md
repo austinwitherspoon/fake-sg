@@ -63,6 +63,20 @@ Task `time_logs_sum`, `time_vs_est`, and `time_percent_of_est` are stored and
 recalculated as TimeLogs and estimates change, with Shotgun's events
 (`src/shotgun_api/time_log.rs`); clones store `time_logs_sum` although its
 JavaScript schema gives it a query.
+Fields the server works out or rewrites without the schema saying so are listed
+in `MAGIC_FIELDS.md` and implemented: `open_notes`, `sibling_tasks`, `step_N`
+pivot filters, Project dates from Phases, counts, Page hits, and Ticket time
+totals are computed on read (`src/shotgun_api/derived.rs`); Version approval,
+`path_cache_storage`, Playlist shares, and Ticket and Delivery names are set on
+write (`write/stamps.rs`). Phases (`write/phase.rs`) exist only while the
+`project_timeline_app_active` preference is `yes`, and taking one off
+`Project.phases` destroys it, after its events are logged. Uploads to `Version.sg_uploaded_movie` set the
+thumbnail and transcoding status, but nothing is transcoded.
+Uploads, URL field writes, and Playlist shares log the reference's events:
+`write/upload.rs` fills an uploaded Attachment field by field (the REST order
+differs), `event_log/urls.rs` describes URL values in event `meta`, and
+`event_log/shares.rs` logs `CRS_PlaylistShare_Create`. `event_log::quietly` runs
+a write whose events the source leaves out.
 Setting an entity's `task_template` copies the template's Tasks and
 dependencies onto it, and setting it again refreshes them, as on the reference
 server (`write/task_template.rs`).
@@ -93,7 +107,17 @@ user `WorkDayRule` records the database holds, with no completeness check: a
 clone that skips `WorkDayRule` is the admin's to track. Without a cloned
 calendar they use a new site's defaults (Monday-Friday working, 8-hour days
 unless `hours_per_day` is set), and the first site-wide rule change creates the
-table from that week (`src/shotgun_api/schedule.rs`).
+table from that week (`src/shotgun_api/schedule.rs`). `schedule/plan.rs` holds
+the rules for one Task's dates, duration, milestone, pin, and splits, and
+`write/task_schedule.rs` applies a Task write's moves in Shotgun's order. REST
+sets schedule fields in the request's order and takes text for numbers and
+checkboxes (`write/rest_values.rs`). Every calendar, assignee, and person change
+recalculates the site's `field_to_recalculate_on_task_schedule_changes`
+(`RecalculateMode::site_default`), unless `work_schedule_update` names a field.
+Followers move only when an upstream due date, duration, or milestone flag
+changes. A Task's own fields give up looking for a working day after 112 days;
+dependencies and splits never do, so on the reference server never link or
+split the Tasks of a person who has no working days: it hangs.
 Clones record the source's JavaScript entity order (`javascript_position`),
 which Shotgun uses when it lists valid entity types in `entity_type` write faults.
 Shotgun's field `editable` property depends on the caller's role, so clones
@@ -183,6 +207,7 @@ planned features as already implemented.
   captured `rest_protocol` cases that do not need record reads,
   `python_tests/test_rest_reads.py` replays the captured read cases, and
   `python_tests/test_rest_uploads.py` replays the captured upload and transcode cases.
+  `webhooks.rs` serves the webhook endpoints over `src/webhooks.rs`.
   `python_tests/test_rest_social_site.py` checks the social, navigation, and
   site routes; `python_tests/test_schema_clone.py` checks cloned REST metadata.
   The normalized REST fixture is
@@ -201,7 +226,9 @@ planned features as already implemented.
 - `src/shotgun_api/read.rs`: read request parsing and query execution.
   `read/filter.rs` compiles filters to SQL, `read/project.rs` decodes returned
   values, `read/sort.rs` orders results with Shotgun's text collation,
-  `read/dotted.rs` resolves dotted paths, and `read/validate.rs` checks requests.
+  `read/dotted.rs` resolves dotted paths, `read/validate.rs` checks requests, and
+  `read/tag_names.rs` first rewrites JSON-RPC `tag_list` filters to `tags`.
+  `derived.rs` computes fields that look stored but aren't,
   `url_template.rs` fills `url_template` fields from their template, and
   `image_source.rs` works out query-driven thumbnails and `image_source_entity`.
 - `src/shotgun_api/write.rs`: mutation transactions, CRUD, and batch ordering.
@@ -210,14 +237,23 @@ planned features as already implemented.
   revival, and their cascades, `write/booking.rs` validates Booking and
   Contract writes, `write/task_template.rs` copies a TaskTemplate's Tasks
   and dependencies onto an entity when its `task_template` is set (and
-  refreshes them when it is set again), and `write/upload.rs` stores uploads
-  and thumbnails.
+  refreshes them when it is set again), `write/phase.rs` keeps Phase dates
+  valid, `write/stamps.rs` fills fields the server sets beside others,
+  `write/reading.rs` applies the read states an update sets, and
+  `write/upload.rs` stores uploads and thumbnails.
 - `src/shotgun_api/enablement.rs`: turns entity types on and off when
   `update_prefs` changes a `use_<plural>` preference. Enabling a never-used
   type adds the default fields bundled in `src/shotgun_api/entity_defaults.json`
   (captured by `scripts/capture_entity_defaults.py`); disabling moves fields
   that link only to the type into `Schema::disabled_fields`, which keeps their
   columns and catalog rows, and `Schema::save_changes` persists the changes.
+- `src/webhooks.rs`: webhook storage and delivery. Its `watch` middleware runs
+  after every request that may write and sends the new `EventLogEntry` rows.
+  It follows Autodesk's documentation, because the reference has no webhooks.
+- `src/shotgun_api/custom_entities.rs`, `src/shotgun_api/permission_groups.rs`,
+  and `src/permissions/groups.rs`: the `custom_entity_*` and
+  `schema_permission_*` methods of `shotgun_api3` 3.11. They need server 8.91,
+  so `info()` and REST report 8.91.0; the reference is 8.87 and lacks them.
 - `src/shotgun_api/web.rs`: session-cookie web pages (permissions, preferences,
   schema, and Page export configuration) documented in `UNOFFICIAL_APIS.md`;
   `web/roles.rs` serves the role create, rename, reset, retire, and rule
@@ -284,7 +320,13 @@ planned features as already implemented.
   `test_retirement.py`, `test_task_scheduling.py`, `test_files_and_images.py`,
   `test_identity_attribution.py`, and `test_permissions_{reads,writes,web}.py`.
   `test_schema_editable.py` checks per-caller `editable` values on the
-  bundled vanilla site.
+  bundled vanilla site. `test_unique_values.py`, `test_event_side_effects.py`,
+  `test_event_order.py`,
+  `test_request_faults.py`, `test_link_defaults.py`, `test_calendar_filters.py`,
+  `test_open_notes_filters.py`, `test_pending_thumbnails.py`, `test_phases.py`,
+  `test_playlist_shares.py`, `test_site_configuration.py`, and `test_webhooks.py` also use that site,
+  through `vanilla_site.py`, with results observed on the reference or, for the
+  last two, taken from documentation.
   Keep fault, ordering, side-effect, and rollback checks with the behavior they
   cover, and shared helpers in plain modules (`permission_catalog.py`,
   `web_session.py`, `synthetic_site.py`).
@@ -313,13 +355,25 @@ with the new day length), `python_tests/test_thumbnail_queries.py` replays
 Notes, recorded by colour), `python_tests/test_task_templates.py` replays
 `task_template_mutations` through JSON-RPC and REST (both are captured; the
 section adds `sg_fake_sg_tt_*` custom Task fields to the source site if they
-are missing), `python_tests/test_create_events.py` replays the JSON-RPC-only
+are missing), `python_tests/test_task_schedule_rules.py` replays the JSON-RPC-only
+`task_schedule_rules` (named scenarios for the finer scheduling rules, with
+every Task's schedule after each step; add new cases to
+`schedule_rule_scenarios`; the capture needs an administrator, because it
+switches two scheduling preferences and always restores them),
+`python_tests/test_task_rest_writes.py` checks how REST Task writes differ,
+`python_tests/test_create_events.py` replays the JSON-RPC-only
 `create_event_mutations` (the order and values of the events logged when
 records are created, ordered by `order_create_events` in
 `src/shotgun_api/event_log.rs`; it needs a HumanUser caller),
 `python_tests/test_time_log_totals.py` replays the JSON-RPC-only
 `time_log_totals` (Task time totals and their events as TimeLogs and
 estimates change; it also needs a HumanUser caller),
+`python_tests/test_magic_fields.py` replays the JSON-RPC-only
+`magic_field_mutations` (one scenario per family of server-computed fields; it
+needs a HumanUser administrator and a site with Tickets, Deliveries, and
+Contracts enabled, changes `project_timeline_app_active` and restores it, and
+leaves two ClientUsers and some PageHits behind because the API can't delete
+them; run it alone, since other activity shows up in its event steps),
   `python_tests/test_permission_queries.py` replays `permission_queries`, and
   `python_tests/test_calculated_fields.py` replays `calculated_field_queries`
   (formulas set one by one on synthetic `sg_fake_sg_calculated` fields on Asset
@@ -353,7 +407,8 @@ interfaces and shut down through `atexit` on normal Python exit. Forced
 termination bypasses these hooks. Files default to SQLite with a 64 MiB limit;
 `file_storage` selects a directory with no per-file limit. User subscription
 methods return the reference server's `Not Found` fault unless
-`user_subscriptions=True` / `--user-subscriptions` stores them locally
+`user_subscriptions=True` / `--user-subscriptions` stores them locally, in the
+user ID hashes reported for Shotgun 8.91
 (`src/shotgun_api/subscriptions.rs`). By default mutations write to the on-disk
 SQLite file; `in_memory=True` / `--in-memory` loads the on-disk database into an
 ephemeral in-memory SQLite copy without modifying the source file.

@@ -14,12 +14,13 @@ use super::{
     CalendarPeriod, DateRelation, EntityRelation, EqualityRelation, FilterNode, LatestPreset,
     LogicalOperator, NumericKind, NumericRelation, ParsedRelation, ReadError, ReadResult, Relation,
     RelativeDateRelation, RelativeDateUnit, SqlExpr, TextRelation, connection_visibility,
-    display_column, dotted, entity_columns, fault, field, multi_base_query, multi_route,
-    route_source, scalar_column, validate,
+    display_column, dotted, dotted::leaf_sql, entity_columns, fault, field, multi_base_query,
+    multi_route, route_source, scalar_column, stored_route, validate,
 };
 use crate::{
     preferences::SitePreferences,
     schema::{self, Entity, Field, FieldType, Schema},
+    shotgun_api::derived,
 };
 
 /// Parse and compile a raw JSON filter object into a parameterized SQL predicate.
@@ -166,20 +167,10 @@ pub(super) fn filter(
             let name = *name;
             let relation = *relation;
             let values = *values;
-            if name == "tag_list" || name.starts_with("tag_list.") {
-                return tag_list_filter(
-                    schema,
-                    entity_name,
-                    entity,
-                    name,
-                    relation,
-                    values,
-                    clock,
-                    has_retired_table,
-                    prefs,
-                );
-            }
-            if name != "id" && !name.contains('.') && !entity.fields.contains_key(name) {
+            // `tag_list` is only a JSON-RPC spelling of `tags`; see `tag_names`.
+            if name == "tag_list"
+                || name != "id" && !name.contains('.') && !entity.fields.contains_key(name)
+            {
                 return Err(validate::missing_field_fault(
                     entity_name,
                     &validate::Condition {
@@ -223,6 +214,7 @@ pub(super) fn filter(
                 );
             }
             let target_field = field(entity, name)?;
+            let computed = derived::expression(schema, entity_name, name, "t")?.map(SqlExpr::raw);
             match &target_field.data_type {
                 FieldType::Number(_) | FieldType::Duration(_) | FieldType::Percent(_) => {
                     number_filter(
@@ -233,7 +225,7 @@ pub(super) fn filter(
                         NumericKind::Integer,
                         relation,
                         values,
-                        None,
+                        computed,
                     )
                 }
                 FieldType::Float(_) | FieldType::Currency(_) => number_filter(
@@ -244,7 +236,7 @@ pub(super) fn filter(
                     NumericKind::Real,
                     relation,
                     values,
-                    None,
+                    computed,
                 ),
                 FieldType::Timecode(_) => number_filter(
                     entity_name,
@@ -254,7 +246,7 @@ pub(super) fn filter(
                     NumericKind::Integer,
                     relation,
                     values,
-                    None,
+                    computed,
                 ),
                 FieldType::Footage(_) => number_filter(
                     entity_name,
@@ -264,7 +256,7 @@ pub(super) fn filter(
                     NumericKind::Footage,
                     relation,
                     values,
-                    None,
+                    computed,
                 ),
                 FieldType::Text(_) => {
                     let expression = text_filter(
@@ -275,7 +267,7 @@ pub(super) fn filter(
                         false,
                         relation,
                         values,
-                        None,
+                        computed,
                     )?;
                     // The source ignores conditions on JSON text fields: every
                     // record matches, whatever the relation or value.
@@ -293,12 +285,12 @@ pub(super) fn filter(
                     true,
                     relation,
                     values,
-                    crate::shotgun_api::user_state::expression(entity_name, name).map(SqlExpr::raw),
+                    computed,
                 ),
                 FieldType::EntityType(_) => {
-                    entity_type_filter(entity, name, relation, values, None)
+                    entity_type_filter(entity, name, relation, values, computed)
                 }
-                FieldType::Jsonb(_) => jsonb_filter(entity, name, relation, values, None),
+                FieldType::Jsonb(_) => jsonb_filter(entity, name, relation, values, computed),
                 FieldType::Image(_) => image_filter(
                     entity_name,
                     name,
@@ -321,7 +313,7 @@ pub(super) fn filter(
                     relation,
                     values,
                     clock,
-                    None,
+                    computed,
                 ),
                 FieldType::DateTime(_) => date_filter(
                     entity_name,
@@ -331,7 +323,7 @@ pub(super) fn filter(
                     relation,
                     values,
                     clock,
-                    crate::shotgun_api::user_state::expression(entity_name, name).map(SqlExpr::raw),
+                    computed,
                 ),
                 FieldType::Entity(_) => entity_filter(
                     schema,
@@ -359,13 +351,7 @@ pub(super) fn filter(
                     values,
                     has_retired_table,
                 ),
-                FieldType::Checkbox(_) => checkbox_filter(
-                    entity,
-                    name,
-                    relation,
-                    values,
-                    crate::shotgun_api::user_state::expression(entity_name, name).map(SqlExpr::raw),
-                ),
+                FieldType::Checkbox(_) => checkbox_filter(entity, name, relation, values, computed),
                 FieldType::Uuid(_) => uuid_filter(
                     entity_name,
                     entity_name,
@@ -392,83 +378,6 @@ pub(super) fn filter(
             }
         }
     }
-}
-
-/// Compile filters targeting `tag_list` (or `tag_list.*`) according to
-/// `enable_tag_list_translation`.
-#[allow(clippy::too_many_arguments)]
-fn tag_list_filter(
-    schema: &Schema,
-    entity_name: &str,
-    entity: &Entity,
-    name: &str,
-    relation: ParsedRelation<'_>,
-    values: &[Value],
-    clock: &str,
-    has_retired_table: bool,
-    prefs: &SitePreferences,
-) -> ReadResult<SqlExpr> {
-    if !prefs.enable_tag_list_translation() || !entity.fields.contains_key("tags") {
-        return Err(validate::missing_field_fault(
-            entity_name,
-            &validate::Condition {
-                path: name,
-                relation: relation.as_str(),
-                values,
-            },
-        ));
-    }
-    let tags_field = field(entity, "tags")?;
-    if let Some(rest) = name.strip_prefix("tag_list.") {
-        let rewritten = format!("tags.{rest}");
-        return dotted::filter(
-            schema,
-            entity_name,
-            entity,
-            &rewritten,
-            relation,
-            values,
-            clock,
-            has_retired_table,
-        );
-    }
-    if values == [Value::Null]
-        || matches!(
-            relation,
-            ParsedRelation::Known(
-                Relation::NameIs | Relation::NameContains | Relation::NameNotContains
-            )
-        )
-    {
-        return multi_filter(
-            schema,
-            LinkContext {
-                root: entity_name,
-                owner: entity_name,
-                alias: "t",
-                path: "tags",
-            },
-            tags_field,
-            relation,
-            values,
-            has_retired_table,
-        );
-    }
-    if values.iter().any(|v| !v.is_string() && !v.is_null()) {
-        return Err(fault(
-            "Uncaught exception! Name List must be a string or array of strings",
-        ));
-    }
-    dotted::filter(
-        schema,
-        entity_name,
-        entity,
-        "tags.Tag.name",
-        relation,
-        values,
-        clock,
-        has_retired_table,
-    )
 }
 
 /// Compile an `AND` filter group with `enable_strong_and_multi_entity_filtering`
@@ -540,15 +449,10 @@ fn strong_and_filter(
             let parts: Vec<_> = path.split('.').collect();
             let rest = parts[2..].join(".");
             let (leaf_entity, leaf_name, column) = if !rest.contains('.') {
-                let col = if rest == "id" {
-                    "id"
-                } else {
-                    scalar_column(target, &rest)?
-                };
                 (
                     target,
                     parts[2],
-                    SqlExpr::raw(format!("m.{}", schema::quote(col))),
+                    SqlExpr::raw(leaf_sql(schema, target_name, target, &rest, "m")?),
                 )
             } else {
                 let Ok(sub) = dotted::DottedPath::resolve(schema, target_name, target, &rest)?
@@ -560,12 +464,13 @@ fn strong_and_filter(
                     all_simple = false;
                     break;
                 }
-                let col = if sub.leaf == "id" {
-                    "id"
-                } else {
-                    scalar_column(sub.entity, sub.leaf)?
-                };
-                let expr = dotted::scalar_through(&sub.hops, "m", col, has_retired_table)?;
+                let expr = dotted::leaf_through(
+                    schema,
+                    &sub.hops,
+                    "m",
+                    (sub.owner, sub.entity, sub.leaf),
+                    has_retired_table,
+                )?;
                 (sub.entity, sub.leaf, expr)
             };
             let predicate = scalar_filter(
@@ -1156,7 +1061,7 @@ pub(super) fn multi_filter(
         owner, alias, path, ..
     } = context;
     let name = leaf_name(path);
-    let route = multi_route(schema, owner, name, link)?;
+    let mut route = multi_route(schema, owner, name, link)?;
     let Some(entity_relation) = EntityRelation::from_parsed(relation) else {
         return Err(unsupported_relation(
             owner,
@@ -1180,7 +1085,15 @@ pub(super) fn multi_filter(
     validate_entity_values(schema, owner, path, entity_relation, values, true)?;
     // Wrong-type references in strict `in` / `not_in` filters fail the read only
     // when they exist; `validate::request` reports those before SQL runs.
+    let relation_is_plain = matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot);
     let entity_relation = null_type_relation(entity_relation, values);
+    // The source's SQL for sibling Tasks can only compare one Task.
+    if (owner, name) == ("Task", "sibling_tasks")
+        && (!matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot)
+            || values == [Value::Null])
+    {
+        return Err(validate::crud_error(context.root));
+    }
     let kind = format!("c.{}", schema::quote(route.target_type));
     let id = format!("c.{}", schema::quote(route.target_id));
     // An empty name always matches `name_contains`, even without links, and never
@@ -1198,17 +1111,17 @@ pub(super) fn multi_filter(
             },
         ));
     }
-    // A null link, or an empty type name, matches records with no links.
-    let empty_type = matches!(
-        entity_relation,
-        EntityRelation::TypeIs | EntityRelation::TypeIsNot
-    ) && values == [json!("")];
-    if (matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot)
-        && values == [Value::Null])
-        || empty_type
-    {
+    // Only `is` and `is_not` null, and dotted filters, keep to open Notes; the
+    // source compares everything else with every linked Note.
+    let null = matches!(entity_relation, EntityRelation::Is | EntityRelation::IsNot)
+        && values == [Value::Null];
+    if name == "open_notes" && !(null && relation_is_plain) {
+        route = stored_route(schema, owner, name, link)?;
+    }
+    // A null link matches records with no links.
+    if null {
         return Ok(SqlExpr::wrap(
-            if matches!(entity_relation, EntityRelation::Is | EntityRelation::TypeIs) {
+            if entity_relation == EntityRelation::Is {
                 "NOT EXISTS ("
             } else {
                 "EXISTS ("
@@ -1372,23 +1285,9 @@ pub(in crate::shotgun_api) fn ruby_value(value: &Value) -> String {
     crate::shotgun_api::ruby::pretty(value)
 }
 
-/// Render a source filter condition using its compact or multiline Ruby layout.
+/// Render a filter condition the way the source echoes it in fault messages.
 pub(super) fn ruby_condition(name: &str, relation: &str, values: &[Value]) -> String {
-    let values = format!(
-        "[{}]",
-        values.iter().map(ruby_value).collect::<Vec<_>>().join(", ")
-    );
-    let parts = [
-        format!("\"path\" => {name:?}"),
-        format!("\"relation\" => {relation:?}"),
-        format!("\"values\" => {values}"),
-    ];
-    let compact = format!("{{{}}}", parts.join(", "));
-    if compact.chars().count() <= 79 {
-        compact
-    } else {
-        format!("{{{},\n {},\n {}}}", parts[0], parts[1], parts[2])
-    }
+    ruby_value(&json!({"path": name, "relation": relation, "values": values}))
 }
 
 /// Format a source-compatible error for unsupported filter relations.
@@ -1881,7 +1780,24 @@ fn date_filter(
     }
 }
 
+/// Split a reference clock into its wall time and the modifier turning UTC into that time.
+///
+/// A clock normally is SQLite's `YYYY-MM-DD HH:MM:SS` UTC time. A REST read
+/// with `local_timezone_offset` uses the local time followed by its offset
+/// (`2024-03-31 04:00:00-08:00`), which SQLite reads as the same instant.
+fn local_clock(clock: &str) -> (&str, Option<String>) {
+    match clock.split_at_checked(19) {
+        Some((wall, offset)) if !offset.is_empty() => {
+            let hours = offset.split(':').next().unwrap_or("+0");
+            (wall, Some(format!("{hours} hours")))
+        }
+        _ => (clock, None),
+    }
+}
+
 /// Match UTC date or datetime ranges, including nulls in negative filters.
+///
+/// Calendar periods follow the clock's local time when it carries an offset.
 pub(super) fn relative_date_filter(
     column: &SqlExpr,
     relation: RelativeDateRelation,
@@ -1902,6 +1818,19 @@ pub(super) fn relative_date_filter(
                 .filter(|count| *count >= 0)
                 .ok_or_else(|| fault("Relative date count must be a nonnegative integer"))?;
             let (count, unit) = RelativeDateUnit::parse(unit)?.to_sqlite_modifier(count)?;
+            if count == 0 {
+                // The source's zero-width window holds nothing, not even this instant.
+                return Ok(SqlExpr::raw(
+                    if matches!(
+                        relation,
+                        RelativeDateRelation::NotInLast | RelativeDateRelation::NotInNext
+                    ) {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                ));
+            }
             let past = matches!(
                 relation,
                 RelativeDateRelation::InLast | RelativeDateRelation::NotInLast
@@ -1941,10 +1870,17 @@ pub(super) fn relative_date_filter(
             let offset = offset
                 .as_i64()
                 .ok_or_else(|| fault("Calendar offset must be an integer"))?;
-            let col = if is_datetime {
-                SqlExpr::wrap("date(", column.clone(), ")")
-            } else {
-                column.clone()
+            // Calendar days are the caller's local days when it named an offset.
+            let (clock, shift) = local_clock(clock);
+            let col = match shift {
+                Some(shift) if is_datetime => {
+                    let mut local = SqlExpr::wrap("date(", column.clone(), ", ");
+                    local.push_param(SqlValue::Text(shift));
+                    local.push_sql(")");
+                    local
+                }
+                None if is_datetime => SqlExpr::wrap("date(", column.clone(), ")"),
+                _ => column.clone(),
             };
             match period {
                 CalendarPeriod::Day => {

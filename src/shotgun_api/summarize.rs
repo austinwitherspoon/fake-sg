@@ -20,15 +20,16 @@ use crate::{
 };
 
 use super::{
-    computed,
+    computed, derived,
     fault::{Fault, FaultKind},
     identity::Claim,
     read::{
-        ReadError, ReadResult, SqlExpr, archived_project_predicate, compile_visible_filter_value,
-        dotted::{DottedPath, PathError, scalar_through},
-        entity_columns, fault, field, has_retired_table, multi_route, multi_values,
-        register_read_functions, ruby_value, scalar_column, stored_display_name,
-        valid_entity_types,
+        ReadError, ReadResult, ReadStyle, SqlExpr, archived_project_predicate,
+        compile_visible_filter_value,
+        dotted::{DottedPath, PathError, leaf_through, scalar_through},
+        entity_columns, fault, field, for_method, has_retired_table, multi_route, multi_values,
+        register_read_functions, ruby_value, stored_display_name, translate_filters,
+        valid_entity_types, validate_filters,
     },
 };
 
@@ -404,18 +405,21 @@ impl SortKey {
     }
 }
 
-/// Execute a Shotgun `summarize` RPC request against the SQLite database.
+/// Execute a Shotgun `summarize` request against the SQLite database.
+///
+/// Only JSON-RPC requests may filter on the legacy `tag_list` field.
 pub(super) fn summarize(
     schema: &Schema,
     database: &Database,
     params: Option<&Value>,
     claim: Option<&Claim>,
+    style: ReadStyle,
 ) -> ReadResult<Value> {
     let mut database = database.open_read_only()?;
     let transaction = database.transaction()?;
     super::write::initialize_actor(schema, &transaction, claim)?;
     super::user_state::initialize(&transaction)?;
-    let result = summarize_in_transaction(schema, &transaction, params)?;
+    let result = summarize_in_transaction(schema, &transaction, params, style)?;
     transaction.commit()?;
     Ok(result)
 }
@@ -425,9 +429,15 @@ fn summarize_in_transaction(
     schema: &Schema,
     transaction: &Connection,
     params: Option<&Value>,
+    style: ReadStyle,
 ) -> ReadResult<Value> {
     register_read_functions(transaction)?;
     let prefs = SitePreferences::load(transaction)?;
+    let translated = match style {
+        ReadStyle::JsonRpc => translate_filters(schema, transaction, &prefs, params)?,
+        ReadStyle::Rest => None,
+    };
+    let params = translated.as_ref().or(params);
     let params_val = params.unwrap_or(&Value::Null);
     let Some(params_obj) = params_val.as_object() else {
         return Err(fault("Invalid summarize parameters"));
@@ -465,13 +475,13 @@ fn summarize_in_transaction(
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
-    // Compile filters, rewriting `API read()` fault prefix to `API summarize()`.
     let raw_filters = params_obj.get("filters").ok_or_else(|| {
         fault(format!(
             "API summarize() invalid/missing hash 'filters' (general condition):\n{}",
             ruby_value(params_val)
         ))
     })?;
+    validate_filters(schema, entity_name, entity, raw_filters, style, "summarize")?;
     let filter_expr = compile_visible_filter_value(
         schema,
         entity_name,
@@ -481,17 +491,7 @@ fn summarize_in_transaction(
         has_retired,
         permissions.as_ref(),
     )
-    .map_err(|err| match err {
-        ReadError::Fault(msg) => ReadError::Fault(msg.replacen("API read()", "API summarize()", 1)),
-        ReadError::Structured(mut fault) => {
-            fault.message = fault.message.replacen("API read()", "API summarize()", 1);
-            if let Some(summary) = &mut fault.summary {
-                *summary = summary.replacen("API read()", "API summarize()", 1);
-            }
-            ReadError::Structured(fault)
-        }
-        other => other,
-    })?;
+    .map_err(|error| for_method(error, "summarize"))?;
 
     // Parse and validate summaries and grouping, collecting SQL projections.
     let raw_summaries = match params_obj.get("summaries") {
@@ -540,13 +540,13 @@ fn summarize_in_transaction(
         let dt_name = FieldKind::data_type_name(resolved.leaf_type);
 
         let raw_type = item.get("type").and_then(Value::as_str).unwrap_or("");
-        // The source offers no summaries of `image_source_entity`, which it
-        // works out on read.
-        let valid_types = if resolved.leaf == "image_source_entity" && kind == FieldKind::Entity {
-            &[]
-        } else {
-            kind.valid_summary_types()
-        };
+        // The source offers no summaries of most fields it works out on read.
+        let valid_types =
+            if derived::unsummarizable(resolved.owner, resolved.leaf, resolved.leaf_type) {
+                &[]
+            } else {
+                kind.valid_summary_types()
+            };
         let Some(summary_type) =
             SummaryType::parse(raw_type).filter(|st| valid_types.contains(&st.as_str()))
         else {
@@ -1093,17 +1093,13 @@ fn ensure_source<'a>(
             });
         }
         _ => {
-            let col_name = if resolved.leaf == "id" {
-                "id"
-            } else {
-                scalar_column(resolved.entity, resolved.leaf)?
-            };
             let col_idx = select_columns.len();
-            if let Some(dotted) = &resolved.dotted {
-                select_columns.push(scalar_through(&dotted.hops, "t", col_name, has_retired)?);
-            } else {
-                select_columns.push(SqlExpr::raw(format!("t.{}", schema::quote(col_name))));
-            }
+            let leaf = (resolved.owner, resolved.entity, resolved.leaf);
+            let hops = resolved
+                .dotted
+                .as_ref()
+                .map_or(&[][..], |dotted| &dotted.hops);
+            select_columns.push(leaf_through(schema, hops, "t", leaf, has_retired)?);
             sources.push(FieldSource::Scalar { col_idx });
         }
     }
@@ -1612,6 +1608,12 @@ fn group_buckets_for_cell(
                     sort_key: Some(SortKey::Int(1)),
                     group_name: json!("[x]"),
                     group_value: json!("t"),
+                }]
+            } else if matches!(cell, CellValue::Scalar(SqlValue::Null)) {
+                // A checkbox without a value looks unchecked but has its own group.
+                vec![GroupBucket {
+                    group_name: json!("[ ]"),
+                    ..null_bucket().remove(0)
                 }]
             } else {
                 vec![GroupBucket {

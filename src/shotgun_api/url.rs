@@ -120,57 +120,139 @@ pub(super) fn materialize(
     Ok(value)
 }
 
-/// Validate a local URL, select the longest matching live storage, and build its value.
-pub(super) fn local_value(
+/// Return the name a stored link is shown by.
+///
+/// Reads name an unnamed local file by its last path part, but its Attachment
+/// and its events go by the whole path inside the storage.
+pub(super) fn link_name(stored: &Value) -> Option<&str> {
+    let text = |key: &str| stored.get(key).and_then(Value::as_str);
+    let name = text("name");
+    let path = text("relative_path").filter(|_| text("link_type") == Some("local"));
+    match path {
+        Some(path) if name.is_none() || name == path.trim_end_matches('/').rsplit('/').next() => {
+            Some(path)
+        }
+        _ => name,
+    }
+}
+
+/// Build the fault for a missing or malformed part of a URL value.
+///
+/// `method` is the API call being served, and `part` names what was being read:
+/// `url`, or `relative_path` for a path that breaks its own rules.
+pub(super) fn invalid_part(method: &str, part: &str, key: &str, value: &Value) -> ReadError {
+    fault(format!(
+        "API {method}() invalid/missing {part} hash string '{key}':\n{}",
+        super::read::ruby_value(value)
+    ))
+}
+
+/// Reject keys that a URL value can't hold, naming the first one.
+pub(super) fn check_keys(method: &str, value: &Value) -> Result<(), ReadError> {
+    let unknown = value.as_object().and_then(|object| {
+        object.keys().find(|key| {
+            !matches!(
+                key.as_str(),
+                "url"
+                    | "name"
+                    | "content_type"
+                    | "link_type"
+                    | "local_path"
+                    | "storage"
+                    | "relative_path"
+                    | "local_storage"
+                    | "local_path_linux"
+                    | "local_path_mac"
+                    | "local_path_windows"
+                    | "id"
+                    | "type"
+            )
+        })
+    });
+    match unknown {
+        Some(key) => Err(fault(format!(
+            "API {method}() unrecognized '{key}' key:\n{}",
+            super::read::ruby_value(value)
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Tell whether a URL value names a local file, by its path or by a storage and relative path.
+pub(super) fn is_local(value: &Value) -> bool {
+    value.get("local_path").is_some() || value.get("local_storage").is_some()
+}
+
+/// Read a link's `local_storage` and `relative_path`, returning the storage's ID and the path.
+///
+/// The storage is found among active ones by `id`, or by `name` without one.
+/// The path must use single forward slashes and not start with one.
+fn storage_path(
     schema: &Schema,
     database: &Connection,
     value: &Value,
-    explicit_storage: Option<i64>,
-) -> Result<SqlValue, ReadError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| fault("URL mutations require a URL object or null"))?;
-    for key in object.keys() {
-        if !matches!(
-            key.as_str(),
-            "url"
-                | "name"
-                | "content_type"
-                | "link_type"
-                | "local_path"
-                | "storage"
-                | "relative_path"
-                | "local_storage"
-                | "local_path_linux"
-                | "local_path_mac"
-                | "local_path_windows"
-                | "id"
-                | "type"
-        ) {
-            return Err(fault(format!(
-                "API update() unrecognized {key:?} key:\n{}",
-                super::read::ruby_value(value)
-            )));
-        }
-    }
-    let invalid = |key| {
-        fault(format!(
-            "API update() invalid/missing url hash string '{key}':\n{}",
-            super::read::ruby_value(value)
-        ))
-    };
-    let path = object
-        .get("local_path")
+    method: &str,
+) -> Result<(i64, String), ReadError> {
+    let storage = value
+        .get("local_storage")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid_part(method, "url", "local_storage", value))?;
+    let relative = value
+        .get("relative_path")
+        .ok_or_else(|| invalid_part(method, "url", "relative_path", value))?
+        .as_str()
+        .filter(|path| {
+            !path.is_empty()
+                && !path.starts_with('/')
+                && !path.contains("//")
+                && !path.contains('\\')
+        })
+        .ok_or_else(|| invalid_part(method, "relative_path", "relative_path", value))?;
+    let code = schema::quote(storage_columns(schema)?[0]);
+    let id = storage.get("id").and_then(Value::as_i64);
+    let name = storage
+        .get("name")
         .and_then(Value::as_str)
-        .filter(|path| !path.is_empty())
-        .ok_or_else(|| invalid("local_path"))?;
-    let optional_string = |key| match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => Ok(Some(value.as_str())),
-        _ => Err(invalid(key)),
+        .filter(|_| id.is_none());
+    let found: Option<i64> = if storage.get("type").and_then(Value::as_str) == Some("LocalStorage")
+    {
+        database
+            .query_row(
+                &format!(
+                    "SELECT id FROM \"LocalStorage\" s WHERE (id = ?1 OR {code} = ?2) \
+                         AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r \
+                         WHERE r.entity_type = 'LocalStorage' AND r.entity_id = s.id) \
+                         ORDER BY id LIMIT 1"
+                ),
+                (id, name),
+                |row| row.get(0),
+            )
+            .optional()?
+    } else {
+        None
     };
-    let name = optional_string("name")?;
-    let content_type = optional_string("content_type")?;
+    match found {
+        Some(id) => Ok((id, relative.to_owned())),
+        // The source reports the create fault of the link's Attachment for updates too.
+        None => Err(super::fault::crud_failure(
+            method,
+            6,
+            "Invalid field value, update failed [5 - Update failed for [Attachment.local_storage]: Value is not legal.]".to_owned(),
+        )),
+    }
+}
+
+/// Find the live storage whose root is the longest match for a full path.
+///
+/// Returns its ID and the path within it. An `explicit_storage` is used as it
+/// is, with the whole path.
+fn matching_storage(
+    schema: &Schema,
+    database: &Connection,
+    path: &str,
+    explicit_storage: Option<i64>,
+    method: &str,
+) -> Result<(i64, String), ReadError> {
     let path_normalized = normalized_path(path);
     let columns = storage_columns(schema)?.map(schema::quote);
     let mut statement = database.prepare(&format!(
@@ -225,11 +307,48 @@ pub(super) fn local_value(
             }
         }
     }
-    let (_, storage_id, relative) = selected.ok_or_else(|| {
-        fault(format!(
-            "API update() CRUD ERROR #6: Create failed for [Attachment]: Path {path} doesn't match any defined Local Storage."
-        ))
-    })?;
+    selected
+        .map(|(_, storage_id, relative)| (storage_id, relative))
+        .ok_or_else(|| {
+            fault(format!(
+                "API {method}() CRUD ERROR #6: Create failed for [Attachment]: Path {path} doesn't match any defined Local Storage."
+            ))
+        })
+}
+
+/// Validate a local URL, find its storage, and build its stored value.
+///
+/// A `local_path` belongs to the live storage with the longest matching root;
+/// without one, `local_storage` and `relative_path` name the file directly.
+pub(super) fn local_value(
+    schema: &Schema,
+    database: &Connection,
+    value: &Value,
+    explicit_storage: Option<i64>,
+    method: &str,
+) -> Result<SqlValue, ReadError> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| fault("URL mutations require a URL object or null"))?;
+    check_keys(method, value)?;
+    let invalid = |key| invalid_part(method, "url", key, value);
+    let optional_string = |key| match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        _ => Err(invalid(key)),
+    };
+    let name = optional_string("name")?;
+    let content_type = optional_string("content_type")?;
+    let (storage_id, relative) = if object.contains_key("local_path") {
+        let path = object
+            .get("local_path")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| invalid("local_path"))?;
+        matching_storage(schema, database, path, explicit_storage, method)?
+    } else {
+        storage_path(schema, database, value, method)?
+    };
     let basename = relative
         .trim_end_matches('/')
         .rsplit('/')
@@ -258,7 +377,7 @@ pub(super) fn local_value(
         }
     };
     let local = json!({
-        "link_type": "local", "name": name, "content_type": content_type,
+        "content_type": content_type, "link_type": "local", "name": name,
         "local_storage": {"type": "LocalStorage", "id": storage_id},
         "relative_path": relative,
     });

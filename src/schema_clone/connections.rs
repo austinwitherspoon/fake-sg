@@ -902,6 +902,11 @@ pub(super) fn single_reverse_fields(schema: &Schema) -> BTreeSet<FieldKey> {
 }
 
 /// Resolve an unambiguous single-entity field backing a dynamic reverse collection.
+///
+/// A field that doesn't accept the owner's type still counts when the
+/// collection names it and nothing else fits. `Version.tasks` needs this: it
+/// is the inverse of `Task.entity`, which lists Version among its types only
+/// on sites that turned Tasks on for Versions.
 pub(crate) fn single_reverse_route(
     schema: &Schema,
     owner: &str,
@@ -915,19 +920,27 @@ pub(crate) fn single_reverse_route(
     let references = reverse.references();
     let allowed = reverse.allowed_types()?;
     let mut candidates = BTreeSet::new();
+    let mut named = BTreeSet::new();
     for (candidate_key, candidate) in &fields {
         if candidate.is_entity()
             && (references.contains(candidate_key) || candidate.references().contains(&key))
             && allowed
                 .as_ref()
                 .is_none_or(|types| types.contains(&candidate.entity))
-            && candidate
+        {
+            if candidate
                 .allowed_types()?
                 .as_ref()
                 .is_none_or(|types| types.contains(owner))
-        {
-            candidates.insert(candidate_key.clone());
+            {
+                candidates.insert(candidate_key.clone());
+            } else if references.contains(candidate_key) {
+                named.insert(candidate_key.clone());
+            }
         }
+    }
+    if candidates.is_empty() {
+        candidates = named;
     }
     if candidates.len() > 1 {
         return Err(io::Error::other(format!(

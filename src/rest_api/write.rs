@@ -85,15 +85,6 @@ fn body_to_field_entries(object: &Map<String, Value>) -> Vec<Value> {
         .collect()
 }
 
-/// Collect every field name defined in the schema for an entity type.
-fn all_entity_fields(schema: &Schema, entity_type: &str) -> Vec<String> {
-    schema
-        .entities
-        .get(entity_type)
-        .map(|entity| entity.fields.keys().cloned().collect())
-        .unwrap_or_default()
-}
-
 /// Parse `options[fields]` from a query string into absent, empty, or named fields.
 pub(super) fn parse_options_fields(query: Option<&str>) -> Option<Vec<String>> {
     let query = query?;
@@ -123,12 +114,16 @@ fn resolve_return_fields(
     entity_type: &str,
     requested: Option<&[String]>,
 ) -> Vec<String> {
+    let all = || {
+        super::entity::all_fields(schema, entity_type)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    };
     match requested {
-        None => all_entity_fields(schema, entity_type),
+        None => all(),
         Some([]) => vec!["id".into()],
-        Some(fields) if fields.iter().any(|field| field == "*") => {
-            all_entity_fields(schema, entity_type)
-        }
+        Some(fields) if fields.iter().any(|field| field == "*") => all(),
         Some(fields) => fields.to_vec(),
     }
 }
@@ -187,6 +182,7 @@ pub(super) fn record_envelope(
                     Some(value) => value.clone(),
                     None if create_mode
                         && !explicit_fields
+                        && field.official_schema().is_some()
                         && matches!(field.data_type, FieldType::MultiEntity(_)) =>
                     {
                         Value::Array(Vec::new())
@@ -333,7 +329,7 @@ pub(super) async fn create(
     });
     let schema = context.schema.clone();
     let result = match run_op(context, content_type, false, move |ctx| {
-        op_write(ctx, "create", Some(&params), None, ValueRules::RestCreate)
+        op_write(ctx, "create", Some(&params), None, ValueRules::Rest)
     })
     .await
     {
@@ -431,7 +427,7 @@ pub(super) async fn update(
                 })
             });
         }
-        let updated = op_write(ctx, "update", Some(&update_params), None, ValueRules::Rpc)?;
+        let updated = op_write(ctx, "update", Some(&update_params), None, ValueRules::Rest)?;
         let read = op_read(ctx, Some(&read_params))?;
         let record = read
             .get("entities")
@@ -858,7 +854,13 @@ pub(super) async fn batch(
     let schema = context.schema.clone();
     let batch_params = Value::Array(engine_requests);
     let results = match run_op(context, content_type, false, move |ctx| {
-        let mut raw = op_write(ctx, "batch", Some(&batch_params), None, ValueRules::Rpc)?;
+        let mut raw = op_write(
+            ctx,
+            "batch",
+            Some(&batch_params),
+            None,
+            ValueRules::RestBatch,
+        )?;
         if let Some(array) = raw.as_array_mut() {
             for (entry, read_params) in array.iter_mut().zip(update_reads.iter()) {
                 if let Some(read_params) = read_params
@@ -1048,7 +1050,14 @@ mod tests {
     fn field(data_type: &str, storage: FieldStorage) -> Field {
         Field {
             display_column_id: None,
-            data_type: FieldType::new(data_type, Metadata::default()).unwrap(),
+            data_type: FieldType::new(
+                data_type,
+                Metadata {
+                    official: Some(json!({"data_type": {"value": data_type}})),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
             display_name: None,
             description: None,
             storage,
@@ -2080,7 +2089,7 @@ mod tests {
             "Entity of type [Asset] with id=999999 does not exist."
         );
 
-        // Create followed by invalid-data create rolls back and returns the single validation error.
+        // Create followed by an illegal-value create rolls back and returns that single error.
         let (status, body) = post(json!({
             "requests": [
                 {"request_type": "create", "entity": "Asset", "data": {"code": "ShouldRollback2", "project": {"type": "Project", "id": 1}}},
@@ -2090,15 +2099,14 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["errors"].as_array().unwrap().len(), 1);
-        assert_eq!(body["errors"][0]["code"], 103);
+        assert_eq!(body["errors"][0]["code"], 104);
         assert_eq!(
             body["errors"][0]["title"],
-            "Invalid data for 'number' data type"
+            "Invalid field value, update failed \
+             [5 - Update failed for [Asset.sg_count]: Value is not legal.]"
         );
-        assert_eq!(
-            body["errors"][0]["source"],
-            json!({"sg_count": "Invalid data for 'number' data type. Value: bad"})
-        );
+        assert_eq!(body["errors"][0]["source"], Value::Null);
+        assert!(body["errors"][0]["meta"]["crud_error_uuid"].is_string());
 
         let connection = rusqlite::Connection::open(file.path()).unwrap();
         let count: i64 = connection

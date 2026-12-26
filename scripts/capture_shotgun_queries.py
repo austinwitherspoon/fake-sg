@@ -6293,6 +6293,387 @@ def capture_hours_per_day_mutations(
     return recorder.steps
 
 
+SCHEDULE_RULE_FIELDS = [
+    "start_date", "due_date", "duration", "milestone", "pinned", "dependency_violation", "inventory_date",
+    "splits", "split_durations", "upstream_tasks", "downstream_tasks", "task_assignees",
+]
+
+
+def march(day: int) -> str:
+    """Return a date in March 2030, whose fourth day is a Monday.
+
+    Days after the 31st continue into April and later months.
+    """
+    return (date(2030, 3, 1) + timedelta(days=day - 1)).isoformat()
+
+
+def schedule_segments(*days: tuple[int, int]) -> list[dict[str, str]]:
+    """Return split segments from pairs of March 2030 days."""
+    return [{"start": march(start), "end": march(end)} for start, end in days]
+
+
+def schedule_rule_scenarios() -> dict[str, list[tuple[Any, ...]]]:
+    """List the scheduling scenarios that :func:`capture_task_schedule_rules` runs.
+
+    A step is a tuple. ``task`` creates a named Task, ``link`` makes the first
+    Task depend on the second and names the dependency ``first<second``, ``set``
+    updates a record, ``rule`` changes the Project's calendar or, with a
+    ``user``, a person's, ``closed`` takes one weekday away from the Project,
+    ``idle`` takes all of a person's working days away, ``prefer`` changes a
+    site preference until the scenario ends, and ``delete`` and ``revive`` do
+    what they say. Never link or split the
+    Tasks of an ``idle`` person: the source server then searches forever.
+    Texts starting with ``@`` stand for links to named records, and ``@u``,
+    ``@v``, and ``@p`` for the two people and the Project. Scenarios whose name
+    starts with ``events`` also record the events each step logs.
+    """
+    first = {"start_date": march(4), "due_date": march(5)}
+    two_days = {"duration": 960}
+    split = {"splits": schedule_segments((4, 5), (7, 8))}
+    chain = [("task", "a", first), ("task", "b", two_days), ("link", "b", "a", {})]
+    away = [("rule", march(day), False, {"user": "@u"}) for day in (5, 6)]
+    measure = ("prefer", "field_to_recalculate_on_task_schedule_changes", "duration")
+    own_days = [("rule", march(5), False, {"user": "@u"}), ("rule", march(6), False, {"user": "@v"})]
+    three_days = {"start_date": march(4), "due_date": march(6)}
+    scenarios: dict[str, list[tuple[Any, ...]]] = {
+        # The order a request lists its fields in, and values that clear them.
+        "null duration after start": [("task", "a", {"start_date": march(4), "duration": None})],
+        "null duration before start": [("task", "a", {"duration": None, "start_date": march(4)})],
+        "empty date": [("task", "a", first), ("set", "a", {"due_date": ""}), ("set", "a", {"start_date": ""})],
+        "own dates of a dependent task": [
+            *chain, ("set", "b", {"duration": 1440}), ("set", "b", {"due_date": march(13)}),
+            ("set", "b", {"start_date": march(6)}), ("set", "b", {"start_date": march(7)}),
+            ("set", "b", {"start_date": None}), ("set", "b", {"pinned": False}),
+        ],
+        "pin and links in request order": [
+            *chain, ("task", "c", {"start_date": march(11), "duration": 480}),
+            ("set", "b", {"upstream_tasks": ["@c"], "pinned": True}), ("set", "b", {"pinned": False, "upstream_tasks": ["@a"]}),
+            ("set", "b", {"start_date": march(12), "pinned": False}), ("set", "b", {"upstream_tasks": []}),
+        ],
+        "create with links": [
+            ("task", "a", first), ("task", "b", {"upstream_tasks": ["@a"], **two_days}),
+            ("task", "c", {"pinned": True, "upstream_tasks": ["@b"], "start_date": march(4), "duration": 480}),
+            ("task", "d", {"downstream_tasks": ["@a"], "start_date": march(4), "duration": 480}),
+        ],
+        # Splits: how they are checked, resized, cleared, and measured.
+        "split checks": [
+            ("task", "a", first),
+            *[("set", "a", {"splits": splits}) for splits in (
+                schedule_segments((4, 5), (5, 6)), schedule_segments((4, 5), (6, 7)), schedule_segments((6, 4), (8, 8)),
+                schedule_segments((7, 8), (4, 5)), [{}, {}], [{"start": march(4)}, {"start": march(7)}], ["x", "y"], [1, 2],
+                [None, None], [[], []], [{"start": 5, "end": 6}, *schedule_segments((7, 8))],
+                [{"start": "nope", "end": march(5)}, *schedule_segments((7, 8))],
+                [{"start": "2030-3-4", "end": f"{march(5)}T10:00:00Z"}, *schedule_segments((7, 8))],
+                schedule_segments((4, 5)), schedule_segments((2, 3), (6, 7)),
+            )],
+        ],
+        "split longer and shorter": [
+            ("task", "a", split), ("set", "a", {"duration": 2400}), ("set", "a", {"duration": 1440}), ("set", "a", {"duration": 700}),
+            ("set", "a", split), ("set", "a", {"duration": None}), ("set", "a", {"duration": 0}),
+        ],
+        "split dates": [
+            ("task", "a", split), ("set", "a", {"start_date": march(9)}), ("set", "a", {"due_date": march(20)}),
+            ("set", "a", {"due_date": march(13)}), ("set", "a", {"due_date": march(4)}),
+            ("set", "a", split), ("set", "a", {"start_date": march(5), "due_date": march(15), "duration": 1440}),
+            ("set", "a", {"due_date": march(18), "duration": 480}), ("set", "a", {"splits": None}),
+        ],
+        "split and milestone": [
+            ("task", "a", split), ("set", "a", {"milestone": True}), ("set", "a", split), ("set", "a", {"splits": []}),
+            ("task", "b", {"splits": [], "milestone": False}),
+        ],
+        "split measured in the current calendar": [
+            ("task", "a", {**split, "task_assignees": ["@u"]}), ("rule", march(7), False, {"user": "@u"}),
+            ("rule", march(12), False, {"user": "@u"}), ("set", "a", {"start_date": march(5)}),
+            ("set", "a", {"duration": 2400}), ("set", "a", {"splits": None}),
+        ],
+        "assignee change that breaks a split": [
+            ("rule", march(9), True, {"user": "@u"}), ("rule", march(7), False, {"user": "@v"}),
+            ("task", "a", {"splits": schedule_segments((8, 8), (10, 11))}), ("set", "a", {"task_assignees": ["@u"]}),
+            ("set", "a", {"task_assignees": ["@v"]}), ("set", "a", {"task_assignees": []}), ("delete", "a"),
+        ],
+        # Working days that never come.
+        "no working day within reach": [
+            ("idle", "u"), ("task", "a", {"start_date": march(4), "duration": 960, "task_assignees": ["@u"]}),
+            ("set", "a", {"duration": 480}), ("set", "a", {"start_date": march(6)}), ("set", "a", {"due_date": march(15)}),
+            ("set", "a", {"duration": 1440}), ("set", "a", {"task_assignees": []}),
+        ],
+        # Dependencies: which changes reach the Tasks that follow.
+        "offset from a weekend": [
+            ("task", "a", {"start_date": march(9), "due_date": march(10)}), ("task", "b", two_days), ("link", "b", "a", {"offset_days": 1}),
+            ("set", "b<a", {"offset_days": -2}), ("set", "b<a", {"dependency_type": "start-to-start", "offset_days": 1}),
+            ("set", "b<a", {"dependency_type": "finish-to-finish"}), ("set", "b<a", {"dependency_type": "start-to-finish-next-day"}),
+        ],
+        "upstream without dates": [
+            ("task", "a", {"duration": 960}), ("task", "b", {"start_date": march(4), "duration": 480}), ("link", "b", "a", {}),
+            ("set", "a", {"due_date": march(7), "duration": None}), ("set", "a", {"start_date": march(6)}),
+            ("set", "a", {"start_date": None, "due_date": None}),
+        ],
+        "several upstream tasks": [
+            ("task", "a", first), ("task", "c", {"start_date": march(7), "due_date": march(8)}), ("task", "b", two_days),
+            ("link", "b", "a", {"dependency_type": "start-to-start"}), ("link", "b", "c", {"dependency_type": "finish-to-finish"}),
+            ("set", "a", {"start_date": march(12)}), ("set", "b", {"start_date": march(5)}), ("set", "c", {"due_date": march(20)}),
+            ("set", "b", {"pinned": False}), ("delete", "b<a"), ("revive", "b<a"),
+        ],
+        "violations": [
+            *chain, ("set", "b", {"start_date": march(5)}), ("set", "a", {"due_date": march(4)}), ("set", "a", {"due_date": march(12)}),
+            ("set", "b", {"start_date": march(18)}), ("set", "b", {"upstream_tasks": []}),
+        ],
+        "split follower": [
+            *chain, ("set", "b", {"splits": schedule_segments((6, 6), (8, 11))}), ("set", "a", {"due_date": march(6)}),
+            ("rule", march(8), False, {"project": "@p"}), ("set", "a", {"due_date": march(8)}), ("set", "b", {"splits": None}),
+        ],
+        "split follower in the way": [
+            ("rule", march(9), True, {"project": "@p"}), *chain, ("set", "b", {"splits": schedule_segments((8, 8), (10, 11))}),
+            ("set", "a", {"due_date": march(6)}), ("set", "b<a", {"offset_days": 1}), ("set", "a", {"due_date": march(14)}),
+        ],
+        "milestones in a chain": [
+            *chain, ("set", "a", {"milestone": True}), ("set", "a", {"start_date": march(13)}), ("set", "b", {"milestone": True}),
+            ("set", "a", {"milestone": False, "duration": 1440}), ("set", "b", {"milestone": False}),
+        ],
+        "loops and repeats": [
+            *chain, ("task", "c", {}), ("link", "c", "b", {}), ("link", "a", "c", {}), ("link", "b", "a", {}),
+            ("set", "c<b", {"dependent_task": "@c"}), ("link", "c", "a", {}), ("set", "c<a", {"dependent_task": "@b"}),
+        ],
+        # Calendars.
+        "recalculate due date": [
+            *chain, ("rule", march(5), False, {"project": "@p"}), ("rule", march(9), True, {"project": "@p"}),
+            ("rule", march(5), True, {"project": "@p"}),
+        ],
+        "recalculate duration": [
+            ("task", "a", {"start_date": march(4), "due_date": march(12)}), ("task", "s", split),
+            ("rule", march(5), False, {"project": "@p", "recalculate_field": "duration"}),
+            ("rule", march(9), True, {"project": "@p", "recalculate_field": "duration"}),
+        ],
+        "calendar and tasks without both dates": [
+            ("task", "a", {"start_date": march(4)}), ("task", "b", {"due_date": march(5)}), ("task", "c", {"start_date": march(5), "milestone": True}),
+            ("rule", march(5), False, {"project": "@p"}),
+        ],
+        "assignees with calendars": [
+            *away, ("task", "a", {"start_date": march(4), "duration": 1440}), ("task", "b", two_days), ("link", "b", "a", {}),
+            ("set", "a", {"task_assignees": ["@u"]}), ("set", "a", {"task_assignees": ["@u", "@v"]}), ("set", "a", {"task_assignees": []}),
+            ("set", "a", {"task_assignees": ["@u"], "due_date": march(8)}), ("delete", "a"), ("revive", "a"),
+        ],
+        "assignees edited while deleted": [
+            ("task", "a", {**first, "task_assignees": ["@u", "@v"]}), ("delete", "a"), ("set", "a", {"task_assignees": ["@v", "@u"]}),
+            ("set", "a", {"start_date": march(6)}), ("revive", "a"), ("set", "a", {"task_assignees": ["@u"]}),
+        ],
+        # The site can keep dates instead, and measure durations again, when a calendar changes.
+        "measured by default": [
+            measure, ("task", "a", three_days), ("task", "s", split), ("closed", 2), ("delete", "closed"), ("revive", "closed"),
+            ("rule", march(6), False, {"project": "@p"}), ("rule", march(6), True, {"project": "@p", "recalculate_field": "due_date"}),
+        ],
+        "measured for a deleted person": [
+            measure, *own_days, ("task", "a", {**three_days, "task_assignees": ["@u"]}),
+            ("task", "s", {**split, "task_assignees": ["@u", "@v"]}), ("delete", "u"), ("revive", "u"),
+        ],
+        "segments without working days allowed": [
+            ("prefer", "enable_task_splits_with_zero_duration", "yes"), ("task", "a", {"splits": schedule_segments((4, 5), (9, 10))}),
+            ("set", "a", {"duration": 960}), ("set", "a", {"splits": schedule_segments((2, 3), (5, 5), (9, 10))}),
+            ("set", "a", {"duration": 480}), ("set", "a", {"splits": schedule_segments((2, 3), (9, 10))}), ("set", "a", {"start_date": march(6)}),
+            ("set", "a", {"duration": 0}),
+        ],
+        # The events each step logs, in order.
+        "events of measured assignees": [
+            measure, *own_days, ("task", "a", three_days), ("task", "b", two_days), ("link", "b", "a", {}), ("task", "s", split),
+            ("task", "m", {"start_date": march(5), "milestone": True}),
+            *[("set", name, {"task_assignees": people}) for people in (["@u"], ["@v"], []) for name in ("a", "s", "m")],
+        ],
+        "events of a deleted person": [
+            *own_days, ("task", "a", {**three_days, "task_assignees": ["@u"]}), ("task", "b", two_days), ("link", "b", "a", {}),
+            ("task", "s", {**split, "task_assignees": ["@u"]}), ("delete", "u"), ("revive", "u"),
+        ],
+        "events of a date that comes back": [
+            *own_days, ("task", "a", {"start_date": march(4), "duration": 480}),
+            ("task", "b", {"duration": 1440, "task_assignees": ["@u"]}), ("link", "b", "a", {}), ("set", "b", {"task_assignees": ["@v"]}),
+        ],
+        "events of dates in a chain": [
+            *chain, ("set", "a", {"sg_description": "moved", "due_date": march(7), "content": "a2"}), ("set", "b", {"start_date": march(8)}),
+            ("set", "b", {"pinned": False}),
+        ],
+        "events of links": [
+            *chain, ("task", "c", {"start_date": march(11), "duration": 480}), ("set", "b", {"upstream_tasks": ["@c"], "sg_description": "b"}),
+            ("set", "a", {"downstream_tasks": ["@b", "@c"]}), ("set", "b", {"upstream_tasks": []}),
+        ],
+        "events of a dependency": [
+            *chain, ("set", "b<a", {"dependency_type": "start-to-start", "offset_days": 2}), ("delete", "b<a"), ("revive", "b<a"),
+        ],
+        "events of splits": [
+            ("task", "a", split), ("set", "a", {"start_date": march(6)}), ("set", "a", {"duration": 960}), ("set", "a", {"splits": None}),
+            ("rule", march(7), False, {"project": "@p"}),
+        ],
+        "events of a calendar": [
+            ("task", "a", {"start_date": march(4), "due_date": march(6)}), ("task", "s", split), ("rule", march(5), False, {"project": "@p"}),
+            ("rule", march(5), True, {"project": "@p", "recalculate_field": "duration"}),
+        ],
+        "events of assignees": [
+            ("rule", march(5), False, {"user": "@u"}), *chain, ("set", "a", {"task_assignees": ["@u"], "sg_description": "x"}),
+            ("delete", "a"), ("revive", "a"),
+        ],
+        "events of a new task with links": [
+            ("task", "a", first), ("task", "b", {"upstream_tasks": ["@a"], "task_assignees": ["@u"], **two_days}),
+        ],
+    }
+    # Measuring repairs the first segment or gap that lost its working days, and refuses a second one.
+    for shape in (
+        ((5, 5), (8, 11)), ((4, 4), (6, 6)), ((5, 5), (12, 12)), ((5, 5), (7, 7), (11, 13)), ((7, 7), (11, 11), (13, 13)),
+        ((5, 5), (7, 7), (12, 12)), ((4, 4), (6, 6), (11, 11), (13, 13)),
+    ):
+        scenarios[f"events of segments {' '.join(f'{start}-{end}' for start, end in shape)}"] = [
+            measure, ("task", "a", {"splits": schedule_segments(*shape)}), ("closed", 2),
+        ]
+    # Every dependency type, each with an edit that does and one that doesn't move the follower.
+    for kind in ("finish-to-start-next-day", "start-to-start", "finish-to-finish", "start-to-finish-next-day"):
+        scenarios[f"type {kind}"] = [
+            ("task", "a", {"start_date": march(5), "due_date": march(8)}), ("task", "b", {"start_date": march(4), "duration": 700}),
+            ("link", "b", "a", {"dependency_type": kind}), ("set", "a", {"start_date": march(6)}), ("set", "a", {"duration": 480}),
+            ("set", "a", {"due_date": march(10)}), ("set", "b<a", {"offset_days": 3}), ("set", "b<a", {"offset_days": None}),
+            ("set", "b", {"duration": 0}), ("set", "a", {"milestone": True}),
+        ]
+    return scenarios
+
+
+def capture_task_schedule_rules(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture detailed Task scheduling rules as named scenarios.
+
+    :func:`schedule_rule_scenarios` lists the steps. Each recorded step has the
+    write's result or fault, the schedule of every Task the scenario made, and,
+    for the ``events`` scenarios, the Task and TaskDependency events it logged.
+    Records are written with their scenario names instead of IDs. Everything
+    happens in a disposable Project with two disposable people, and only their
+    calendars change, so no other Task on the site can move. A few scenarios
+    change one of the site's scheduling preferences, which always gets its
+    original value back; the caller has to be an administrator for that.
+    """
+    steps: list[dict[str, Any]] = CaptureCases()
+    tag = uuid4().hex
+    people = [client.create("HumanUser", {
+        "login": f"fake_sg_schedule_{tag}_{name}", "firstname": "Schedule", "lastname": f"{tag} {name}", "sg_status_list": "dis",
+    }) for name in ("u", "v")]
+    projects: list[dict[str, Any]] = []
+
+    def run(name: str, scenario: list[tuple[Any, ...]]) -> None:
+        """Run one scenario in its own Project and record its steps."""
+        project = client.create("Project", {"name": f"fake-sg schedule capture {uuid4().hex}"})
+        projects.append(project)
+        records = {"p": project, "u": people[0], "v": people[1]}
+        preferences: dict[str, Any] = {}
+
+        def resolve(value: Any) -> Any:
+            """Replace ``@name`` texts with links."""
+            if isinstance(value, dict):
+                return {key: resolve(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [resolve(item) for item in value]
+            return entity_link(records[value[1:]]) if isinstance(value, str) and value.startswith("@") else value
+
+        def show(value: Any) -> Any:
+            """Replace links and the IDs in faults with scenario names."""
+            names = {(record["type"], record["id"]): f"@{key}" for key, record in records.items()}
+            if isinstance(value, dict):
+                if "type" in value and "id" in value:
+                    return names.get((value["type"], value["id"]), value["type"])
+                return {key: show(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [show(item) for item in value]
+            if isinstance(value, str):
+                value = re.sub(r"[0-9a-f]{32}", "<uuid>", value)
+                value = re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC", "<time>", value)
+                return re.sub(r'(Task: |id=|"id" => )(\d+)', lambda match: match[1] + next(
+                    (key for (_, number), key in names.items() if str(number) == match[2]), "<id>",
+                ), value)
+            return value
+
+        def perform(kind: str, *details: Any) -> Any:
+            """Do one step and return what the server answered, without its ID."""
+            if kind == "task":
+                records[details[0]] = client.create("Task", {"project": project, "content": details[0], **resolve(details[1])})
+                return None
+            if kind == "link":
+                task, upstream, data = details
+                records[f"{task}<{upstream}"] = client.create("TaskDependency", {
+                    "task": entity_link(records[task]), "dependent_task": entity_link(records[upstream]), **data,
+                })
+                return None
+            if kind == "rule":
+                return client.work_schedule_update(details[0], details[1], "synthetic", **resolve(details[2]))
+            if kind == "prefer":
+                preferences.setdefault(details[0], site_preference(client, details[0]))
+                set_site_preference(client, details[0], details[1])
+                return None
+            if kind == "closed":
+                records["closed"] = client.create("WorkDayRule", {
+                    "project": entity_link(project), "day_of_week": details[0], "working": False, "precedence": 1,
+                })
+                return None
+            if kind == "idle":
+                for weekday in range(7):
+                    client.create("WorkDayRule", {
+                        "user": entity_link(records[details[0]]), "day_of_week": weekday, "working": False, "precedence": 1,
+                    })
+                return None
+            record = records[details[0]]
+            if kind == "set":
+                result = client.update(record["type"], record["id"], resolve(details[1]))
+                return [[key, value] for key, value in result.items() if key not in ("id", "type")]
+            return getattr(client, kind)(record["type"], record["id"])
+
+        try:
+            for number, (kind, *details) in enumerate(scenario):
+                step: dict[str, Any] = {"label": f"{name} {number}: {kind} {details[0]}"}
+                marker = newest_event_id(client) if name.startswith("events") else None
+                try:
+                    step |= {"outcome": "result", "result": show(perform(kind, *details))}
+                except AuthenticationFault:
+                    raise
+                except Fault as error:
+                    step |= {"outcome": "error", "message": show(str(error))}
+                tasks = {key: record["id"] for key, record in records.items() if record["type"] == "Task"}
+                rows = {row["id"]: row for row in client.find("Task", [["id", "in", list(tasks.values())]], SCHEDULE_RULE_FIELDS)} if tasks else {}
+                step["tasks"] = {
+                    key: {field: show(rows[task][field]) for field in SCHEDULE_RULE_FIELDS} if task in rows else None
+                    for key, task in tasks.items()
+                }
+                if marker is not None:
+                    events = client.find(
+                        "EventLogEntry", [["id", "greater_than", marker], {"filter_operator": "any", "filters": [
+                            ["project", "is", entity_link(project)],
+                            ["entity", "in", [entity_link(record) for key, record in records.items() if key not in ("u", "v")]],
+                        ]}],
+                        ["event_type", "attribute_name", "entity", "project", "meta"], order=[{"field_name": "id", "direction": "asc"}],
+                    )
+                    step["events"] = [[
+                        event["event_type"], show(event["entity"]), show(event["project"]), event["attribute_name"],
+                        show((event["meta"] or {}).get("old_value")), show((event["meta"] or {}).get("new_value")),
+                        show((event["meta"] or {}).get("added")), show((event["meta"] or {}).get("removed")),
+                    ] for event in events if not str(event["attribute_name"]).startswith("sg_fake_sg")]
+                steps.append(step)
+        finally:
+            for preference, value in preferences.items():
+                set_site_preference(client, preference, value)
+        # Later scenarios reuse the people, so their calendars go back to normal.
+        for link in records.values():
+            if link["type"] == "TaskDependency" and client.find_one("TaskDependency", [["id", "is", link["id"]]]):
+                client.delete("TaskDependency", link["id"])
+        for record in records.values():
+            if record["type"] == "Task" and client.find_one("Task", [["id", "is", record["id"]]]):
+                client.update("Task", record["id"], {"splits": None})
+                client.delete("Task", record["id"])
+        for rule in client.find("WorkDayRule", [["user", "in", [entity_link(person) for person in people]]]):
+            client.delete("WorkDayRule", rule["id"])
+
+    try:
+        for name, scenario in schedule_rule_scenarios().items():
+            run(name, scenario)
+        check_public_data(steps, private_values)
+        return steps
+    finally:
+        for record in [*projects, *people]:
+            try:
+                client.delete(record["type"], record["id"])
+            except Fault:
+                pass
+
+
 TASK_TEMPLATE_CUSTOM_FIELDS: dict[str, dict[str, Any] | None] = {
     "number": None, "float": None, "date": None, "date_time": None,
     "checkbox": {"default_value": False}, "text": None,
@@ -11308,6 +11689,1075 @@ def capture_follow_queries(
                 }]))
 
 
+class MagicFieldRecorder(NoteMutationRecorder):
+    """Also hide the times that some links carry as text."""
+
+    def normalize(self, value: Any) -> Any:
+        """Replace site details and any UTC time written inside text."""
+        value = super().normalize(value)
+        if isinstance(value, str):
+            return re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC", "<time>", value)
+        return value
+
+
+class MagicFieldScenario:
+    """Share the setup and recording steps the server-computed field scenarios need.
+
+    Each scenario works in its own disposable Project, records labelled steps
+    with ``NoteMutationRecorder`` placeholders, and removes what it made.
+    """
+
+    def __init__(self, client: Shotgun, name: str) -> None:
+        """Create the scenario's Project and remember the caller for placeholders."""
+        self.client = client
+        self.name = name
+        self.recorder = MagicFieldRecorder(client)
+        self.created: list[tuple[str, int]] = []
+        self.project_name = f"fake-sg magic {name} {uuid4().hex}"
+        self.project = self.make("Project", {"name": self.project_name})
+        author = client.find_one("Project", [["id", "is", self.project["id"]]], ["created_by"])["created_by"]
+        # Requests are recorded as sent, so the caller's link leaves out their name.
+        self.caller = entity_link(author)
+        self.caller_name = author["name"]
+        self.recorder.caller = author
+        # Text that differs between sites, and what full event records show instead.
+        self.hidden = {self.caller_name: "<caller>", self.project_name: "<project>"}
+
+    def make(self, entity_type: str, data: dict[str, Any]) -> dict[str, Any]:
+        """Create a setup record, remember it for removal, and return its link."""
+        record = self.recorder.create(entity_type, data)
+        self.created.append((entity_type, record["id"]))
+        return entity_link(record)
+
+    def run(self, label: str, call: Callable[[], Any], creates: bool = False) -> Any:
+        """Record one labelled step, removing any records it creates afterwards."""
+        result = self.recorder.run(f"{self.name}.{label}", call, creates)
+        if creates and isinstance(result, dict):
+            self.created.append((result["type"], result["id"]))
+        return result
+
+    def read(self, label: str, record: dict[str, Any], fields: list[str]) -> Any:
+        """Record one record's fields."""
+        return self.run(label, lambda: self.client.find_one(
+            record["type"], [["id", "is", record["id"]]], fields,
+        ))
+
+    def update(self, label: str, record: dict[str, Any], data: dict[str, Any]) -> Any:
+        """Record one update's result or fault."""
+        return self.run(label, lambda: self.client.update(record["type"], record["id"], data))
+
+    def names(self, label: str, entity_type: str, filters: list[Any], field: str = "code",
+              order: list[dict[str, str]] | None = None) -> Any:
+        """Record which of the scenario's records match some filters, in order."""
+        return self.run(label, lambda: [
+            row[field] for row in self.client.find(entity_type, filters, [field], order=order or [])
+        ])
+
+    def events(self, label: str, action: Callable[[], Any], entity_types: list[str]) -> Any:
+        """Record the events one write logs for some record types."""
+        def observe() -> Any:
+            """Run the write between two looks at the event log."""
+            marker = newest_event_id(self.client)
+            action()
+            return logged_events(self.client, marker, entity_types)
+        return self.run(label, observe)
+
+    def full_events(self, label: str, action: Callable[[], Any]) -> Any:
+        """Record everything the events of one write say, with site details replaced.
+
+        IDs, UUIDs, and the server's address become placeholders. A write that
+        faults is recorded as its fault.
+        """
+        def hide(value: Any, key: str = "") -> Any:
+            """Replace the details of a value that differ between sites."""
+            if isinstance(value, dict):
+                image = value.get("field_data_type") == "image"
+                return {
+                    name: hide(item, "id" if image and name in ("old_value", "new_value") else name)
+                    for name, item in value.items()
+                }
+            if isinstance(value, list):
+                return [hide(item) for item in value]
+            if type(value) is int and (key == "id" or key.endswith("_id")):
+                return "<id>"
+            if not isinstance(value, str):
+                return value
+            if key.endswith("uuid"):
+                return "<uuid>"
+            for private, placeholder in self.hidden.items():
+                value = value.replace(private, placeholder)
+            value = re.sub(r"https?://[^/\s\"]+(?=/images/)", "", value)
+            return re.sub(r"(/api_image/|/attachment/|/full/Attachment/)\d+", r"\1<id>", value)
+
+        def observe() -> Any:
+            """Run the write between two looks at the event log."""
+            marker = newest_event_id(self.client)
+            action()
+            rows = self.client.find(
+                "EventLogEntry", [["id", "greater_than", marker]],
+                ["event_type", "attribute_name", "description", "entity", "project", "meta"],
+                order=[{"field_name": "id", "direction": "asc"}],
+            )
+            return [
+                [row["event_type"], row["attribute_name"], hide(row["description"]),
+                 row["entity"] and row["entity"]["type"], row["project"] is not None, hide(row["meta"])]
+                for row in rows
+            ]
+        return self.run(label, observe)
+
+    def finish(self) -> None:
+        """Retire everything the scenario made, newest first."""
+        for entity_type, record_id in reversed(self.created):
+            try:
+                self.client.delete(entity_type, record_id)
+            except Fault:
+                # Some records are already gone or, like PageHit, cannot be retired.
+                pass
+
+
+def magic_scenario(body: Callable[[MagicFieldScenario], None]) -> Callable[[Shotgun], list[dict[str, Any]]]:
+    """Turn a scenario body into a function that runs it and always cleans up."""
+    @functools.wraps(body)
+    def scenario(client: Shotgun) -> list[dict[str, Any]]:
+        """Run the body against a client and return its recorded steps.
+
+        Entity-hash trimming is off, as it sends keys in a random order that
+        faults would echo.
+        """
+        previous = shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION
+        shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = True
+        case = MagicFieldScenario(client, body.__name__.removeprefix("magic_"))
+        try:
+            body(case)
+        finally:
+            case.finish()
+            shotgun_module.SHOTGUN_API_DISABLE_ENTITY_OPTIMIZATION = previous
+        return case.recorder.steps
+    return scenario
+
+
+@magic_scenario
+def magic_open_notes(case: MagicFieldScenario) -> None:
+    """Record how ``open_notes`` follows Note status, links, and retirement."""
+    client, project = case.client, case.project
+    shot = case.make("Shot", {"project": project, "code": "a"})
+    other = case.make("Shot", {"project": project, "code": "b"})
+    task = case.make("Task", {"project": project, "content": "t", "entity": shot})
+    fields = ["open_notes", "open_notes_count", "notes"]
+    case.read("none", shot, fields)
+    notes = [
+        case.make("Note", {"project": project, "subject": f"n{index}", "content": f"body-{index}",
+                           "note_links": [shot], "tasks": [task], "sg_status_list": status})
+        for index, status in enumerate(["opn", "ip", "clsd"])
+    ]
+    case.read("statuses", shot, fields)
+    case.read("task", task, fields)
+    for label, status in (("closed", "clsd"), ("reopened", "opn"), ("no_status", None)):
+        case.update(f"set_{label}", notes[0], {"sg_status_list": status})
+        case.read(label, shot, fields)
+    case.update("restore_status", notes[0], {"sg_status_list": "opn"})
+    base = ["project", "is", project]
+    for label, condition in (
+        ("is_none", ["open_notes", "is", None]), ("is_not_none", ["open_notes", "is_not", None]),
+        ("is_open", ["open_notes", "is", notes[0]]), ("is_closed", ["open_notes", "is", notes[2]]),
+        ("is_not_open", ["open_notes", "is_not", notes[0]]), ("is_not_closed", ["open_notes", "is_not", notes[2]]),
+        ("in", ["open_notes", "in", [notes[1], notes[2]]]), ("in_closed", ["open_notes", "in", [notes[2]]]),
+        ("not_in_closed", ["open_notes", "not_in", [notes[2]]]),
+        ("name", ["open_notes", "name_contains", "n1"]), ("name_closed", ["open_notes", "name_contains", "n2"]),
+        ("dotted", ["open_notes.Note.subject", "is", "n1"]),
+        ("dotted_closed", ["open_notes.Note.subject", "is", "n2"]),
+        ("count", ["open_notes_count", "is", 2]),
+    ):
+        case.names(f"filter_{label}", "Shot", [base, condition])
+    case.names("filter_task_closed", "Task", [base, ["open_notes", "is", notes[2]]], "content")
+    case.names("filter_task_open", "Task", [base, ["open_notes", "is", notes[0]]], "content")
+    case.names("sort", "Shot", [base], order=[{"field_name": "open_notes", "direction": "asc"}])
+    case.run("dotted_return", lambda: client.find_one(
+        "Task", [["id", "is", task["id"]]], ["entity.Shot.open_notes", "entity.Shot.open_notes_count"]))
+    case.update("write", shot, {"open_notes": [notes[2]]})
+    case.run("write_create", lambda: client.create("Shot", {"project": project, "code": "c", "open_notes": []}))
+    case.make("Note", {"project": project, "subject": "only", "sg_status_list": "clsd",
+                       "note_links": [case.make("Shot", {"project": project, "code": "d"})]})
+    for label, condition in (
+        ("is_none", ["open_notes", "is", None]), ("is_not_none", ["open_notes", "is_not", None]),
+        ("type", ["open_notes", "type_is", "Note"]), ("not_type", ["open_notes", "type_is_not", "Note"]),
+        ("name", ["open_notes", "name_is", "only"]), ("not_name", ["open_notes", "name_not_contains", "only"]),
+        ("dotted", ["open_notes.Note.subject", "is", "only"]),
+    ):
+        case.names(f"only_closed_{label}", "Shot", [base, condition])
+    case.update("move", notes[1], {"note_links": [other]})
+    case.read("moved_from", shot, fields)
+    case.read("moved_to", other, fields)
+    client.delete("Note", notes[0]["id"])
+    case.read("retired", shot, fields)
+    client.revive("Note", notes[0]["id"])
+    case.read("revived", shot, fields)
+
+
+@magic_scenario
+def magic_sibling_tasks(case: MagicFieldScenario) -> None:
+    """Record ``sibling_tasks`` membership and the assignee-driven Task figures."""
+    client, project = case.client, case.project
+    shot = case.make("Shot", {"project": project, "code": "a"})
+    other = case.make("Shot", {"project": project, "code": "b"})
+    steps = [
+        case.make("Step", {"code": f"magic {letter} {uuid4().hex}", "entity_type": "Shot"}) for letter in "ab"
+    ]
+    tasks = {
+        name: case.make("Task", {"project": project, "content": name, **data})
+        for name, data in (
+            ("one", {"entity": shot, "step": steps[0]}), ("two", {"entity": shot, "step": steps[1]}),
+            ("three", {"entity": shot}), ("elsewhere", {"entity": other, "step": steps[0]}),
+            ("unlinked", {}), ("unlinked_too", {}), ("on_project", {"entity": project}),
+        )
+    }
+    for name, task in tasks.items():
+        case.read(name, task, ["sibling_tasks"])
+    base = ["project", "is", project]
+    for label, condition in (
+        ("is", ["sibling_tasks", "is", tasks["one"]]), ("is_not", ["sibling_tasks", "is_not", tasks["one"]]),
+        ("none", ["sibling_tasks", "is", None]), ("in", ["sibling_tasks", "in", [tasks["one"]]]),
+        ("name", ["sibling_tasks", "name_contains", "tw"]),
+        ("dotted", ["sibling_tasks.Task.content", "is", "two"]),
+        ("dotted_status", ["sibling_tasks.Task.sg_status_list", "is", "wtg"]),
+    ):
+        case.names(f"filter_{label}", "Task", [base, condition], "content")
+    case.update("write", tasks["one"], {"sibling_tasks": [tasks["elsewhere"]]})
+    case.update("move", tasks["two"], {"entity": other})
+    case.read("moved_from", tasks["one"], ["sibling_tasks"])
+    case.read("moved_to", tasks["elsewhere"], ["sibling_tasks"])
+    client.delete("Task", tasks["three"]["id"])
+    case.read("retired", tasks["one"], ["sibling_tasks"])
+
+
+@magic_scenario
+def magic_workload(case: MagicFieldScenario) -> None:
+    """Record the assignee count and calculated workload fields."""
+    client, project = case.client, case.project
+    users = [
+        case.make("HumanUser", {"login": f"magic-{uuid4().hex}", "firstname": f"Work{letter}", "lastname": "Load",
+                                "email": f"{letter}@example.invalid", "sg_status_list": "dis"})
+        for letter in "ab"
+    ]
+    group = case.make("Group", {"code": f"magic {uuid4().hex}", "users": users})
+    fields = ["workload_assignee_count", "workload", "workload_per_day", "workload_per_day_per_assignee", "duration"]
+    dates = {"start_date": "2026-01-05", "due_date": "2026-01-09"}
+    tasks = {
+        name: case.make("Task", {"project": project, "content": name, **data})
+        for name, data in (
+            ("bare", {}), ("dated", dates), ("one", {**dates, "task_assignees": users[:1]}),
+            ("both", {**dates, "task_assignees": users}), ("group", {**dates, "task_assignees": [group]}),
+            ("mixed", {**dates, "task_assignees": [group, users[0]]}), ("undated", {"task_assignees": users[:1]}),
+        )
+    }
+    for name, task in tasks.items():
+        case.read(name, task, fields)
+    case.update("assign", tasks["bare"], {"task_assignees": users})
+    case.read("assigned", tasks["bare"], fields)
+    case.events("unassign_events", lambda: client.update("Task", tasks["bare"]["id"], {"task_assignees": []}), ["Task"])
+    case.read("unassigned", tasks["bare"], fields)
+    base = ["project", "is", project]
+    case.names("filter", "Task", [base, ["workload_assignee_count", "greater_than", 0]], "content")
+    case.names("sort", "Task", [base], "content", [
+        {"field_name": "workload_assignee_count", "direction": "desc"}, {"field_name": "content", "direction": "asc"}])
+    case.run("summarize", lambda: client.summarize(
+        "Task", [base], [{"field": "workload_assignee_count", "type": "sum"}]))
+    case.update("write", tasks["one"], {"workload_assignee_count": 3})
+    client.delete("HumanUser", users[0]["id"])
+    case.read("user_retired", tasks["both"], [*fields, "task_assignees"])
+
+
+@magic_scenario
+def magic_tag_usage(case: MagicFieldScenario) -> None:
+    """Record how ``Tag.usage`` counts tagged records."""
+    client, project = case.client, case.project
+    tags = {letter: case.make("Tag", {"name": f"magic-{letter}-{uuid4().hex}"}) for letter in "ab"}
+    shot = case.make("Shot", {"project": project, "code": "a", "tags": [tags["a"], tags["b"]]})
+    asset = case.make("Asset", {"project": project, "code": "a", "tags": [tags["a"]]})
+    case.read("used_twice", tags["a"], ["usage"])
+    case.read("used_once", tags["b"], ["usage"])
+    ids = ["id", "in", [tag["id"] for tag in tags.values()]]
+    for label, condition in (("is", ["usage", "is", 2]), ("greater", ["usage", "greater_than", 0]),
+                             ("less", ["usage", "less_than", 2]), ("none", ["usage", "is", None])):
+        case.names(f"filter_{label}", "Tag", [ids, condition], "name")
+    for direction in ("asc", "desc"):
+        case.names(f"sort_{direction}", "Tag", [ids], "name", [{"field_name": "usage", "direction": direction}])
+    case.run("summarize", lambda: client.summarize("Tag", [ids], [{"field": "usage", "type": "sum"}]))
+    case.run("dotted", lambda: client.find("Shot", [["id", "is", shot["id"]], ["tags.Tag.usage", "is", 2]], ["code"]))
+    case.update("write", tags["a"], {"usage": 5})
+    case.run("write_create", lambda: client.create("Tag", {"name": f"magic-{uuid4().hex}", "usage": 5}))
+    case.update("untag", shot, {"tags": [tags["b"]]})
+    case.read("untagged", tags["a"], ["usage"])
+    client.delete("Asset", asset["id"])
+    case.read("record_retired", tags["a"], ["usage"])
+    client.revive("Asset", asset["id"])
+    case.read("record_revived", tags["a"], ["usage"])
+
+
+@magic_scenario
+def magic_display_names(case: MagicFieldScenario) -> None:
+    """Record writes to ``cached_display_name`` and to people's joined names."""
+    client, project = case.client, case.project
+    records = {
+        "shot": case.make("Shot", {"project": project, "code": "real"}),
+        "task": case.make("Task", {"project": project, "content": "real"}),
+        "note": case.make("Note", {"project": project, "subject": "real", "content": "x"}),
+        "version": case.make("Version", {"project": project, "code": "real"}),
+    }
+    for name, record in records.items():
+        case.update(f"write_{name}", record, {"cached_display_name": "manual"})
+        case.read(f"after_{name}", record, ["cached_display_name"])
+    created = case.run("create", lambda: client.create(
+        "Shot", {"project": project, "code": "made", "cached_display_name": "manual"}), True)
+    if created:
+        case.read("created", created, ["code", "cached_display_name"])
+    case.run("write_with_code", lambda: client.update(
+        "Shot", records["shot"]["id"], {"cached_display_name": "manual", "code": "renamed"}))
+    case.read("after_code", records["shot"], ["code", "cached_display_name"])
+    case.run("write_after_code", lambda: client.update(
+        "Shot", records["shot"]["id"], {"code": "again", "cached_display_name": "manual"}))
+    case.run("write_code_back", lambda: client.update("Shot", records["shot"]["id"], {"code": "renamed"}))
+    case.events("events", lambda: client.update(
+        "Shot", records["shot"]["id"], {"cached_display_name": "again"}), ["Shot"])
+    case.names("filter", "Shot", [["project", "is", project], ["cached_display_name", "is", "renamed"]])
+    names = ["name", "firstname", "lastname", "cached_display_name"]
+    for kind in ("HumanUser", "ClientUser"):
+        extra = {"login": f"magic-{uuid4().hex}", "sg_status_list": "dis"} if kind == "HumanUser" else {}
+        person = case.make(kind, {"firstname": "First", "lastname": "Last", "email": f"{uuid4().hex}@example.invalid",
+                                  **extra})
+        case.read(f"{kind}_new", person, names)
+        for label, data in (
+            ("name", {"name": "Renamed Person"}), ("three", {"name": "One Two Three"}), ("single", {"name": "Single"}),
+            ("spaces", {"name": "  Wide   Gap  "}), ("first", {"firstname": "Other"}), ("last", {"lastname": "Final"}),
+            ("no_first", {"firstname": None}), ("both", {"firstname": "A", "lastname": "B", "name": "C D"}),
+            ("both_after", {"name": "E F", "firstname": "G"}), ("empty", {"name": ""}), ("none", {"name": None}),
+        ):
+            case.update(f"{kind}_write_{label}", person, data)
+            case.read(f"{kind}_after_{label}", person, names)
+        case.events(f"{kind}_events", lambda: client.update(kind, person["id"], {"name": "Event Person"}), [kind])
+        extra = {"login": f"magic-{uuid4().hex}", "sg_status_list": "dis"} if kind == "HumanUser" else {}
+        made = case.run(f"{kind}_create_named", lambda: client.create(
+            kind, {"name": "Made Whole", "email": f"{uuid4().hex}@example.invalid", **extra}), True)
+        if made:
+            case.read(f"{kind}_created_named", made, names)
+
+
+@magic_scenario
+def magic_approval(case: MagicFieldScenario) -> None:
+    """Record how client approval stamps a Version's time and user."""
+    client, project = case.client, case.project
+    fields = ["client_approved", "client_approved_at", "client_approved_by"]
+    when = datetime(2020, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    user = case.make("HumanUser", {"login": f"magic-{uuid4().hex}", "firstname": "Ap", "lastname": "Prover",
+                                   "email": f"{uuid4().hex}@example.invalid", "sg_status_list": "dis"})
+
+    def stamped(label: str, record: dict[str, Any]) -> None:
+        """Record the fields, showing whether the time is the fixed one or a new stamp."""
+        def look() -> Any:
+            """Read the approval fields with a comparable time."""
+            row = client.find_one("Version", [["id", "is", record["id"]]], fields)
+            at = row["client_approved_at"]
+            # Clients differ in how they convert times, but never by a year.
+            row["client_approved_at"] = None if at is None else "fixed" if at.year == when.year else "now"
+            return row
+        case.run(label, look)
+
+    version = case.make("Version", {"project": project, "code": "v"})
+    stamped("new", version)
+    for label, data in (
+        ("approve", {"client_approved": True}), ("approve_again", {"client_approved": True}),
+        ("set_at", {"client_approved_at": when}), ("set_by", {"client_approved_by": user}),
+        ("approve_kept", {"client_approved": True}), ("unapprove", {"client_approved": False}),
+        ("at_unapproved", {"client_approved_at": when}), ("unapprove_again", {"client_approved": False}),
+        ("approve_with", {"client_approved": True, "client_approved_at": when, "client_approved_by": user}),
+        ("reset", {"client_approved": False}),
+        ("approve_after", {"client_approved_at": when, "client_approved_by": user, "client_approved": True}),
+    ):
+        case.run(f"write_{label}", lambda data=data: sorted(client.update("Version", version["id"], data)))
+        stamped(f"after_{label}", version)
+    case.events("events_unapprove", lambda: client.update("Version", version["id"], {"client_approved": False}), ["Version"])
+    case.events("events_approve", lambda: client.update("Version", version["id"], {"client_approved": True}), ["Version"])
+    for label, data in (("approved", {"client_approved": True}), ("timed", {"client_approved_at": when}),
+                        ("full", {"client_approved": True, "client_approved_at": when, "client_approved_by": user})):
+        made = case.make("Version", {"project": project, "code": label, **data})
+        stamped(f"created_{label}", made)
+
+
+@magic_scenario
+def magic_viewer_state(case: MagicFieldScenario) -> None:
+    """Record per-caller read, viewed, and favorite fields and their times."""
+    client, project = case.client, case.project
+    version = case.make("Version", {"project": project, "code": "v"})
+    playlist = case.make("Playlist", {"project": project, "code": "p"})
+    ticket = case.make("Ticket", {"project": project, "title": "t"})
+    delivery = case.make("Delivery", {"project": project, "title": "d"})
+    for record, field, stamp in (
+        (version, "viewed_by_current_user", "viewed_by_current_user_at"),
+        (playlist, "media_center_viewed_by_current_user", "media_center_viewed_by_current_user_at"),
+        (ticket, "read_by_current_user", None), (delivery, "read_by_current_user", None),
+    ):
+        kind = record["type"]
+        fields = [field, *([stamp] if stamp else [])]
+        case.read(f"{kind}_new", record, fields)
+        base = ["project", "is", project]
+        name = "title" if kind in ("Ticket", "Delivery") else "code"
+        for state in ("unread", "read", None):
+            case.update(f"{kind}_write_{state}", record, {field: state})
+            case.read(f"{kind}_after_{state}", record, fields)
+            for value in ("read", "unread"):
+                case.names(f"{kind}_filter_{state}_{value}", kind, [base, [field, "is", value]], name)
+        case.update(f"{kind}_write_other", record, {field: "seen"})
+        if stamp:
+            def moved(kind: str = kind, record: dict[str, Any] = record, field: str = field, stamp: str = stamp) -> bool:
+                """Tell whether marking a viewed record viewed again changes its time."""
+                before = client.find_one(kind, [["id", "is", record["id"]]], [stamp])[stamp]
+                sleep(1.1)
+                client.update(kind, record["id"], {field: "read"})
+                return client.find_one(kind, [["id", "is", record["id"]]], [stamp])[stamp] != before
+
+            case.run(f"{kind}_marked_again", moved)
+            case.run(f"{kind}_summarize_stamp", lambda kind=kind, stamp=stamp: client.summarize(
+                kind, [base], [{"field": stamp, "type": "latest"}]))
+            case.names(f"{kind}_filter_stamp", kind, [base, [stamp, "is_not", None]], name)
+            case.names(f"{kind}_filter_stamp_none", kind, [base, [stamp, "is", None]], name)
+            case.names(f"{kind}_sort_stamp", kind, [base], name, [{"field_name": stamp, "direction": "desc"}])
+            case.update(f"{kind}_write_stamp", record, {stamp: datetime(2020, 1, 1, tzinfo=timezone.utc)})
+    for record in (ticket, delivery):
+        case.read(f"{record['type']}_reply_content", record, ["reply_content"])
+        case.update(f"{record['type']}_write_reply_content", record, {"reply_content": "x"})
+        case.make("Reply", {"entity": record, "content": "first"})
+        case.make("Reply", {"entity": record, "content": "second"})
+        case.read(f"{record['type']}_replied", record, ["reply_content", "replies", "read_by_current_user"])
+
+
+@magic_scenario
+def magic_pages(case: MagicFieldScenario) -> None:
+    """Record a Page's visit totals and per-caller fields."""
+    client, project = case.client, case.project
+    page = case.make("Page", {"project": project, "name": "a", "entity_type": "Shot"})
+    fields = ["hits_last_month", "accesses_by_current_user", "last_accessed", "last_accessed_by_current_user"]
+    more = ["admin", "system_owned", "page_type", "default_type", "ui_category", "current_user_favorite",
+            "current_user_can_see", "shared"]
+    case.read("new", page, fields)
+    case.read("defaults", page, more)
+    user = case.make("HumanUser", {"login": f"magic-{uuid4().hex}", "firstname": "Page", "lastname": "Visitor",
+                                   "email": f"{uuid4().hex}@example.invalid", "sg_status_list": "dis"})
+    case.run("hits", lambda: [
+        [hit["page"], hit["user"]] for hit in client.find("PageHit", [["page", "is", page]], ["page", "user"])
+    ])
+    for label, data in (("anonymous", {}), ("caller", {"user": case.caller}), ("other", {"user": user})):
+        case.run(f"hit_{label}", lambda data=data: client.create("PageHit", {"page": page, **data}), True)
+        case.read(f"after_{label}", page, fields)
+    base = [["project", "is", project], ["name", "is", "a"]]
+    for label, condition in (
+        ("hits", ["hits_last_month", "greater_than", 1]), ("accesses", ["accesses_by_current_user", "greater_than", 0]),
+        ("accessed", ["last_accessed", "is_not", None]), ("accessed_mine", ["last_accessed_by_current_user", "is_not", None]),
+        ("favorite", ["current_user_favorite", "is", True]), ("not_favorite", ["current_user_favorite", "is", False]),
+        ("can_see", ["current_user_can_see", "is", True]), ("admin", ["admin", "is", False]),
+    ):
+        case.names(f"filter_{label}", "Page", [*base, condition], "name")
+    for field in fields:
+        case.names(f"sort_{field}", "Page", base, "name", [{"field_name": field, "direction": "desc"}])
+        case.update(f"write_{field}", page, {field: 1})
+        case.run(f"summarize_{field}", lambda field=field: client.summarize(
+            "Page", base, [{"field": field, "type": "maximum" if "access" in field and "by" in field else "sum"}]))
+    case.events("create_events", lambda: client.create(
+        "Page", {"project": project, "name": "c", "entity_type": "Shot"}), ["Page", "PageHit"])
+    for value in (True, False, None):
+        case.update(f"favorite_{value}", page, {"current_user_favorite": value})
+        case.read(f"after_favorite_{value}", page, ["current_user_favorite"])
+    for field, value in (("page_type", "canvas"), ("admin", True), ("system_owned", True), ("default_type", "x"),
+                         ("ui_category", "x"), ("current_user_can_see", True)):
+        case.update(f"write_{field}", page, {field: value})
+        case.run(f"create_{field}", lambda field=field, value=value: client.create(
+            "Page", {"project": project, "name": "b", "entity_type": "Shot", field: value}), True)
+
+
+@magic_scenario
+def magic_sharing(case: MagicFieldScenario) -> None:
+    """Record Playlist share counts, share keys, and lock stamps."""
+    client, project = case.client, case.project
+    playlist = case.make("Playlist", {"project": project, "code": "p"})
+    case.read("none", playlist, ["external_share_count"])
+    user = case.caller
+    disabled = case.make("HumanUser", {"login": f"magic-{uuid4().hex}", "firstname": "Share", "lastname": "Target",
+                                       "email": f"{uuid4().hex}@example.invalid", "sg_status_list": "dis"})
+    shares = []
+    for label, data in (("first", {"user": user}), ("again", {"user": user}), ("disabled", {"user": disabled}),
+                        ("no_user", {}), ("null_user", {"user": None})):
+        made = case.run(f"share_{label}", lambda data=data: client.create(
+            "PlaylistShare", {"playlist": playlist, **data}), True)
+        case.read(f"count_{label}", playlist, ["external_share_count"])
+        if made:
+            shares.append(made)
+    case.run("live", lambda: [
+        [share["id"] == made["id"] for made in shares] for share in client.find("PlaylistShare", [["playlist", "is", playlist]])
+    ])
+
+    def key_shape() -> Any:
+        """Describe the generated key without storing it."""
+        key = client.find_one("PlaylistShare", [["id", "is", shares[1]["id"]]], ["access_key"])["access_key"]
+        return [len(key), re.fullmatch(r"[A-Za-z0-9_-]+", key) is not None]
+
+    case.run("access_key", key_shape)
+    case.run("defaults", lambda: client.find_one("PlaylistShare", [["id", "is", shares[1]["id"]]], [
+        "access_count", "last_accessed", "revoked_at", "revoked_by", "expiry_count", "expiry_period", "group_id",
+        "allow_download_source_file", "can_see_notes", "require_user_authentication", "downloaded_media",
+        "display_thumbnails_in_emails", "email_message", "cached_display_name"]))
+    case.run("write_key", lambda: client.update("PlaylistShare", shares[1]["id"], {"access_key": "x"}))
+    case.run("create_key", lambda: client.create("PlaylistShare", {"playlist": playlist, "user": user, "access_key": "x"}))
+    case.run("revoke", lambda: client.update(
+        "PlaylistShare", shares[1]["id"], {"revoked_at": datetime(2020, 1, 1, tzinfo=timezone.utc)}))
+    case.read("count_revoked", playlist, ["external_share_count"])
+    case.run("unrevoke", lambda: client.update("PlaylistShare", shares[1]["id"], {"revoked_at": None}))
+    case.run("retire", lambda: client.delete("PlaylistShare", shares[1]["id"]))
+    case.read("count_retired", playlist, ["external_share_count"])
+    case.run("revive", lambda: client.revive("PlaylistShare", shares[1]["id"]))
+    case.read("count_revived", playlist, ["external_share_count"])
+    base = ["project", "is", project]
+    case.names("filter", "Playlist", [base, ["external_share_count", "greater_than", 0]])
+    case.names("sort", "Playlist", [base], order=[{"field_name": "external_share_count", "direction": "desc"}])
+    case.update("write", playlist, {"external_share_count": 9})
+    case.run("summarize", lambda: client.summarize(
+        "Playlist", [base], [{"field": "external_share_count", "type": "sum"}]))
+    case.events("events", lambda: client.create("PlaylistShare", {"playlist": playlist, "user": user}),
+                ["PlaylistShare", "Playlist"])
+    case.run("no_playlist", lambda: client.create("PlaylistShare", {"user": user}))
+
+
+@magic_scenario
+def magic_totals(case: MagicFieldScenario) -> None:
+    """Record TaskTemplate counts, Ticket time totals, contracts, and split lengths."""
+    client, project = case.client, case.project
+    template = case.make("TaskTemplate", {"code": f"magic {uuid4().hex}", "entity_type": "Shot"})
+    case.read("template_empty", template, ["task_count"])
+    tasks = [case.make("Task", {"content": f"t{index}", "task_template": template}) for index in range(2)]
+    case.read("template_two", template, ["task_count"])
+    client.delete("Task", tasks[1]["id"])
+    case.read("template_retired", template, ["task_count"])
+    ids = ["id", "is", template["id"]]
+    case.run("template_filter", lambda: len(client.find("TaskTemplate", [ids, ["task_count", "is", 1]])))
+    case.run("template_sort", lambda: len(client.find(
+        "TaskTemplate", [ids], order=[{"field_name": "task_count", "direction": "asc"}])))
+    for kind in ("sum", "maximum", "count"):
+        case.run(f"template_summarize_{kind}", lambda kind=kind: client.summarize(
+            "TaskTemplate", [ids], [{"field": "task_count", "type": kind}]))
+    case.run("template_dotted", lambda: client.find_one("Task", [["id", "is", tasks[0]["id"]]], [
+        "task_template.TaskTemplate.task_count"]))
+    case.update("template_write", template, {"task_count": 4})
+    ticket = case.make("Ticket", {"project": project, "title": "t"})
+    fields = ["time_logs_sum"]
+    case.read("ticket_empty", ticket, fields)
+    logs = [case.make("TimeLog", {"project": project, "entity": ticket, "duration": minutes}) for minutes in (90, 30)]
+    case.read("ticket_two", ticket, fields)
+    case.run("ticket_edit", lambda: client.update("TimeLog", logs[0]["id"], {"duration": 10}))
+    case.read("ticket_edited", ticket, fields)
+    client.delete("TimeLog", logs[1]["id"])
+    case.read("ticket_retired", ticket, fields)
+    base = ["project", "is", project]
+    case.names("ticket_filter", "Ticket", [base, ["time_logs_sum", "is", 10]], "title")
+    case.names("ticket_sort", "Ticket", [base], "title", [{"field_name": "time_logs_sum", "direction": "desc"}])
+    case.run("ticket_summarize", lambda: client.summarize("Ticket", [base], [{"field": "time_logs_sum", "type": "sum"}]))
+    case.update("ticket_write", ticket, {"time_logs_sum": 4})
+    case.events("ticket_events", lambda: client.create(
+        "TimeLog", {"project": project, "entity": ticket, "duration": 5}), ["Ticket", "TimeLog"])
+    extra = client.find_one("TimeLog", [["entity", "is", ticket], ["duration", "is", 5]])
+    case.events("ticket_edit_events", lambda: client.update("TimeLog", extra["id"], {"duration": 6}), ["Ticket", "TimeLog"])
+    case.events("ticket_delete_events", lambda: client.delete("TimeLog", extra["id"]), ["Ticket", "TimeLog"])
+    case.events("ticket_revive_events", lambda: client.revive("TimeLog", extra["id"]), ["Ticket", "TimeLog"])
+    task = case.make("Task", {"project": project, "content": "logged"})
+    case.events("ticket_move_events", lambda: client.update("TimeLog", extra["id"], {"entity": task}), ["Ticket", "TimeLog"])
+    case.read("ticket_moved", ticket, fields)
+    user = case.make("HumanUser", {"login": f"magic-{uuid4().hex}", "firstname": "Con", "lastname": "Tractor",
+                                   "email": f"{uuid4().hex}@example.invalid", "sg_status_list": "dis"})
+    case.read("contracts_none", user, ["contracts"])
+    contract = case.make("Contract", {"user": user, "start_date": "2099-01-01", "end_date": "2099-01-31"})
+    case.run("contracts", lambda: len(client.find_one("HumanUser", [["id", "is", user["id"]]], ["contracts"])["contracts"]))
+    case.run("contracts_filter", lambda: len(client.find("HumanUser", [["contracts", "is", contract]])))
+    case.update("contracts_write", user, {"contracts": []})
+    case.read("user_state", user, ["autodesk_account_status", "autodesk_pat_assigned", "merge_in_progress",
+                                   "autodesk_identity_invite_expiry_date", "password_set", "password_strength"])
+    for field, value in (("autodesk_account_status", "x"), ("autodesk_pat_assigned", True), ("merge_in_progress", 5),
+                         ("autodesk_identity_invite_expiry_date", "2026-01-01")):
+        case.update(f"user_write_{field}", user, {field: value})
+    for field, value in (("autodesk_account_status", "Not invited"), ("autodesk_pat_assigned", False),
+                         ("merge_in_progress", None)):
+        case.run(f"user_filter_{field}", lambda field=field, value=value: len(client.find(
+            "HumanUser", [["id", "is", user["id"]], [field, "is", value]])))
+    case.update("user_password", user, {"password_proxy": "Tr0ub4dor&3-horse-battery"})
+    case.read("user_password_after", user, ["password_set", "password_strength"])
+
+
+@magic_scenario
+def magic_splits(case: MagicFieldScenario) -> None:
+    """Record how ``split_durations`` follows a Task's splits and schedule."""
+    client, project = case.client, case.project
+    task = case.make("Task", {"project": project, "content": "s", "start_date": "2026-01-05", "due_date": "2026-01-16"})
+    fields = ["start_date", "due_date", "duration", "splits", "split_durations"]
+    splits = [{"start": "2026-01-05", "end": "2026-01-06"}, {"start": "2026-01-12", "end": "2026-01-16"}]
+    for label, data in (
+        ("split", {"splits": splits}), ("move", {"start_date": "2026-01-07"}), ("longer", {"due_date": "2026-01-23"}),
+        ("duration", {"duration": 1920}), ("three", {"splits": [
+            {"start": "2026-02-02", "end": "2026-02-02"}, {"start": "2026-02-04", "end": "2026-02-05"},
+            {"start": "2026-02-10", "end": "2026-02-13"}]}),
+        ("clear", {"splits": None}),
+    ):
+        case.update(f"write_{label}", task, data)
+        case.read(f"after_{label}", task, fields)
+    case.update("write", task, {"split_durations": [1, 2, 3]})
+
+
+@magic_scenario
+def magic_storage(case: MagicFieldScenario) -> None:
+    """Record how a local path picks a PublishedFile's ``path_cache_storage``."""
+    client, project = case.client, case.project
+    root = f"magic-{uuid4().hex}"
+    storages = [
+        case.make("LocalStorage", {"code": f"{name} {root}", "windows_path": f"Z:\\{root}-{name}",
+                                   "linux_path": f"/{root}-{name}", "mac_path": f"/{root}-{name}"})
+        for name in "ab"
+    ]
+    fields = ["path_cache", "path_cache_storage"]
+
+    def path(name: str) -> dict[str, str]:
+        """Name a file under one storage."""
+        return {"local_path": f"/{root}-{name}/shots/a.ma"}
+
+    local = case.make("PublishedFile", {"project": project, "code": "local", "path": path("a")})
+    case.read("local", local, fields)
+    plain = case.make("PublishedFile", {"project": project, "code": "plain"})
+    case.read("plain", plain, fields)
+    web = case.make("PublishedFile", {"project": project, "code": "web", "path": {"url": "https://example.com/a", "name": "a"}})
+    case.read("web", web, fields)
+    for label, record, data in (
+        ("set_path", plain, {"path": path("b")}), ("change_path", local, {"path": path("b")}),
+        ("web_path", local, {"path": {"url": "https://example.com/b", "name": "b"}}),
+        ("clear_path", plain, {"path": None}),
+        ("set_storage", web, {"path_cache_storage": storages[0]}), ("clear_storage", web, {"path_cache_storage": None}),
+        ("set_cache", web, {"path_cache": "x/y.ma"}),
+        ("mismatch", local, {"path": path("a"), "path_cache_storage": storages[1]}),
+    ):
+        case.run(f"write_{label}", lambda record=record, data=data: sorted(client.update("PublishedFile", record["id"], data)))
+        case.read(f"after_{label}", record, fields)
+    base = ["project", "is", project]
+    for label, condition in (
+        ("is", ["path_cache_storage", "is", storages[0]]), ("is_not", ["path_cache_storage", "is_not", storages[0]]),
+        ("none", ["path_cache_storage", "is", None]), ("in", ["path_cache_storage", "in", storages]),
+        ("name", ["path_cache_storage", "name_contains", "magic"]),
+        ("dotted", ["path_cache_storage.LocalStorage.code", "starts_with", "a magic"]),
+    ):
+        case.names(f"filter_{label}", "PublishedFile", [base, condition])
+    case.run("dotted_return", lambda: client.find_one(
+        "PublishedFile", [["id", "is", local["id"]]], ["path_cache_storage.LocalStorage.mac_path"]))
+    case.names("sort", "PublishedFile", [base], order=[{"field_name": "path_cache_storage", "direction": "asc"}])
+    case.run("outside", lambda: client.create("PublishedFile", {
+        "project": project, "code": "outside", "path": {"local_path": "/magic-nowhere/b.ma"}}))
+    case.run("uuid", lambda: re.fullmatch(r"[0-9a-f-]{36}", client.find_one(
+        "LocalStorage", [["id", "is", storages[0]["id"]]], ["uuid"])["uuid"]) is not None)
+    case.update("write_uuid", storages[0], {"uuid": "00000000-0000-4000-8000-000000000000"})
+
+
+@magic_scenario
+def magic_fixed_values(case: MagicFieldScenario) -> None:
+    """Record server-set Project, Status, and Version fields and their write faults."""
+    client, project = case.client, case.project
+    fields = ["is_template", "is_template_project", "is_demo", "last_accessed_by_current_user", "current_user_favorite"]
+    case.read("project", project, fields)
+
+    def landing_page(record: dict[str, Any]) -> Any:
+        """Read the landing page with the Project's ID replaced."""
+        url = client.find_one("Project", [["id", "is", record["id"]]], ["landing_page_url"])["landing_page_url"]
+        return url and re.sub(r"(project_id=|page/)\d+", r"\1<id>", url)
+
+    case.run("landing_page", lambda: landing_page(project))
+    template = case.make("Project", {"name": f"fake-sg magic template {uuid4().hex}", "is_template": True})
+    case.read("template", template, fields)
+    case.run("template_landing_page", lambda: landing_page(template))
+    case.run("landing_page_dotted", lambda: client.find_one(
+        "Shot", [["id", "is", case.make("Shot", {"project": project, "code": "l"})["id"]]],
+        ["project.Project.landing_page_url"])["project.Project.landing_page_url"].replace(str(project["id"]), "<id>"))
+    for field, value in (("is_template_project", True), ("is_demo", True), ("landing_page_url", "x")):
+        case.update(f"write_{field}", project, {field: value})
+        case.run(f"filter_{field}", lambda field=field, value=value: len(client.find(
+            "Project", [["id", "is", project["id"]], [field, "is", value]])))
+    icon = client.find_one("Icon", [])
+    status = case.make("Status", {"code": f"m{uuid4().hex[:5]}", "name": f"Magic {uuid4().hex}", "icon": icon})
+    case.read("status", status, ["system"])
+    case.update("write_system", status, {"system": True})
+    version = case.make("Version", {"project": project, "code": "v"})
+    movie = ["sg_uploaded_movie_transcoding_status", "sg_uploaded_movie_frame_rate", "uploaded_movie_duration",
+             "sg_uploaded_movie_mp4", "sg_uploaded_movie_webm", "sg_uploaded_movie_image", "frame_count"]
+    case.read("version", version, movie)
+    with TemporaryDirectory() as folder:
+        picture = Path(folder) / "blue.png"
+        picture.write_bytes(solid_png((0, 0, 255)))
+        client.upload("Version", version["id"], str(picture), field_name="sg_uploaded_movie")
+        shot = case.make("Shot", {"project": project, "code": "s"})
+        attachment = client.upload("Shot", shot["id"], str(picture))
+        for label, name, contents in (("text", "notes.txt", b"hello"), ("movie", "broken.mov", b"not a movie")):
+            other = case.make("Version", {"project": project, "code": label})
+            path = Path(folder) / name
+            path.write_bytes(contents)
+            client.upload("Version", other["id"], str(path), field_name="sg_uploaded_movie")
+            case.read(f"{label}_uploaded", other, movie)
+    case.read("version_uploaded", version, movie)
+    case.run("version_image", lambda: bool(client.find_one("Version", [["id", "is", version["id"]]], ["image"])["image"]))
+    case.recorder.remember({"type": "Attachment", "id": attachment})
+    case.run("attachment", lambda: client.find_one(
+        "Attachment", [["id", "is", attachment]], ["filename", "file_size", "file_extension", "original_fname"]))
+    for field, value in (("filename", "x"), ("file_size", 1), ("file_extension", "x")):
+        case.run(f"write_{field}", lambda field=field, value=value: client.update("Attachment", attachment, {field: value}))
+        case.run(f"filter_{field}", lambda field=field: len(client.find(
+            "Attachment", [["id", "is", attachment], [field, "is_not", None]])))
+
+
+@magic_scenario
+def magic_pipeline_columns(case: MagicFieldScenario) -> None:
+    """Record filters through a ``step_N`` pipeline column."""
+    client, project = case.client, case.project
+    step = case.make("Step", {"code": f"magic {uuid4().hex}", "entity_type": "Shot"})
+    other = case.make("Step", {"code": f"magic {uuid4().hex}", "entity_type": "Shot"})
+    shots = {name: case.make("Shot", {"project": project, "code": name}) for name in ("ip", "wtg", "none", "other")}
+    for name, status, used in (("ip", "ip", step), ("wtg", "wtg", step), ("other", "ip", other)):
+        case.make("Task", {"project": project, "content": f"task {name}", "entity": shots[name], "step": used,
+                           "sg_status_list": status})
+    column = f"step_{step['id']}"
+    base = ["project", "is", project]
+
+    def matching(condition: list[Any]) -> list[str]:
+        """List the Shots a condition matches, hiding the Step's ID in faults."""
+        try:
+            return [row["code"] for row in client.find("Shot", [base, condition], ["code"])]
+        except Fault as error:
+            raise Fault(str(error).replace(column, "step_<id>")) from error
+
+    def fields(names: list[str]) -> dict[str, Any]:
+        """Read one Shot with the Step's ID hidden in its keys."""
+        row = client.find_one("Shot", [["id", "is", shots["ip"]["id"]]], names)
+        return {key.replace(column, "step_<id>"): value for key, value in row.items()}
+
+    case.run("read", lambda: fields([column, f"{column}.Task.sg_status_list", "step_0"]))
+    case.run("schema", lambda: {
+        key: value["value"] for key, value in client.schema_field_read("Shot", column)[column].items()
+        if isinstance(value, dict) and "value" in value and key != "name"
+    })
+    case.run("missing", lambda: client.find("Shot", [base, ["step_999999.Task.sg_status_list", "is", "ip"]]))
+    for label, condition in (
+        ("status", [f"{column}.Task.sg_status_list", "is", "ip"]),
+        ("not_status", [f"{column}.Task.sg_status_list", "is_not", "ip"]),
+        ("status_in", [f"{column}.Task.sg_status_list", "in", ["ip", "wtg"]]),
+        ("content", [f"{column}.Task.content", "contains", "wtg"]),
+        ("status_none", [f"{column}.Task.sg_status_list", "is", None]),
+        ("any_step", ["step_0.Task.sg_status_list", "is", "ip"]),
+        ("plain", [column, "is_not", None]), ("plain_is", [column, "is", None]),
+    ):
+        case.run(f"filter_{label}", lambda condition=condition: matching(condition))
+
+
+@magic_scenario
+def magic_phases(case: MagicFieldScenario) -> None:
+    """Record how Phases set a Project's dates while Project Timeline is on.
+
+    The ``project_timeline_app_active`` preference is turned on for the
+    scenario and put back afterwards.
+    """
+    client, project = case.client, case.project
+    original = site_preference(client, "project_timeline_app_active")
+    set_site_preference(client, "project_timeline_app_active", "no")
+    try:
+        case.run("off_visible", lambda: "Phase" in client.schema_entity_read())
+        case.run("off_create", lambda: client.create("Phase", {"project": project, "code": "x"}))
+        case.run("off_valid_types", lambda: client.schema_field_read("Project", "phases")["phases"]["properties"]["valid_types"])
+        fields = ["start_date", "end_date", "duration"]
+        case.read("off_dates", project, [*fields, "phases"])
+        set_site_preference(client, "project_timeline_app_active", "yes")
+        case.run("on_fields", lambda: [
+            [name, field["data_type"]["value"], field["editable"]["value"], field["mandatory"]["value"]]
+            for name, field in sorted(client.schema_field_read("Phase").items())
+        ])
+        case.run("on_valid_types", lambda: client.schema_field_read("Project", "phases")["phases"]["properties"]["valid_types"])
+
+        def phase(label: str, data: dict[str, Any]) -> Any:
+            """Create a Phase and record the Project's dates after it."""
+            made = case.run(label, lambda: client.create("Phase", {"project": project, "code": label, **data}), True)
+            case.read(f"after_{label}", project, fields)
+            return made
+
+        first = phase("first", {"start_date": "2026-12-06", "end_date": "2026-12-22"})
+        case.read("first_read", first, ["code", "start_date", "end_date", "milestone", "color", "description",
+                                         "cached_display_name", "project"])
+        case.read("project_phases", project, ["phases"])
+        milestone = phase("milestone", {"milestone": True, "start_date": "2027-02-01"})
+        case.read("milestone_read", milestone, ["start_date", "end_date", "milestone"])
+        both = phase("milestone_both", {"milestone": True, "start_date": "2027-01-01", "end_date": "2027-01-20"})
+        case.read("milestone_both_read", both, ["start_date", "end_date"])
+        ends = phase("milestone_end", {"milestone": True, "end_date": "2027-01-25"})
+        if ends:
+            case.read("milestone_end_read", ends, ["start_date", "end_date"])
+        early = phase("early", {"start_date": "2026-11-20", "end_date": "2026-12-01"})
+        for label, data in (("start_only", {"start_date": "2026-10-01"}), ("end_only", {"end_date": "2027-06-01"}),
+                            ("neither", {}), ("inverted", {"start_date": "2027-08-10", "end_date": "2027-08-01"}),
+                            ("same_day", {"start_date": "2026-12-10", "end_date": "2026-12-10"})):
+            phase(label, data)
+        case.run("no_project", lambda: client.create("Phase", {
+            "code": "x", "start_date": "2026-01-01", "end_date": "2026-01-02"}))
+        for label, record, data in (
+            ("earlier", early, {"start_date": "2026-11-01"}), ("invert", early, {"start_date": "2027-11-01"}),
+            ("clear_start", early, {"start_date": None}), ("clear_end", early, {"end_date": None}),
+            ("milestone_start", milestone, {"start_date": "2027-03-01"}),
+            ("milestone_end_date", milestone, {"end_date": "2027-04-01"}),
+            ("to_milestone", early, {"milestone": True}), ("from_milestone", early, {"milestone": False}),
+            ("widen", early, {"start_date": "2026-11-01", "end_date": "2026-11-30"}),
+            ("color", early, {"color": "10,20,30"}),
+        ):
+            case.update(f"write_{label}", record, data)
+            case.read(f"after_write_{label}", record, ["start_date", "end_date", "milestone"])
+            case.read(f"dates_{label}", project, fields)
+        for label, start, end in (("two_years", "2020-01-01", "2022-01-01"), ("month_end", "2023-01-31", "2028-03-01"),
+                                  ("leap", "2020-02-29", "2027-04-28")):
+            case.update(f"write_{label}", early, {"start_date": start, "end_date": end})
+            case.read(f"dates_{label}", project, fields)
+        case.update("write_short_again", early, {"start_date": "2026-11-01", "end_date": "2026-11-30"})
+        case.run("retire", lambda: client.delete("Phase", early["id"]))
+        case.read("dates_retired", project, fields)
+        case.run("revive", lambda: client.revive("Phase", early["id"]))
+        case.read("dates_revived", project, fields)
+        ids = ["id", "is", project["id"]]
+        for label, condition in (
+            ("before", ["start_date", "less_than", "2026-12-01"]), ("after", ["end_date", "greater_than", "2027-01-01"]),
+            ("none", ["start_date", "is", None]), ("duration", ["duration", "greater_than", 20]),
+            ("phase", ["phases", "is", first]), ("phase_dotted", ["phases.Phase.code", "is", "first"]),
+        ):
+            case.run(f"filter_{label}", lambda condition=condition: len(client.find("Project", [ids, condition])))
+        for field in fields:
+            case.run(f"sort_{field}", lambda field=field: len(client.find(
+                "Project", [ids], order=[{"field_name": field, "direction": "asc"}])))
+            case.update(f"write_{field}", project, {field: 3 if field == "duration" else "2026-01-01"})
+        case.run("bubble", lambda: client.find_one("Phase", [["id", "is", first["id"]]], [
+            "project.Project.start_date", "project.Project.end_date", "project.Project.duration"]))
+        case.events("events", lambda: client.update("Phase", first["id"], {"end_date": "2027-12-22"}), ["Project", "Phase"])
+        case.events("create_events", lambda: phase("logged", {"start_date": "2026-12-06", "end_date": "2026-12-07"}),
+                    ["Project", "Phase"])
+        elsewhere = case.make("Project", {"name": f"fake-sg magic phases other {uuid4().hex}"})
+        case.update("move", first, {"project": elsewhere})
+        case.read("moved_from", project, fields)
+        case.read("moved_to", elsewhere, [*fields, "phases"])
+        case.update("adopt", project, {"phases": [first]})
+        case.read("adopted", project, [*fields, "phases"])
+        case.read("adopted_from", elsewhere, [*fields, "phases"])
+        for label, record in (("removed", early), ("kept", first)):
+            case.run(f"{label}_live", lambda record=record: len(client.find("Phase", [["id", "is", record["id"]]])))
+            case.run(f"{label}_retired", lambda record=record: len(client.find(
+                "Phase", [["id", "is", record["id"]]], retired_only=True)))
+        case.run("removed_delete", lambda: client.delete("Phase", early["id"]))
+        case.run("removed_update", lambda: client.update("Phase", early["id"], {"code": "x"}))
+        case.run("removed_adopt", lambda: client.update("Project", project["id"], {"phases": [first, early]}))
+        set_site_preference(client, "project_timeline_app_active", "no")
+        case.read("off_again", project, [*fields, "phases"])
+        set_site_preference(client, "project_timeline_app_active", "yes")
+        case.update("empty", project, {"phases": []})
+        case.read("emptied", project, [*fields, "phases"])
+        for kind in ("sum", "maximum"):
+            for field in fields:
+                case.run(f"summarize_{field}_{kind}", lambda field=field, kind=kind: client.summarize(
+                    "Project", [ids], [{"field": field, "type": kind}]))
+    finally:
+        set_site_preference(client, "project_timeline_app_active", original)
+
+
+@magic_scenario
+def magic_upload_events(case: MagicFieldScenario) -> None:
+    """Record every event that uploading files logs."""
+    client, project = case.client, case.project
+    shot = case.make("Shot", {"project": project, "code": "s"})
+    note = case.make("Note", {"project": project, "subject": "n"})
+    version = case.make("Version", {"project": project, "code": "v"})
+    # Real servers replace a movie's placeholder thumbnail at an unpredictable time.
+    movie_version = case.make("Version", {"project": project, "code": "m"})
+    published = case.make("PublishedFile", {"project": project, "code": "f"})
+    tag = f"magic {uuid4().hex}"
+    with TemporaryDirectory() as directory:
+        def write(name: str, content: bytes) -> str:
+            """Write one file to upload and return its path."""
+            path = Path(directory) / name
+            path.write_bytes(content)
+            return str(path)
+
+        text, image = write("a b(1).txt", b"x"), write("b.png", solid_png((0, 0, 255)))
+        movie, broken = write("c.mov", b"not a movie"), write("broken.png", b"x")
+        for label, record, path, options in (
+            ("text", shot, text, {}), ("image", shot, image, {"display_name": "Shown"}),
+            ("broken_image", shot, broken, {}), ("project", project, text, {}),
+            ("note", note, text, {"field_name": "attachments"}),
+            ("field", published, text, {"field_name": "path"}),
+            ("field_again", published, image, {"field_name": "path", "display_name": "Shown"}),
+            ("movie_text", version, text, {"field_name": "sg_uploaded_movie"}),
+            ("movie_image", version, image, {"field_name": "sg_uploaded_movie"}),
+            ("movie", movie_version, movie, {"field_name": "sg_uploaded_movie", "display_name": "M"}),
+        ):
+            case.full_events(label, lambda record=record, path=path, options=options: client.upload(
+                record["type"], record["id"], path, **options))
+        case.full_events("clear", lambda: client.update("Version", version["id"], {"sg_uploaded_movie": None}))
+
+        def tagged() -> None:
+            """Upload a file with a tag that is new to the site."""
+            client.upload("Shot", shot["id"], text, tag_list=tag)
+            case.created.append(("Tag", client.find_one("Tag", [["name", "is", tag]])["id"]))
+
+        case.hidden[tag] = "<tag>"
+        case.full_events("tagged", tagged)
+        case.full_events("tagged_again", lambda: client.upload("Shot", shot["id"], text, tag_list=tag))
+        case.full_events("thumbnail", lambda: client.upload_thumbnail("Shot", shot["id"], image))
+
+
+@magic_scenario
+def magic_link_events(case: MagicFieldScenario) -> None:
+    """Record every event that writing web and local links logs."""
+    client, project = case.client, case.project
+    root = f"magic-{uuid4().hex}"
+    case.make("LocalStorage", {"code": root, "linux_path": f"/{root}", "mac_path": f"/{root}"})
+    shot = case.make("Shot", {"project": project, "code": "s"})
+    published = case.make("PublishedFile", {"project": project, "code": "f"})
+    web = {"url": "https://example.com/x.png", "name": "Named"}
+
+    def create(entity_type: str, data: dict[str, Any]) -> None:
+        """Create a record in the scenario's Project."""
+        case.make(entity_type, {"project": project, **data})
+
+    case.full_events("create", lambda: create("PublishedFile", {"code": "g", "path": web, "description": "d"}))
+    case.full_events("create_attachment", lambda: create("Attachment", {"this_file": web}))
+    case.full_events("create_unnamed", lambda: create("Attachment", {"this_file": {"url": "https://example.com/y"}}))
+    for label, data in (
+        ("web", {"path": web, "description": "e"}), ("same", {"path": web}),
+        ("rename", {"path": {**web, "name": "Other"}}), ("unnamed", {"path": {"url": "https://example.com/z"}}),
+        ("local", {"path": {"local_path": f"/{root}/x/y.png"}}), ("clear", {"path": None}),
+    ):
+        case.full_events(label, lambda data=data: client.update("PublishedFile", published["id"], data))
+    for label, path in (("web", web), ("local", {"local_path": f"/{root}/x/y.png"})):
+        # Only these keys are the same on every client platform.
+        def shown(record: dict[str, Any]) -> dict[str, Any]:
+            """Describe a link without its ID or its site's paths."""
+            keys = ("url", "name", "content_type", "link_type", "relative_path", "type")
+            return {key: value for key, value in record["path"].items()
+                    if key in keys and not str(value).startswith("file:")} | {"has_id": "id" in record["path"]}
+
+        case.run(f"{label}_updated", lambda path=path: shown(client.update("PublishedFile", published["id"], {"path": path})))
+        case.run(f"{label}_read", lambda: shown(client.find_one("PublishedFile", [["id", "is", published["id"]]], ["path"])))
+    attachment = case.make("Attachment", {"project": project, "this_file": web, "attachment_links": [shot]})
+    case.full_events("change_file", lambda: client.update(
+        "Attachment", attachment["id"], {"this_file": {"url": "https://example.com/z", "name": "Z"}}))
+
+
+@magic_scenario
+def magic_share_events(case: MagicFieldScenario) -> None:
+    """Record every event that sharing a Playlist logs."""
+    client = case.client
+    playlist = case.make("Playlist", {"project": case.project, "code": "p"})
+    # The other built-in roles can't open shared Playlists, so sharing with them is refused.
+    role = client.find_one("PermissionRuleSet", [["code", "is", "admin"], ["entity_type", "is", "HumanUser"]])
+    other = case.make("HumanUser", {"login": f"magic-{uuid4().hex}", "firstname": "Share", "lastname": "Target",
+                                    "email": f"{uuid4().hex}@example.invalid", "permission_rule_set": role})
+    shares = []
+
+    def share(user: dict[str, Any], **options: Any) -> None:
+        """Share the Playlist with someone and remember the share."""
+        shares.append(case.make("PlaylistShare", {"playlist": playlist, "user": user, **options}))
+
+    case.full_events("create", lambda: share(case.caller))
+    case.full_events("again", lambda: share(case.caller))
+    case.full_events("options", lambda: share(
+        other, allow_download_source_file=True, display_thumbnails_in_emails=True, can_see_notes=False,
+        require_user_authentication=False, access_count=5))
+    for label, data in (
+        ("update_two", {"can_see_notes": True, "display_thumbnails_in_emails": False}),
+        ("update_same", {"can_see_notes": True}), ("update_download", {"allow_download_source_file": False}),
+        ("update_sign_in", {"require_user_authentication": False}),
+    ):
+        case.full_events(label, lambda data=data: client.update("PlaylistShare", shares[-1]["id"], data))
+    case.read("settings", shares[-1], ["require_user_authentication", "can_see_notes", "access_count"])
+    case.full_events("retire", lambda: client.delete("PlaylistShare", shares[-1]["id"]))
+    case.full_events("revive", lambda: client.revive("PlaylistShare", shares[-1]["id"]))
+
+
+@magic_scenario
+def magic_password_set(case: MagicFieldScenario) -> None:
+    """Record that only direct writes change ``password_set`` through the API."""
+    client = case.client
+    fields = ["password_set", "password_change_next_login", "password_strength"]
+    # Throwaway passwords for users this scenario makes and retires.
+    first, second = "Synthetic-1!", "Synthetic-2!"
+
+    def person(**data: Any) -> dict[str, Any]:
+        """Create a disposable person whose login is hidden from the capture."""
+        login = f"magic-{uuid4().hex}"
+        case.hidden[login] = "<login>"
+        return case.make("HumanUser", {"login": login, "firstname": "Pass", "lastname": "Word",
+                                       "email": f"{uuid4().hex}@example.invalid", **data})
+
+    for label, data in (
+        ("none", {}), ("password", {"password_proxy": first}), ("set", {"password_set": True}),
+        ("set_then_password", {"password_set": True, "password_proxy": first}),
+        ("unset", {"password_set": False, "password_proxy": first}),
+        ("change_on", {"password_change_next_login": True}), ("change_off", {"password_change_next_login": False}),
+    ):
+        made: list[dict[str, Any]] = []
+
+        def created(data: dict[str, Any] = data, made: list[dict[str, Any]] = made) -> Any:
+            """Create the person and keep only its password events, as real servers log random placeholder names."""
+            marker = newest_event_id(client)
+            made.append(person(**data))
+            return [event for event in logged_events(client, marker, ["HumanUser"]) if "password" in event[1]]
+
+        case.run(f"create_{label}_events", created)
+        case.read(f"create_{label}", made[0], fields)
+    case.run("create_null", lambda: person(password_set=None))
+    login = f"magic-{uuid4().hex}"
+    user = person(login=login, password_proxy=first)
+    case.hidden[login] = "<login>"
+    # A person who signs in and changes their own password doesn't set it either.
+    own = Shotgun(client.base_url, login=login, password=first)
+    case.run("sign_in", lambda: own.find_one("Project", [["id", "is", 0]]))
+    case.read("after_sign_in", user, fields)
+    case.full_events("own_password", lambda: own.update("HumanUser", user["id"], {"password_proxy": second}))
+    case.read("after_own_password", user, fields)
+    other = person()
+    own = Shotgun(client.base_url, login=login, password=second)
+    case.run("own_name", lambda: own.update("HumanUser", user["id"], {"firstname": "Own"}))
+    case.run("other_name", lambda: own.update("HumanUser", other["id"], {"firstname": "Other"}))
+    for label, data in (
+        ("on", {"password_set": True}), ("password", {"password_proxy": first}), ("off", {"password_set": False}),
+        ("both", {"password_set": True, "password_proxy": second}), ("null", {"password_set": None}),
+    ):
+        case.full_events(f"write_{label}", lambda data=data: client.update("HumanUser", user["id"], data))
+        case.read(f"after_{label}", user, fields)
+    for value in (True, False):
+        case.run(f"filter_{value}", lambda value=value: len(client.find(
+            "HumanUser", [["id", "is", user["id"]], ["password_set", "is", value]])))
+
+
+MAGIC_FIELD_SCENARIOS = (
+    magic_open_notes, magic_sibling_tasks, magic_workload, magic_tag_usage, magic_display_names, magic_approval,
+    magic_viewer_state, magic_pages, magic_sharing, magic_totals, magic_splits, magic_storage, magic_fixed_values,
+    magic_pipeline_columns, magic_phases, magic_upload_events, magic_link_events, magic_share_events,
+    magic_password_set,
+)
+
+
+def capture_magic_field_mutations(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture fields that look stored but that Shotgun computes or rewrites.
+
+    Each scenario covers one family of fields described in ``MAGIC_FIELDS.md``
+    in its own disposable Project. Labels start with the scenario's name.
+    It needs a HumanUser administrator, because several fields answer for the
+    caller, and a site with the standard entity types enabled.
+    """
+    steps = [step for scenario in MAGIC_FIELD_SCENARIOS for step in scenario(client)]
+    author = client.find_one("Project", [["created_by", "is_not", None]], ["created_by"],
+                             order=[{"field_name": "id", "direction": "desc"}])["created_by"]
+    check_public_data(steps, [*private_values, author["name"]])
+    return steps
+
+
 STANDALONE_SECTIONS = {
     "activity_queries": capture_activity_queries,
     "navigation_queries": capture_navigation_queries,
@@ -11320,9 +12770,11 @@ STANDALONE_SECTIONS = {
     "entity_mutations": capture_entity_mutations,
     "task_dependency_mutations": capture_task_dependency_mutations,
     "hours_per_day_mutations": capture_hours_per_day_mutations,
+    "task_schedule_rules": capture_task_schedule_rules,
     "task_template_mutations": capture_task_template_mutations,
     "create_event_mutations": capture_create_event_mutations,
     "time_log_totals": capture_time_log_totals,
+    "magic_field_mutations": capture_magic_field_mutations,
     "thumbnail_queries": capture_thumbnail_queries,
     "dotted_queries": capture_dotted_queries,
     "field_type_mutations": capture_field_type_mutations,
@@ -11615,9 +13067,11 @@ def run_rpc_capture(
             client, private_values,
         )
         query_results["hours_per_day_mutations"] = capture_hours_per_day_mutations(client, private_values)
+        query_results["task_schedule_rules"] = capture_task_schedule_rules(client, private_values)
         query_results["task_template_mutations"] = capture_task_template_mutations(client, private_values)
         query_results["create_event_mutations"] = capture_create_event_mutations(client, private_values)
         query_results["time_log_totals"] = capture_time_log_totals(client, private_values)
+        query_results["magic_field_mutations"] = capture_magic_field_mutations(client, private_values)
         query_results["thumbnail_queries"] = capture_thumbnail_queries(client, private_values)
         query_results["dotted_queries"] = capture_dotted_queries(client, private_values)
         query_results["field_type_mutations"] = capture_field_type_mutations(client, private_values)

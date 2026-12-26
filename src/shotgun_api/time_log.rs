@@ -10,6 +10,10 @@
 //! recalculates the two estimate figures. An update recalculates as each of
 //! the TimeLog's fields is written, so a request that moves a TimeLog and
 //! changes its duration logs totals that use the old duration first.
+//!
+//! A Ticket's `time_logs_sum` is not stored: `derived.rs` adds it up on read.
+//! This module only logs its changes, which it works out from what the one
+//! written TimeLog counted before and after.
 
 use rusqlite::{OptionalExtension, Transaction};
 use serde_json::{Value, json};
@@ -123,12 +127,19 @@ pub(super) fn refresh_estimate(
     store(task, transaction, id, [versus, percent, Some(logged)])
 }
 
-/// Return the Task a TimeLog is logged against, if any.
-pub(super) fn time_log_task(
+/// The Task or Ticket a TimeLog is logged against.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+    Task(i64),
+    Ticket(i64),
+}
+
+/// Return the Task or Ticket a TimeLog is logged against, if any.
+pub(super) fn time_log_target(
     schema: &Schema,
     transaction: &Transaction<'_>,
     id: i64,
-) -> Result<Option<i64>, ReadError> {
+) -> Result<Option<Target>, ReadError> {
     let Some((type_column, id_column)) = schema
         .entities
         .get("TimeLog")
@@ -137,61 +148,72 @@ pub(super) fn time_log_task(
     else {
         return Ok(None);
     };
-    Ok(transaction
+    let link: Option<(Option<String>, Option<i64>)> = transaction
         .query_row(
             &format!(
-                "SELECT {} FROM \"TimeLog\" WHERE id = ?1 AND {} = 'Task'",
+                "SELECT {}, {} FROM \"TimeLog\" WHERE id = ?1",
+                schema::quote(type_column),
                 schema::quote(id_column),
-                schema::quote(type_column)
             ),
             [id],
-            |row| row.get::<_, Option<i64>>(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?
-        .flatten())
+        .optional()?;
+    Ok(match link {
+        Some((Some(kind), Some(id))) if kind == "Task" => Some(Target::Task(id)),
+        Some((Some(kind), Some(id))) if kind == "Ticket" => Some(Target::Ticket(id)),
+        _ => None,
+    })
 }
 
-/// A TimeLog partway through an update: the Task and duration written so far.
+/// A TimeLog partway through an update: the target and duration written so far.
 #[derive(Clone, Copy)]
 pub(super) struct Partial {
     time_log: i64,
-    task: Option<i64>,
+    target: Option<Target>,
     duration: i64,
 }
 
-/// Follows one TimeLog update field by field, recalculating its Tasks as Shotgun does.
+impl Partial {
+    /// Return how much the TimeLog adds to `target`'s total.
+    fn counted(&self, target: Target) -> i64 {
+        if self.target == Some(target) {
+            self.duration
+        } else {
+            0
+        }
+    }
+}
+
+/// Follows one TimeLog update field by field, recalculating its totals as Shotgun does.
 pub(super) struct Tracker {
-    original_task: Option<i64>,
+    original: Option<Target>,
     partial: Partial,
 }
 
 impl Tracker {
-    /// Record a TimeLog's Task and duration before an update writes them.
+    /// Record a TimeLog's target and duration before an update writes them.
     pub(super) fn before(
         schema: &Schema,
         transaction: &Transaction<'_>,
         id: i64,
     ) -> Result<Self, ReadError> {
-        let task = time_log_task(schema, transaction, id)?;
+        let partial = stored(schema, transaction, id)?;
         Ok(Self {
-            original_task: task,
-            partial: Partial {
-                time_log: id,
-                task,
-                duration: time_log_duration(schema, transaction, id)?,
-            },
+            original: partial.target,
+            partial,
         })
     }
 
-    /// The Task the TimeLog was logged against before the update.
-    pub(super) fn original_task(&self) -> Option<i64> {
-        self.original_task
+    /// The Task or Ticket the TimeLog was logged against before the update.
+    pub(super) fn original(&self) -> Option<Target> {
+        self.original
     }
 
-    /// Take in one field's logged change and recalculate the Tasks it affects.
+    /// Take in one field's logged change and recalculate the totals it affects.
     ///
-    /// A new `entity` recalculates the previous Task and then the new one,
-    /// and a new `duration` recalculates the current Task, each counting the
+    /// A new `entity` recalculates the previous target and then the new one,
+    /// and a new `duration` recalculates the current target, each counting the
     /// TimeLog with only the fields written so far.
     pub(super) fn after_field(
         &mut self,
@@ -200,24 +222,110 @@ impl Tracker {
         field: &str,
     ) -> Result<(), ReadError> {
         let id = self.partial.time_log;
-        let mut tasks = Vec::new();
+        let before = self.partial;
+        let mut targets = Vec::new();
         match field {
             "entity" => {
-                tasks.extend(self.partial.task);
-                self.partial.task = time_log_task(schema, transaction, id)?;
-                tasks.extend(self.partial.task.filter(|task| !tasks.contains(task)));
+                self.partial.target = time_log_target(schema, transaction, id)?;
+                targets.extend(before.target);
+                targets.extend(self.partial.target.filter(|new| !targets.contains(new)));
             }
             "duration" => {
                 self.partial.duration = time_log_duration(schema, transaction, id)?;
-                tasks.extend(self.partial.task);
+                targets.extend(self.partial.target);
             }
             _ => {}
         }
-        for task in tasks {
-            refresh_task(schema, transaction, task, false, Some(self.partial))?;
+        for target in targets {
+            match target {
+                Target::Task(task) => {
+                    refresh_task(schema, transaction, task, false, Some(self.partial))?;
+                }
+                Target::Ticket(ticket) => log_ticket_change(
+                    schema,
+                    transaction,
+                    ticket,
+                    id,
+                    (before.counted(target), self.partial.counted(target)),
+                    false,
+                )?,
+            }
         }
         Ok(())
     }
+}
+
+/// Read a TimeLog's stored target and duration.
+fn stored(schema: &Schema, transaction: &Transaction<'_>, id: i64) -> Result<Partial, ReadError> {
+    Ok(Partial {
+        time_log: id,
+        target: time_log_target(schema, transaction, id)?,
+        duration: time_log_duration(schema, transaction, id)?,
+    })
+}
+
+/// Settle the total of a TimeLog's target after the TimeLog starts or stops counting.
+///
+/// `counts` is true once it was created or revived and false once it was
+/// retired; `in_create` marks the events as part of its creation.
+pub(super) fn count_changed(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    id: i64,
+    counts: bool,
+    in_create: bool,
+) -> Result<(), ReadError> {
+    let time_log = stored(schema, transaction, id)?;
+    match time_log.target {
+        Some(Target::Task(task)) => refresh_task(schema, transaction, task, in_create, None),
+        Some(Target::Ticket(ticket)) => {
+            let change = if counts {
+                (0, time_log.duration)
+            } else {
+                (time_log.duration, 0)
+            };
+            log_ticket_change(schema, transaction, ticket, id, change, in_create)
+        }
+        None => Ok(()),
+    }
+}
+
+/// Log a Ticket's new `time_logs_sum` when one TimeLog's share of it changes.
+///
+/// `change` holds the minutes the TimeLog counted before and counts now.
+fn log_ticket_change(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    ticket_id: i64,
+    time_log_id: i64,
+    change: (i64, i64),
+    in_create: bool,
+) -> Result<(), ReadError> {
+    let has_total = schema
+        .entities
+        .get("Ticket")
+        .is_some_and(|ticket| ticket.fields.contains_key("time_logs_sum"));
+    if change.0 == change.1 || !has_total {
+        return Ok(());
+    }
+    let others = logged_total(
+        schema,
+        transaction,
+        Target::Ticket(ticket_id),
+        Some(time_log_id),
+    )?;
+    super::event_log::log_attribute_change(
+        schema,
+        transaction,
+        "Ticket",
+        ticket_id,
+        "time_logs_sum",
+        Some("duration"),
+        json!(others + change.0),
+        json!(others + change.1),
+        in_create,
+    )?;
+    Ok(())
 }
 
 /// Read a TimeLog's stored duration, 0 when empty.
@@ -247,15 +355,12 @@ fn time_log_duration(
         .unwrap_or(0))
 }
 
-/// Add up the durations of a Task's active TimeLogs.
-///
-/// With `partial`, that TimeLog counts with its partly written Task and
-/// duration instead of its stored ones.
+/// Add up the durations of a Task's or Ticket's active TimeLogs, except `skipped`.
 fn logged_total(
     schema: &Schema,
     transaction: &Transaction<'_>,
-    task_id: i64,
-    partial: Option<Partial>,
+    target: Target,
+    skipped: Option<i64>,
 ) -> Result<i64, ReadError> {
     let Some(time_log) = schema.entities.get("TimeLog") else {
         return Ok(0);
@@ -279,20 +384,20 @@ fn logged_total(
     } else {
         ""
     };
-    let total: i64 = transaction.query_row(
+    let (kind, target_id) = match target {
+        Target::Task(id) => ("Task", id),
+        Target::Ticket(id) => ("Ticket", id),
+    };
+    Ok(transaction.query_row(
         &format!(
-            "SELECT CAST(COALESCE(SUM({}), 0) AS INTEGER) FROM \"TimeLog\" t WHERE {} = 'Task' AND {} = ?1 AND t.id IS NOT ?2{active}",
+            "SELECT CAST(COALESCE(SUM({}), 0) AS INTEGER) FROM \"TimeLog\" t WHERE {} = '{kind}' AND {} = ?1 AND t.id IS NOT ?2{active}",
             schema::quote(duration),
             schema::quote(type_column),
             schema::quote(id_column)
         ),
-        rusqlite::params![task_id, partial.map(|partial| partial.time_log)],
+        rusqlite::params![target_id, skipped],
         |row| row.get(0),
-    )?;
-    Ok(match partial {
-        Some(partial) if partial.task == Some(task_id) => total + partial.duration,
-        _ => total,
-    })
+    )?)
 }
 
 /// Recalculate a Task's totals from its TimeLogs and log each change.
@@ -322,11 +427,20 @@ pub(super) fn refresh_task(
         read_integer(task, transaction, task_id, "time_percent_of_est")?,
         read_integer(task, transaction, task_id, "time_logs_sum")?,
     ];
-    let logged = logged_total(schema, transaction, task_id, partial)?;
+    let target = Target::Task(task_id);
+    let logged = logged_total(
+        schema,
+        transaction,
+        target,
+        partial.map(|partial| partial.time_log),
+    )? + partial.map_or(0, |partial| partial.counted(target));
     let estimate = read_integer(task, transaction, task_id, "est_in_mins")?;
     let (versus, percent) = estimate_figures(estimate, logged);
     let after = [versus, percent, Some(logged)];
     store(task, transaction, task_id, after)?;
+    if before != after {
+        super::write::touch_updated_at(task, transaction, "Task", task_id)?;
+    }
     for ((field, data_type), (old, new)) in FIELDS.iter().zip(before.into_iter().zip(after)) {
         if old != new {
             super::event_log::log_attribute_change(

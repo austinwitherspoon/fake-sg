@@ -24,6 +24,7 @@ mod secrets;
 mod site;
 mod token;
 mod upload;
+mod webhooks;
 mod write;
 
 /// Register REST version prefixes, including the reference's unknown-version response.
@@ -42,6 +43,7 @@ pub(crate) fn routes() -> Router {
 }
 
 /// Handle the unauthenticated info route and unmatched REST paths.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch(
     method: Method,
     uri: Uri,
@@ -49,6 +51,7 @@ async fn dispatch(
     Extension(schema): Extension<crate::SharedSchema>,
     Extension(database): Extension<crate::database::Database>,
     Extension(server_options): Extension<crate::ServerOptions>,
+    Extension(dispatcher): Extension<crate::webhooks::Dispatcher>,
     body: Bytes,
 ) -> Response {
     let is_json = headers
@@ -115,7 +118,7 @@ async fn dispatch(
             "data": {
                 "shotgun_version": "fake-sg",
                 "api_version": "1.1",
-                "shotgun_version_number": "8.87.0.0",
+                "shotgun_version_number": "8.91.0.0",
                 "shotgun_build_number": "fake-sg",
                 "commit_hash_id": "fake-sg",
                 "portfolio_version": "fake-sg",
@@ -175,6 +178,21 @@ async fn dispatch(
     if is_entity_write(&method, route)
         && let Some(response) = validate_entity_write_body(&headers, &body, content_type(accept))
     {
+        return response;
+    }
+    if webhooks::is_route(&method, route) {
+        let request = webhooks::WebhookRequest {
+            method: &method,
+            route,
+            prefix: rest_path.map_or("/api/v1.1", |path| path.prefix),
+            query: uri.query(),
+            body: &body,
+            content_type: content_type(accept),
+        };
+        let mut response = webhooks::dispatch(request, context, dispatcher).await;
+        if head {
+            *response.body_mut() = axum::body::Body::empty();
+        }
         return response;
     }
     if site::is_route(&method, route) {
@@ -935,6 +953,7 @@ fn requires_authentication(method: &Method, route: &str) -> bool {
         ] if entity_name(entity) && id(record) && name(field) => post,
         ["schema"] => read,
         ["schema", entity] if name(entity) => read,
+        ["schema", "permission_groups", ..] => site::is_route(method, route),
         ["schema", entity, "fields"] if name(entity) => read || post,
         ["schema", entity, "fields", field] if name(entity) && name(field) => {
             read || post || put || delete
@@ -944,6 +963,7 @@ fn requires_authentication(method: &Method, route: &str) -> bool {
         ["preferences", "update"] => put,
         ["schedule", "work_day_rules"] => read || put,
         ["license_info"] => read,
+        ["webhook", ..] => webhooks::is_route(method, route),
         ["subscription_seat", "user_subscriptions"] => read || post,
         ["transcode", "attachment_metadata", record] if id(record) => post,
         ["exports", "page", page] if name(page) => read && export_format(page),

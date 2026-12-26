@@ -530,8 +530,21 @@ def test_enable_tag_list_translation(pref_env) -> None:
     res_both = sg.find_one("Shot", [["id", "is", shot["id"]]], ["tags", "tag_list"])
     assert res_both == {"type": "Shot", "id": shot["id"], "tag_list": ["hero"]}
 
-    # Filtering on tag_list works with string names and name_is.
-    assert len(sg.find("Shot", [["id", "is", shot["id"]], ["tag_list", "is", "hero"]])) == 1
+    # Names find the active Tags they name, in any case; unknown names are dropped.
+    mine = ["id", "is", shot["id"]]
+    for relation, value, found in (
+        ("is", "hero", 1), ("is", " HERO ", 1), ("is_not", "hero", 0), ("in", ["hero", "nope"], 1),
+        ("not_in", ["hero"], 0),
+    ):
+        assert len(sg.find("Shot", [mine, ["tag_list", relation, value]])) == found, (relation, value)
+        summary = sg.summarize("Shot", [mine, ["tag_list", relation, value]], [{"field": "id", "type": "count"}])
+        assert summary["summaries"]["id"] == found, (relation, value)
+    with pytest.raises(Fault) as exc_info:
+        sg.find("Shot", [["tag_list", "is", "nope"]])
+    assert str(exc_info.value) == "API read() 'is' 'relation' expects a 1-element array:\n[]"
+    with pytest.raises(Fault, match="Name List must be a string or array of strings"):
+        sg.find("Shot", [["tag_list", "in", ["hero", None]]])
+    assert sg.find("Shot", [["id", "is", shot["id"]], ["tag_list", "is", None]]) == []
     assert len(sg.find("Shot", [["id", "is", shot["id"]], ["tag_list", "name_is", "hero"]])) == 1
 
     # Passing a Tag dict to tag_list filter faults like Shotgun.

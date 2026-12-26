@@ -15,7 +15,8 @@ pub(super) mod dotted;
 mod filter;
 mod project;
 mod sort;
-mod validate;
+mod tag_names;
+pub(super) mod validate;
 
 use filter::{
     active_entity, cut_shot_versions_filter, filter, jsonb_contains, jsonb_equal,
@@ -31,7 +32,8 @@ pub(super) use project::{
 };
 pub(super) use sort::text_sort_key;
 use sort::{compare_sort_values, json_to_sort_sql_value, shotgun_lower, sort_expression};
-pub(super) use validate::ReadStyle;
+pub(super) use tag_names::translate_filters;
+pub(super) use validate::{ReadStyle, filters as validate_filters, for_method, path_exists};
 
 /// Distinct error categories for Shotgun `read` execution.
 #[derive(Debug)]
@@ -138,6 +140,8 @@ pub(super) struct MultiRoute<'a> {
     pub(super) join: &'a str,
     pub(super) symmetric: bool,
     pub(super) reverse_columns: Option<(&'a str, &'a str)>,
+    /// SQL that yields the links in place of the join table, for links worked out on read.
+    pub(super) source: Option<String>,
     pub(super) source_type: &'a str,
     pub(super) source_id: &'a str,
     pub(super) target_type: &'a str,
@@ -679,10 +683,18 @@ impl<'a> FilterNode<'a> {
             .get("values")
             .and_then(Value::as_array)
             .ok_or_else(|| fault("Filter values must be a list"))?;
+        let relation = ParsedRelation::parse(relation);
+        // The source compares an empty type name like null.
+        let values = match relation {
+            ParsedRelation::Known(Relation::TypeIs | Relation::TypeIsNot) if matches!(values.as_slice(), [Value::String(name)] if name.is_empty()) => {
+                &[Value::Null]
+            }
+            _ => values.as_slice(),
+        };
         Ok(Self::Condition {
             path,
-            relation: ParsedRelation::parse(relation),
-            values: values.as_slice(),
+            relation,
+            values,
         })
     }
 
@@ -935,6 +947,20 @@ pub(super) fn multi_route<'a>(
     name: &str,
     link: &'a Field,
 ) -> ReadResult<MultiRoute<'a>> {
+    if let Some(route) = super::derived::route(schema, owner, name, link)? {
+        return Ok(route);
+    }
+    stored_route(schema, owner, name, link)
+}
+
+/// Resolve a multi-entity field's route from its own metadata, ignoring any
+/// narrower set of links Shotgun shows for it.
+pub(super) fn stored_route<'a>(
+    schema: &'a Schema,
+    owner: &str,
+    name: &str,
+    link: &'a Field,
+) -> ReadResult<MultiRoute<'a>> {
     let FieldType::MultiEntity(metadata) = &link.data_type else {
         return Err(fault("Not a multi-entity field"));
     };
@@ -956,6 +982,7 @@ pub(super) fn multi_route<'a>(
             join: target_name,
             symmetric: false,
             reverse_columns: Some((kind, id)),
+            source: None,
             source_type: "_fake_sg_reverse_source_type",
             source_id: "_fake_sg_reverse_source_id",
             target_type: "_fake_sg_reverse_target_type",
@@ -978,6 +1005,7 @@ pub(super) fn multi_route<'a>(
         join,
         symmetric,
         reverse_columns: None,
+        source: None,
         source_type,
         source_id,
         target_type,
@@ -987,6 +1015,9 @@ pub(super) fn multi_route<'a>(
 
 /// Read a symmetric relationship in both directions without duplicating self-links.
 pub(super) fn route_source(route: &MultiRoute<'_>) -> String {
+    if let Some(source) = &route.source {
+        return source.clone();
+    }
     let table = schema::quote(route.join);
     if let Some((kind, id)) = route.reverse_columns {
         return format!(
@@ -1047,13 +1078,26 @@ pub(super) fn connection_visibility(route: &MultiRoute<'_>, alias: &str) -> Stri
         );
     }
     format!(
-        " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE \
-         (r.entity_type = '{}' AND r.entity_id = {alias}.id) OR \
-         (r.entity_type = {alias}.{} AND r.entity_id = {alias}.{}) OR \
-         (r.entity_type = {alias}.{} AND r.entity_id = {alias}.{}))",
-        route.join.replace('\'', "''"),
+        "{} AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE \
+         r.entity_type = {alias}.{} AND r.entity_id = {alias}.{})",
+        target_visibility(route, alias),
         schema::quote(route.source_type),
         schema::quote(route.source_id),
+    )
+}
+
+/// Hide retired Connections and links to retired records, but not a retired owner's links.
+///
+/// Writes use this, because Shotgun replaces a retired record's links as usual.
+pub(super) fn target_visibility(route: &MultiRoute<'_>, alias: &str) -> String {
+    if route.reverse_columns.is_some() {
+        return connection_visibility(route, alias);
+    }
+    format!(
+        " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE \
+         (r.entity_type = '{}' AND r.entity_id = {alias}.id) OR \
+         (r.entity_type = {alias}.{} AND r.entity_id = {alias}.{}))",
+        route.join.replace('\'', "''"),
         schema::quote(route.target_type),
         schema::quote(route.target_id),
     )
@@ -1129,6 +1173,18 @@ pub(super) fn register_read_functions(transaction: &Connection) -> ReadResult<()
         |context| {
             let value: Option<String> = context.get(0)?;
             Ok(value.map(|value| text_sort_key(&value)))
+        },
+    )?;
+    transaction.create_scalar_function(
+        "fake_sg_project_days",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |context| {
+            let start: Option<String> = context.get(0)?;
+            let end: Option<String> = context.get(1)?;
+            Ok(start
+                .zip(end)
+                .and_then(|(start, end)| super::derived::project_days(&start, &end)))
         },
     )?;
     for (name, contains) in [
@@ -1247,6 +1303,11 @@ fn read_in_transaction_with(
 ) -> ReadResult<Value> {
     register_read_functions(transaction)?;
     let prefs = SitePreferences::load(transaction)?;
+    let translated = match style {
+        ReadStyle::JsonRpc => translate_filters(schema, transaction, &prefs, params)?,
+        ReadStyle::Rest => None,
+    };
+    let params = translated.as_ref().or(params);
     let (name, entity, deferred) = validate::request(schema, &prefs, params, style)?;
     let permissions = if visibility == VisibilityMode::Internal {
         None
@@ -1285,6 +1346,9 @@ fn read_in_transaction_with(
         }
     }
     let mut request = ReadRequest::parse(params)?;
+    let translate_tag_list = style == ReadStyle::JsonRpc
+        && prefs.enable_tag_list_translation()
+        && entity.fields.contains_key("tags");
     if let Some(permissions) = &permissions {
         if !request.filters.retain_visible(permissions, name)? {
             request.filters = FilterNode::Group {
@@ -1293,11 +1357,9 @@ fn read_in_transaction_with(
             };
         }
         // A translated `tag_list` is visible exactly when `tags` is.
-        let tag_list_alias =
-            prefs.enable_tag_list_translation() && entity.fields.contains_key("tags");
         let mut visible = Vec::with_capacity(request.return_fields.len());
         for field in &request.return_fields {
-            let path = if tag_list_alias && *field == "tag_list" {
+            let path = if translate_tag_list && *field == "tag_list" {
                 "tags"
             } else {
                 field
@@ -1315,8 +1377,6 @@ fn read_in_transaction_with(
         }
         request.sorts = visible_sorts;
     }
-    let translate_tag_list =
-        prefs.enable_tag_list_translation() && entity.fields.contains_key("tags");
     let requested_tag_list = translate_tag_list && request.return_fields.contains(&"tag_list");
     // The source silently omits plain return fields that the entity does not have.
     request.return_fields.retain(|field_name| {
@@ -1328,7 +1388,18 @@ fn read_in_transaction_with(
         }
         field_name.contains('.') || *field_name == "id" || entity.fields.contains_key(*field_name)
     });
-    let clock: String = transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
+    let offset = params
+        .and_then(|params| params.get("local_timezone_offset"))
+        .and_then(Value::as_i64)
+        .filter(|_| style == ReadStyle::Rest);
+    let clock: String = match offset {
+        Some(hours) => transaction.query_row(
+            "SELECT datetime('now', ?1) || ?2",
+            (format!("{hours:+} hours"), format!("{hours:+03}:00")),
+            |row| row.get(0),
+        )?,
+        None => transaction.query_row("SELECT datetime('now')", [], |row| row.get(0))?,
+    };
     let image_view = super::image_source::View::from_params(params);
 
     let mut select_columns = vec![SqlExpr::raw("t.id")];
@@ -1424,6 +1495,7 @@ fn read_in_transaction_with(
                     )?);
                     fields.push(Projection::Dotted {
                         name: field_name,
+                        owner: dotted.owner,
                         target,
                         leaf,
                         column_index,
@@ -1451,20 +1523,17 @@ fn read_in_transaction_with(
                     });
                 }
                 _ => {
-                    let column = if leaf == "id" {
-                        "id"
-                    } else {
-                        scalar_column(target, leaf)?
-                    };
                     let column_index = select_columns.len();
-                    select_columns.push(dotted::scalar_through(
+                    select_columns.push(dotted::shown_through(
+                        schema,
                         &dotted.hops,
                         "t",
-                        column,
+                        (dotted.owner, target, leaf),
                         has_retired_table,
                     )?);
                     fields.push(Projection::Dotted {
                         name: field_name,
+                        owner: dotted.owner,
                         target,
                         leaf,
                         column_index,
@@ -1527,21 +1596,11 @@ fn read_in_transaction_with(
                         metadata,
                     });
                 }
-                _ if super::user_state::kind(name, field_name).is_some() => {
-                    let column_index = select_columns.len();
-                    select_columns.push(SqlExpr::raw(
-                        super::user_state::expression(name, field_name)
-                            .ok_or_else(|| fault("Per-user field has no expression"))?,
-                    ));
-                    fields.push(Projection::Scalar {
-                        name: field_name,
-                        column_index,
-                    });
-                }
                 _ => {
-                    let column = scalar_column(entity, field_name)?;
                     let column_index = select_columns.len();
-                    select_columns.push(SqlExpr::raw(format!("t.{}", schema::quote(column))));
+                    select_columns.push(SqlExpr::raw(dotted::shown_sql(
+                        schema, name, entity, field_name, "t",
+                    )?));
                     fields.push(Projection::Scalar {
                         name: field_name,
                         column_index,
@@ -1744,6 +1803,10 @@ fn read_in_transaction_with(
                         column_index,
                     } => {
                         let value: SqlValue = row.get(*column_index)?;
+                        if let Some(value) = super::derived::present(name, field_name, &value) {
+                            record.insert((*field_name).into(), value);
+                            continue;
+                        }
                         if crate::credentials::is_script_key(name, field_name) {
                             record.insert((*field_name).into(), script_key_mask(&value));
                             continue;
@@ -1767,11 +1830,16 @@ fn read_in_transaction_with(
                     }
                     Projection::Dotted {
                         name: field_name,
+                        owner,
                         target,
                         leaf,
                         column_index,
                     } => {
                         let value: SqlValue = row.get(*column_index)?;
+                        if let Some(value) = super::derived::present(owner, leaf, &value) {
+                            record.insert((*field_name).into(), value);
+                            continue;
+                        }
                         if schema
                             .entities
                             .get(crate::credentials::SCRIPT_KEY_ENTITY)
@@ -2209,6 +2277,60 @@ mod tests {
                 clock
             ),
             vec![Some("2024-03-31".into()), Some("2024-04-01".into())]
+        );
+    }
+
+    /// Empty windows match nothing, and their negations match every record.
+    #[test]
+    fn zero_width_date_windows() {
+        let clock = "2024-03-31 12:00:00";
+        for unit in ["HOUR", "DAY", "WEEK", "MONTH", "YEAR"] {
+            let values = [json!(0), json!(unit)];
+            for (relation, count) in [
+                (RelativeDateRelation::InLast, 0),
+                (RelativeDateRelation::InNext, 0),
+                (RelativeDateRelation::NotInLast, 6),
+                (RelativeDateRelation::NotInNext, 6),
+            ] {
+                assert_eq!(matching_dates(relation, &values, clock).len(), count);
+            }
+        }
+    }
+
+    /// Calendar days follow the clock's offset, and dates are compared as they are.
+    #[test]
+    fn calendar_days_follow_local_offsets() {
+        let database = Connection::open_in_memory().unwrap();
+        let matches = |clock: &str, day: i64| -> bool {
+            let expression = relative_date_filter(
+                &SqlExpr::raw("'2024-03-30T23:30:00Z'"),
+                RelativeDateRelation::Calendar(CalendarPeriod::Day),
+                &[json!(day)],
+                clock,
+                true,
+            )
+            .unwrap();
+            database
+                .query_row(
+                    &format!("SELECT {}", expression.sql),
+                    params_from_iter(&expression.params),
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        // It is 01:51 UTC, so 23:30 UTC was yesterday there but today at -8 and +8.
+        assert!(!matches("2024-03-31 01:51:00", 0));
+        assert!(matches("2024-03-31 01:51:00", -1));
+        assert!(!matches("2024-03-31 01:51:00+00:00", 0));
+        assert!(matches("2024-03-30 17:51:00-08:00", 0));
+        assert!(matches("2024-03-31 09:51:00+08:00", 0));
+        assert_eq!(
+            matching_dates(
+                RelativeDateRelation::Calendar(CalendarPeriod::Day),
+                &[json!(0)],
+                "2024-03-30 17:51:00-08:00"
+            ),
+            vec![Some("2024-03-30".into())]
         );
     }
 

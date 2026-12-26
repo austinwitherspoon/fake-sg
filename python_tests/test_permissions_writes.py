@@ -138,7 +138,7 @@ def test_url_attachment_side_effect_requires_create_permission(permission_client
         "sg_creative_brief": {"url": "https://example.invalid/allowed-create"},
     })
     assert created["sg_creative_brief"]["url"] == "https://example.invalid/allowed-create"
-    assert sg.find("Attachment", [["attachment_links", "is", created]])
+    assert sg.find("Attachment", [["id", "is", created["sg_creative_brief"]["id"]]])
 
 
 @pytest.mark.parametrize("kind", ["HumanUser", "ApiUser"])

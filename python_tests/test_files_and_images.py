@@ -50,7 +50,9 @@ def test_thumbnail_uploads_through_create_and_update(client, snapshot, tmp_path)
     })
     try:
         assert asset["image"].startswith(f"{client.base_url}/thumbnail/api_image/")
-        assert asset["filmstrip_image"] == f"{client.base_url}/thumbnail/filmstrip/Asset/{asset['id']}"
+        film_path, _, thumbnail_id = asset["filmstrip_image"].partition("?")
+        assert film_path == f"{client.base_url}/thumbnail/filmstrip/Asset/{asset['id']}"
+        assert thumbnail_id.isdigit()
         with urlopen(asset["image"]) as response:
             assert response.headers["Content-Type"] == "image/jpeg"
             assert response.read().startswith(b"\xff\xd8")
@@ -72,7 +74,7 @@ def test_thumbnail_uploads_through_create_and_update(client, snapshot, tmp_path)
         cleared = client.find_one("Asset", [["id", "is", asset["id"]]], ["image", "filmstrip_image"])
         observed = {
             "image_path_matches": asset["image"].startswith(f"{client.base_url}/thumbnail/api_image/"),
-            "filmstrip_path_matches": asset["filmstrip_image"] == f"{client.base_url}/thumbnail/filmstrip/Asset/{asset['id']}",
+            "filmstrip_path_matches": asset["filmstrip_image"].split("?")[0] == f"{client.base_url}/thumbnail/filmstrip/Asset/{asset['id']}",
             "both_cleared": cleared["image"] is None and cleared["filmstrip_image"] is None,
         }
         assert observed == snapshot["thumbnail_mutations"]
@@ -118,7 +120,7 @@ def test_share_thumbnails_and_filmstrips(client, snapshot, tmp_path):
             "image_id_matches": shared_image == image_id,
             "film_id_matches": shared_film == film_id,
             "image_url_matches": target_row["image"].split("?")[0] == source_row["image"].split("?")[0],
-            "film_url_targets_entity": target_row["filmstrip_image"].endswith(f"/Asset/{target['id']}"),
+            "film_url_targets_entity": target_row["filmstrip_image"].split("?")[0].endswith(f"/Asset/{target['id']}"),
             "chained_film_id_matches": chained_film == film_id,
             "empty_clears_only_image": empty_result is None and cleared["image"] is None
             and cleared["filmstrip_image"] == target_row["filmstrip_image"],
@@ -430,7 +432,7 @@ def test_web_url_attachment_reference_mutations(client, snapshot):
 
 
 def test_web_url_attachment_creation_and_batch_rollback(client, snapshot):
-    """Create the linked Attachment with its owner and roll it back with a failed batch."""
+    """Link only an updated field's Attachment, and roll it back with a failed batch."""
     project = snapshot["seed"]["project"]
     asset = client.create("Asset", {
         "sg_creative_brief": {"url": "https://example.invalid/create"},
@@ -443,17 +445,18 @@ def test_web_url_attachment_creation_and_batch_rollback(client, snapshot):
                 "Attachment", [["attachment_links", "is", asset]], ["project", "this_file"],
             )
 
-        before = linked()
-        assert len(before) == 1
-        assert before[0]["project"]["id"] == project["id"]
-        assert before[0]["this_file"]["id"] == before[0]["id"]
+        # Shotgun doesn't link the file a record is created with.
+        assert linked() == []
+        created = asset["sg_creative_brief"]
+        file = client.find_one("Attachment", [["id", "is", created["id"]]], ["project", "this_file"])
+        assert file["project"] is None and file["this_file"]["id"] == file["id"]
         client.update("Asset", asset["id"], {"sg_creative_brief": {
-            **before[0]["this_file"], "url": "https://example.invalid/reassigned",
+            **file["this_file"], "url": "https://example.invalid/reassigned",
             "storage": "ignored", "relative_path": "ignored", "local_path_linux": None,
         }})
         reassigned = linked()
-        assert len(reassigned) == 2
-        assert any(row["this_file"]["url"] == "https://example.invalid/reassigned" for row in reassigned)
+        assert [row["this_file"]["url"] for row in reassigned] == ["https://example.invalid/reassigned"]
+        assert reassigned[0]["project"]["id"] == project["id"]
         with pytest.raises(Fault):
             client.batch([
                 {"request_type": "update", "entity_type": "Asset", "entity_id": asset["id"],
@@ -466,7 +469,7 @@ def test_web_url_attachment_creation_and_batch_rollback(client, snapshot):
             "sg_creative_brief"
         ]["url"] == "https://example.invalid/reassigned"
     finally:
-        for attachment in client.find("Attachment", [["attachment_links", "is", asset]]):
+        for attachment in [*linked(), asset["sg_creative_brief"]]:
             client.delete("Attachment", attachment["id"])
         client.delete("Asset", asset["id"])
 
@@ -484,7 +487,9 @@ def test_web_url_mutations_and_readback(client, snapshot):
         "content_type": None, "link_type": "web",
     }
     try:
-        assert record["sg_creative_brief"] == expected
+        # Creates and reads name the Attachment holding the link, but updates don't.
+        holder = {"type": "Attachment", "id": record["sg_creative_brief"]["id"]}
+        assert record["sg_creative_brief"] == expected | holder
         expected["name"] = "Example"
         expected["content_type"] = "text/plain"
         result = client.update("Asset", record["id"], {"sg_creative_brief": {
@@ -495,7 +500,9 @@ def test_web_url_mutations_and_readback(client, snapshot):
             client.update("Asset", record["id"], {
                 "sg_fake_sg_text": "must roll back", "sg_creative_brief": {"url": "not-url"},
             })
-        assert client.find_one("Asset", filters, ["sg_creative_brief"])["sg_creative_brief"] == expected
+        found = client.find_one("Asset", filters, ["sg_creative_brief"])["sg_creative_brief"]
+        assert found["id"] > holder["id"]
+        assert found == expected | {"type": "Attachment", "id": found["id"]}
         assert client.find_one("Asset", filters, ["sg_fake_sg_text"])["sg_fake_sg_text"] is None
         assert client.update("Asset", record["id"], {
             "sg_creative_brief": {"link_type": "local", "url": expected["url"]},

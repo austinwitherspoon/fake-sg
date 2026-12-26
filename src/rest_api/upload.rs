@@ -758,11 +758,11 @@ pub(super) async fn complete(
                     ReadError::Internal(error) => Err(error.to_string()),
                 })?;
             } else {
-                let final_name = display_name.unwrap_or(if !original_filename.is_empty() {
+                let filename = if !original_filename.is_empty() {
                     original_filename
                 } else {
                     pending.filename
-                });
+                };
                 write::upload(
                     &schema,
                     &context.database,
@@ -770,11 +770,13 @@ pub(super) async fn complete(
                         entity_type,
                         entity_id: record_id,
                         field_name,
-                        display_name: final_name,
+                        display_name: display_name.unwrap_or_else(|| filename.clone()),
+                        filename,
                         content_type: pending.content_type,
                         created_at,
                         tag_list,
                         tags,
+                        rest: true,
                         contents: Contents::Bytes(pending.bytes),
                     },
                     context.claim.as_ref(),
@@ -1633,7 +1635,11 @@ mod tests {
             )
             .unwrap();
         assert!(image.unwrap().starts_with("/_fake_sg/thumbnail/api_image/"));
-        assert_eq!(filmstrip.unwrap(), "/_fake_sg/thumbnail/filmstrip/Asset/1");
+        assert!(
+            filmstrip
+                .unwrap()
+                .starts_with("/_fake_sg/thumbnail/filmstrip/Asset/1?")
+        );
     }
 
     /// Verify `POST /transcode/attachment_metadata/{id}` for missing and existing Attachments.

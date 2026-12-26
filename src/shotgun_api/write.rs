@@ -1,6 +1,6 @@
 //! Apply Shotgun mutations atomically to the cloned SQLite database.
 
-use std::{borrow::Cow, time::Duration};
+use std::{borrow::Cow, collections::BTreeSet, time::Duration};
 
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior, params_from_iter,
@@ -9,7 +9,11 @@ use rusqlite::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{identity::Claim, read::ReadError};
+use super::event_log::{Change, HeldEvent, Stage};
+use super::{
+    identity::{Claim, SignedIn},
+    read::ReadError,
+};
 use crate::{
     database::Database,
     preferences::SitePreferences,
@@ -19,7 +23,12 @@ use crate::{
 mod booking;
 mod links;
 mod page;
+mod phase;
+mod reading;
+mod rest_values;
 mod retire;
+mod stamps;
+mod task_schedule;
 mod task_template;
 mod upload;
 mod values;
@@ -28,30 +37,35 @@ use booking::{
     apply_booking_date_updates, booking_date_values, booking_user_project, contract_values,
     sync_booking_user_project, validate_booking_create, validate_contract_write,
 };
-pub(super) use links::read_multi_links;
 use links::update_multi;
+pub(super) use links::{is_reverse_link, read_multi_links};
 pub(super) use retire::mark_retired;
 use retire::retire;
+pub(super) use stamps::numbered_name;
 use upload::reject_uploaded_urls;
-pub(super) use upload::share_thumbnail;
+pub(super) use upload::{THUMBNAIL_PENDING, share_thumbnail};
 pub(crate) use upload::{upload, upload_thumbnail};
 
 /// Which transport's value rules a mutation follows.
 ///
-/// REST single-record creates reject strings for JSONB fields such as
-/// `Note.meta`, which JSON-RPC and REST batch requests store as JSON strings.
+/// REST converts values that JSON-RPC refuses; see [`rest_values`]. It also sets
+/// a Task's schedule fields in the order the request lists them, where JSON-RPC
+/// sets them last and in an order of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ValueRules {
-    /// JSON-RPC requests and every request in a REST batch.
+    /// A JSON-RPC request.
     Rpc,
-    /// A REST `POST /entity/{entity}` create.
-    RestCreate,
+    /// A REST request that writes one record.
+    Rest,
+    /// A request in a REST batch.
+    RestBatch,
 }
 use values::{
     color_value, datetime_value, entity_type_value, footage_value, invalid_choice, jsonb_value,
     normalized_text, password_value, rest_create_class, scalar_class, scalar_value,
-    script_key_value, serializable_value, validate_integer_storage_range, validate_scalar_input,
-    validate_status_code, validate_text_length_limit, varchar_length_fault, web_url_value,
+    script_key_value, serializable_value, validate_integer_storage_range, validate_no_null_byte,
+    validate_scalar_input, validate_status_code, validate_text_length_limit, varchar_length_fault,
+    web_url_value,
 };
 pub(super) use values::{json_integer, ruby_class};
 
@@ -339,7 +353,7 @@ pub(super) fn entity_hash<'a>(
 /// The source reports unknown fields, read-only fields, update-mode keys, value
 /// classes, and malformed entity hashes in field order before it looks up the
 /// record or validates values against stored data. `rules` adds the REST
-/// create class checks in the same order.
+/// value checks in the same order.
 fn validate_fields(
     schema: &Schema,
     method: &str,
@@ -396,6 +410,9 @@ fn validate_fields(
                 )));
             }
         }
+        if rules == ValueRules::Rest {
+            rest_values::check(method, field_name, &field.data_type, value)?;
+        }
         match &field.data_type {
             FieldType::MultiEntity(_) => {
                 let links = value.as_array().ok_or_else(|| {
@@ -449,7 +466,7 @@ fn validate_fields(
             }
             kind => {
                 scalar_class(method, name, field_name, kind, value)?;
-                if rules == ValueRules::RestCreate {
+                if creating && rules == ValueRules::Rest {
                     rest_create_class(name, field_name, kind, value)?;
                 }
             }
@@ -534,7 +551,8 @@ fn link_type_error(
 /// Give an unnamed Attachment the name of its file.
 ///
 /// After every write the source fills an empty `display_name` from the stored
-/// `original_fname`, or else from the name of the stored `this_file` value,
+/// `original_fname`, or else from the name of the stored `this_file` value (an
+/// unnamed local file's path within its storage),
 /// and displays the Attachment by that name.
 fn fill_attachment_display_name(
     entity: &schema::Entity,
@@ -570,7 +588,7 @@ fn fill_attachment_display_name(
     }
     let file_name = stored("this_file")?
         .and_then(|file| serde_json::from_str::<Value>(&file).ok())
-        .and_then(|file| file.get("name").and_then(Value::as_str).map(str::to_owned));
+        .and_then(|file| super::url::link_name(&file).map(str::to_owned));
     let candidate = stored("original_fname")?
         .or(file_name)
         .filter(|name| normalized_text(name).is_some());
@@ -771,13 +789,18 @@ fn quoted_choices(choices: &[&str]) -> String {
     format!("'{}'", choices.join("', '"))
 }
 
-/// The fixed text the source returns for every Note's `reply_content` field.
+/// The fixed text the source returns for the `reply_content` of Notes, Tickets, and Deliveries.
 const NOTE_REPLY_CONTENT: &str = "Warning: If you see this displayed in the UI, it means the widget is not respecting grid_column = false.";
 
+/// Name a Note by its non-empty subject and content, joined with ` - `.
+pub(super) fn note_name<'a>(parts: impl Iterator<Item = &'a str>) -> String {
+    parts
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" - ")
+}
+
 /// Recompute a Note's display name from its subject and content like the source.
-///
-/// The source joins the non-empty subject and content with ` - ` and uses an
-/// empty string when both are empty.
 fn update_note_display_name(
     entity: &schema::Entity,
     transaction: &Transaction<'_>,
@@ -802,12 +825,11 @@ fn update_note_display_name(
         [id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let name = [subject, content]
-        .into_iter()
-        .flatten()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" - ");
+    let name = note_name(
+        [subject.as_deref(), content.as_deref()]
+            .into_iter()
+            .flatten(),
+    );
     transaction.execute(
         &format!(
             "UPDATE \"Note\" SET {0} = ?1 WHERE id = ?2 AND {0} IS NOT ?1",
@@ -818,33 +840,25 @@ fn update_note_display_name(
     Ok(())
 }
 
+/// All of a record's links in one field.
+type Links = Vec<(String, i64)>;
+
 /// Add the parent entities of newly linked Tasks to a Note's `note_links`.
 ///
 /// The source keeps a Note attached to the Shot, Asset, or other entity of every
-/// Task it is linked to. Removing Tasks leaves existing links in place.
+/// Task it is linked to. Removing Tasks leaves existing links in place, and so
+/// does a Task that was already linked. Returns the links before and after
+/// with the events of the new connections, or `None` when nothing was added.
 fn link_note_task_parents(
     schema: &Schema,
     transaction: &Transaction<'_>,
     note_id: i64,
-    fields: &[Value],
+    tasks: &[(String, i64)],
     method: &str,
-) -> Result<bool, ReadError> {
-    let Some(entry) = fields
-        .iter()
-        .find(|entry| entry.get("field_name").and_then(Value::as_str) == Some("tasks"))
-    else {
-        return Ok(false);
-    };
-    if entry
-        .get("multi_entity_update_mode")
-        .and_then(Value::as_str)
-        == Some("remove")
-    {
-        return Ok(false);
-    }
+) -> Result<Option<(Links, Links, Vec<HeldEvent>)>, ReadError> {
     let (Some(note), Some(task)) = (schema.entities.get("Note"), schema.entities.get("Task"))
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let (Some(links), Some((kind_column, id_column))) = (
         note.fields.get("note_links"),
@@ -852,18 +866,10 @@ fn link_note_task_parents(
             .get("entity")
             .and_then(|field| field.storage.entity_columns()),
     ) else {
-        return Ok(false);
+        return Ok(None);
     };
     let mut parents = Vec::new();
-    for link in entry
-        .get("value")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let Some(task_id) = link.get("id").and_then(Value::as_i64) else {
-            continue;
-        };
+    for (_, task_id) in tasks {
         let parent: Option<(Option<String>, Option<i64>)> = transaction
             .query_row(
                 &format!(
@@ -888,24 +894,38 @@ fn link_note_task_parents(
         }
     }
     if parents.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let entry = json!({
         "field_name": "note_links", "value": parents, "multi_entity_update_mode": "add",
     });
     let prefs = SitePreferences::default();
-    update_multi(
-        schema,
-        transaction,
-        "Note",
-        note_id,
-        links,
-        &entry,
-        method,
-        &prefs,
-        None,
-        None,
-    )
+    let stored = || -> Result<Links, ReadError> {
+        Ok(
+            read_multi_links(schema, transaction, "Note", note_id, "note_links")?
+                .unwrap_or_default(),
+        )
+    };
+    let before = stored()?;
+    let (added, events) = super::event_log::hold(|| {
+        update_multi(
+            schema,
+            transaction,
+            "Note",
+            note_id,
+            links,
+            &entry,
+            method,
+            &prefs,
+            None,
+            None,
+        )
+    })?;
+    Ok(if added {
+        Some((before, stored()?, events))
+    } else {
+        None
+    })
 }
 
 /// Rewrite returned entity links in the `name`, `type`, `id` layout of update results.
@@ -933,6 +953,35 @@ fn reorder_update_links(value: &mut Value) {
         }
         _ => {}
     }
+}
+
+/// Replace empty text written to a date field with null, as the source does.
+fn clear_empty_dates(schema: &Schema, mut params: Value) -> Value {
+    let entity = params
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(|name| schema.entities.get(name));
+    let fields = params.get("fields").and_then(Value::as_array);
+    let (Some(entity), Some(fields)) = (entity, fields) else {
+        return params;
+    };
+    let empty: Vec<usize> = fields
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            entry.get("value").and_then(Value::as_str) == Some("")
+                && entry
+                    .get("field_name")
+                    .and_then(Value::as_str)
+                    .and_then(|field| entity.fields.get(field))
+                    .is_some_and(|field| matches!(field.data_type, FieldType::Date(_)))
+        })
+        .map(|(index, _)| index)
+        .collect();
+    for index in empty {
+        params["fields"][index]["value"] = Value::Null;
+    }
+    params
 }
 
 /// Return the identifier field the source fills with `New <label> <id>` when a create omits it.
@@ -968,6 +1017,7 @@ pub(super) fn generated_identifier(entity_type: &str) -> Option<&'static str> {
         | "SavedFilter"
         | "RvLicense"
         | "PublishedFileType"
+        | "Phase"
         | "Scene" => Some("code"),
         "Project" | "Tag" => Some("name"),
         "Task" => Some("content"),
@@ -1060,6 +1110,9 @@ fn requires_project(entity_type: &str) -> bool {
             | "Note"
             | "TimeLog"
             | "FilesystemLocation"
+            | "Phase"
+            | "Ticket"
+            | "Delivery"
     )
 }
 
@@ -1190,6 +1243,20 @@ pub(super) fn initialize_actor(
         }
         None => {}
     }
+    let signed_in = match claim.signed_in() {
+        None => None,
+        Some(SignedIn::Claim(claim)) => claimed_user(schema, transaction, claim)?,
+        Some(SignedIn::Record(kind, id)) => Some((*kind, *id)),
+    };
+    if let Some((kind, id)) = signed_in {
+        transaction.execute_batch(
+            "CREATE TEMP TABLE _fake_sg_sudo_actor (entity_type TEXT NOT NULL, entity_id INTEGER NOT NULL)",
+        )?;
+        transaction.execute(
+            "INSERT INTO _fake_sg_sudo_actor VALUES (?1, ?2)",
+            (kind, id),
+        )?;
+    }
     Ok(())
 }
 
@@ -1240,20 +1307,46 @@ fn claimed_user(
     Ok(ids.first().map(|id| (kind, *id)))
 }
 
-/// Mark a Reply's parent Note read for the caller after the Reply is written,
-/// and auto-follow the parent Note for the Reply's HumanUser author on create.
-fn mark_reply_note_read(
+/// Log the read states that new text on an existing Note causes for the caller.
+///
+/// A script has no read state, so its text only makes the Note unread for the
+/// people who had read it.
+fn log_note_reread(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    note: i64,
+) -> Result<(), ReadError> {
+    let project = super::event_log::entity_project_id(schema, transaction, "Note", note)?;
+    if super::user_state::is_script(transaction)? {
+        if super::user_state::forget_readers(transaction, note)? {
+            super::event_log::log_reading(
+                schema,
+                transaction,
+                "Note",
+                note,
+                "read_by_current_user",
+                "unread",
+                project,
+            )?;
+        }
+        return Ok(());
+    }
+    let was_read = super::user_state::is_set(transaction, "Note", note, "read_by_current_user")?;
+    super::event_log::log_note_reread(schema, transaction, note, project, was_read)
+}
+
+/// Return the ID of the Note a Reply answers, or `None` for other parents.
+fn reply_note(
     entity: &schema::Entity,
     transaction: &Transaction<'_>,
     reply_id: i64,
-    creating: bool,
-) -> Result<(), ReadError> {
+) -> Result<Option<i64>, ReadError> {
     let Some((kind_column, id_column)) = entity
         .fields
         .get("entity")
         .and_then(|field| field.storage.entity_columns())
     else {
-        return Ok(());
+        return Ok(None);
     };
     let parent: (Option<String>, Option<i64>) = transaction.query_row(
         &format!(
@@ -1264,9 +1357,21 @@ fn mark_reply_note_read(
         [reply_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if let (Some(kind), Some(note_id)) = parent
-        && kind == "Note"
-    {
+    Ok(match parent {
+        (Some(kind), id) if kind == "Note" => id,
+        _ => None,
+    })
+}
+
+/// Mark a Reply's parent Note read for the caller after the Reply is written,
+/// and auto-follow the parent Note for the Reply's HumanUser author on create.
+fn mark_reply_note_read(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    reply_id: i64,
+    creating: bool,
+) -> Result<(), ReadError> {
+    if let Some(note_id) = reply_note(entity, transaction, reply_id)? {
         super::user_state::set(transaction, "Note", note_id, "read_by_current_user", true)?;
         if creating
             && let Some((user_type_col, user_id_col)) = entity
@@ -1437,7 +1542,7 @@ fn apply_work_schedule_update(
     let prefs = SitePreferences::load(transaction)?;
     let request = super::schedule::parse_work_schedule_update(
         params,
-        prefs.field_to_recalculate_on_task_schedule_changes(),
+        super::schedule::RecalculateMode::site_default(&prefs),
     )?;
     if let Some(project_id) = request.project_id {
         let exists: bool = transaction.query_row(
@@ -1482,12 +1587,13 @@ fn apply_work_schedule_update(
         request.project_id,
         request.user_id,
     )?;
+    // Shotgun logs the new rule's fields in this order.
     let mut fields = vec![
-        json!({"field_name": "day_of_week", "value": weekday}),
-        json!({"field_name": "working", "value": request.working}),
         json!({"field_name": "start_date", "value": request.date}),
         json!({"field_name": "end_date", "value": request.date}),
         json!({"field_name": "precedence", "value": 1}),
+        json!({"field_name": "day_of_week", "value": weekday}),
+        json!({"field_name": "working", "value": request.working}),
     ];
     if let Some(description) = request.description {
         fields.push(json!({"field_name": "description", "value": description}));
@@ -1507,11 +1613,21 @@ fn apply_work_schedule_update(
             "fields": fields,
             "return_fields": ["description", "project", "user"],
         }),
-        request.mode,
+        Some(request.mode),
         false,
         ValueRules::Rpc,
         false,
-    )?;
+    )
+    // The source reports a rule that breaks a split Task without the create's prefix.
+    .map_err(|error| match error {
+        ReadError::Structured(failure) => match &failure.summary {
+            Some(summary) if summary.starts_with("Create failed for [WorkDayRule]: ") => {
+                fault(summary.clone())
+            }
+            _ => ReadError::Structured(failure),
+        },
+        error => error,
+    })?;
     Ok(json!({
         "date": request.date,
         "working": request.working,
@@ -1563,6 +1679,17 @@ fn connection_unique_index_name(name: &str) -> String {
     format!("sgcu_{snake}_conn")
 }
 
+/// Whether a write failed because it would link the same two records twice.
+fn is_duplicate_connection(error: &ReadError) -> bool {
+    let ReadError::Internal(error) = error else {
+        return false;
+    };
+    matches!(
+        error.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::SqliteFailure(_, Some(message))) if message == "_fake_sg_duplicate_connection"
+    )
+}
+
 /// Preserve duplicate-connection revival faults in the observed transport formats.
 fn duplicate_connection_revive_fault(name: &str, id: i64) -> ReadError {
     let detail = format!(
@@ -1589,31 +1716,32 @@ fn mutate(
     create_ids: bool,
 ) -> Result<Value, ReadError> {
     if matches!(method, "create" | "update") {
-        reject_uploaded_urls(schema, transaction, params, origin)?;
+        reject_uploaded_urls(schema, transaction, method, params, origin)?;
     }
+    let converted;
+    let params = if rules != ValueRules::Rpc && matches!(method, "create" | "update") {
+        converted = rest_values::convert(schema, method, params, rules)?;
+        &converted
+    } else {
+        params
+    };
     let result = match method {
         "delete" | "revive" => retire(schema, transaction, method, params),
-        "update" => update(schema, transaction, params, false, true),
-        "create" => create_with_schedule_mode(
-            schema,
-            transaction,
-            params,
-            super::schedule::RecalculateMode::DueDate,
-            true,
-            rules,
-            create_ids,
-        ),
-        "batch" => batch(schema, transaction, params, origin, create_ids),
+        "update" => update_with_rules(schema, transaction, params, false, true, rules),
+        "create" => {
+            create_with_schedule_mode(schema, transaction, params, None, true, rules, create_ids)
+        }
+        "batch" => batch(schema, transaction, params, origin, rules, create_ids),
         _ => Err(fault(format!("Mutation {method:?} is not implemented"))),
     };
     match result {
-        Err(ReadError::Internal(error)) if error.downcast_ref::<rusqlite::Error>().is_some_and(|error| {
-            matches!(error, rusqlite::Error::SqliteFailure(_, Some(message)) if message == "_fake_sg_duplicate_connection")
-        }) => {
+        Err(error) if is_duplicate_connection(&error) => {
             let name = params.get("type").and_then(Value::as_str).unwrap_or("");
             match method {
                 "create" => {
-                    let title = format!("Create failed for [{name}]: Validation failed: There is already a connection between the entities.");
+                    let title = format!(
+                        "Create failed for [{name}]: Validation failed: There is already a connection between the entities."
+                    );
                     Err(if name == "TaskDependency" {
                         super::fault::crud_failure_with_uuid("create", 6, title)
                     } else {
@@ -1624,7 +1752,27 @@ fn mutate(
                     name,
                     params.get("id").and_then(Value::as_i64).unwrap_or_default(),
                 )),
-                _ => Err(fault(format!("API {method}() failed for [{name}]: There is already a connection between the entities."))),
+                _ if name == "TaskDependency" => {
+                    let field = params
+                        .get("fields")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|entry| entry.get("field_name").and_then(Value::as_str))
+                        .rfind(|field| matches!(*field, "task" | "dependent_task"))
+                        .unwrap_or("task");
+                    Err(super::fault::crud_failure(
+                        "update",
+                        5,
+                        format!(
+                            "Update failed for [TaskDependency.{field}]: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint \"{}\"\n",
+                            connection_unique_index_name(name),
+                        ),
+                    ))
+                }
+                _ => Err(fault(format!(
+                    "API {method}() failed for [{name}]: There is already a connection between the entities."
+                ))),
             }
         }
         other => other,
@@ -1633,12 +1781,14 @@ fn mutate(
 
 /// Execute ordered batch requests in the shared transaction or roll them all back.
 ///
-/// `create_ids` allows batched creates to choose their records' `id`.
+/// Every request follows `rules`. `create_ids` allows batched creates to choose
+/// their records' `id`.
 fn batch(
     schema: &Schema,
     transaction: &Transaction<'_>,
     params: &Value,
     origin: Option<&str>,
+    rules: ValueRules,
     create_ids: bool,
 ) -> Result<Value, ReadError> {
     let calls = params.as_array().ok_or_else(|| {
@@ -1648,6 +1798,9 @@ fn batch(
         ))
     })?;
     let mut results = Vec::with_capacity(calls.len());
+    let latest_event = super::event_log::latest_event(schema, transaction)?;
+    let mut created_events = BTreeSet::new();
+    let mut chosen_events = BTreeSet::new();
     for (index, call) in calls.iter().enumerate() {
         let method = call
             .get("request_type")
@@ -1659,21 +1812,63 @@ fn batch(
         if let Some(object) = request.as_object_mut() {
             object.shift_remove("request_type");
         }
-        // REST batch requests follow the JSON-RPC value rules.
         match mutate(
             schema,
             transaction,
             method,
             &request,
             origin,
-            ValueRules::Rpc,
+            rules,
             create_ids,
         ) {
-            Ok(result) => results.push(result),
+            Ok(result) => {
+                if method == "create"
+                    && let Some(event) = event_id(&result)
+                {
+                    if has_field(&request, "id") {
+                        chosen_events.insert(event);
+                    } else {
+                        created_events.insert(event);
+                    }
+                }
+                results.push(result);
+            }
             Err(error) => return Err(batch_fault(index, error)),
         }
     }
+    if let Some(latest_event) = latest_event {
+        let moved = super::event_log::order_batch_events(
+            transaction,
+            latest_event,
+            &created_events,
+            &chosen_events,
+        )?;
+        for result in &mut results {
+            if let Some(id) = event_id(result).and_then(|id| moved.get(&id)) {
+                result["id"] = json!(id);
+            }
+        }
+    }
     Ok(Value::Array(results))
+}
+
+/// Return the ID of the EventLogEntry a mutation returned, if it returned one.
+fn event_id(result: &Value) -> Option<i64> {
+    (result.get("type")?.as_str()? == "EventLogEntry")
+        .then(|| result.get("id")?.as_i64())
+        .flatten()
+}
+
+/// Tell whether a mutation request sets the named field.
+fn has_field(request: &Value, name: &str) -> bool {
+    request
+        .get("fields")
+        .and_then(Value::as_array)
+        .is_some_and(|fields| {
+            fields
+                .iter()
+                .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some(name))
+        })
 }
 
 /// Wrap a subrequest's RPC message without changing its REST details or internal errors.
@@ -1735,22 +1930,46 @@ fn create(
         schema,
         transaction,
         params,
-        super::schedule::RecalculateMode::DueDate,
+        None,
         check_permissions,
         ValueRules::Rpc,
         false,
     )
 }
 
-/// Create a record using the specified Task recalculation mode for new workday rules.
+/// Create a record, naming how a new workday rule recalculates Tasks.
 ///
+/// Without a `schedule_mode`, the rule uses the site's default.
 /// With `create_ids`, an `id` field picks the new record's ID instead of
 /// faulting as read only; see [`requested_id`].
 fn create_with_schedule_mode(
     schema: &Schema,
     transaction: &Transaction<'_>,
     params: &Value,
-    schedule_mode: super::schedule::RecalculateMode,
+    schedule_mode: Option<super::schedule::RecalculateMode>,
+    check_permissions: bool,
+    rules: ValueRules,
+    create_ids: bool,
+) -> Result<Value, ReadError> {
+    super::event_log::during_create(|| {
+        create_record(
+            schema,
+            transaction,
+            params,
+            schedule_mode,
+            check_permissions,
+            rules,
+            create_ids,
+        )
+    })
+}
+
+/// Body of [`create_with_schedule_mode`].
+fn create_record(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    params: &Value,
+    schedule_mode: Option<super::schedule::RecalculateMode>,
     check_permissions: bool,
     rules: ValueRules,
     create_ids: bool,
@@ -1806,7 +2025,7 @@ fn create_with_schedule_mode(
                 .to_owned(),
         );
     }
-    let mut supplied = std::collections::BTreeSet::new();
+    let mut supplied = BTreeSet::new();
     for entry in fields {
         let field = entry
             .get("field_name")
@@ -1828,7 +2047,7 @@ fn create_with_schedule_mode(
     if name == "Department" && !supplied.contains("name") {
         return Err(empty_identifier_fault(true, name, "name"));
     }
-    if requires_project(name)
+    if (requires_project(name) || name == "EventLogEntry" && entity.fields.contains_key("project"))
         && !(name == "Task"
             && fields.iter().any(|entry| {
                 entry.get("field_name").and_then(Value::as_str) == Some("task_template")
@@ -1858,6 +2077,11 @@ fn create_with_schedule_mode(
         };
         return Err(missing_project_fault(&rendered, fields));
     }
+    let new_share = if name == "PlaylistShare" {
+        stamps::prepare_playlist_share(schema, entity, transaction, fields)?
+    } else {
+        None
+    };
     task_template::check_template_task_create(name, fields)?;
     if check_permissions
         && let Some(permissions) = super::permissions::ReadPermissions::load(schema, transaction)?
@@ -1883,7 +2107,18 @@ fn create_with_schedule_mode(
             permissions.check_create_project(schema, transaction, project_id)?;
         }
     }
+    // A new Task has the defaults of the fields that are only written after it was
+    // first saved, and of those its draft sets.
+    let mut given = supplied.clone();
+    if name == "Task" {
+        for entry in &fields[task_schedule::fields_before_links(fields)..] {
+            given.remove(entry["field_name"].as_str().unwrap_or_default());
+        }
+        given.remove("pinned");
+        given.remove("milestone");
+    }
     let mut defaults = Vec::new();
+    let mut missing = Vec::new();
     for (field_name, field) in &entity.fields {
         let Some(official) = field.official_schema() else {
             continue;
@@ -1908,17 +2143,17 @@ fn create_with_schedule_mode(
             && default.is_none()
             && !supplied.contains(field_name.as_str())
             && generated_identifier(name) != Some(field_name.as_str())
-            && !(name == "HumanUser" && field_name == "name")
+            && !(is_person(name) && field_name == "name")
+            && !(name == "Delivery" && field_name == "delivery_number")
             && !(name == "Note" && field_name == "subject")
             && !(name == "Reply" && field_name == "content")
             && !(name == "Page" && field_name == "name")
             && !(name == "Step" && field_name == "short_name")
+            && !(name == "EventLogEntry" && field_name == "description")
         {
-            return Err(fault(format!(
-                "Required field {name}.{field_name} is missing"
-            )));
+            missing.push(field_name.as_str());
         }
-        if !supplied.contains(field_name.as_str())
+        if !given.contains(field_name.as_str())
             && let Some(column) = field.storage.scalar_column()
         {
             if editable && let Some(value) = default {
@@ -1928,13 +2163,19 @@ fn create_with_schedule_mode(
             }
         }
     }
+    if !missing.is_empty() {
+        return Err(fault(format!(
+            "API create() missing mandatory fields: {}",
+            missing.join(", ")
+        )));
+    }
     let table = schema::quote(name);
     let id = match requested_id {
         Some(id) => claim_requested_id(transaction, name, id)?,
         None => next_id(transaction, name)?,
     };
     if let Some(identifier) = generated_identifier(name)
-        && !supplied.contains(identifier)
+        && !given.contains(identifier)
         && let Some(field) = entity.fields.get(identifier)
         && let Some(column) = field.storage.scalar_column()
         && !defaults.iter().any(|(existing, _)| *existing == column)
@@ -1952,7 +2193,7 @@ fn create_with_schedule_mode(
         }
     }
     if name == "Task"
-        && !supplied.contains("milestone")
+        && !given.contains("milestone")
         && let Some(column) = entity
             .fields
             .get("milestone")
@@ -1971,7 +2212,7 @@ fn create_with_schedule_mode(
         defaults.push((column, SqlValue::Text(String::new())));
     }
     if name == "Task"
-        && !supplied.contains("color")
+        && !given.contains("color")
         && let Some(field) = entity.fields.get("color")
         && matches!(field.data_type, FieldType::Color(_))
         && let Some(column) = field.storage.scalar_column()
@@ -1981,7 +2222,7 @@ fn create_with_schedule_mode(
     }
     // The source names a Step created without a short name `stp`.
     if name == "Step"
-        && !supplied.contains("short_name")
+        && !given.contains("short_name")
         && let Some(column) = entity
             .fields
             .get("short_name")
@@ -1991,7 +2232,7 @@ fn create_with_schedule_mode(
         defaults.push((column, SqlValue::Text("stp".to_owned())));
     }
     if name == "TaskDependency"
-        && !supplied.contains("dependency_type")
+        && !given.contains("dependency_type")
         && let Some(column) = entity
             .fields
             .get("dependency_type")
@@ -2004,7 +2245,7 @@ fn create_with_schedule_mode(
         ));
     }
     if name == "TimeLog"
-        && !supplied.contains("date")
+        && !given.contains("date")
         && let Some(field) = entity.fields.get("date")
         && matches!(field.data_type, FieldType::Date(_))
         && let Some(column) = field.storage.scalar_column()
@@ -2014,7 +2255,7 @@ fn create_with_schedule_mode(
         defaults.push((column, SqlValue::Text(today)));
     }
     // A TimeLog without a description is described, and displayed, as a new log.
-    if name == "TimeLog" && !supplied.contains("description") {
+    if name == "TimeLog" && !given.contains("description") {
         for field_name in ["description", "cached_display_name"] {
             if let Some(column) = entity
                 .fields
@@ -2045,7 +2286,7 @@ fn create_with_schedule_mode(
         defaults.push((column, SqlValue::Text(format!("PageSetting_{id}"))));
     }
     if name == "ApiUser"
-        && !supplied.contains("generate_event_log_entries")
+        && !given.contains("generate_event_log_entries")
         && let Some(column) = entity
             .fields
             .get("generate_event_log_entries")
@@ -2058,7 +2299,7 @@ fn create_with_schedule_mode(
         }
     }
     if matches!(name, "HumanUser" | "ApiUser")
-        && !supplied.contains("permission_rule_set")
+        && !given.contains("permission_rule_set")
         && let Some(role_id) = if name == "HumanUser" {
             prefs.user_default_permission_rule_set_id()
         } else {
@@ -2083,7 +2324,7 @@ fn create_with_schedule_mode(
         }
     }
     if matches!(name, "Note" | "Reply")
-        && !supplied.contains("publish_status")
+        && !given.contains("publish_status")
         && let Some(column) = entity
             .fields
             .get("publish_status")
@@ -2092,7 +2333,7 @@ fn create_with_schedule_mode(
     {
         defaults.push((column, SqlValue::Text("published".to_owned())));
     }
-    if name == "Note"
+    if has_reply_content(name)
         && let Some(column) = entity
             .fields
             .get("reply_content")
@@ -2100,6 +2341,17 @@ fn create_with_schedule_mode(
         && !defaults.iter().any(|(existing, _)| *existing == column)
     {
         defaults.push((column, SqlValue::Text(NOTE_REPLY_CONTENT.to_owned())));
+    }
+    for (field_name, value) in fixed_defaults(name, id)? {
+        if !given.contains(field_name)
+            && let Some(column) = entity
+                .fields
+                .get(field_name)
+                .and_then(|field| field.storage.scalar_column())
+        {
+            defaults.retain(|(existing, _)| *existing != column);
+            defaults.push((column, value));
+        }
     }
     if name == "WorkDayRule" {
         if let Some(column) = entity
@@ -2111,7 +2363,7 @@ fn create_with_schedule_mode(
             defaults.push((column, SqlValue::Text("Work Day Rule".to_owned())));
         }
         for field_name in ["day_of_week", "working", "precedence"] {
-            if !supplied.contains(field_name)
+            if !given.contains(field_name)
                 && let Some(column) = entity
                     .fields
                     .get(field_name)
@@ -2130,7 +2382,7 @@ fn create_with_schedule_mode(
             {
                 continue;
             }
-            if supplied.contains(field_name) {
+            if given.contains(field_name) {
                 continue;
             }
             let Some(field) = entity.fields.get(field_name) else {
@@ -2156,7 +2408,7 @@ fn create_with_schedule_mode(
             row.get(0)
         })?;
     for field_name in ["created_at", "updated_at"] {
-        if !supplied.contains(field_name)
+        if !given.contains(field_name)
             && let Some(field) = entity.fields.get(field_name)
             && matches!(field.data_type, FieldType::DateTime(_))
             && let Some(column) = field.storage.scalar_column()
@@ -2165,13 +2417,28 @@ fn create_with_schedule_mode(
             defaults.push((column, SqlValue::Text(timestamp.clone())));
         }
     }
-    if !supplied.contains("uuid")
+    if !given.contains("uuid")
         && let Some(field) = entity.fields.get("uuid")
         && matches!(field.data_type, FieldType::Uuid(_))
         && let Some(column) = field.storage.scalar_column()
         && !defaults.iter().any(|(existing, _)| *existing == column)
     {
         defaults.push((column, SqlValue::Text(generated_uuid(name, id))));
+    }
+    // The Task of a TaskTemplate is announced as one.
+    if name == "Task"
+        && given.contains("task_template")
+        && let Some((type_column, id_column)) = entity
+            .fields
+            .get("task_template")
+            .and_then(|field| field.storage.entity_columns())
+        && let Some(template) = fields
+            .iter()
+            .find(|entry| entry["field_name"] == "task_template")
+            .and_then(|entry| entry["value"]["id"].as_i64())
+    {
+        defaults.push((type_column, SqlValue::Text("TaskTemplate".to_owned())));
+        defaults.push((id_column, SqlValue::Integer(template)));
     }
     let mut columns = vec!["id".to_owned()];
     let mut values = vec![SqlValue::Integer(id)];
@@ -2187,7 +2454,7 @@ fn create_with_schedule_mode(
         ),
         params_from_iter(&values),
     )?;
-    super::user_state::mark_created(transaction, name, id)?;
+    let read_field = super::user_state::mark_created(transaction, name, id)?;
     if name == "Note"
         && let Some((kind, actor_id)) = current_actor(transaction)?
         && kind == "HumanUser"
@@ -2205,14 +2472,64 @@ fn create_with_schedule_mode(
             None
         }
     });
+    // Shotgun makes a new record's linked files before the record itself.
+    let attachments = create_field_attachments(schema, transaction, entity, name, fields)?;
+    // Read states are logged before the record they belong to.
+    if let Some(field) = read_field {
+        super::event_log::log_reading(
+            schema,
+            transaction,
+            name,
+            id,
+            field,
+            "read",
+            initial_project_id,
+        )?;
+    }
+    if name == "Note"
+        && read_field.is_some()
+        && fields.iter().any(|entry| {
+            entry.get("field_name").and_then(Value::as_str) == Some("content")
+                && entry.get("value").is_some_and(|value| !value.is_null())
+        })
+    {
+        super::event_log::log_note_reread(schema, transaction, id, initial_project_id, true)?;
+    }
+    if name == "Reply"
+        && let Some(note) = fields.iter().find_map(|entry| {
+            (entry.get("field_name").and_then(Value::as_str) == Some("entity"))
+                .then(|| entry.get("value"))
+                .flatten()
+                .filter(|value| value.get("type").and_then(Value::as_str) == Some("Note"))
+                .and_then(|value| value.get("id").and_then(Value::as_i64))
+        })
+    {
+        log_note_reread(schema, transaction, note)?;
+    }
+    if let Some(share) = &new_share {
+        super::event_log::shares::log_share(schema, transaction, &share.describe(id, fields))?;
+    }
     let new_entity_event =
         super::event_log::log_entity_new(schema, transaction, name, id, initial_project_id)?;
-    update(
+    if let Some(share) = &new_share {
+        super::event_log::shares::log_share_count(
+            schema,
+            transaction,
+            share.playlist,
+            share.count_before,
+            share.count_after,
+        )?;
+    }
+    if name == "Project" {
+        stamps::link_layout_project(entity, transaction, id)?;
+    }
+    update_with_rules(
         schema,
         transaction,
-        &json!({"type":name, "id":id, "fields":fields}),
+        &json!({"type":name, "id":id, "fields":fields, ATTACHMENTS_KEY: attachments}),
         true,
         check_permissions,
+        rules,
     )
     .map_err(|error| create_update_fault(name, error))?;
     if matches!(name, "Note" | "Reply")
@@ -2242,6 +2559,9 @@ fn create_with_schedule_mode(
         )?;
     }
     validate_connection_links(schema, transaction, name, id)?;
+    if matches!(name, "Ticket" | "Delivery") {
+        stamps::update_numbered_display_name(entity, transaction, name, id)?;
+    }
     if name == "Booking" {
         validate_booking_create(entity, transaction, id)?;
         if prefs.bookings_link_people_to_projects() {
@@ -2250,7 +2570,18 @@ fn create_with_schedule_mode(
         }
     }
     if name == "WorkDayRule" {
-        recalculate_rule_tasks_with_mode(schema, transaction, id, true, schedule_mode)?;
+        let mode =
+            schedule_mode.unwrap_or_else(|| super::schedule::RecalculateMode::site_default(&prefs));
+        super::schedule::recalculate_rule_with_mode(schema, transaction, id, true, mode).map_err(
+            |error| match super::schedule::failure_detail(&error) {
+                Some(detail) => super::fault::crud_failure_with_uuid(
+                    "create",
+                    6,
+                    format!("Create failed for [WorkDayRule]: {detail}"),
+                ),
+                None => error,
+            },
+        )?;
     }
     let result = project(
         schema,
@@ -2280,6 +2611,101 @@ fn create_with_schedule_mode(
     Ok(Value::Object(ordered))
 }
 
+/// List the values a new record of some types starts with that no schema default gives.
+///
+/// A Delivery is numbered and titled by its ID, a shared Playlist gets a
+/// random link key and lets its viewer see Notes, a person must choose a
+/// new password when first signing in, and a Page starts as an entity query
+/// before it is made a canvas.
+fn fixed_defaults(name: &str, id: i64) -> Result<Vec<(&'static str, SqlValue)>, ReadError> {
+    let text = |value: &str| SqlValue::Text(value.to_owned());
+    Ok(match name {
+        "Delivery" => vec![
+            ("delivery_number", SqlValue::Text(id.to_string())),
+            ("title", SqlValue::Text(format!("New Delivery {id}"))),
+        ],
+        "HumanUser" | "ClientUser" => vec![("password_change_next_login", SqlValue::Integer(1))],
+        "PlaylistShare" => vec![
+            ("access_key", SqlValue::Text(stamps::access_key()?)),
+            ("can_see_notes", SqlValue::Integer(1)),
+            ("require_user_authentication", SqlValue::Integer(1)),
+            ("cached_display_name", text("ERROR - No display_name")),
+        ],
+        "Page" => vec![
+            ("page_type", text("entity_query")),
+            ("ui_category", text("reports")),
+        ],
+        _ => Vec::new(),
+    })
+}
+
+/// Return the field a type's `cached_display_name` copies when it is written.
+pub(super) fn display_source(name: &str) -> Option<&'static str> {
+    match name {
+        "Tag" | "Department" | "Page" => Some("name"),
+        "Reply" => Some("content"),
+        "TimeLog" => Some("description"),
+        "Attachment" => Some("display_name"),
+        "LocalStorage" => Some("code"),
+        "WorkDayRule" => Some("description"),
+        _ if caches_identifier(name) => generated_identifier(name),
+        _ => None,
+    }
+}
+
+/// Read the display name an update reports when it lists `cached_display_name`
+/// before the field that renames the record.
+///
+/// The source answers field by field, so the record still has its old name
+/// there. Returns `None` when the stored name after the update is right.
+fn earlier_display_name(
+    entity: &schema::Entity,
+    transaction: &Transaction<'_>,
+    name: &str,
+    id: i64,
+    fields: &[Value],
+) -> Result<Option<Value>, ReadError> {
+    let position = |wanted: &str| {
+        fields
+            .iter()
+            .position(|entry| entry.get("field_name").and_then(Value::as_str) == Some(wanted))
+    };
+    let display = entity
+        .fields
+        .get("cached_display_name")
+        .and_then(|field| field.storage.scalar_column());
+    let (Some(column), Some(asked), Some(renamed)) = (
+        display,
+        position("cached_display_name"),
+        display_source(name).and_then(position),
+    ) else {
+        return Ok(None);
+    };
+    if asked > renamed {
+        return Ok(None);
+    }
+    let text: Option<String> = transaction.query_row(
+        &format!(
+            "SELECT {} FROM {} WHERE id = ?1",
+            schema::quote(column),
+            schema::quote(name)
+        ),
+        [id],
+        |row| row.get(0),
+    )?;
+    Ok(Some(json!(text)))
+}
+
+/// Return whether a type holds people whose first, last, and full names follow each other.
+fn is_person(entity_type: &str) -> bool {
+    matches!(entity_type, "HumanUser" | "ClientUser")
+}
+
+/// Return whether a type's `reply_content` always reads as [`NOTE_REPLY_CONTENT`].
+fn has_reply_content(entity_type: &str) -> bool {
+    matches!(entity_type, "Note" | "Ticket" | "Delivery")
+}
+
 /// Generate a stable UUID for records and entity references.
 pub(super) fn generated_uuid(entity_type: &str, id: i64) -> String {
     let digest = Sha256::digest(format!("fake-sg:{entity_type}:{id}").as_bytes());
@@ -2303,60 +2729,27 @@ pub(super) fn generated_uuid(entity_type: &str, id: i64) -> String {
     )
 }
 
-/// Update affected task schedules and timestamps after a workday rule changes.
-fn recalculate_rule_tasks(
-    schema: &Schema,
-    transaction: &Transaction<'_>,
-    rule_id: i64,
-    active: bool,
-) -> Result<(), ReadError> {
-    recalculate_rule_tasks_with_mode(
-        schema,
-        transaction,
-        rule_id,
-        active,
-        super::schedule::RecalculateMode::DueDate,
-    )
+/// A person's names after a request, and how the request got there.
+struct PersonNames {
+    /// The column values to store, by field.
+    values: Vec<(&'static str, SqlValue)>,
+    /// Each name change an update makes, field by field.
+    changes: Vec<Change>,
 }
 
-/// Update affected task schedules and timestamps using the requested recalculation mode.
-fn recalculate_rule_tasks_with_mode(
-    schema: &Schema,
-    transaction: &Transaction<'_>,
-    rule_id: i64,
-    active: bool,
-    mode: super::schedule::RecalculateMode,
-) -> Result<(), ReadError> {
-    let task = schema
-        .entities
-        .get("Task")
-        .ok_or_else(|| fault("Task schema is unavailable"))?;
-    for task_id in
-        super::schedule::recalculate_rule_with_mode(schema, transaction, rule_id, active, mode)?
-    {
-        touch_updated_at(task, transaction, "Task", task_id)?;
-        // Shotgun lays a rescheduled dependent Task out again from its
-        // dependencies, so a start on a new day off moves to the next working
-        // day and a duration-mode due date returns to a working day.
-        super::dependency::refresh(
-            schema,
-            transaction,
-            task_id,
-            super::dependency::Snap::Reflow,
-        )?;
-        super::dependency::cascade(schema, transaction, task_id)?;
-    }
-    Ok(())
-}
-
-/// Normalize source-compatible HumanUser names before comparing or storing them.
-fn human_user_names(
+/// Work out a person's names before they are compared or stored.
+///
+/// HumanUsers and ClientUsers follow the same rules: writing `name` splits it
+/// into a first and last name, writing either of those rebuilds `name`, and a
+/// request with both applies its fields in order.
+fn person_names(
     entity: &schema::Entity,
+    kind: &str,
     transaction: &Transaction<'_>,
     id: i64,
     fields: &[Value],
     creating: bool,
-) -> Result<Option<Vec<(&'static str, SqlValue)>>, ReadError> {
+) -> Result<Option<PersonNames>, ReadError> {
     let input = |name| -> Result<Option<&Value>, ReadError> {
         fields
             .iter()
@@ -2384,8 +2777,8 @@ fn human_user_names(
             let field = entity
                 .fields
                 .get(name)
-                .ok_or_else(|| fault(format!("HumanUser.{name} is unavailable")))?;
-            validate_scalar_input(method, "HumanUser", name, &field.data_type, value)?;
+                .ok_or_else(|| fault(format!("{kind}.{name} is unavailable")))?;
+            validate_scalar_input(method, kind, name, &field.data_type, value)?;
         }
     }
     let column = |name: &str| {
@@ -2394,17 +2787,18 @@ fn human_user_names(
             .get(name)
             .and_then(|field| field.storage.scalar_column())
             .map(schema::quote)
-            .ok_or_else(|| fault(format!("HumanUser.{name} storage is unavailable")))
+            .ok_or_else(|| fault(format!("{kind}.{name} storage is unavailable")))
     };
-    let (existing_first, existing_last): (Option<String>, Option<String>) = transaction.query_row(
+    let [existing_first, existing_last, mut shown]: [Option<String>; 3] = transaction.query_row(
         &format!(
-            "SELECT {}, {} FROM {} WHERE id = ?1",
+            "SELECT {}, {}, {} FROM {} WHERE id = ?1",
             column("firstname")?,
             column("lastname")?,
-            schema::quote("HumanUser")
+            column("name")?,
+            schema::quote(kind)
         ),
         [id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]),
     )?;
     let normalized = |value: &Value| {
         value.as_str().and_then(normalized_text).map(|value| {
@@ -2424,58 +2818,90 @@ fn human_user_names(
                 .collect::<String>()
         })
     };
-    let (name, first, last) = if let Some(value) = provided_name {
-        let Some(name) = normalized(value) else {
-            return Err(if creating {
-                super::fault::crud_failure_with_uuid(
-                    "create",
-                    6,
-                    "Create failed for [HumanUser]: undefined method 'split' for nil".into(),
-                )
-            } else {
-                super::fault::crud_failure(
-                    "update",
-                    5,
-                    "Update failed for [HumanUser.name]: undefined method 'split' for nil".into(),
-                )
-            });
-        };
-        let parts: Vec<_> = name.split_whitespace().collect();
-        let (first, last) = if parts.len() == 1 {
-            (Some(parts[0].to_owned()), None)
-        } else {
-            (
-                Some(parts[..parts.len() - 1].join(" ")),
-                Some(parts[parts.len() - 1].to_owned()),
-            )
-        };
-        (name, first, last)
-    } else {
-        let first = match provided_first {
-            Some(value) => normalized(value),
-            None if creating => Some("New".to_owned()),
-            None => existing_first,
-        };
-        let last = match provided_last {
-            Some(value) => normalized(value),
-            None if creating => {
-                let mut random = [0_u8; 5];
-                getrandom::fill(&mut random)
-                    .map_err(|error| ReadError::Internal(Box::new(error)))?;
-                let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-                Some(format!("User {suffix}"))
-            }
-            None => existing_last,
-        };
-        let name = match (&first, &last) {
-            (Some(first), Some(last)) => format!("{first} {last}"),
-            (Some(first), None) => first.clone(),
-            (None, Some(last)) => last.clone(),
-            (None, None) => format!("Anonymous User #{id}"),
-        };
-        (name, first, last)
+    let (mut first, mut last) = (existing_first, existing_last);
+    if creating && provided_name.is_none() {
+        first = Some("New".to_owned());
+        if provided_last.is_none() {
+            let mut random = [0_u8; 5];
+            getrandom::fill(&mut random).map_err(|error| ReadError::Internal(Box::new(error)))?;
+            let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            last = Some(format!("User {suffix}"));
+        }
+    }
+    let combined = |first: &Option<String>, last: &Option<String>| match (first, last) {
+        (Some(first), Some(last)) => format!("{first} {last}"),
+        (Some(name), None) | (None, Some(name)) => name.clone(),
+        (None, None) => format!("Anonymous User #{id}"),
     };
-    let mut result = vec![
+    let mut changes = Vec::new();
+    let mut full = None;
+    for entry in fields {
+        let value = entry.get("value").unwrap_or(&Value::Null);
+        let (old_first, old_last) = (first.clone(), last.clone());
+        // `name` is logged before the parts it sets, and after a part that changes it.
+        let (cause, order) = match entry.get("field_name").and_then(Value::as_str) {
+            Some("name") => {
+                let Some(name) = normalized(value) else {
+                    let detail = "undefined method 'split' for nil";
+                    return Err(if creating {
+                        super::fault::crud_failure_with_uuid(
+                            "create",
+                            6,
+                            format!("Create failed for [{kind}]: {detail}"),
+                        )
+                    } else {
+                        super::fault::crud_failure(
+                            "update",
+                            5,
+                            format!("Update failed for [{kind}.name]: {detail}"),
+                        )
+                    });
+                };
+                let parts: Vec<_> = name.split_whitespace().collect();
+                (first, last) = if let [only] = parts[..] {
+                    (Some(only.to_owned()), None)
+                } else {
+                    (
+                        Some(parts[..parts.len() - 1].join(" ")),
+                        Some(parts[parts.len() - 1].to_owned()),
+                    )
+                };
+                full = Some(name);
+                ("name", ["name", "firstname", "lastname"])
+            }
+            Some("firstname") => {
+                first = normalized(value);
+                full = None;
+                ("firstname", ["firstname", "lastname", "name"])
+            }
+            Some("lastname") => {
+                last = normalized(value);
+                full = None;
+                ("lastname", ["lastname", "firstname", "name"])
+            }
+            _ => continue,
+        };
+        let name = full.clone().unwrap_or_else(|| combined(&first, &last));
+        for field in order {
+            let (old, new) = match field {
+                "name" => (json!(shown), json!(name)),
+                "firstname" => (json!(old_first), json!(first)),
+                _ => (json!(old_last), json!(last)),
+            };
+            if old != new {
+                changes.push(Change {
+                    cause,
+                    field,
+                    old,
+                    new,
+                    renamed: Some(name.clone()),
+                });
+            }
+        }
+        shown = Some(name);
+    }
+    let name = full.unwrap_or_else(|| combined(&first, &last));
+    let mut values = vec![
         ("name", SqlValue::Text(name.clone())),
         ("firstname", first.map_or(SqlValue::Null, SqlValue::Text)),
         ("lastname", last.map_or(SqlValue::Null, SqlValue::Text)),
@@ -2486,12 +2912,46 @@ fn human_user_names(
         .and_then(|field| field.storage.scalar_column())
         .is_some()
     {
-        result.push(("cached_display_name", SqlValue::Text(name)));
+        values.push(("cached_display_name", SqlValue::Text(name)));
     }
-    Ok(Some(result))
+    Ok(Some(PersonNames { values, changes }))
 }
 
-/// Update supported scalar and single-entity fields and return their stored values.
+/// Store the column values collected so far and report whether any of them changed.
+fn flush_assignments(
+    transaction: &Transaction<'_>,
+    name: &str,
+    id: i64,
+    assignments: &mut Vec<String>,
+    changed_columns: &mut Vec<String>,
+    values: &mut Vec<SqlValue>,
+) -> Result<bool, ReadError> {
+    if assignments.is_empty() {
+        return Ok(false);
+    }
+    let compared = values.clone();
+    values.push(SqlValue::Integer(id));
+    values.extend(compared);
+    let rows = transaction.execute(
+        &format!(
+            "UPDATE {} SET {} WHERE id = ? AND ({})",
+            schema::quote(name),
+            assignments.join(", "),
+            changed_columns
+                .iter()
+                .map(|column| format!("{column} IS NOT ?"))
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        ),
+        params_from_iter(values.iter()),
+    )?;
+    assignments.clear();
+    changed_columns.clear();
+    values.clear();
+    Ok(rows != 0)
+}
+
+/// Update a record as a JSON-RPC request would; see [`update_with_rules`].
 fn update(
     schema: &Schema,
     transaction: &Transaction<'_>,
@@ -2499,45 +2959,26 @@ fn update(
     creating: bool,
     check_permissions: bool,
 ) -> Result<Value, ReadError> {
-    update_with(
+    update_with_rules(
         schema,
         transaction,
         params,
         creating,
-        false,
         check_permissions,
+        ValueRules::Rpc,
     )
 }
 
-/// Move a Task to the start date its dependencies give it, without pinning it.
+/// Update supported scalar and single-entity fields and return their stored values.
 ///
-/// This uses the ordinary update so split, milestone, duration, and timestamp
-/// rules apply, and so the Task's own dependent Tasks follow it.
-pub(super) fn reschedule_task(
-    schema: &Schema,
-    transaction: &Transaction<'_>,
-    id: i64,
-    start: &str,
-) -> Result<(), ReadError> {
-    update_with(
-        schema,
-        transaction,
-        &json!({"type": "Task", "id": id, "fields": [{"field_name": "start_date", "value": start}]}),
-        false,
-        true,
-        false,
-    )
-    .map(|_| ())
-}
-
-/// Apply a create or update; `scheduled` marks moves made by Task dependencies.
-fn update_with(
+/// `creating` fills in a record that was just made.
+fn update_with_rules(
     schema: &Schema,
     transaction: &Transaction<'_>,
     params: &Value,
     creating: bool,
-    scheduled: bool,
     check_permissions: bool,
+    rules: ValueRules,
 ) -> Result<Value, ReadError> {
     let method = if creating { "create" } else { "update" };
     let prefs = SitePreferences::load(transaction)?;
@@ -2547,7 +2988,7 @@ fn update_with(
     } else {
         translate_tag_list(schema, transaction, params, &prefs)?
     };
-    let params = &translated;
+    let params = &clear_empty_dates(schema, translated);
     let (name, entity) = request_entity(schema, &prefs, method, params)?;
     let id = request_id(method, params)?;
     let fields = params
@@ -2561,7 +3002,7 @@ fn update_with(
             ))
         })?;
     if !creating {
-        validate_fields(schema, method, name, entity, fields, ValueRules::Rpc)?;
+        validate_fields(schema, method, name, entity, fields, rules)?;
     }
     let exists: bool = transaction.query_row(
         &format!(
@@ -2574,7 +3015,7 @@ fn update_with(
     if !exists {
         return Err(missing_record_fault("update", name, id));
     }
-    let permissions = if check_permissions && !scheduled {
+    let permissions = if check_permissions {
         super::permissions::ReadPermissions::load(schema, transaction)?
     } else {
         None
@@ -2587,10 +3028,20 @@ fn update_with(
             "API update() CRUD ERROR #18: Entity can not be accessed by this user.",
         ));
     }
-    let human_names = if name == "HumanUser" {
-        human_user_names(entity, transaction, id, fields, creating)?
+    let person_names = if is_person(name) {
+        person_names(entity, name, transaction, id, fields, creating)?
     } else {
         None
+    };
+    let phase_before = if name == "Phase" && !creating {
+        Some(phase::phase_dates(entity, transaction, id)?)
+    } else {
+        None
+    };
+    let earlier_display_name = if creating {
+        None
+    } else {
+        earlier_display_name(entity, transaction, name, id, fields)?
     };
     let contract_before = if name == "Contract" {
         Some(contract_values(entity, transaction, id)?)
@@ -2602,7 +3053,32 @@ fn update_with(
     } else {
         None
     };
-    let owner_project_id = if prefs.enable_projects_checks_on_entity_field_updates() {
+    // Shotgun moves the downstream Task after each field of a dependency it writes,
+    // and REST writes a Task's schedule fields as separately as any others.
+    let field_by_field = name == "TaskDependency" || name == "Task" && rules != ValueRules::Rpc;
+    if field_by_field && !creating && fields.len() > 1 {
+        if name == "Task" {
+            super::schedule::check_milestone(transaction, fields)?;
+        }
+        let mut result = serde_json::Map::new();
+        for entry in fields {
+            let mut single = params.clone();
+            single["fields"] = json!([entry]);
+            if let Value::Object(part) = update_with_rules(
+                schema,
+                transaction,
+                &single,
+                false,
+                check_permissions,
+                rules,
+            )? {
+                result.extend(part);
+            }
+        }
+        return Ok(Value::Object(result));
+    }
+    // Checks and the events of a new record's connections need its Project.
+    let owner_project_id = if creating || prefs.enable_projects_checks_on_entity_field_updates() {
         effective_project_id(entity, transaction, name, id, fields)?
     } else {
         None
@@ -2631,61 +3107,68 @@ fn update_with(
     } else {
         None
     };
-    let task_schedule = if name == "Task" {
-        super::schedule::snapshot(entity, transaction, id, fields)?
-    } else {
-        None
-    };
     let has_field = |wanted: &str| {
         fields
             .iter()
             .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some(wanted))
     };
-    // Dependency rules compare a Task's schedule and dependents before and after the write.
-    let dates_before = if name == "Task" {
-        super::dependency::task_dates(entity, transaction, id)?
-    } else {
-        None
-    };
-    let downstream_before = if name == "Task" && has_field("downstream_tasks") {
-        super::dependency::downstream_ids(schema, transaction, id, false)?
-    } else {
-        Vec::new()
-    };
-    let split_before = name == "Task"
-        && match entity
-            .fields
-            .get("splits")
-            .and_then(|field| field.storage.scalar_column())
-        {
-            Some(column) => transaction.query_row(
-                &format!(
-                    "SELECT {} IS NOT NULL FROM \"Task\" WHERE id = ?1",
-                    schema::quote(column)
-                ),
-                [id],
-                |row| row.get::<_, bool>(0),
-            )?,
-            None => false,
+    let mut task_write = if name == "Task" {
+        let place = super::schedule::Place {
+            schema,
+            entity,
+            transaction,
+            id,
         };
-    let dependency_task_before = if name == "TaskDependency" && !creating {
-        super::dependency::dependency_task(schema, transaction, id)?
+        Some(task_schedule::TaskWrite::new(
+            place, fields, creating, rules,
+        )?)
     } else {
         None
     };
-    let split_overrides_schedule = name == "Task"
-        && fields.iter().any(|entry| {
-            entry.get("field_name").and_then(Value::as_str) == Some("splits")
-                && entry.get("value").is_some_and(|value| !value.is_null())
-        });
     let mut time_log_before =
         if name == "TimeLog" && !creating && (has_field("entity") || has_field("duration")) {
             Some(super::time_log::Tracker::before(schema, transaction, id)?)
         } else {
             None
         };
-    let event_snapshot =
-        super::event_log::capture_before(schema, transaction, entity, name, id, fields, creating)?;
+    if name == "PlaylistShare" && !creating {
+        super::event_log::shares::log_share_update(schema, transaction, id, fields)?;
+    }
+    let mut read_states = Vec::new();
+    // A Reply that keeps its text leaves its Note's read state alone.
+    let mut reread_parent = name == "Reply";
+    if !creating {
+        read_states = reading::apply_read_states(schema, transaction, entity, name, id, fields)?;
+        if reread_parent && has_field("content") {
+            reread_parent = false;
+            for entry in fields {
+                reread_parent |=
+                    reading::changes_text(entity, transaction, name, id, entry, "content")?;
+            }
+        }
+        if reread_parent && let Some(note) = reply_note(entity, transaction, id)? {
+            log_note_reread(schema, transaction, note)?;
+        }
+    }
+    // Attachments made for this write's URL fields, linked once its events are logged.
+    let mut url_attachments = Vec::new();
+    let capture = |fields: &[Value], stage| {
+        super::event_log::capture_before(schema, transaction, entity, name, id, fields, stage)
+    };
+    let mut event_snapshot = if creating && name == "Task" {
+        // What comes after its upstream links is logged separately.
+        let first = &fields[..task_schedule::fields_before_links(fields)];
+        capture(first, Stage::Create)?
+    } else if creating {
+        capture(fields, Stage::Create)?
+    } else {
+        capture(fields, Stage::Update)?
+    };
+    if let Some(snapshot) = &mut event_snapshot {
+        for change in read_states {
+            snapshot.report(change.field, vec![change]);
+        }
+    }
     // Writing an entity's template link may apply the template once the write is done.
     let template_before = if has_field("task_template") {
         Some(task_template::current_template(
@@ -2702,14 +3185,13 @@ fn update_with(
     let mut values = Vec::new();
     let mut return_fields = Vec::new();
     let mut changed = false;
-    let mut recalculate_assignees = false;
     let mut script_key_digest = None;
     let mut playlist_lock = if name == "Playlist" && !creating {
         playlist_lock_state(entity, transaction, id)?
     } else {
         None
     };
-    for entry in fields {
+    for (position, entry) in fields.iter().enumerate() {
         if !creating
             && let Some(permissions) = &permissions
             && permissions.has_update_condition(name, entry)?
@@ -2740,6 +3222,14 @@ fn update_with(
         let value = entry
             .get("value")
             .ok_or_else(|| fault("Mutation field value is missing"))?;
+        if !creating
+            && name == "Phase"
+            && matches!(field_name, "code" | "start_date" | "end_date")
+            && value.as_str().and_then(normalized_text).is_none()
+            && (value.is_null() || value.is_string())
+        {
+            return Err(phase::required_fault(field_name));
+        }
         if !creating && requires_project(name) && field_name == "project" && value.is_null() {
             return Err(missing_update_project_fault(name));
         }
@@ -2753,12 +3243,45 @@ fn update_with(
         {
             return Err(empty_identifier_fault(creating, name, field_name));
         }
+        if !creating
+            && matches!(
+                (name, field_name),
+                ("ApiUser", "firstname") | ("LocalStorage", "code")
+            )
+            && (value.is_null()
+                || value
+                    .as_str()
+                    .is_some_and(|text| normalized_text(text).is_none()))
+        {
+            return Err(empty_identifier_fault(creating, name, field_name));
+        }
+        if !creating
+            && (name, field_name) == ("HumanUser", "login")
+            && (value.is_null()
+                || value
+                    .as_str()
+                    .is_some_and(|text| normalized_text(text).is_none()))
+        {
+            return Err(super::fault::crud_failure(
+                "update",
+                5,
+                "Update failed for [HumanUser.login]: Login can't be blank\nLogin is too short (minimum is 1 characters)".to_owned(),
+            ));
+        }
         let field = entity.fields.get(field_name).ok_or_else(|| {
             fault(format!(
                 "API {method}() {name}.{field_name} doesn't exist:\n{}",
                 super::read::ruby_value(entry)
             ))
         })?;
+        // Filmstrips can only be cleared along with the image; the source drops this quietly.
+        if !creating
+            && field_name == "filmstrip_image"
+            && value.is_null()
+            && matches!(field.data_type, FieldType::Image(_))
+        {
+            continue;
+        }
         if creating
             && name == "WorkDayRule"
             && matches!(field_name, "day_of_week" | "precedence")
@@ -2782,6 +3305,9 @@ fn update_with(
             }
         }
         if name == "Task" && field_name == "splits" {
+            if let Some(task) = &mut task_write {
+                task.set_field(field_name, value)?;
+            }
             return_fields.push(field_name.to_owned());
             continue;
         }
@@ -2808,20 +3334,38 @@ fn update_with(
                     return Err(illegal_link(name, field_name));
                 }
             };
-            if let Some(flagged) = flagged {
+            // An update's read states were set before its other fields.
+            if let Some(flagged) = flagged
+                && (creating || kind != super::user_state::Kind::ReadState)
+            {
+                let was = super::user_state::is_set(transaction, name, id, field_name)?;
                 super::user_state::set(transaction, name, id, field_name, flagged)?;
+                // Shotgun only logs a favorite when it becomes one.
+                if kind == super::user_state::Kind::Favorite
+                    && !was
+                    && super::user_state::is_set(transaction, name, id, field_name)?
+                    && let Some(snapshot) = &mut event_snapshot
+                {
+                    let field = "current_user_favorite";
+                    snapshot.report(
+                        field,
+                        vec![Change {
+                            cause: field,
+                            field,
+                            old: json!(false),
+                            new: json!(true),
+                            renamed: None,
+                        }],
+                    );
+                }
             }
             return_fields.push(field_name.to_owned());
             continue;
         }
-        if name == "Note" && !creating && !matches!(field.data_type, FieldType::MultiEntity(_)) {
-            // Saving a Note's own columns marks it read for the editor.
-            super::user_state::set(transaction, name, id, "read_by_current_user", true)?;
-        }
         if matches!(field.data_type, FieldType::MultiEntity(_)) {
             let old_task_assignees = if name == "Task" && field_name == "task_assignees" {
                 if creating {
-                    Some(std::collections::BTreeSet::new())
+                    Some(BTreeSet::new())
                 } else {
                     Some(super::follow::linked_human_users(
                         schema,
@@ -2834,20 +3378,95 @@ fn update_with(
             } else {
                 None
             };
-            let field_changed = update_multi(
-                schema,
-                transaction,
-                name,
-                id,
-                field,
-                entry,
-                method,
-                &prefs,
-                owner_project_id,
-                permissions.as_ref(),
-            )?;
+            let note_tasks = !creating && (name, field_name) == ("Note", "tasks");
+            let old_note_tasks = if note_tasks {
+                read_multi_links(schema, transaction, name, id, field_name)?.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let link = || {
+                update_multi(
+                    schema,
+                    transaction,
+                    name,
+                    id,
+                    field,
+                    entry,
+                    method,
+                    &prefs,
+                    owner_project_id,
+                    permissions.as_ref(),
+                )
+            };
+            // A new Task is saved once it is linked to its upstream Tasks.
+            let saves = creating
+                && name == "Task"
+                && position == task_schedule::fields_before_links(fields);
+            // Fields listed earlier, such as `pinned`, decide how the links move the Task.
+            if name == "Task" && (!creating || saves) {
+                changed |= flush_assignments(
+                    transaction,
+                    name,
+                    id,
+                    &mut assignments,
+                    &mut changed_columns,
+                    &mut values,
+                )?;
+            }
+            let later = if saves {
+                super::time_log::refresh_estimate(schema, transaction, id)?;
+                Some(capture(&fields[position..], Stage::Rest)?)
+            } else {
+                None
+            };
+            let mut connections = Vec::new();
+            // An update logs new connections with the field, not when they are made.
+            let field_changed = match &mut event_snapshot {
+                Some(snapshot) if !creating => {
+                    let (changed, connections) = super::event_log::hold(link)?;
+                    snapshot.add_connections(field_name, connections);
+                    changed
+                }
+                _ if saves => {
+                    let (changed, events) = super::event_log::hold(link)?;
+                    connections = events;
+                    changed
+                }
+                _ => link()?,
+            };
             changed |= field_changed;
-            recalculate_assignees |= name == "Task" && field_name == "task_assignees";
+            if note_tasks {
+                let mut tasks = read_multi_links(schema, transaction, name, id, field_name)?
+                    .unwrap_or_default();
+                tasks.retain(|task| !old_note_tasks.contains(task));
+                if let Some((before, after, events)) =
+                    link_note_task_parents(schema, transaction, id, &tasks, method)?
+                {
+                    changed = true;
+                    if let Some(snapshot) = &mut event_snapshot {
+                        snapshot.add_implied(field_name, "note_links", before, after, events);
+                    }
+                }
+            }
+            // New assignees lay a Task out again even when they are the same ones.
+            if field_name == "task_assignees"
+                && let Some(task) = &mut task_write
+                && (!creating || task.is_saved())
+            {
+                let place = super::schedule::Place {
+                    schema,
+                    entity,
+                    transaction,
+                    id,
+                };
+                let (moved, events) =
+                    super::event_log::hold(|| task_schedule::follow_assignees(place, false))?;
+                task.mark_changed(moved);
+                match &mut event_snapshot {
+                    Some(snapshot) if !creating => snapshot.add_moves(field_name, events),
+                    _ => super::event_log::log_held(schema, transaction, events)?,
+                }
+            }
             if let Some(old_users) = old_task_assignees {
                 let new_users = super::follow::linked_human_users(
                     schema,
@@ -2883,6 +3502,12 @@ fn update_with(
                     ),
                 ));
             }
+            if let (Some(later), Some(task)) = (later, &mut task_write) {
+                let links = read_multi_links(schema, transaction, name, id, field_name)?
+                    .unwrap_or_default();
+                let earlier = std::mem::replace(&mut event_snapshot, later);
+                task.save_links(links.len(), connections, earlier)?;
+            }
         } else if matches!(field.data_type, FieldType::Entity(_)) {
             if creating
                 && name == "Attachment"
@@ -2890,12 +3515,14 @@ fn update_with(
                 && value.is_null()
                 && fields.iter().any(|entry| {
                     entry.get("field_name").and_then(Value::as_str) == Some("this_file")
-                        && entry
-                            .get("value")
-                            .and_then(Value::as_object)
-                            .is_some_and(|object| object.contains_key("local_path"))
+                        && entry.get("value").is_some_and(super::url::is_local)
                 })
             {
+                return_fields.push(field_name.to_owned());
+                continue;
+            }
+            if name == "PublishedFile" && field_name == "path_cache_storage" {
+                // The stored path decides this link once every field is written.
                 return_fields.push(field_name.to_owned());
                 continue;
             }
@@ -2968,9 +3595,10 @@ fn update_with(
                 validate_status_code(entity, transaction, id, value)?;
             }
             validate_text_length_limit(creating, name, field_name, &field.data_type, value)?;
+            validate_no_null_byte(creating, name, field_name, &field.data_type, value)?;
             // Display names are computed, so the source ignores supplied values.
             if field_name == "cached_display_name"
-                || name == "Note" && field_name == "reply_content"
+                || has_reply_content(name) && field_name == "reply_content"
                 || smart_cut.is_some() && super::smart_cut::is_smart_field(field_name)
             {
                 return_fields.push(field_name.to_owned());
@@ -2992,7 +3620,7 @@ fn update_with(
                     ),
                 ));
             }
-            if human_names.is_some()
+            if person_names.is_some()
                 && matches!(
                     field_name,
                     "name" | "firstname" | "lastname" | "cached_display_name"
@@ -3045,17 +3673,20 @@ fn update_with(
                     [id],
                     |row| row.get(0),
                 )?;
-                let existing: Option<Value> = stored
+                let mut existing: Option<Value> = stored
                     .as_deref()
                     .map(serde_json::from_str)
                     .transpose()
                     .map_err(|_| fault(format!("Invalid stored URL for {field_name:?}")))?;
-                if existing.as_ref().is_some_and(|value| !value.is_object()) {
-                    return Err(fault(format!("Invalid stored URL for {field_name:?}")));
+                if let Some(existing) = &mut existing {
+                    let object = existing
+                        .as_object_mut()
+                        .ok_or_else(|| fault(format!("Invalid stored URL for {field_name:?}")))?;
+                    // The linked Attachment is not part of what a request compares with.
+                    object.remove("type");
+                    object.remove("id");
                 }
-                let local = value
-                    .as_object()
-                    .is_some_and(|object| object.contains_key("local_path"));
+                let local = super::url::is_local(value);
                 let explicit_storage = if local && name == "Attachment" && field_name == "this_file"
                 {
                     let supplied = fields.iter().find_map(|entry| {
@@ -3081,9 +3712,9 @@ fn update_with(
                     None
                 };
                 let normalized = if local {
-                    super::url::local_value(schema, transaction, value, explicit_storage)?
+                    super::url::local_value(schema, transaction, value, explicit_storage, method)?
                 } else {
-                    web_url_value(value, existing.as_ref())?
+                    web_url_value(value, existing.as_ref(), method)?
                 };
                 let SqlValue::Text(serialized) = normalized else {
                     return Err(fault("Invalid normalized web URL"));
@@ -3121,8 +3752,37 @@ fn update_with(
                         ]);
                     }
                 } else if !unchanged {
-                    let attachment_value = if local { value } else { &url };
-                    create_url_attachment(schema, transaction, name, id, fields, attachment_value)?;
+                    let attachment = match params
+                        .get(ATTACHMENTS_KEY)
+                        .and_then(|made| made.get(field_name))
+                        .and_then(Value::as_i64)
+                        .filter(|_| creating)
+                    {
+                        Some(attachment) => attachment,
+                        None => {
+                            // An update logs the file with the field, not when it is made.
+                            let (attachment, events) = super::event_log::hold(|| {
+                                create_url_attachment(
+                                    schema,
+                                    transaction,
+                                    if local { value } else { &url },
+                                )
+                            })?;
+                            match &mut event_snapshot {
+                                Some(snapshot) if !creating => {
+                                    snapshot.add_file(field_name, events);
+                                }
+                                _ => super::event_log::log_held(schema, transaction, events)?,
+                            }
+                            attachment
+                        }
+                    };
+                    url_attachments.push(attachment);
+                    let object = url
+                        .as_object_mut()
+                        .ok_or_else(|| fault("Invalid normalized web URL"))?;
+                    object.insert("type".to_owned(), json!("Attachment"));
+                    object.insert("id".to_owned(), json!(attachment));
                     changed = true;
                 }
                 if unchanged {
@@ -3176,18 +3836,74 @@ fn update_with(
                     return Err(decimal_overflow_fault(creating, name, field_name));
                 }
             }
-            if split_overrides_schedule
-                && matches!(
-                    field_name,
-                    "start_date" | "due_date" | "duration" | "milestone"
-                )
+            // An update's schedule fields are applied once the rest is written, and a new
+            // Task keeps them, and its pin, until it is saved.
+            if name == "Task"
+                && (super::schedule::is_schedule_field(entity, field_name)
+                    || creating && field_name == "pinned")
             {
+                if let Some(task) = &mut task_write {
+                    task.set_field(field_name, value)?;
+                }
                 return_fields.push(field_name.to_owned());
                 continue;
+            }
+            let stamps = stamps::fields_stamped_by(name, field_name).filter(|_| !creating);
+            if stamps.is_some() {
+                // The stamps replace what the request set earlier.
+                changed |= flush_assignments(
+                    transaction,
+                    name,
+                    id,
+                    &mut assignments,
+                    &mut changed_columns,
+                    &mut values,
+                )?;
             }
             assignments.push(format!("{} = ?", schema::quote(column)));
             changed_columns.push(schema::quote(column));
             values.push(sql_value);
+            if let Some(stamps) = stamps {
+                let (stamped, mut changes) =
+                    stamps::stamp_update(schema, entity, transaction, (name, id), stamps, || {
+                        flush_assignments(
+                            transaction,
+                            name,
+                            id,
+                            &mut assignments,
+                            &mut changed_columns,
+                            &mut values,
+                        )
+                    })?;
+                changed |= stamped;
+                if let Some(snapshot) = &mut event_snapshot {
+                    for change in &changes[1..] {
+                        snapshot.overwritten(field_name, change.field, &change.old, &change.new);
+                    }
+                    changes.retain(|change| change.old != change.new);
+                    snapshot.report(field_name, changes);
+                }
+            }
+            if name == "Task" && field_name == "pinned" {
+                changed |= flush_assignments(
+                    transaction,
+                    name,
+                    id,
+                    &mut assignments,
+                    &mut changed_columns,
+                    &mut values,
+                )?;
+                let place = super::schedule::Place {
+                    schema,
+                    entity,
+                    transaction,
+                    id,
+                };
+                let ((), events) = super::event_log::hold(|| task_schedule::follow_pin(place))?;
+                if let Some(snapshot) = &mut event_snapshot {
+                    snapshot.add_moves(field_name, events);
+                }
+            }
             if field_name == "image"
                 && matches!(field.data_type, FieldType::Image(_))
                 && value.is_null()
@@ -3199,17 +3915,7 @@ fn update_with(
                 changed_columns.push(schema::quote(column));
                 values.push(SqlValue::Null);
             }
-            let display_source = match name {
-                "Tag" | "Department" | "Page" => Some("name"),
-                "Reply" => Some("content"),
-                "TimeLog" => Some("description"),
-                "Attachment" => Some("display_name"),
-                "LocalStorage" => Some("code"),
-                "WorkDayRule" => Some("description"),
-                _ if caches_identifier(name) => generated_identifier(name),
-                _ => None,
-            };
-            if display_source == Some(field_name)
+            if display_source(name) == Some(field_name)
                 && let Some(display) = entity
                     .fields
                     .get("cached_display_name")
@@ -3227,11 +3933,11 @@ fn update_with(
         }
         return_fields.push(field_name.to_owned());
     }
-    if name == "Note" {
-        changed |= link_note_task_parents(schema, transaction, id, fields, method)?;
-    }
-    if let Some(names) = human_names {
-        for (field_name, value) in names {
+    if let Some(names) = person_names {
+        if !creating && let Some(snapshot) = &mut event_snapshot {
+            snapshot.report_all(&["name", "firstname", "lastname"], names.changes);
+        }
+        for (field_name, value) in names.values {
             if matches!(field_name, "firstname" | "lastname")
                 && let SqlValue::Text(text) = &value
                 && text.chars().count() > 40
@@ -3249,35 +3955,48 @@ fn update_with(
                 .fields
                 .get(field_name)
                 .and_then(|field| field.storage.scalar_column())
-                .ok_or_else(|| fault(format!("HumanUser.{field_name} storage is unavailable")))?;
+                .ok_or_else(|| fault(format!("{name}.{field_name} storage is unavailable")))?;
             assignments.push(format!("{} = ?", schema::quote(column)));
             changed_columns.push(schema::quote(column));
             values.push(value);
         }
     }
-    if !assignments.is_empty() {
-        let comparison_values = values.clone();
-        values.push(SqlValue::Integer(id));
-        values.extend(comparison_values);
-        changed |= transaction.execute(
-            &format!(
-                "UPDATE {} SET {} WHERE id = ? AND ({})",
-                schema::quote(name),
-                assignments.join(", "),
-                changed_columns
-                    .iter()
-                    .map(|column| format!("{column} IS NOT ?"))
-                    .collect::<Vec<_>>()
-                    .join(" OR ")
-            ),
-            params_from_iter(&values),
-        )? != 0;
-    }
+    changed |= flush_assignments(
+        transaction,
+        name,
+        id,
+        &mut assignments,
+        &mut changed_columns,
+        &mut values,
+    )?;
     if let Some(state) = smart_cut {
         super::smart_cut::apply(entity, transaction, id, fields, state)?;
     }
-    if name == "Playlist" && has_field("locked") {
+    if creating && name == "Playlist" && has_field("locked") {
         changed |= record_playlist_lock(entity, transaction, id)?;
+    }
+    if creating && name == "Version" && has_field("client_approved") {
+        changed |= stamps::stamp_client_approval(entity, transaction, id, false)?;
+    }
+    if name == "PublishedFile" && (has_field("path") || has_field("path_cache_storage")) {
+        stamps::follow_local_path(entity, transaction, id, fields)?;
+    }
+    if matches!(name, "Ticket" | "Delivery") && has_field("title") {
+        stamps::update_numbered_display_name(entity, transaction, name, id)?;
+    }
+    if name == "Phase" {
+        let changes = match phase_before {
+            Some(before) => {
+                let (changes, moved) =
+                    phase::finish_update(entity, transaction, id, fields, before)?;
+                changed |= moved;
+                changes
+            }
+            None => phase::finish_create(entity, transaction, id, fields)?,
+        };
+        if let Some(snapshot) = &mut event_snapshot {
+            snapshot.report_all(&["start_date", "end_date", "milestone"], changes);
+        }
     }
     if name == "Task" && (creating || has_field("est_in_mins")) {
         super::time_log::refresh_estimate(schema, transaction, id)?;
@@ -3285,11 +4004,17 @@ fn update_with(
     if name == "Note" {
         update_note_display_name(entity, transaction, id)?;
     }
-    if name == "Reply" {
+    if reread_parent {
         mark_reply_note_read(entity, transaction, id, creating)?;
     }
     if name == "Attachment" {
         fill_attachment_display_name(entity, transaction, id)?;
+    }
+    if name == "PlaylistShare" {
+        stamps::keep_sign_in(entity, transaction, id)?;
+    }
+    if name == "TaskDependency" && !fields.is_empty() {
+        super::dependency::name_dependency(schema, transaction, id)?;
     }
     if let Some(before) = contract_before {
         validate_contract_write(entity, transaction, id, fields, &before, creating)?;
@@ -3297,13 +4022,10 @@ fn update_with(
     if let Some(before) = booking_dates {
         changed |= apply_booking_date_updates(entity, transaction, id, fields, before)?;
     }
-    if matches!(name, "Tag" | "Project")
-        && (creating
-            || fields
-                .iter()
-                .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some("name")))
+    if creating
+        || unique_field(name).is_some_and(|unique| has_field(unique.field) || has_field("name"))
     {
-        validate_unique_name(
+        validate_unique_value(
             entity,
             transaction,
             name,
@@ -3311,28 +4033,12 @@ fn update_with(
             if creating { "create" } else { "update" },
         )?;
     }
-    if name == "Task" {
-        if !fields
-            .iter()
-            .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some("splits"))
-        {
-            changed |= apply_milestone_schedule(entity, transaction, id, fields)?;
-        }
-        if let Some(schedule) = task_schedule {
-            changed |= super::schedule::apply(
-                schema,
-                entity,
-                transaction,
-                id,
-                fields,
-                schedule,
-                recalculate_assignees,
-            )?;
-        }
-    }
     // An update applies a new template as soon as its link is written, so the
     // template's Tasks are logged before the request's later fields.
     let mut template_applied = false;
+    if creating && let Some(task) = task_write.take() {
+        task.finish_create(event_snapshot.take())?;
+    }
     if let Some(snapshot) = event_snapshot {
         if !creating && let Some(before) = template_before {
             let mut apply = |field: &str| {
@@ -3378,59 +4084,60 @@ fn update_with(
             )?;
         }
     }
-    // A new TimeLog's Task is recalculated after the TimeLog's own events. This
-    // also settles an update's Tasks when its events were not logged.
-    if name == "TimeLog" && (creating || has_field("entity") || has_field("duration")) {
-        let mut tasks: Vec<i64> = time_log_before
-            .and_then(|tracker| tracker.original_task())
-            .into_iter()
-            .collect();
-        if let Some(task) = super::time_log::time_log_task(schema, transaction, id)?
-            && !tasks.contains(&task)
+    // A new Note is linked to its Tasks' parents once its own fields are logged.
+    if creating && name == "Note" {
+        let tasks = read_multi_links(schema, transaction, name, id, "tasks")?.unwrap_or_default();
+        if let Some((before, mut after, events)) =
+            link_note_task_parents(schema, transaction, id, &tasks, method)?
         {
-            tasks.push(task);
-        }
-        for task in tasks {
-            super::time_log::refresh_task(schema, transaction, task, creating, None)?;
-        }
-    }
-    let mut task_pinned = false;
-    if name == "Task" {
-        task_pinned = apply_task_dependencies(
-            schema,
-            entity,
-            transaction,
-            id,
-            fields,
-            creating,
-            scheduled,
-            dates_before.as_ref(),
-            &downstream_before,
-        )?;
-        changed |= task_pinned;
-        if task_pinned {
-            super::event_log::log_attribute_change(
+            super::event_log::log_held(schema, transaction, events)?;
+            after.retain(|link| !before.contains(link));
+            super::event_log::log_multi_entity_change(
                 schema,
                 transaction,
-                "Task",
+                name,
                 id,
-                "pinned",
-                Some("checkbox"),
-                json!(false),
-                json!(true),
-                creating,
+                "note_links",
+                &after,
+                &[],
+                true,
             )?;
         }
     }
+    if name == "Project" && has_field("phases") {
+        phase::destroy_unlinked(schema, transaction)?;
+    }
+    // Shotgun links a changed field's file after the change, and never links the
+    // files a record is created with.
+    if !creating {
+        for attachment in url_attachments {
+            link_url_attachment(schema, transaction, attachment, name, id, fields)?;
+        }
+    }
+    // A new TimeLog's Task or Ticket is recalculated after the TimeLog's own
+    // events. An update's Tasks are settled here when its events were not logged.
+    if name == "TimeLog" && creating {
+        super::time_log::count_changed(schema, transaction, id, true, true)?;
+    } else if let Some(tracker) = time_log_before {
+        let mut targets: Vec<_> = tracker.original().into_iter().collect();
+        targets.extend(
+            super::time_log::time_log_target(schema, transaction, id)?
+                .filter(|target| !targets.contains(target)),
+        );
+        for target in targets {
+            if let super::time_log::Target::Task(task) = target {
+                super::time_log::refresh_task(schema, transaction, task, false, None)?;
+            }
+        }
+    }
+    let mut task_pinned = false;
+    if let Some(task) = task_write {
+        let applied = task.finish()?;
+        changed |= applied.changed;
+        task_pinned = applied.pinned;
+    }
     if name == "TaskDependency" {
-        apply_dependency_write(
-            schema,
-            transaction,
-            id,
-            fields,
-            creating,
-            dependency_task_before,
-        )?;
+        task_schedule::apply_dependency_write(schema, transaction, id, fields, creating)?;
     }
     if !template_applied && let Some(before) = template_before {
         let after = task_template::current_template(entity, transaction, name, id)?;
@@ -3461,9 +4168,7 @@ fn update_with(
         id,
         return_fields,
         retired,
-        // Dependency moves read back Tasks the caller may not see; Shotgun
-        // still moves them, so their result is read without caller rules.
-        if (creating && !check_permissions) || scheduled {
+        if creating && !check_permissions {
             super::read::VisibilityMode::Internal
         } else if creating {
             super::read::VisibilityMode::CreateResult
@@ -3477,6 +4182,21 @@ fn update_with(
         result.get_mut(crate::credentials::SCRIPT_KEY_FIELD),
     ) {
         *value = Value::String(digest);
+    }
+    // Unlike a create or a read, an update leaves out which Attachment holds a link.
+    if !creating && let Some(result) = result.as_object_mut() {
+        for (field_name, value) in result.iter_mut() {
+            if entity
+                .fields
+                .get(field_name)
+                .is_some_and(|field| matches!(field.data_type, FieldType::Url(_)))
+                && let Some(link) = value.as_object_mut()
+                && link.get("link_type").and_then(Value::as_str) != Some("upload")
+            {
+                link.remove("type");
+                link.remove("id");
+            }
+        }
     }
     // An update that pins a Task by moving it still echoes the requested pin state.
     if !creating
@@ -3512,10 +4232,18 @@ fn update_with(
             if field_name == "cached_display_name"
                 && let Some(value) = result.get_mut(field_name)
             {
-                *value = match value.take() {
+                let stored = value.take();
+                *value = match earlier_display_name.clone().unwrap_or(stored) {
                     Value::String(text) if !text.is_empty() => json!({"wrapped_string": text}),
                     _ => Value::Null,
                 };
+            }
+            // Names are echoed as written, even when a later field changed them.
+            if is_person(name)
+                && matches!(field_name, "name" | "firstname" | "lastname")
+                && let (Some(value), Some(input)) = (result.get_mut(field_name), entry.get("value"))
+            {
+                *value = json!(input.as_str().and_then(normalized_text));
             }
             // JSON text fields return the stored document as compact JSON text.
             if super::json_text::is_json_text_field(name, field_name) {
@@ -3525,6 +4253,22 @@ fn update_with(
                 }
             } else if let Some(value) = result.get_mut(field_name) {
                 reorder_update_links(value);
+            }
+            // A retired record has no links when read back, but a write still returns them.
+            if retired
+                && let Some(value) = result.get_mut(field_name)
+                && let Some(mut links) =
+                    read_multi_links(schema, transaction, name, id, field_name)?
+            {
+                links.sort();
+                *value = name_links(schema, transaction, &links)?;
+            }
+            // Phase dates echo what was sent, not where a later field dragged them.
+            if name == "Phase"
+                && matches!(field_name, "start_date" | "end_date")
+                && let (Some(value), Some(input)) = (result.get_mut(field_name), entry.get("value"))
+            {
+                value.clone_from(input);
             }
             // Cut fields echo the value each write set, before later writes moved it.
             if name == "Shot"
@@ -3554,268 +4298,62 @@ fn update_with(
             }
         }
         if name == "Task" {
-            order_task_schedule_fields(&mut result, fields, split_before);
+            order_task_schedule_fields(&mut result, fields);
         }
     }
     Ok(result)
 }
 
+/// Return links with the names of the records they point to.
+fn name_links(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    links: &[(String, i64)],
+) -> Result<Value, ReadError> {
+    links
+        .iter()
+        .map(|(kind, id)| {
+            let name = super::event_log::entity_display_name(schema, transaction, kind, *id)?;
+            Ok(json!({"name": name, "type": kind, "id": id}))
+        })
+        .collect()
+}
+
 /// Order a Task update result like Shotgun, which lists schedule fields last.
 ///
-/// When `splits` is written, or the Task was already split, `splits` comes
-/// first among them, followed by the other schedule fields in request order.
-/// Otherwise they follow in the fixed order `milestone`, `start_date`,
-/// `due_date`, `duration`.
-fn order_task_schedule_fields(result: &mut Value, fields: &[Value], split_before: bool) {
-    const SCHEDULE: [&str; 5] = ["milestone", "start_date", "due_date", "duration", "splits"];
+/// `splits` comes first among them. New segments are followed by the other
+/// schedule fields in request order. Otherwise the order is the one Shotgun
+/// sets them in: `milestone`, then `start_date`, `due_date`, and `duration` when
+/// both dates are given, or else the due date after the other two.
+fn order_task_schedule_fields(result: &mut Value, fields: &[Value]) {
+    const SCHEDULE: [&str; 5] = ["splits", "milestone", "start_date", "due_date", "duration"];
     let Some(object) = result.as_object_mut() else {
         return;
     };
-    let requested: Vec<&str> = fields
+    let mut order: Vec<&str> = fields
         .iter()
         .filter_map(|entry| entry.get("field_name").and_then(Value::as_str))
         .filter(|name| SCHEDULE.contains(name))
         .collect();
-    let order: Vec<&str> = if split_before || requested.contains(&"splits") {
-        std::iter::once("splits")
-            .chain(requested.iter().copied().filter(|name| *name != "splits"))
-            .collect()
-    } else {
-        SCHEDULE[..4]
-            .iter()
-            .copied()
-            .filter(|name| requested.contains(name))
-            .collect()
-    };
+    let segments = fields.iter().any(|entry| {
+        entry.get("field_name").and_then(Value::as_str) == Some("splits")
+            && entry.get("value").is_some_and(|value| !value.is_null())
+    });
+    let dated = order.contains(&"start_date") && order.contains(&"due_date");
+    order.sort_by_key(|name| match *name {
+        "splits" => 0,
+        _ if segments => 1,
+        "milestone" => 1,
+        "start_date" => 2,
+        "due_date" => 3,
+        _ if dated => 4,
+        _ => 2,
+    });
     for name in order {
         if let Some(value) = object.shift_remove(name) {
             object.insert(name.to_owned(), value);
         }
     }
-}
-
-/// Apply Shotgun's dependency rules after a Task write and move its dependent Tasks.
-///
-/// A start date changed by hand pins a Task that has dependencies. A new Task
-/// keeps a supplied start only when it differs from its dependency position,
-/// and is pinned there. Unpinned Tasks follow their dependencies when those
-/// change or when they are unpinned; Tasks that depend on this one follow it
-/// whenever its schedule changes. `scheduled` marks a move made by these
-/// rules, which never pins. Returns whether the Task was pinned.
-#[allow(clippy::too_many_arguments)]
-fn apply_task_dependencies(
-    schema: &Schema,
-    entity: &schema::Entity,
-    transaction: &Transaction<'_>,
-    id: i64,
-    fields: &[Value],
-    creating: bool,
-    scheduled: bool,
-    before: Option<&super::dependency::TaskDates>,
-    downstream_before: &[i64],
-) -> Result<bool, ReadError> {
-    use super::dependency::{self, Snap};
-    let Some(after) = dependency::task_dates(entity, transaction, id)? else {
-        return Ok(false);
-    };
-    let has_field = |wanted: &str| {
-        fields
-            .iter()
-            .any(|entry| entry.get("field_name").and_then(Value::as_str) == Some(wanted))
-    };
-    let start = fields.iter().find_map(|entry| {
-        (entry.get("field_name").and_then(Value::as_str) == Some("start_date"))
-            .then(|| entry.get("value"))
-            .flatten()
-    });
-    let mut pinned = false;
-    if !scheduled {
-        pinned = if creating {
-            start.is_some_and(|value| !value.is_null())
-                && dependency::has_upstream(schema, transaction, id)?
-                && dependency::target_start(schema, transaction, id)?
-                    .is_some_and(|target| after.start.as_ref() != Some(&target))
-        } else {
-            start.is_some()
-                && before.is_some_and(|before| before.start != after.start)
-                && dependency::has_upstream(schema, transaction, id)?
-        };
-        if pinned {
-            dependency::pin(entity, transaction, id)?;
-        }
-        let snap = if creating && start.is_none_or(Value::is_null) {
-            Snap::Always
-        } else if creating || has_field("upstream_tasks") || has_field("pinned") {
-            Snap::Unpinned
-        } else {
-            Snap::No
-        };
-        if creating
-            || [
-                "start_date",
-                "due_date",
-                "duration",
-                "splits",
-                "milestone",
-                "task_assignees",
-                "upstream_tasks",
-                "pinned",
-            ]
-            .iter()
-            .any(|name| has_field(name))
-        {
-            // An assignee change can change the calendar that places the Task.
-            let start_kept = before.is_some_and(|before| before.start == after.start)
-                && !has_field("task_assignees");
-            if snap == Snap::No && start_kept {
-                dependency::refresh_keeping_inventory(schema, transaction, id)?;
-            } else {
-                dependency::refresh(schema, transaction, id, snap)?;
-            }
-        }
-    }
-    let after = dependency::task_dates(entity, transaction, id)?
-        .ok_or_else(|| fault("Task schedule storage is unavailable"))?;
-    let moved = creating || before.is_some_and(|before| !before.same_schedule(&after));
-    if moved || has_field("downstream_tasks") {
-        let mut dependents: std::collections::BTreeSet<i64> =
-            downstream_before.iter().copied().collect();
-        dependents.extend(dependency::downstream_ids(schema, transaction, id, false)?);
-        for dependent in dependents {
-            dependency::refresh(schema, transaction, dependent, Snap::Unpinned)?;
-        }
-    }
-    Ok(pinned)
-}
-
-/// Check a written `TaskDependency` for loops and move the Tasks it affects.
-fn apply_dependency_write(
-    schema: &Schema,
-    transaction: &Transaction<'_>,
-    id: i64,
-    fields: &[Value],
-    creating: bool,
-    task_before: Option<i64>,
-) -> Result<(), ReadError> {
-    use super::dependency::{self, Snap};
-    dependency::sync_task_ids(schema, transaction, id)?;
-    let task = dependency::dependency_task(schema, transaction, id)?;
-    if creating {
-        dependency::name_dependency(schema, transaction, id)?;
-    }
-    if let Some(task) = task
-        && dependency::causes_loop(schema, transaction, task)?
-    {
-        return Err(if creating {
-            super::fault::crud_failure_with_uuid(
-                "create",
-                6,
-                format!("Create failed for [TaskDependency]: {}", dependency::LOOP),
-            )
-        } else {
-            let field = fields
-                .iter()
-                .filter_map(|entry| entry.get("field_name").and_then(Value::as_str))
-                .find(|name| matches!(*name, "task" | "dependent_task"))
-                .unwrap_or("dependent_task");
-            super::fault::crud_failure(
-                "update",
-                5,
-                format!(
-                    "Update failed for [TaskDependency.{field}]: {}",
-                    dependency::LOOP
-                ),
-            )
-        });
-    }
-    let relevant = creating
-        || fields.iter().any(|entry| {
-            matches!(
-                entry.get("field_name").and_then(Value::as_str),
-                Some("task" | "dependent_task" | "dependency_type" | "offset_days")
-            )
-        });
-    if relevant {
-        if let Some(task) = task {
-            dependency::refresh(schema, transaction, task, Snap::Unpinned)?;
-        }
-        if let Some(previous) = task_before.filter(|previous| Some(*previous) != task) {
-            dependency::refresh(schema, transaction, previous, Snap::Unpinned)?;
-        }
-    }
-    Ok(())
-}
-
-/// Keep milestone dates synchronized and its duration zero without workday calculations.
-pub(super) fn apply_milestone_schedule(
-    entity: &schema::Entity,
-    transaction: &Transaction<'_>,
-    id: i64,
-    fields: &[Value],
-) -> Result<bool, ReadError> {
-    let columns = ["milestone", "start_date", "due_date", "duration"].map(|name| {
-        entity
-            .fields
-            .get(name)
-            .and_then(|field| field.storage.scalar_column())
-    });
-    let [Some(milestone), Some(start), Some(due), Some(duration)] = columns else {
-        return Ok(false);
-    };
-    let milestone = schema::quote(milestone);
-    let start = schema::quote(start);
-    let due = schema::quote(due);
-    let duration = schema::quote(duration);
-    let (enabled, old_start, old_due): (Option<bool>, Option<String>, Option<String>) = transaction
-        .query_row(
-            &format!("SELECT {milestone}, {start}, {due} FROM \"Task\" WHERE id = ?1"),
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-    if enabled != Some(true) {
-        return Ok(false);
-    }
-    let supplied = |name| {
-        fields.iter().find_map(|field| {
-            (field.get("field_name").and_then(Value::as_str) == Some(name))
-                .then(|| field.get("value"))
-                .flatten()
-        })
-    };
-    let start_value = supplied("start_date");
-    let due_value = supplied("due_date");
-    if supplied("milestone") == Some(&Value::Bool(true))
-        && let (Some(start), Some(due)) = (start_value, due_value)
-        && start != due
-    {
-        return Err(fault(
-            "Task.milestone set with non-matching start_date and due_date.",
-        ));
-    }
-    let date = due_value
-        .or(start_value)
-        .map(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_else(|| old_due.or(old_start));
-    let split_column = entity
-        .fields
-        .get("splits")
-        .and_then(|field| field.storage.scalar_column());
-    let (split_assignment, split_comparison) = split_column
-        .map(|column| {
-            let column = schema::quote(column);
-            (
-                format!(", {column} = NULL"),
-                format!(" OR {column} IS NOT NULL"),
-            )
-        })
-        .unwrap_or_default();
-    Ok(transaction.execute(
-        &format!(
-            "UPDATE \"Task\" SET {start} = ?1, {due} = ?1, {duration} = 0{split_assignment} \
-             WHERE id = ?2 AND ({start} IS NOT ?1 OR {due} IS NOT ?1 OR {duration} IS NOT 0{split_comparison})"
-        ),
-        rusqlite::params![date, id],
-    )? != 0)
 }
 
 /// Record who locked a Playlist and when, or clear both once it is unlocked.
@@ -3884,7 +4422,7 @@ fn record_playlist_lock(
 }
 
 /// Update an entity's modification time and attributed author when available.
-fn touch_updated_at(
+pub(super) fn touch_updated_at(
     entity: &schema::Entity,
     transaction: &Transaction<'_>,
     name: &str,
@@ -3953,32 +4491,94 @@ fn project(
         .ok_or_else(|| fault("Mutated entity could not be read"))
 }
 
-/// Create the Attachment associated with a URL and link it to its owner.
+/// Request key telling a create's update step which Attachments its URL fields already have.
+const ATTACHMENTS_KEY: &str = "_fake_sg_attachments";
+
+/// Create the Attachment holding a URL and return its ID.
+///
+/// It has no links or Project. Shotgun gives it those only when an update sets
+/// the field, after logging the change. See [`link_url_attachment`].
 fn create_url_attachment(
     schema: &Schema,
     transaction: &Transaction<'_>,
-    owner: &str,
-    owner_id: i64,
-    fields: &[Value],
     url: &Value,
-) -> Result<(), ReadError> {
-    let project = attachment_project(schema, transaction, owner, owner_id, fields)?;
-    let mut attachment_fields = vec![
-        json!({"field_name": "this_file", "value": url}),
-        json!({
-            "field_name": "attachment_links",
-            "value": [{"type": owner, "id": owner_id}],
-        }),
-    ];
-    if let Some(project) = project {
-        attachment_fields.push(json!({"field_name": "project", "value": project}));
-    }
+) -> Result<i64, ReadError> {
     create(
         schema,
         transaction,
-        &json!({"type": "Attachment", "fields": attachment_fields}),
+        &json!({
+            "type": "Attachment", "fields": [{"field_name": "this_file", "value": url}]
+        }),
         true,
-    )?;
+    )?
+    .get("id")
+    .and_then(Value::as_i64)
+    .ok_or_else(|| fault("Created Attachment has no ID"))
+}
+
+/// Create the Attachments of a new record's URL fields, keyed by field name.
+///
+/// URLs that can't be stored are skipped, so the write that follows faults on
+/// them in its own order.
+fn create_field_attachments(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    entity: &schema::Entity,
+    name: &str,
+    fields: &[Value],
+) -> Result<Value, ReadError> {
+    let mut made = serde_json::Map::new();
+    if name == "Attachment" {
+        return Ok(Value::Object(made));
+    }
+    for entry in fields {
+        let (Some(field_name), Some(value)) = (
+            entry.get("field_name").and_then(Value::as_str),
+            entry.get("value").filter(|value| value.is_object()),
+        ) else {
+            continue;
+        };
+        if !entity.fields.get(field_name).is_some_and(|field| {
+            matches!(field.data_type, FieldType::Url(_)) && field.storage.scalar_column().is_some()
+        }) {
+            continue;
+        }
+        let valid = if super::url::is_local(value) {
+            super::url::local_value(schema, transaction, value, None, "create").is_ok()
+        } else {
+            web_url_value(value, None, "create").is_ok()
+        };
+        if valid {
+            let id = create_url_attachment(schema, transaction, value)?;
+            made.insert(field_name.to_owned(), json!(id));
+        }
+    }
+    Ok(Value::Object(made))
+}
+
+/// Link a URL's Attachment to its owner, then to the owner's Project.
+fn link_url_attachment(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    attachment: i64,
+    owner: &str,
+    owner_id: i64,
+    fields: &[Value],
+) -> Result<(), ReadError> {
+    let project = attachment_project(schema, transaction, owner, owner_id, fields)?;
+    let mut writes = vec![json!({
+        "field_name": "attachment_links", "value": [{"type": owner, "id": owner_id}],
+    })];
+    writes.extend(project.map(|project| json!({"field_name": "project", "value": project})));
+    for write in writes {
+        update(
+            schema,
+            transaction,
+            &json!({"type": "Attachment", "id": attachment, "fields": [write]}),
+            false,
+            false,
+        )?;
+    }
     Ok(())
 }
 
@@ -4028,84 +4628,165 @@ fn attachment_project(
     Ok(project)
 }
 
-/// Reject duplicate active Project names and case-insensitive Tag names.
-fn validate_unique_name(
+/// How an entity type keeps one of its text fields unique among its records.
+struct UniqueField {
+    /// The field whose values may not repeat.
+    field: &'static str,
+    /// The field's name in the source's faults.
+    label: &'static str,
+    /// Whether values that differ only by case count as repeats.
+    ignore_case: bool,
+    /// Whether a retired record's value stays taken.
+    include_retired: bool,
+    /// The type's own validation message, for types that don't use the shared one.
+    message: Option<&'static str>,
+}
+
+/// Return the unique field of an entity type, as observed on the source.
+///
+/// Status codes have their own check, since they are only written on create.
+fn unique_field(kind: &str) -> Option<UniqueField> {
+    let shared = |field, label, ignore_case| UniqueField {
+        field,
+        label,
+        ignore_case,
+        include_retired: false,
+        message: None,
+    };
+    Some(match kind {
+        "Project" => shared("name", "Project Name", false),
+        "Tag" => shared("name", "Tag Name", true),
+        "HumanUser" => shared("login", "Login", true),
+        "PublishedFileType" => shared("code", "Published File Type Name", false),
+        "ApiUser" => UniqueField {
+            include_retired: true,
+            message: Some("Firstname is already in use by an active or retired script"),
+            ..shared("firstname", "Firstname", true)
+        },
+        // The source's message mentions retired storages, but their names can be reused.
+        "LocalStorage" => UniqueField {
+            message: Some("Code is already in use by an active or retired local storage"),
+            ..shared("code", "Code", true)
+        },
+        _ => return None,
+    })
+}
+
+/// Reject a record whose unique field repeats another record's value.
+///
+/// Run it after a create, an update of the field, or before a revival; types
+/// without a unique field, and records that are retired or have no value,
+/// always pass. Scripts and storages may be revived despite a repeated name.
+fn validate_unique_value(
     entity: &schema::Entity,
     transaction: &Transaction<'_>,
     kind: &str,
     id: i64,
     method: &str,
 ) -> Result<(), ReadError> {
-    let column = entity
-        .fields
-        .get("name")
-        .and_then(|field| field.storage.scalar_column())
-        .map(schema::quote)
-        .ok_or_else(|| fault(format!("{kind} name storage is unavailable")))?;
-    let retired: bool = transaction.query_row(
-        "SELECT EXISTS(SELECT 1 FROM _fake_sg_retired_entities WHERE entity_type = ?1 AND entity_id = ?2)",
-        (kind, id),
-        |row| row.get(0),
-    )?;
-    if retired {
+    let Some(unique) = unique_field(kind) else {
+        return Ok(());
+    };
+    if method == "revive" && unique.message.is_some() {
         return Ok(());
     }
-    let name: Option<String> = transaction.query_row(
+    let Some(column) = entity
+        .fields
+        .get(unique.field)
+        .and_then(|field| field.storage.scalar_column())
+        .map(schema::quote)
+    else {
+        return Ok(());
+    };
+    if method != "revive" && is_retired(transaction, kind, id)? {
+        return Ok(());
+    }
+    let value: Option<String> = transaction.query_row(
         &format!("SELECT {column} FROM {} WHERE id = ?1", schema::quote(kind)),
         [id],
         |row| row.get(0),
     )?;
-    let name = name.ok_or_else(|| fault(format!("{kind} name is missing")))?;
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    let active = if unique.include_retired {
+        "?2 IS NOT NULL"
+    } else {
+        "NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r \
+         WHERE r.entity_type = ?2 AND r.entity_id = t.id)"
+    };
     let mut statement = transaction.prepare(&format!(
-        "SELECT t.{column} FROM {} t WHERE t.id != ?1 AND t.{column} IS NOT NULL AND NOT EXISTS \
-         (SELECT 1 FROM _fake_sg_retired_entities r WHERE r.entity_type = ?2 AND r.entity_id = t.id)",
+        "SELECT t.{column} FROM {} t WHERE t.id != ?1 AND t.{column} IS NOT NULL AND {active}",
         schema::quote(kind)
     ))?;
-    let names = statement.query_map((id, kind), |row| row.get::<_, String>(0))?;
-    for existing in names {
+    let mut repeated = false;
+    for existing in statement.query_map((id, kind), |row| row.get::<_, String>(0))? {
         let existing = existing?;
-        if if kind == "Tag" {
-            existing.to_lowercase() == name.to_lowercase()
-        } else {
-            existing == name
-        } {
-            return Err(match (kind, method) {
-                (_, "create") => {
-                    let title = format!(
-                        "Create failed for [{kind}]: The value for the {kind} Name field is required to be unique. <br> "
-                    );
-                    if kind == "Project" {
-                        super::fault::crud_failure_with_uuid("create", 61, title)
-                    } else {
-                        super::fault::crud_failure("create", 61, title)
-                    }
-                }
-                (_, "update") => super::fault::crud_failure(
-                    "update",
-                    51,
-                    format!(
-                        "Update failed for [{kind}.name]: The value for the {kind} Name field is required to be unique. <br> "
-                    ),
+        repeated |= existing == value
+            || unique.ignore_case && existing.to_lowercase() == value.to_lowercase();
+    }
+    if !repeated {
+        return Ok(());
+    }
+    Err(repeated_value_fault(kind, id, method, &unique, &value))
+}
+
+/// Build the source's fault for a create, update, or revival that repeats a unique value.
+fn repeated_value_fault(
+    kind: &str,
+    id: i64,
+    method: &str,
+    unique: &UniqueField,
+    value: &str,
+) -> ReadError {
+    let UniqueField { field, label, .. } = unique;
+    let required = format!("The value for the {label} field is required to be unique. <br> ");
+    match (method, unique.message) {
+        ("create", Some(message)) => super::fault::crud_failure(
+            "create",
+            6,
+            format!("Create failed for [{kind}]: Validation failed: {message}"),
+        ),
+        ("create", None) => {
+            let title = format!("Create failed for [{kind}]: {required}");
+            if kind == "Project" {
+                super::fault::crud_failure_with_uuid("create", 61, title)
+            } else {
+                super::fault::crud_failure("create", 61, title)
+            }
+        }
+        ("update", Some(message)) => super::fault::crud_failure(
+            "update",
+            5,
+            format!("Update failed for [{kind}.{field}]: {message}"),
+        ),
+        ("update", None) => super::fault::crud_failure(
+            "update",
+            51,
+            format!("Update failed for [{kind}.{field}]: {required}"),
+        ),
+        // The source's own lookup of the field's name fails for these types.
+        _ if matches!(kind, "Tag" | "PublishedFileType") => {
+            let title = format!(
+                "Revive failed for [{kind} with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = '{kind}'"
+            );
+            if kind == "Tag" {
+                super::fault::crud_failure("revive", 10, title)
+            } else {
+                super::fault::crud_failure_with_uuid("revive", 10, title)
+            }
+        }
+        _ => {
+            let shown = if kind == "HumanUser" { "Person" } else { kind };
+            super::fault::crud_failure_with_uuid(
+                "revive",
+                10,
+                format!(
+                    "Revive failed for [{kind} with id={id}]: Can't revive the {shown} because the column '{label}' ({field}) has a non-unique value '{value}'."
                 ),
-                ("Tag", "revive") => super::fault::crud_failure(
-                    "revive",
-                    10,
-                    format!(
-                        "Revive failed for [Tag with id={id}]: PG::InFailedSqlTransaction: ERROR:  current transaction is aborted, commands ignored until end of transaction block\n: SELECT \"display_columns\".* FROM \"display_columns\"  WHERE \"display_columns\".\"retirement_date\" IS NULL AND \"display_columns\".\"entity_type\" = 'Tag'"
-                    ),
-                ),
-                ("Project", "revive") => super::fault::crud_failure_with_uuid(
-                    "revive",
-                    10,
-                    format!(
-                        "Revive failed for [Project with id={id}]: Can't revive the Project because the column 'Project Name' (name) has a non-unique value '{name}'."
-                    ),
-                ),
-                _ => return Err(fault("Invalid unique-name operation")),
-            });
+            )
         }
     }
-    Ok(())
 }
 
 /// Translate legacy `tag_list` write fields into `tags` Tag entity links when
@@ -4149,17 +4830,14 @@ fn translate_tag_list(
             Value::Null => Vec::new(),
             Value::String(text) => text
                 .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter_map(normalized_text)
                 .map(str::to_owned)
                 .collect(),
             Value::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    let trimmed = item.as_str().ok_or_else(list_fault)?.trim();
-                    if !trimmed.is_empty() {
-                        out.push(trimmed.to_owned());
-                    }
+                    let text = item.as_str().ok_or_else(list_fault)?;
+                    out.extend(normalized_text(text).map(str::to_owned));
                 }
                 out
             }
@@ -4412,7 +5090,7 @@ mod tests {
             ),
         ] {
             let Err(ReadError::Structured(fault)) =
-                validate_unique_name(&entity, &transaction, "Tag", 2, method)
+                validate_unique_value(&entity, &transaction, "Tag", 2, method)
             else {
                 panic!("expected structured duplicate Tag fault");
             };
@@ -4447,7 +5125,7 @@ mod tests {
         );
         for (method, with_uuid) in [("create", true), ("update", false), ("revive", true)] {
             let Err(ReadError::Structured(fault)) =
-                validate_unique_name(&entity, &transaction, "Project", 2, method)
+                validate_unique_value(&entity, &transaction, "Project", 2, method)
             else {
                 panic!("expected structured duplicate Project fault");
             };
@@ -4506,7 +5184,7 @@ mod tests {
         ] {
             let fields = [json!({"field_name": "name", "value": value})];
             let Err(ReadError::Structured(fault)) =
-                human_user_names(&entity, &transaction, 1, &fields, creating)
+                person_names(&entity, "HumanUser", &transaction, 1, &fields, creating)
             else {
                 panic!("expected structured HumanUser fault");
             };
