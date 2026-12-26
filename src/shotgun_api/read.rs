@@ -16,7 +16,7 @@ mod filter;
 mod project;
 mod sort;
 mod tag_names;
-mod validate;
+pub(super) mod validate;
 
 use filter::{
     active_entity, cut_shot_versions_filter, filter, jsonb_contains, jsonb_equal,
@@ -1078,13 +1078,26 @@ pub(super) fn connection_visibility(route: &MultiRoute<'_>, alias: &str) -> Stri
         );
     }
     format!(
-        " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE \
-         (r.entity_type = '{}' AND r.entity_id = {alias}.id) OR \
-         (r.entity_type = {alias}.{} AND r.entity_id = {alias}.{}) OR \
-         (r.entity_type = {alias}.{} AND r.entity_id = {alias}.{}))",
-        route.join.replace('\'', "''"),
+        "{} AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE \
+         r.entity_type = {alias}.{} AND r.entity_id = {alias}.{})",
+        target_visibility(route, alias),
         schema::quote(route.source_type),
         schema::quote(route.source_id),
+    )
+}
+
+/// Hide retired Connections and links to retired records, but not a retired owner's links.
+///
+/// Writes use this, because Shotgun replaces a retired record's links as usual.
+pub(super) fn target_visibility(route: &MultiRoute<'_>, alias: &str) -> String {
+    if route.reverse_columns.is_some() {
+        return connection_visibility(route, alias);
+    }
+    format!(
+        " AND NOT EXISTS (SELECT 1 FROM _fake_sg_retired_entities r WHERE \
+         (r.entity_type = '{}' AND r.entity_id = {alias}.id) OR \
+         (r.entity_type = {alias}.{} AND r.entity_id = {alias}.{}))",
+        route.join.replace('\'', "''"),
         schema::quote(route.target_type),
         schema::quote(route.target_id),
     )
@@ -1511,7 +1524,7 @@ fn read_in_transaction_with(
                 }
                 _ => {
                     let column_index = select_columns.len();
-                    select_columns.push(dotted::leaf_through(
+                    select_columns.push(dotted::shown_through(
                         schema,
                         &dotted.hops,
                         "t",
@@ -1585,7 +1598,7 @@ fn read_in_transaction_with(
                 }
                 _ => {
                     let column_index = select_columns.len();
-                    select_columns.push(SqlExpr::raw(super::derived::scalar_sql(
+                    select_columns.push(SqlExpr::raw(dotted::shown_sql(
                         schema, name, entity, field_name, "t",
                     )?));
                     fields.push(Projection::Scalar {

@@ -60,7 +60,7 @@ pub(crate) fn invalid_field_type(
         ),
         summary: Some(format!(
             "{prefix} {rest_classes} data type(s) but got {class}: {}",
-            super::ruby::inspect(value)
+            super::read::ruby_value(value)
         )),
         field: None,
         detail: None,

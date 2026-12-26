@@ -226,6 +226,16 @@ pub(super) fn is_set(
     )?)
 }
 
+/// Return the field saying whether the caller has read or viewed a type's records.
+pub(super) fn read_state_field(entity: &str) -> Option<&'static str> {
+    match entity {
+        "Note" | "Ticket" | "Delivery" => Some("read_by_current_user"),
+        "Version" => Some("viewed_by_current_user"),
+        "Playlist" => Some("media_center_viewed_by_current_user"),
+        _ => None,
+    }
+}
+
 /// Mark a new record read or viewed for its author, returning the field that says so.
 ///
 /// Returns `None` for types without such a field and for records made by scripts.
@@ -234,11 +244,8 @@ pub(super) fn mark_created(
     entity: &str,
     id: i64,
 ) -> Result<Option<&'static str>, ReadError> {
-    let field = match entity {
-        "Note" | "Ticket" | "Delivery" => "read_by_current_user",
-        "Version" => "viewed_by_current_user",
-        "Playlist" => "media_center_viewed_by_current_user",
-        _ => return Ok(None),
+    let Some(field) = read_state_field(entity) else {
+        return Ok(None);
     };
     if is_script(transaction)? {
         return Ok(None);

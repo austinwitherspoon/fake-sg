@@ -124,6 +124,16 @@ JSONB fields such as `Note.meta`, listing the serializable classes, in the
 same field order as other class faults. JSON-RPC creates and REST `_batch`
 creates store such strings as JSON strings.
 
+Single REST creates and updates take plain decimal strings for numbers and
+`"true"` or `"false"` for checkboxes, and refuse other strings. REST `_batch`
+converts like Ruby instead: a number keeps its leading digits (`"1e3"` is 1),
+and a checkbox is true for `1`, `"1"`, `"t"`, `"T"`, `"true"`, `"TRUE"`, `"on"`,
+and `"ON"`, and false for anything else. An empty string for a checkbox is
+refused, but with different wording than Shotgun's. A batch that sets a Task's
+`milestone` with one of those spellings instead of `true` only sets the flag; the
+Task keeps its dates, duration, and splits until it gets a new date. A REST update may wrap the links
+of a multi-entity field as `{"multi_entity_update_mode": ..., "value": [...]}`.
+
 ### Notes, activity, navigation, and exports
 
 The note-thread, activity, navigation, and export methods are replay-tested
@@ -345,7 +355,8 @@ nothing. Setting one again later refreshes the copies it finds by
 `template_task` and recreates missing or retired ones and their missing
 dependencies: only set values are copied, status lists never are, dates and
 duration only when the copy has neither date, assignees only when the copy has
-none, and other multi-entity fields are replaced. Switching templates or
+none, and other multi-entity fields are replaced. Upstream links that differ
+from the template's are replaced too. Switching templates or
 applying over Tasks with the same names only adds Tasks. A Task created with
 both `task_template` and `project` faults, `Project.task_template` doesn't
 exist, and retired or missing templates fault as `Value is not legal`. The
@@ -373,8 +384,32 @@ order:
 
 A checkbox the request sets is logged as changing from `False`, and a
 TimeLog's `duration` from 0. Date-time values are logged as
-`YYYY-MM-DD HH:MM:SS UTC` text. Locking a Playlist sets `locked_by` to the
-caller and `locked_at` to the current time, and unlocking it clears both.
+`YYYY-MM-DD HH:MM:SS UTC` text. Events that a create causes on other records
+carry `in_create`, and changes to a TaskTemplate's own Tasks, though not to the
+copies, carry `draft` and `template`. A schedule field that moves away and back
+within one change is still logged, and the days in event text have the site's
+`hours_per_day`. Locking a Playlist sets `locked_by` to the caller and
+`locked_at` to the current time, and unlocking it clears both.
+
+An update logs its fields in request order, links and plain fields alike. Each
+field's event is followed by that field's side effects, and names the record as
+it was at that moment, so fields before a rename use the old name:
+- `client_approved` and `locked` are followed by who and when. Values the
+  request gives for those are logged as changes of their own.
+- `firstname` and `lastname` are each followed by the `name` they give, and
+  `name` by both halves.
+- Read states (`Shotgun_Reading_Change`) come before everything else. A Note's
+  or Reply's `content` marks the Note unread and read again only when the text
+  changes.
+- Adding Tasks to a Note also links the entities of those Tasks, right after the
+  `tasks` events, or after all other events when the Note is new.
+- A URL field's new Attachment is logged just before the field, and linked to
+  the record at the end. One made while creating a record is logged before
+  everything else, except in a batch, and never gets links or a Project.
+- The other sides of a link change are logged one reverse field at a time, removed
+  links before added ones. Most follow the linked records' IDs; Tasks on Notes,
+  Asset parents, Task dependencies, and PublishedFile dependencies follow the
+  order the links were made.
 
 A Task stores three read-only time totals, as Shotgun does:
 - `time_logs_sum` adds up the durations of the Task's active TimeLogs.
@@ -393,6 +428,13 @@ clone the site again.
 
 ### Differences
 
+- **Link events in no fixed order:** Shotgun logs the other sides of
+  `Shot.assets`, `Shot.shots`, and `Shot.parent_shots`, and those removed from
+  `Sequence.shots`, in an order that changes between runs. fake-sg uses
+  record IDs.
+- **Event text and extra events:** A new Connection's event text is shorter than
+  Shotgun's, and changed date-times and script names are worded differently.
+  `NoteTask` and `PublishedFileDependency` records log no creation event.
 - **Logged values fake-sg can't reproduce:** A new HumanUser's events start
   from empty values, not Shotgun's random placeholder names.
 - **Account lockout:** The reference locks an account after repeated wrong
@@ -587,8 +629,56 @@ calculation, splits, milestones, and `WorkDayRule` rescheduling match Shotgun.
     calendar and each dependency's `offset_days`.
   - Moves cascade down the dependency chain after date, calendar, assignee,
     dependency, and retirement changes.
-  - Setting a dependent Task's `start_date` pins it.
-  - `dependency_violation` is updated the same way Shotgun does it.
+  - Dependent Tasks follow only when the upstream Task's due date, duration, or
+    milestone flag changes. Moving just its start or its splits leaves them alone.
+  - Setting a dependent Task's `start_date` pins it, unless the date is the one
+    its dependencies already give it.
+  - `dependency_violation` is updated the same way Shotgun does it. It is empty,
+    not false, when the Task has no start date or had no dependency start before.
+  - Several dependencies that change in one request take effect together.
+
+**Order within a request:** JSON-RPC applies a Task's schedule fields after its
+other fields, in Shotgun's own order. REST applies them one at a time, in the
+request's order, so `{"due_date": ..., "duration": ...}` ends with the duration.
+`pinned`, links, and assignees take effect where the request lists them. A new
+Task is saved once when the request reaches its upstream links and again at the
+end, so fields listed after those links are logged as changes from the defaults.
+
+**Calendar changes:** Creating, editing, deleting, or reviving a `WorkDayRule`,
+changing a Task's assignees, and deleting or reviving a person all follow the
+site's `field_to_recalculate_on_task_schedule_changes` preference.
+`work_schedule_update` follows it too, unless the call names a
+`recalculate_field`. With `duration`, dates stay and the working days between
+them are counted again. If a split segment or gap has no working days left,
+the first one is removed and the rest is laid out again; if another one is also
+empty, the change is refused with Shotgun's split fault.
+
+**Deleting:** Deleting a Task first takes its assignees off, which lays it out in
+its Project's calendar and moves its followers. Deleting its Shot, Project, or
+other parent does the same for all of the parent's Tasks. It is refused if that
+breaks a split Task, and logs only the moves of Tasks that aren't deleted.
+Reviving brings the assignees back but doesn't lay the Tasks out again for them.
+
+**Finding a working day:** A Task's own start, due date, and duration look at
+most 112 days ahead for the first working day, and after 113 days without one
+they count every day as working. Dependencies and split segments have no such
+limit. When none ever comes, Shotgun searches forever; `fake-sg` returns a
+fault instead.
+
+**Splits:** Editing a split Task counts the working days of its segments and
+gaps in the current calendar. Calendar and assignee changes use the stored
+`split_durations`, and a change that would leave no gap between segments
+returns Shotgun's fault. Laying a split Task out again always updates its
+`updated_at`, even when no date changes.
+
+**Not matched:**
+
+- Shotgun handles some records in the order its database happens to store them.
+  `fake-sg` uses ID order for the Tasks a calendar change visits, which can
+  matter when a dependent Task and its upstream Task are both split or moved by
+  the same change.
+- Shotgun works through the Tasks of a calendar change 50 at a time and misses
+  some when more than 50 are affected. `fake-sg` moves all of them.
 
 **Calendar data:** Every clone copies the site-wide work week and exceptions.
 Project and user rules are ordinary `WorkDayRule` records, so schedules use only

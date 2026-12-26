@@ -162,20 +162,11 @@ def test_set_and_clear_split_task(client, snapshot):
         assert [row[field] for field in fields] == [
             "2026-12-07", "2026-12-11", 1920, False, splits, [2, 1, 2],
         ]
-        with sqlite3.connect(client._fake_sg_test_database) as database:
-            database.execute(
-                "UPDATE Task SET updated_at = ? WHERE id = ?", ("2001-01-01T00:00:00Z", task["id"]),
-            )
         result = client.update("Task", task["id"], {
             "splits": splits, "milestone": True, "start_date": "2026-12-01",
         })
         assert result["milestone"] is False
         assert result["start_date"] == "2026-12-07"
-        assert client.find_one("Task", filters, ["updated_at"])["updated_at"].year == 2001
-        client.update("Task", task["id"], {
-            "start_date": "2026-12-07", "due_date": "2026-12-11",
-        })
-        assert client.find_one("Task", filters, ["updated_at"])["updated_at"].year > 2001
         adjacent = [splits[0], {"start": "2026-12-09", "end": "2026-12-10"}]
         with pytest.raises(Fault, match="only one calendar day away"):
             client.update("Task", task["id"], {"splits": adjacent})
@@ -185,6 +176,40 @@ def test_set_and_clear_split_task(client, snapshot):
         assert [row[field] for field in fields] == [
             "2026-12-07", "2026-12-10", 1920, False, None, None,
         ]
+    finally:
+        client.delete("Task", task["id"])
+
+
+@pytest.mark.parametrize(("split", "data", "touched"), [
+    (True, {"splits": [{"start": "2026-12-07", "end": "2026-12-08"}, {"start": "2026-12-10", "end": "2026-12-11"}]}, True),
+    (True, {"start_date": "2026-12-07"}, True),
+    (True, {"start_date": "2026-12-07", "due_date": "2026-12-11"}, True),
+    (True, {"duration": 1920}, True),
+    (True, {"task_assignees": []}, True),
+    (True, {"milestone": False}, False),
+    (True, {"pinned": False}, False),
+    (True, {"content": "split touch test"}, False),
+    (False, {"start_date": "2026-12-07", "due_date": "2026-12-10", "duration": 1920}, False),
+])
+def test_unchanged_schedule_touches_only_split_tasks(client, snapshot, split, data, touched):
+    """Laying out a split Task again updates ``updated_at`` even when nothing changes, as on the source."""
+    task = client.create("Task", {
+        "project": snapshot["seed"]["project"], "content": "split touch test", "start_date": "2026-12-07", "duration": 1920,
+    })
+    filters, fields = [["id", "is", task["id"]]], ["start_date", "due_date", "duration", "splits", "split_durations"]
+    try:
+        if split:
+            client.update("Task", task["id"], {"splits": [
+                {"start": "2026-12-07", "end": "2026-12-08"}, {"start": "2026-12-10", "end": "2026-12-11"},
+            ]})
+        before = client.find_one("Task", filters, fields)
+        with sqlite3.connect(client._fake_sg_test_database) as database:
+            database.execute(
+                "UPDATE Task SET updated_at = ? WHERE id = ?", ("2001-01-01T00:00:00Z", task["id"]),
+            )
+        client.update("Task", task["id"], data)
+        assert client.find_one("Task", filters, fields) == before
+        assert (client.find_one("Task", filters, ["updated_at"])["updated_at"].year > 2001) is touched
     finally:
         client.delete("Task", task["id"])
 

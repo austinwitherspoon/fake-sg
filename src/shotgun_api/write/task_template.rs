@@ -16,15 +16,16 @@
 //! get new copies. A refresh copies only template values that are set (not
 //! null, `false`, or empty), never status-list fields or thumbnails, adds
 //! assignees only to a copy without any, and leaves dates and durations alone
-//! on a copy that has a start or due date. Copies of other templates and the
-//! entity's other Tasks are never touched, so switching templates only adds
-//! Tasks.
+//! on a copy that has a start or due date. The template's dependencies then
+//! replace the upstream links of every copy whose links differ from them.
+//! Copies of other templates and the entity's other Tasks are never touched, so
+//! switching templates only adds Tasks.
 //!
 //! The reference reads template Tasks in an unspecified order, so copies of
 //! Tasks with dependencies can be created in any order there; fake-sg always
 //! works in template Task ID order.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rusqlite::Transaction;
 use serde_json::{Value, json};
@@ -325,7 +326,12 @@ fn refresh(
     .map(|_| ())
 }
 
-/// Recreate the template's dependencies between copies that lack them.
+/// Give the copies the same dependencies as their template Tasks.
+///
+/// A copy whose upstream links already match the template's, with their types
+/// and offsets, keeps them. Any other copy loses all of its upstream links,
+/// even those to Tasks outside the template, before the template's are added.
+/// Links to other Tasks downstream stay.
 fn copy_dependencies(
     schema: &Schema,
     transaction: &Transaction<'_>,
@@ -335,52 +341,62 @@ fn copy_dependencies(
     if !schema.entities.contains_key("TaskDependency") || copies.is_empty() {
         return Ok(());
     }
-    let fields = ["task", "dependent_task", "dependency_type", "offset_days"].map(str::to_owned);
-    let template_dependencies = read_all(
+    let mut wanted: BTreeMap<i64, Vec<Link>> = BTreeMap::new();
+    let mut order = Vec::new();
+    for (task, link) in read_links(
         schema,
         transaction,
-        "TaskDependency",
-        vec![condition("task.Task.task_template", template_link.clone())],
-        &fields,
-    )?;
-    let copy_ids: Vec<Value> = copies.values().map(|id| json!(id)).collect();
-    let mut existing = BTreeSet::new();
-    for row in read_all(
-        schema,
-        transaction,
-        "TaskDependency",
-        vec![json!({"path": "task.Task.id", "relation": "in", "values": copy_ids})],
-        &fields,
+        condition("task.Task.task_template", template_link.clone()),
     )? {
-        if let (Some(task), Some(dependent)) = (
-            row.pointer("/task/id").and_then(Value::as_i64),
-            row.pointer("/dependent_task/id").and_then(Value::as_i64),
-        ) {
-            existing.insert((task, dependent));
-        }
-    }
-    for dependency in template_dependencies {
-        let (Some(task), Some(dependent)) = (
-            dependency
-                .pointer("/task/id")
-                .and_then(Value::as_i64)
-                .and_then(|id| copies.get(&id)),
-            dependency
-                .pointer("/dependent_task/id")
-                .and_then(Value::as_i64)
-                .and_then(|id| copies.get(&id)),
-        ) else {
+        let (Some(task), Some(upstream)) = (copies.get(&task), copies.get(&link.upstream)) else {
             continue;
         };
-        if !existing.insert((*task, *dependent)) {
+        let link = Link {
+            upstream: *upstream,
+            ..link
+        };
+        wanted.entry(*task).or_default().push(link.clone());
+        order.push((*task, link));
+    }
+    let copy_ids: Vec<Value> = copies.values().map(|id| json!(id)).collect();
+    let mut existing: BTreeMap<i64, Vec<Link>> = BTreeMap::new();
+    for (task, link) in read_links(
+        schema,
+        transaction,
+        json!({"path": "task.Task.id", "relation": "in", "values": copy_ids}),
+    )? {
+        existing.entry(task).or_default().push(link);
+    }
+    let matches = |task: &i64| {
+        let links = |all: &BTreeMap<i64, Vec<Link>>| all.get(task).cloned().unwrap_or_default();
+        let (mine, theirs) = (links(&existing), links(&wanted));
+        mine.len() == theirs.len() && theirs.iter().all(|link| mine.contains(link))
+    };
+    for task in copies.values() {
+        if existing.contains_key(task) && !matches(task) {
+            let fields = json!([{"field_name": "upstream_tasks", "value": []}]);
+            update(
+                schema,
+                transaction,
+                &json!({"type": "Task", "id": task, "fields": fields}),
+                false,
+                false,
+            )?;
+        }
+    }
+    for (task, link) in order {
+        if matches(&task) {
             continue;
         }
         let mut fields = vec![
             json!({"field_name": "task", "value": {"type": "Task", "id": task}}),
-            json!({"field_name": "dependent_task", "value": {"type": "Task", "id": dependent}}),
+            json!({"field_name": "dependent_task", "value": {"type": "Task", "id": link.upstream}}),
         ];
-        for field_name in ["dependency_type", "offset_days"] {
-            if let Some(value) = dependency.get(field_name).filter(|value| !value.is_null()) {
+        for (field_name, value) in [
+            ("offset_days", link.offset_days),
+            ("dependency_type", link.dependency_type),
+        ] {
+            if !value.is_null() {
                 fields.push(json!({"field_name": field_name, "value": value}));
             }
         }
@@ -392,6 +408,46 @@ fn copy_dependencies(
         )?;
     }
     Ok(())
+}
+
+/// One upstream link of a Task, with the settings a template copies.
+#[derive(Clone, PartialEq)]
+struct Link {
+    upstream: i64,
+    dependency_type: Value,
+    /// The offset, where null and zero count as different.
+    offset_days: Value,
+}
+
+/// Read the active dependencies that match a condition, each with its downstream Task.
+fn read_links(
+    schema: &Schema,
+    transaction: &Transaction<'_>,
+    condition: Value,
+) -> Result<Vec<(i64, Link)>, ReadError> {
+    let fields = ["task", "dependent_task", "dependency_type", "offset_days"].map(str::to_owned);
+    let rows = read_all(
+        schema,
+        transaction,
+        "TaskDependency",
+        vec![condition],
+        &fields,
+    )?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let id = |path| row.pointer(path).and_then(Value::as_i64);
+            let value = |field| row.get(field).cloned().unwrap_or_default();
+            Some((
+                id("/task/id")?,
+                Link {
+                    upstream: id("/dependent_task/id")?,
+                    dependency_type: value("dependency_type"),
+                    offset_days: value("offset_days"),
+                },
+            ))
+        })
+        .collect())
 }
 
 /// Give a new copy the same stored thumbnail as its template Task.

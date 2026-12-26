@@ -432,7 +432,7 @@ def test_web_url_attachment_reference_mutations(client, snapshot):
 
 
 def test_web_url_attachment_creation_and_batch_rollback(client, snapshot):
-    """Create the linked Attachment with its owner and roll it back with a failed batch."""
+    """Link only an updated field's Attachment, and roll it back with a failed batch."""
     project = snapshot["seed"]["project"]
     asset = client.create("Asset", {
         "sg_creative_brief": {"url": "https://example.invalid/create"},
@@ -445,17 +445,18 @@ def test_web_url_attachment_creation_and_batch_rollback(client, snapshot):
                 "Attachment", [["attachment_links", "is", asset]], ["project", "this_file"],
             )
 
-        before = linked()
-        assert len(before) == 1
-        assert before[0]["project"]["id"] == project["id"]
-        assert before[0]["this_file"]["id"] == before[0]["id"]
+        # Shotgun doesn't link the file a record is created with.
+        assert linked() == []
+        created = asset["sg_creative_brief"]
+        file = client.find_one("Attachment", [["id", "is", created["id"]]], ["project", "this_file"])
+        assert file["project"] is None and file["this_file"]["id"] == file["id"]
         client.update("Asset", asset["id"], {"sg_creative_brief": {
-            **before[0]["this_file"], "url": "https://example.invalid/reassigned",
+            **file["this_file"], "url": "https://example.invalid/reassigned",
             "storage": "ignored", "relative_path": "ignored", "local_path_linux": None,
         }})
         reassigned = linked()
-        assert len(reassigned) == 2
-        assert any(row["this_file"]["url"] == "https://example.invalid/reassigned" for row in reassigned)
+        assert [row["this_file"]["url"] for row in reassigned] == ["https://example.invalid/reassigned"]
+        assert reassigned[0]["project"]["id"] == project["id"]
         with pytest.raises(Fault):
             client.batch([
                 {"request_type": "update", "entity_type": "Asset", "entity_id": asset["id"],
@@ -468,7 +469,7 @@ def test_web_url_attachment_creation_and_batch_rollback(client, snapshot):
             "sg_creative_brief"
         ]["url"] == "https://example.invalid/reassigned"
     finally:
-        for attachment in client.find("Attachment", [["attachment_links", "is", asset]]):
+        for attachment in [*linked(), asset["sg_creative_brief"]]:
             client.delete("Attachment", attachment["id"])
         client.delete("Asset", asset["id"])
 

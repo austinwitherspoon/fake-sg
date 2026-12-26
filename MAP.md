@@ -182,13 +182,17 @@ Enforcement of these rules on API calls is in `shotgun_api/permissions.rs`.
 | `write.rs` | Create/update/delete/revive/batch transactions, ID allocation, actor attribution, Task date and milestone updates |
 | `write/values.rs` | Scalar value validation and conversion |
 | `write/links.rs` | Multi-entity links through Connection rows |
+| `write/rest_values.rs` | Converting REST's text numbers, checkboxes, and wrapped links |
+| `write/reading.rs` | Read states and favorites an update sets, logged before its other events |
+| `write/task_schedule.rs` | The parts of a Task write that move Tasks, in Shotgun's order |
 | `write/retire.rs` | Retirement, revival, and their cascades |
 | `write/booking.rs` | Booking and Contract checks |
 | `write/page.rs`, `write/page_template.json` | Page creation defaults and its global PageSetting |
 | `write/upload.rs` | Upload side effects on Attachments and image fields |
 | `smart_cut.rs` | Shot `smart_*` cut fields |
 | `dependency.rs` | TaskDependency loop checks and dependent Task rescheduling |
-| `schedule.rs` | Work schedule calendars, working-day math, split tasks |
+| `schedule.rs` | Work schedule calendars, working-day math, and calendar changes that move Tasks |
+| `schedule/plan.rs` | One Task's schedule: start, due date, duration, milestone, pin, and splits, and Shotgun's rules for editing them |
 | `event_log.rs` | Automatic `EventLogEntry` rows for every mutation |
 | `url.rs` | Local file URL fields and LocalStorage paths |
 
@@ -273,7 +277,7 @@ Each module starts its own server and checks behavior over HTTP with
 Tests by area:
 
 - Reads: `test_find.py`, `test_reading_fields.py`, `test_link_filters_and_sorting.py`, `test_presets.py`, `test_calendar_filters.py`
-- Writes: `test_mutations.py`, `test_relationship_mutations.py`, `test_retirement.py`, `test_standard_mutations.py`, `test_task_scheduling.py`, `test_event_log_entry.py`, `test_event_side_effects.py`, `test_unique_values.py`, `test_request_faults.py`, `test_link_defaults.py`
+- Writes: `test_mutations.py`, `test_relationship_mutations.py`, `test_retirement.py`, `test_standard_mutations.py`, `test_task_scheduling.py`, `test_task_schedule_rules.py`, `test_task_rest_writes.py`, `test_task_events.py`, `test_event_log_entry.py`, `test_event_side_effects.py`, `test_event_order.py`, `test_unique_values.py`, `test_request_faults.py`, `test_link_defaults.py`
 - Files: `test_files_and_images.py`, `test_thumbnail_queries.py`
 - Identity and permissions: `test_authentication.py`, `test_identity_attribution.py`, `test_permissions_reads.py`, `test_permissions_writes.py`, `test_permissions_web.py`, `test_permission_queries.py`
 - Other RPCs: `test_schema_endpoints.py`, `test_follow_subscriptions.py`, `test_activity_navigation_export.py`, `test_site_preferences.py`, `test_site_configuration.py`, `test_webhooks.py`
@@ -305,7 +309,7 @@ module.
 | Writing a field value | `write/values.rs`; links in `write.rs` and `write/links.rs` |
 | Delete/revive cascades | `write/retire.rs` |
 | Side effects of a write | `event_log.rs`, `follow.rs`, `activity.rs`, `smart_cut.rs`, `dependency.rs`, `write/page.rs` |
-| Task dates and calendars | `schedule.rs`, `dependency.rs`, Task code in `write.rs` |
+| Task dates and calendars | `schedule/plan.rs`, `schedule.rs`, `dependency.rs`, `write/task_schedule.rs` |
 | Authentication and sessions | `shotgun_api/identity.rs`, `credentials.rs`; REST in `rest_api/bearer.rs` and `token.rs` |
 | Permission checks on API calls | `shotgun_api/permissions.rs` |
 | Permission web pages | `shotgun_api/web.rs`, `web/roles.rs`, `src/permissions/` |

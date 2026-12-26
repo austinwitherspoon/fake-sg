@@ -692,6 +692,9 @@ pub(super) fn copy(
 }
 
 /// Return whether Shotgun enforces an active unique index on this connection table.
+///
+/// A Task can have the same assignee twice: reviving it restores its old
+/// assignments beside any made while it was retired.
 pub(crate) fn has_unique_connection_constraint(join: &str) -> bool {
     !matches!(
         join,
@@ -702,6 +705,7 @@ pub(crate) fn has_unique_connection_constraint(join: &str) -> bool {
             | "PipelineConfigurationUserConnection"
             | "PublishedFileDependency"
             | "ApiUserProjectConnection"
+            | "FakeSg_Task_task_assignees_Connection"
     )
 }
 
@@ -711,7 +715,7 @@ pub(crate) fn ensure_connection_constraints(
     database: &Transaction<'_>,
 ) -> schema::Result<()> {
     let installed: bool = database.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_connection_constraints_v4')",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_connection_constraints_v5')",
         [],
         |row| row.get(0),
     )?;
@@ -837,7 +841,7 @@ pub(crate) fn ensure_connection_constraints(
         ))?;
     }
     database.execute_batch(
-        "CREATE TABLE _fake_sg_connection_constraints_v4 (version INTEGER NOT NULL)",
+        "CREATE TABLE _fake_sg_connection_constraints_v5 (version INTEGER NOT NULL)",
     )?;
     Ok(())
 }

@@ -40,7 +40,7 @@ fn round_six_decimals(value: f64) -> f64 {
 }
 
 /// Read the site's configured `hours_per_day` preference, falling back to `8.0`.
-fn site_hours_per_day(transaction: &Connection) -> ReadResult<f64> {
+pub(super) fn site_hours_per_day(transaction: &Connection) -> ReadResult<f64> {
     let has_table: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_fake_sg_site_preferences')",
         [],

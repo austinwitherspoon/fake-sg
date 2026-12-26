@@ -6293,6 +6293,387 @@ def capture_hours_per_day_mutations(
     return recorder.steps
 
 
+SCHEDULE_RULE_FIELDS = [
+    "start_date", "due_date", "duration", "milestone", "pinned", "dependency_violation", "inventory_date",
+    "splits", "split_durations", "upstream_tasks", "downstream_tasks", "task_assignees",
+]
+
+
+def march(day: int) -> str:
+    """Return a date in March 2030, whose fourth day is a Monday.
+
+    Days after the 31st continue into April and later months.
+    """
+    return (date(2030, 3, 1) + timedelta(days=day - 1)).isoformat()
+
+
+def schedule_segments(*days: tuple[int, int]) -> list[dict[str, str]]:
+    """Return split segments from pairs of March 2030 days."""
+    return [{"start": march(start), "end": march(end)} for start, end in days]
+
+
+def schedule_rule_scenarios() -> dict[str, list[tuple[Any, ...]]]:
+    """List the scheduling scenarios that :func:`capture_task_schedule_rules` runs.
+
+    A step is a tuple. ``task`` creates a named Task, ``link`` makes the first
+    Task depend on the second and names the dependency ``first<second``, ``set``
+    updates a record, ``rule`` changes the Project's calendar or, with a
+    ``user``, a person's, ``closed`` takes one weekday away from the Project,
+    ``idle`` takes all of a person's working days away, ``prefer`` changes a
+    site preference until the scenario ends, and ``delete`` and ``revive`` do
+    what they say. Never link or split the
+    Tasks of an ``idle`` person: the source server then searches forever.
+    Texts starting with ``@`` stand for links to named records, and ``@u``,
+    ``@v``, and ``@p`` for the two people and the Project. Scenarios whose name
+    starts with ``events`` also record the events each step logs.
+    """
+    first = {"start_date": march(4), "due_date": march(5)}
+    two_days = {"duration": 960}
+    split = {"splits": schedule_segments((4, 5), (7, 8))}
+    chain = [("task", "a", first), ("task", "b", two_days), ("link", "b", "a", {})]
+    away = [("rule", march(day), False, {"user": "@u"}) for day in (5, 6)]
+    measure = ("prefer", "field_to_recalculate_on_task_schedule_changes", "duration")
+    own_days = [("rule", march(5), False, {"user": "@u"}), ("rule", march(6), False, {"user": "@v"})]
+    three_days = {"start_date": march(4), "due_date": march(6)}
+    scenarios: dict[str, list[tuple[Any, ...]]] = {
+        # The order a request lists its fields in, and values that clear them.
+        "null duration after start": [("task", "a", {"start_date": march(4), "duration": None})],
+        "null duration before start": [("task", "a", {"duration": None, "start_date": march(4)})],
+        "empty date": [("task", "a", first), ("set", "a", {"due_date": ""}), ("set", "a", {"start_date": ""})],
+        "own dates of a dependent task": [
+            *chain, ("set", "b", {"duration": 1440}), ("set", "b", {"due_date": march(13)}),
+            ("set", "b", {"start_date": march(6)}), ("set", "b", {"start_date": march(7)}),
+            ("set", "b", {"start_date": None}), ("set", "b", {"pinned": False}),
+        ],
+        "pin and links in request order": [
+            *chain, ("task", "c", {"start_date": march(11), "duration": 480}),
+            ("set", "b", {"upstream_tasks": ["@c"], "pinned": True}), ("set", "b", {"pinned": False, "upstream_tasks": ["@a"]}),
+            ("set", "b", {"start_date": march(12), "pinned": False}), ("set", "b", {"upstream_tasks": []}),
+        ],
+        "create with links": [
+            ("task", "a", first), ("task", "b", {"upstream_tasks": ["@a"], **two_days}),
+            ("task", "c", {"pinned": True, "upstream_tasks": ["@b"], "start_date": march(4), "duration": 480}),
+            ("task", "d", {"downstream_tasks": ["@a"], "start_date": march(4), "duration": 480}),
+        ],
+        # Splits: how they are checked, resized, cleared, and measured.
+        "split checks": [
+            ("task", "a", first),
+            *[("set", "a", {"splits": splits}) for splits in (
+                schedule_segments((4, 5), (5, 6)), schedule_segments((4, 5), (6, 7)), schedule_segments((6, 4), (8, 8)),
+                schedule_segments((7, 8), (4, 5)), [{}, {}], [{"start": march(4)}, {"start": march(7)}], ["x", "y"], [1, 2],
+                [None, None], [[], []], [{"start": 5, "end": 6}, *schedule_segments((7, 8))],
+                [{"start": "nope", "end": march(5)}, *schedule_segments((7, 8))],
+                [{"start": "2030-3-4", "end": f"{march(5)}T10:00:00Z"}, *schedule_segments((7, 8))],
+                schedule_segments((4, 5)), schedule_segments((2, 3), (6, 7)),
+            )],
+        ],
+        "split longer and shorter": [
+            ("task", "a", split), ("set", "a", {"duration": 2400}), ("set", "a", {"duration": 1440}), ("set", "a", {"duration": 700}),
+            ("set", "a", split), ("set", "a", {"duration": None}), ("set", "a", {"duration": 0}),
+        ],
+        "split dates": [
+            ("task", "a", split), ("set", "a", {"start_date": march(9)}), ("set", "a", {"due_date": march(20)}),
+            ("set", "a", {"due_date": march(13)}), ("set", "a", {"due_date": march(4)}),
+            ("set", "a", split), ("set", "a", {"start_date": march(5), "due_date": march(15), "duration": 1440}),
+            ("set", "a", {"due_date": march(18), "duration": 480}), ("set", "a", {"splits": None}),
+        ],
+        "split and milestone": [
+            ("task", "a", split), ("set", "a", {"milestone": True}), ("set", "a", split), ("set", "a", {"splits": []}),
+            ("task", "b", {"splits": [], "milestone": False}),
+        ],
+        "split measured in the current calendar": [
+            ("task", "a", {**split, "task_assignees": ["@u"]}), ("rule", march(7), False, {"user": "@u"}),
+            ("rule", march(12), False, {"user": "@u"}), ("set", "a", {"start_date": march(5)}),
+            ("set", "a", {"duration": 2400}), ("set", "a", {"splits": None}),
+        ],
+        "assignee change that breaks a split": [
+            ("rule", march(9), True, {"user": "@u"}), ("rule", march(7), False, {"user": "@v"}),
+            ("task", "a", {"splits": schedule_segments((8, 8), (10, 11))}), ("set", "a", {"task_assignees": ["@u"]}),
+            ("set", "a", {"task_assignees": ["@v"]}), ("set", "a", {"task_assignees": []}), ("delete", "a"),
+        ],
+        # Working days that never come.
+        "no working day within reach": [
+            ("idle", "u"), ("task", "a", {"start_date": march(4), "duration": 960, "task_assignees": ["@u"]}),
+            ("set", "a", {"duration": 480}), ("set", "a", {"start_date": march(6)}), ("set", "a", {"due_date": march(15)}),
+            ("set", "a", {"duration": 1440}), ("set", "a", {"task_assignees": []}),
+        ],
+        # Dependencies: which changes reach the Tasks that follow.
+        "offset from a weekend": [
+            ("task", "a", {"start_date": march(9), "due_date": march(10)}), ("task", "b", two_days), ("link", "b", "a", {"offset_days": 1}),
+            ("set", "b<a", {"offset_days": -2}), ("set", "b<a", {"dependency_type": "start-to-start", "offset_days": 1}),
+            ("set", "b<a", {"dependency_type": "finish-to-finish"}), ("set", "b<a", {"dependency_type": "start-to-finish-next-day"}),
+        ],
+        "upstream without dates": [
+            ("task", "a", {"duration": 960}), ("task", "b", {"start_date": march(4), "duration": 480}), ("link", "b", "a", {}),
+            ("set", "a", {"due_date": march(7), "duration": None}), ("set", "a", {"start_date": march(6)}),
+            ("set", "a", {"start_date": None, "due_date": None}),
+        ],
+        "several upstream tasks": [
+            ("task", "a", first), ("task", "c", {"start_date": march(7), "due_date": march(8)}), ("task", "b", two_days),
+            ("link", "b", "a", {"dependency_type": "start-to-start"}), ("link", "b", "c", {"dependency_type": "finish-to-finish"}),
+            ("set", "a", {"start_date": march(12)}), ("set", "b", {"start_date": march(5)}), ("set", "c", {"due_date": march(20)}),
+            ("set", "b", {"pinned": False}), ("delete", "b<a"), ("revive", "b<a"),
+        ],
+        "violations": [
+            *chain, ("set", "b", {"start_date": march(5)}), ("set", "a", {"due_date": march(4)}), ("set", "a", {"due_date": march(12)}),
+            ("set", "b", {"start_date": march(18)}), ("set", "b", {"upstream_tasks": []}),
+        ],
+        "split follower": [
+            *chain, ("set", "b", {"splits": schedule_segments((6, 6), (8, 11))}), ("set", "a", {"due_date": march(6)}),
+            ("rule", march(8), False, {"project": "@p"}), ("set", "a", {"due_date": march(8)}), ("set", "b", {"splits": None}),
+        ],
+        "split follower in the way": [
+            ("rule", march(9), True, {"project": "@p"}), *chain, ("set", "b", {"splits": schedule_segments((8, 8), (10, 11))}),
+            ("set", "a", {"due_date": march(6)}), ("set", "b<a", {"offset_days": 1}), ("set", "a", {"due_date": march(14)}),
+        ],
+        "milestones in a chain": [
+            *chain, ("set", "a", {"milestone": True}), ("set", "a", {"start_date": march(13)}), ("set", "b", {"milestone": True}),
+            ("set", "a", {"milestone": False, "duration": 1440}), ("set", "b", {"milestone": False}),
+        ],
+        "loops and repeats": [
+            *chain, ("task", "c", {}), ("link", "c", "b", {}), ("link", "a", "c", {}), ("link", "b", "a", {}),
+            ("set", "c<b", {"dependent_task": "@c"}), ("link", "c", "a", {}), ("set", "c<a", {"dependent_task": "@b"}),
+        ],
+        # Calendars.
+        "recalculate due date": [
+            *chain, ("rule", march(5), False, {"project": "@p"}), ("rule", march(9), True, {"project": "@p"}),
+            ("rule", march(5), True, {"project": "@p"}),
+        ],
+        "recalculate duration": [
+            ("task", "a", {"start_date": march(4), "due_date": march(12)}), ("task", "s", split),
+            ("rule", march(5), False, {"project": "@p", "recalculate_field": "duration"}),
+            ("rule", march(9), True, {"project": "@p", "recalculate_field": "duration"}),
+        ],
+        "calendar and tasks without both dates": [
+            ("task", "a", {"start_date": march(4)}), ("task", "b", {"due_date": march(5)}), ("task", "c", {"start_date": march(5), "milestone": True}),
+            ("rule", march(5), False, {"project": "@p"}),
+        ],
+        "assignees with calendars": [
+            *away, ("task", "a", {"start_date": march(4), "duration": 1440}), ("task", "b", two_days), ("link", "b", "a", {}),
+            ("set", "a", {"task_assignees": ["@u"]}), ("set", "a", {"task_assignees": ["@u", "@v"]}), ("set", "a", {"task_assignees": []}),
+            ("set", "a", {"task_assignees": ["@u"], "due_date": march(8)}), ("delete", "a"), ("revive", "a"),
+        ],
+        "assignees edited while deleted": [
+            ("task", "a", {**first, "task_assignees": ["@u", "@v"]}), ("delete", "a"), ("set", "a", {"task_assignees": ["@v", "@u"]}),
+            ("set", "a", {"start_date": march(6)}), ("revive", "a"), ("set", "a", {"task_assignees": ["@u"]}),
+        ],
+        # The site can keep dates instead, and measure durations again, when a calendar changes.
+        "measured by default": [
+            measure, ("task", "a", three_days), ("task", "s", split), ("closed", 2), ("delete", "closed"), ("revive", "closed"),
+            ("rule", march(6), False, {"project": "@p"}), ("rule", march(6), True, {"project": "@p", "recalculate_field": "due_date"}),
+        ],
+        "measured for a deleted person": [
+            measure, *own_days, ("task", "a", {**three_days, "task_assignees": ["@u"]}),
+            ("task", "s", {**split, "task_assignees": ["@u", "@v"]}), ("delete", "u"), ("revive", "u"),
+        ],
+        "segments without working days allowed": [
+            ("prefer", "enable_task_splits_with_zero_duration", "yes"), ("task", "a", {"splits": schedule_segments((4, 5), (9, 10))}),
+            ("set", "a", {"duration": 960}), ("set", "a", {"splits": schedule_segments((2, 3), (5, 5), (9, 10))}),
+            ("set", "a", {"duration": 480}), ("set", "a", {"splits": schedule_segments((2, 3), (9, 10))}), ("set", "a", {"start_date": march(6)}),
+            ("set", "a", {"duration": 0}),
+        ],
+        # The events each step logs, in order.
+        "events of measured assignees": [
+            measure, *own_days, ("task", "a", three_days), ("task", "b", two_days), ("link", "b", "a", {}), ("task", "s", split),
+            ("task", "m", {"start_date": march(5), "milestone": True}),
+            *[("set", name, {"task_assignees": people}) for people in (["@u"], ["@v"], []) for name in ("a", "s", "m")],
+        ],
+        "events of a deleted person": [
+            *own_days, ("task", "a", {**three_days, "task_assignees": ["@u"]}), ("task", "b", two_days), ("link", "b", "a", {}),
+            ("task", "s", {**split, "task_assignees": ["@u"]}), ("delete", "u"), ("revive", "u"),
+        ],
+        "events of a date that comes back": [
+            *own_days, ("task", "a", {"start_date": march(4), "duration": 480}),
+            ("task", "b", {"duration": 1440, "task_assignees": ["@u"]}), ("link", "b", "a", {}), ("set", "b", {"task_assignees": ["@v"]}),
+        ],
+        "events of dates in a chain": [
+            *chain, ("set", "a", {"sg_description": "moved", "due_date": march(7), "content": "a2"}), ("set", "b", {"start_date": march(8)}),
+            ("set", "b", {"pinned": False}),
+        ],
+        "events of links": [
+            *chain, ("task", "c", {"start_date": march(11), "duration": 480}), ("set", "b", {"upstream_tasks": ["@c"], "sg_description": "b"}),
+            ("set", "a", {"downstream_tasks": ["@b", "@c"]}), ("set", "b", {"upstream_tasks": []}),
+        ],
+        "events of a dependency": [
+            *chain, ("set", "b<a", {"dependency_type": "start-to-start", "offset_days": 2}), ("delete", "b<a"), ("revive", "b<a"),
+        ],
+        "events of splits": [
+            ("task", "a", split), ("set", "a", {"start_date": march(6)}), ("set", "a", {"duration": 960}), ("set", "a", {"splits": None}),
+            ("rule", march(7), False, {"project": "@p"}),
+        ],
+        "events of a calendar": [
+            ("task", "a", {"start_date": march(4), "due_date": march(6)}), ("task", "s", split), ("rule", march(5), False, {"project": "@p"}),
+            ("rule", march(5), True, {"project": "@p", "recalculate_field": "duration"}),
+        ],
+        "events of assignees": [
+            ("rule", march(5), False, {"user": "@u"}), *chain, ("set", "a", {"task_assignees": ["@u"], "sg_description": "x"}),
+            ("delete", "a"), ("revive", "a"),
+        ],
+        "events of a new task with links": [
+            ("task", "a", first), ("task", "b", {"upstream_tasks": ["@a"], "task_assignees": ["@u"], **two_days}),
+        ],
+    }
+    # Measuring repairs the first segment or gap that lost its working days, and refuses a second one.
+    for shape in (
+        ((5, 5), (8, 11)), ((4, 4), (6, 6)), ((5, 5), (12, 12)), ((5, 5), (7, 7), (11, 13)), ((7, 7), (11, 11), (13, 13)),
+        ((5, 5), (7, 7), (12, 12)), ((4, 4), (6, 6), (11, 11), (13, 13)),
+    ):
+        scenarios[f"events of segments {' '.join(f'{start}-{end}' for start, end in shape)}"] = [
+            measure, ("task", "a", {"splits": schedule_segments(*shape)}), ("closed", 2),
+        ]
+    # Every dependency type, each with an edit that does and one that doesn't move the follower.
+    for kind in ("finish-to-start-next-day", "start-to-start", "finish-to-finish", "start-to-finish-next-day"):
+        scenarios[f"type {kind}"] = [
+            ("task", "a", {"start_date": march(5), "due_date": march(8)}), ("task", "b", {"start_date": march(4), "duration": 700}),
+            ("link", "b", "a", {"dependency_type": kind}), ("set", "a", {"start_date": march(6)}), ("set", "a", {"duration": 480}),
+            ("set", "a", {"due_date": march(10)}), ("set", "b<a", {"offset_days": 3}), ("set", "b<a", {"offset_days": None}),
+            ("set", "b", {"duration": 0}), ("set", "a", {"milestone": True}),
+        ]
+    return scenarios
+
+
+def capture_task_schedule_rules(client: Shotgun, private_values: list[str | None]) -> list[dict[str, Any]]:
+    """Capture detailed Task scheduling rules as named scenarios.
+
+    :func:`schedule_rule_scenarios` lists the steps. Each recorded step has the
+    write's result or fault, the schedule of every Task the scenario made, and,
+    for the ``events`` scenarios, the Task and TaskDependency events it logged.
+    Records are written with their scenario names instead of IDs. Everything
+    happens in a disposable Project with two disposable people, and only their
+    calendars change, so no other Task on the site can move. A few scenarios
+    change one of the site's scheduling preferences, which always gets its
+    original value back; the caller has to be an administrator for that.
+    """
+    steps: list[dict[str, Any]] = CaptureCases()
+    tag = uuid4().hex
+    people = [client.create("HumanUser", {
+        "login": f"fake_sg_schedule_{tag}_{name}", "firstname": "Schedule", "lastname": f"{tag} {name}", "sg_status_list": "dis",
+    }) for name in ("u", "v")]
+    projects: list[dict[str, Any]] = []
+
+    def run(name: str, scenario: list[tuple[Any, ...]]) -> None:
+        """Run one scenario in its own Project and record its steps."""
+        project = client.create("Project", {"name": f"fake-sg schedule capture {uuid4().hex}"})
+        projects.append(project)
+        records = {"p": project, "u": people[0], "v": people[1]}
+        preferences: dict[str, Any] = {}
+
+        def resolve(value: Any) -> Any:
+            """Replace ``@name`` texts with links."""
+            if isinstance(value, dict):
+                return {key: resolve(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [resolve(item) for item in value]
+            return entity_link(records[value[1:]]) if isinstance(value, str) and value.startswith("@") else value
+
+        def show(value: Any) -> Any:
+            """Replace links and the IDs in faults with scenario names."""
+            names = {(record["type"], record["id"]): f"@{key}" for key, record in records.items()}
+            if isinstance(value, dict):
+                if "type" in value and "id" in value:
+                    return names.get((value["type"], value["id"]), value["type"])
+                return {key: show(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [show(item) for item in value]
+            if isinstance(value, str):
+                value = re.sub(r"[0-9a-f]{32}", "<uuid>", value)
+                value = re.sub(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d UTC", "<time>", value)
+                return re.sub(r'(Task: |id=|"id" => )(\d+)', lambda match: match[1] + next(
+                    (key for (_, number), key in names.items() if str(number) == match[2]), "<id>",
+                ), value)
+            return value
+
+        def perform(kind: str, *details: Any) -> Any:
+            """Do one step and return what the server answered, without its ID."""
+            if kind == "task":
+                records[details[0]] = client.create("Task", {"project": project, "content": details[0], **resolve(details[1])})
+                return None
+            if kind == "link":
+                task, upstream, data = details
+                records[f"{task}<{upstream}"] = client.create("TaskDependency", {
+                    "task": entity_link(records[task]), "dependent_task": entity_link(records[upstream]), **data,
+                })
+                return None
+            if kind == "rule":
+                return client.work_schedule_update(details[0], details[1], "synthetic", **resolve(details[2]))
+            if kind == "prefer":
+                preferences.setdefault(details[0], site_preference(client, details[0]))
+                set_site_preference(client, details[0], details[1])
+                return None
+            if kind == "closed":
+                records["closed"] = client.create("WorkDayRule", {
+                    "project": entity_link(project), "day_of_week": details[0], "working": False, "precedence": 1,
+                })
+                return None
+            if kind == "idle":
+                for weekday in range(7):
+                    client.create("WorkDayRule", {
+                        "user": entity_link(records[details[0]]), "day_of_week": weekday, "working": False, "precedence": 1,
+                    })
+                return None
+            record = records[details[0]]
+            if kind == "set":
+                result = client.update(record["type"], record["id"], resolve(details[1]))
+                return [[key, value] for key, value in result.items() if key not in ("id", "type")]
+            return getattr(client, kind)(record["type"], record["id"])
+
+        try:
+            for number, (kind, *details) in enumerate(scenario):
+                step: dict[str, Any] = {"label": f"{name} {number}: {kind} {details[0]}"}
+                marker = newest_event_id(client) if name.startswith("events") else None
+                try:
+                    step |= {"outcome": "result", "result": show(perform(kind, *details))}
+                except AuthenticationFault:
+                    raise
+                except Fault as error:
+                    step |= {"outcome": "error", "message": show(str(error))}
+                tasks = {key: record["id"] for key, record in records.items() if record["type"] == "Task"}
+                rows = {row["id"]: row for row in client.find("Task", [["id", "in", list(tasks.values())]], SCHEDULE_RULE_FIELDS)} if tasks else {}
+                step["tasks"] = {
+                    key: {field: show(rows[task][field]) for field in SCHEDULE_RULE_FIELDS} if task in rows else None
+                    for key, task in tasks.items()
+                }
+                if marker is not None:
+                    events = client.find(
+                        "EventLogEntry", [["id", "greater_than", marker], {"filter_operator": "any", "filters": [
+                            ["project", "is", entity_link(project)],
+                            ["entity", "in", [entity_link(record) for key, record in records.items() if key not in ("u", "v")]],
+                        ]}],
+                        ["event_type", "attribute_name", "entity", "project", "meta"], order=[{"field_name": "id", "direction": "asc"}],
+                    )
+                    step["events"] = [[
+                        event["event_type"], show(event["entity"]), show(event["project"]), event["attribute_name"],
+                        show((event["meta"] or {}).get("old_value")), show((event["meta"] or {}).get("new_value")),
+                        show((event["meta"] or {}).get("added")), show((event["meta"] or {}).get("removed")),
+                    ] for event in events if not str(event["attribute_name"]).startswith("sg_fake_sg")]
+                steps.append(step)
+        finally:
+            for preference, value in preferences.items():
+                set_site_preference(client, preference, value)
+        # Later scenarios reuse the people, so their calendars go back to normal.
+        for link in records.values():
+            if link["type"] == "TaskDependency" and client.find_one("TaskDependency", [["id", "is", link["id"]]]):
+                client.delete("TaskDependency", link["id"])
+        for record in records.values():
+            if record["type"] == "Task" and client.find_one("Task", [["id", "is", record["id"]]]):
+                client.update("Task", record["id"], {"splits": None})
+                client.delete("Task", record["id"])
+        for rule in client.find("WorkDayRule", [["user", "in", [entity_link(person) for person in people]]]):
+            client.delete("WorkDayRule", rule["id"])
+
+    try:
+        for name, scenario in schedule_rule_scenarios().items():
+            run(name, scenario)
+        check_public_data(steps, private_values)
+        return steps
+    finally:
+        for record in [*projects, *people]:
+            try:
+                client.delete(record["type"], record["id"])
+            except Fault:
+                pass
+
+
 TASK_TEMPLATE_CUSTOM_FIELDS: dict[str, dict[str, Any] | None] = {
     "number": None, "float": None, "date": None, "date_time": None,
     "checkbox": {"default_value": False}, "text": None,
@@ -12389,6 +12770,7 @@ STANDALONE_SECTIONS = {
     "entity_mutations": capture_entity_mutations,
     "task_dependency_mutations": capture_task_dependency_mutations,
     "hours_per_day_mutations": capture_hours_per_day_mutations,
+    "task_schedule_rules": capture_task_schedule_rules,
     "task_template_mutations": capture_task_template_mutations,
     "create_event_mutations": capture_create_event_mutations,
     "time_log_totals": capture_time_log_totals,
@@ -12685,6 +13067,7 @@ def run_rpc_capture(
             client, private_values,
         )
         query_results["hours_per_day_mutations"] = capture_hours_per_day_mutations(client, private_values)
+        query_results["task_schedule_rules"] = capture_task_schedule_rules(client, private_values)
         query_results["task_template_mutations"] = capture_task_template_mutations(client, private_values)
         query_results["create_event_mutations"] = capture_create_event_mutations(client, private_values)
         query_results["time_log_totals"] = capture_time_log_totals(client, private_values)
